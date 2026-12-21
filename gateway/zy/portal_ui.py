@@ -386,13 +386,25 @@ __THEME_SHARED_CSS__
   .rec-loading { text-align: center; padding: 28px 12px; font-size: 0.82rem; color: var(--muted); }
 
   /* Apply Modal / Sheet */
+  html.modal-open, html.modal-open body,
+  html:has(.p-modal-bg.open), html:has(.p-modal-bg.open) body {
+    overflow: hidden !important; overscroll-behavior: none;
+  }
   .p-modal-bg {
     position: fixed; inset: 0; background: var(--backdrop); backdrop-filter: blur(3px);
-    display: none; align-items: center; justify-content: center; padding: 16px; z-index: 300;
+    display: none; align-items: flex-start; justify-content: center;
+    padding: max(14px, env(safe-area-inset-top)) 12px max(14px, env(safe-area-inset-bottom));
+    box-sizing: border-box;
+    overflow-y: auto; -webkit-overflow-scrolling: touch; overscroll-behavior: contain;
+    z-index: 300;
   }
   .p-modal-bg.open { display: flex; }
   .p-modal {
-    width: 100%; max-width: 540px; max-height: 90vh; overflow-y: auto;
+    width: 100%; max-width: 540px; margin: auto;
+    max-height: calc(100vh - 28px);
+    max-height: calc(100dvh - 28px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+    overflow-y: auto; -webkit-overflow-scrolling: touch; overscroll-behavior: contain;
+    box-sizing: border-box;
     background: var(--glass-bg);
     -webkit-backdrop-filter: blur(var(--liquid-blur, 28px)) saturate(205%) contrast(104%); backdrop-filter: blur(var(--liquid-blur, 28px)) saturate(205%) contrast(104%);
     border: 1px solid var(--glass-border);
@@ -400,8 +412,8 @@ __THEME_SHARED_CSS__
     box-shadow: inset 0 1px 0 var(--glass-rim), var(--shadow-glass, var(--shadow-pop));
   }
   @media (max-width: 640px) {
-    .p-modal-bg { align-items: flex-end; padding: 0; }
-    .p-modal { max-width: 100%; border-radius: 22px 22px 0 0; padding: 18px 16px 24px; }
+    .p-modal-bg { align-items: flex-end; padding: max(12px, env(safe-area-inset-top)) 0 0; }
+    .p-modal { margin: 0; max-width: 100%; max-height: calc(100dvh - env(safe-area-inset-top) - 12px); border-radius: 22px 22px 0 0; padding: 18px 16px calc(24px + env(safe-area-inset-bottom)); }
   }
 
   /* Reputation Sunshine Rules & KPI */
@@ -2140,11 +2152,18 @@ window.addEventListener('hashchange', () => {
 });
 function openApplyModal() {
   const m = document.getElementById('lotApplyModal');
-  if (m) m.classList.add('open');
+  if (m) {
+    m.classList.add('open');
+    m.scrollTop = 0;
+    const box = m.querySelector('.p-modal');
+    if (box) box.scrollTop = 0;
+  }
+  document.documentElement.classList.toggle('modal-open', !!document.querySelector('.p-modal-bg.open'));
 }
 function closeApplyModal() {
   const m = document.getElementById('lotApplyModal');
   if (m) m.classList.remove('open');
+  document.documentElement.classList.toggle('modal-open', !!document.querySelector('.p-modal-bg.open'));
 }
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') closeApplyModal();

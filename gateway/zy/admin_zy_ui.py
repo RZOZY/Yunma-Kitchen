@@ -650,17 +650,48 @@ __THEME_SHARED_CSS__
   .lot-seed-sum span { font-size: 0.66rem; color: var(--muted); }
 
   /* Modals */
+  html.modal-open, html.modal-open body,
+  html:has(.modal-bg.open), html:has(.modal-bg.open) body {
+    overflow: hidden !important; overscroll-behavior: none;
+  }
   .modal-bg {
     position: fixed; inset: 0; background: var(--backdrop); backdrop-filter: blur(3px);
-    display: none; align-items: center; justify-content: center; padding: 16px; z-index: 300;
+    display: none; align-items: flex-start; justify-content: center;
+    padding: max(14px, env(safe-area-inset-top)) 12px max(14px, env(safe-area-inset-bottom));
+    box-sizing: border-box;
+    overflow-y: auto; -webkit-overflow-scrolling: touch; overscroll-behavior: contain;
+    z-index: 300;
   }
   .modal-bg.open { display: flex; }
   .modal {
-    width: 100%; max-width: 560px;
+    width: 100%; max-width: 560px; margin: auto;
+    max-height: calc(100vh - 28px);
+    max-height: calc(100dvh - 28px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+    overflow-y: auto; -webkit-overflow-scrolling: touch; overscroll-behavior: contain;
+    box-sizing: border-box;
     background: var(--glass-bg); -webkit-backdrop-filter: blur(var(--liquid-blur, 28px)) saturate(205%) contrast(104%); backdrop-filter: blur(var(--liquid-blur, 28px)) saturate(205%) contrast(104%); border: 1px solid var(--glass-border); box-shadow: inset 0 1px 0 var(--glass-rim), var(--shadow-glass, var(--shadow-pop));
     border-radius: 22px; padding: 20px 22px;
   }
-  .modal h3 { margin: 0 0 14px; font-size: 1rem; display: flex; justify-content: space-between; align-items: center; }
+  .modal > h3 { margin: 0 0 14px; font-size: 1rem; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .modal-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .modal-grid-2 > * { min-width: 0; }
+  @media (max-width: 640px) {
+    .modal {
+      padding: 16px 15px calc(18px + env(safe-area-inset-bottom));
+      border-radius: 20px;
+    }
+    .modal > h3 {
+      position: sticky; top: -16px; z-index: 2;
+      margin: -16px -15px 12px; padding: 14px 15px 10px;
+      background: var(--glass-bg);
+      border-bottom: 1px solid var(--border);
+    }
+    .modal-grid-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 10px; }
+    .modal-grid-2 .fld { font-size: 0.72rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  }
+  @media (max-width: 339px) {
+    .modal-grid-2 { grid-template-columns: minmax(0, 1fr); }
+  }
 
   pre.logbox {
     background: var(--surface-low); border: 1px solid var(--border); border-radius: 12px; padding: 13px;
@@ -2312,16 +2343,16 @@ __THEME_SHARED_CSS__
 <div class="modal-bg" id="modalNewKey" onclick="if(event.target===this)closeModal('modalNewKey')">
   <div class="modal">
     <h3><span>签发手工独立 Key</span><button class="btn btn-ghost btn-sm" onclick="closeModal('modalNewKey')" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
-    <div class="grid-2" style="gap:10px;">
-      <div><label class="fld">备注名</label><input id="mkName" placeholder="如 亲友A" /></div>
+    <div class="modal-grid-2">
+      <div style="grid-column: 1 / -1;"><label class="fld">备注名</label><input id="mkName" placeholder="如 亲友A" /></div>
       <div><label class="fld">每分钟限速 (RPM)</label><input id="mkRpm" type="number" value="10" /></div>
-      <div><label class="fld">pg-gemini-4-carbon 日额</label><input id="mk4C" type="number" value="25" /></div>
-      <div><label class="fld">pg-gemini-4-neon 日额</label><input id="mk4N" type="number" value="25" /></div>
-      <div><label class="fld">pg-gemini-helium 日额</label><input id="mk4He" type="number" value="50" /></div>
-      <div><label class="fld">pg-gemini-4-hydrogen 日额</label><input id="mk4H" type="number" value="50" /></div>
-      <div><label class="fld">pg-gemini-3.8-flash 日额</label><input id="mkFlash" type="number" value="50" /></div>
       <div><label class="fld">生命周期总次 (-1 不限)</label><input id="mkTotal" type="number" value="-1" /></div>
-      <div style="grid-column: 1 / -1;">
+      <div><label class="fld">4-carbon 日额</label><input id="mk4C" type="number" value="25" /></div>
+      <div><label class="fld">4-neon 日额</label><input id="mk4N" type="number" value="25" /></div>
+      <div><label class="fld">helium 日额</label><input id="mk4He" type="number" value="50" /></div>
+      <div><label class="fld">4-hydrogen 日额</label><input id="mk4H" type="number" value="50" /></div>
+      <div><label class="fld">3.8-flash 日额</label><input id="mkFlash" type="number" value="50" /></div>
+      <div>
         <label class="fld">有效期</label>
         <select id="mkExpHours">
           <option value="">永久有效</option><option value="24">1 天</option>
@@ -2330,7 +2361,7 @@ __THEME_SHARED_CSS__
       </div>
     </div>
     <div style="margin-top:10px;">
-      <label class="fld">模型白名单（留空全部可用，逗号分隔，如 pg-gemini-4-carbon,pg-gemini-3.7-flash）</label>
+      <label class="fld">模型白名单（留空全部可用，逗号分隔）</label>
       <input id="mkModels" class="mono" placeholder="留空表示全部模型可用" />
     </div>
     <div class="row-flex" style="justify-content:flex-end; margin-top:14px;">
@@ -2344,13 +2375,13 @@ __THEME_SHARED_CSS__
   <div class="modal">
     <h3><span id="editUserTitle">调整用户额度</span><button class="btn btn-ghost btn-sm" onclick="closeModal('modalEditUser')" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
     <input type="hidden" id="euDiscordId" />
-    <div class="grid-2" style="gap:10px;">
-      <div><label class="fld">pg-gemini-4-carbon 日额</label><input id="eu4C" type="number" value="25" /></div>
-      <div><label class="fld">pg-gemini-4-neon 日额</label><input id="eu4N" type="number" value="25" /></div>
-      <div><label class="fld">pg-gemini-helium 日额</label><input id="eu4He" type="number" value="50" /></div>
-      <div><label class="fld">pg-gemini-4-hydrogen 日额</label><input id="eu4H" type="number" value="50" /></div>
-      <div><label class="fld">pg-gemini-3.1-pro-preview 日额</label><input id="euPro" type="number" value="25" /></div>
-      <div><label class="fld">pg-gemini-3.8-flash 日额</label><input id="euFlash" type="number" value="50" /></div>
+    <div class="modal-grid-2">
+      <div><label class="fld">4-carbon 日额</label><input id="eu4C" type="number" value="25" /></div>
+      <div><label class="fld">4-neon 日额</label><input id="eu4N" type="number" value="25" /></div>
+      <div><label class="fld">helium 日额</label><input id="eu4He" type="number" value="50" /></div>
+      <div><label class="fld">4-hydrogen 日额</label><input id="eu4H" type="number" value="50" /></div>
+      <div><label class="fld">3.1-pro 日额</label><input id="euPro" type="number" value="25" /></div>
+      <div><label class="fld">3.8-flash 日额</label><input id="euFlash" type="number" value="50" /></div>
       <div style="grid-column: 1 / -1;"><label class="fld">每分钟限速 (RPM)</label><input id="euRpm" type="number" value="10" /></div>
     </div>
     <div class="row-flex" style="justify-content:flex-end; margin-top:14px;">
@@ -2363,13 +2394,13 @@ __THEME_SHARED_CSS__
 <div class="modal-bg" id="modalBucket" onclick="if(event.target===this)closeModal('modalBucket')">
   <div class="modal">
     <h3><span>编辑标准 pg-* 模型池参数</span><button class="btn btn-ghost btn-sm" onclick="closeModal('modalBucket')" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
-    <div class="grid-2" style="gap:10px;">
-      <div><label class="fld">标准模型 ID（如 pg-gemini-3.7-flash）</label><input id="bkId" class="mono" placeholder="pg-gemini-3.7-flash" /></div>
-      <div><label class="fld">展示名称</label><input id="bkName" placeholder="pg-gemini-3.7-flash" /></div>
-      <div><label class="fld">最低起申次数 (min_claim)</label><input id="bkMinClaim" type="number" min="1" value="10" /></div>
-      <div><label class="fld">最高申请次数 (max_claim)</label><input id="bkMaxClaim" type="number" min="1" value="30" /></div>
-      <div><label class="fld">每日总池覆写 (-1=自动85%, &ge;0=手动固定)</label><input id="bkPoolOverride" type="number" min="-1" value="-1" /></div>
-      <div><label class="fld">非抽签默认日额 (0=关, -1=不限)</label><input id="bkLimit" type="number" value="25" /></div>
+    <div class="modal-grid-2">
+      <div style="grid-column: 1 / -1;"><label class="fld">标准模型 ID（如 pg-gemini-3.7-flash）</label><input id="bkId" class="mono" placeholder="pg-gemini-3.7-flash" /></div>
+      <div style="grid-column: 1 / -1;"><label class="fld">展示名称</label><input id="bkName" placeholder="pg-gemini-3.7-flash" /></div>
+      <div><label class="fld">最低起申 (min_claim)</label><input id="bkMinClaim" type="number" min="1" value="10" /></div>
+      <div><label class="fld">最高申请 (max_claim)</label><input id="bkMaxClaim" type="number" min="1" value="30" /></div>
+      <div><label class="fld">总池覆写 (-1=自动85%)</label><input id="bkPoolOverride" type="number" min="-1" value="-1" /></div>
+      <div><label class="fld">默认日额 (0关/-1不限)</label><input id="bkLimit" type="number" value="25" /></div>
       <div style="grid-column: 1 / -1;"><label class="fld">匹配关键词（逗号分隔，如 gemini-3.7-flash）</label><input id="bkPatterns" class="mono" placeholder="gemini-3.7-flash" /></div>
     </div>
     <div class="row-flex" style="justify-content:flex-end; margin-top:14px;">
@@ -2570,13 +2601,31 @@ function toast(msg) {
   clearTimeout(toast._t);
   toast._t = setTimeout(() => el.classList.remove('show'), 2500);
 }
-function openModal(id) { document.getElementById(id).classList.add('open'); }
-function closeModal(id) { document.getElementById(id).classList.remove('open'); }
+function syncModalScrollLock() {
+  document.documentElement.classList.toggle('modal-open', !!document.querySelector('.modal-bg.open'));
+}
+function openModal(id) {
+  const bg = document.getElementById(id);
+  if (!bg) return;
+  bg.classList.add('open');
+  bg.scrollTop = 0;
+  const box = bg.querySelector('.modal');
+  if (box) box.scrollTop = 0;
+  syncModalScrollLock();
+}
+function closeModal(id) {
+  const bg = document.getElementById(id);
+  if (bg) bg.classList.remove('open');
+  syncModalScrollLock();
+}
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') {
     const open = Array.from(document.querySelectorAll('.modal-bg.open'));
     const top = open[open.length - 1];
-    if (top) top.classList.remove('open');
+    if (top) {
+      if (top.id === 'modalStepUp') cancelStepUp();
+      else { top.classList.remove('open'); syncModalScrollLock(); }
+    }
   }
 });
 function fmtTok(n) {
