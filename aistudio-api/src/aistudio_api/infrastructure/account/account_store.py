@@ -311,6 +311,13 @@ class AccountStore:
                             continue
                         if not acc.email and meta.get("email"):
                             acc.email = str(meta["email"])
+                        meta_rot = float(meta.get("last_rotated_at") or 0)
+                        if meta_rot > float(acc.last_rotated_at or 0):
+                            acc.last_rotated_at = meta_rot
+                            if meta.get("cookie_id"):
+                                acc.cookie_id = str(meta["cookie_id"])
+                        elif not acc.cookie_id and meta.get("cookie_id"):
+                            acc.cookie_id = str(meta["cookie_id"])
                         checked = float(meta.get("tier_checked_at") or 0)
                         if meta.get("tier") and (
                             checked > (acc.tier_checked_at or 0)

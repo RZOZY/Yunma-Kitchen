@@ -351,6 +351,10 @@ async def delete_account(
                 await gateway_session.switch_auth(None)
 
     log.info("已删除账号: id=%s", account_id)
+    with contextlib.suppress(Exception):
+        from aistudio_api.infrastructure.waa.daemon import prune_orphan_waa_workers
+
+        prune_orphan_waa_workers(allow_empty=True)
     return {"ok": True}
 
 
@@ -394,6 +398,10 @@ async def delete_cookie_group(
             if gateway_session is not None:
                 await gateway_session.switch_auth(None)
 
+    with contextlib.suppress(Exception):
+        from aistudio_api.infrastructure.waa.daemon import prune_orphan_waa_workers
+
+        prune_orphan_waa_workers(allow_empty=True)
     return {"deleted": deleted_count}
 
 
@@ -803,11 +811,21 @@ async def reload_accounts(
     account_service: AccountService = Depends(get_account_service),
     runtime_state: RuntimeState = Depends(get_runtime_state),
 ) -> dict[str, object]:
-    """从磁盘安全重载账号注册表与预设，同步更新内存调度器与活跃会话。"""
+    """从磁盘安全重载账号注册表与预设，同步更新内存调度器、自愈过期隔离标记并清理孤儿 Worker。"""
+    from aistudio_api.infrastructure.account.cookie_parser import (
+        verify_makersuite_auth,
+    )
+    from aistudio_api.infrastructure.waa.daemon import prune_orphan_waa_workers
+
+    prev_meta: dict[str, tuple[str | None, float]] = {
+        a.id: (a.cookie_id, float(a.last_rotated_at or 0.0))
+        for a in account_service.list_accounts()
+    }
     res = account_service.reload_from_disk()
     accounts = account_service.list_accounts()
     current_ids = {a.id for a in accounts}
     rotator = getattr(runtime_state, "rotator", None)
+    revived_ids: list[str] = []
     if rotator is not None:
         existing_stats = getattr(rotator, "_stats", {})
         for stale_id in list(existing_stats.keys()):
@@ -815,6 +833,31 @@ async def reload_accounts(
                 rotator.remove_account(stale_id)
         for acc in accounts:
             rotator.add_account(acc.id)
+            prev = prev_meta.get(acc.id)
+            cur_rot = float(acc.last_rotated_at or 0.0)
+            if (
+                prev is None
+                or acc.cookie_id != prev[0]
+                or (cur_rot > 0.0 and cur_rot > prev[1])
+            ):
+                rotator.clear_cooldown(acc.id)
+                revived_ids.append(acc.id)
+                continue
+            st = rotator.get_account_stats(acc.id)
+            if acc.enabled and st is not None and st.session_expired:
+                auth_path = account_service.get_account_auth_path(acc.id)
+                if auth_path is not None and auth_path.is_file():
+                    with contextlib.suppress(Exception):
+                        cdict = load_cookies_from_auth_file(auth_path)
+                        if cdict:
+                            alive, _, _ = await verify_makersuite_auth(
+                                cdict, auth_user=acc.auth_user or "0"
+                            )
+                            if alive:
+                                rotator.clear_cooldown(acc.id)
+                                revived_ids.append(acc.id)
+    with contextlib.suppress(Exception):
+        prune_orphan_waa_workers()
     client_obj = getattr(runtime_state, "client", None)
     session = client_obj.session if client_obj is not None else None
     active = account_service.get_active_account()
@@ -826,6 +869,8 @@ async def reload_accounts(
                 await session.switch_auth(str(auth_path))
         else:
             await session.switch_auth(None)
+    if isinstance(res, dict) and revived_ids:
+        res = {**res, "revived_account_ids": revived_ids}
     return res
 
 

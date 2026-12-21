@@ -471,6 +471,8 @@ class AccountStats:
                     st.rate_limited = 0
                     st.drip_mode = False
         else:
+            self.restricted_until = 0.0
+            self.restricted_reason = ""
             for st in self.daily_models.values():
                 st.cooldown_until = 0.0
                 st.rate_limited = 0
@@ -594,6 +596,8 @@ class AccountRotator:
         self._model_cursor: dict[str, str] = {}
         # 每个模型最近一次 get_next_account 实际使用的池顺序（已按 tier/分组过滤）
         self._model_pool: dict[str, list[str]] = {}
+        # 每个账号当前正在执行的并发上游生成流计数
+        self._in_flight: dict[str, int] = {}
         self._lock = asyncio.Lock()
         self._last_saved_time: float = 0.0
         self._save_task: asyncio.Task[None] | None = None
@@ -671,6 +675,57 @@ class AccountRotator:
             self.save_state()
 
         self._save_task = loop.create_task(_delayed())
+
+    def increment_in_flight(self, account_id: str) -> None:
+        if not account_id:
+            return
+        self._in_flight[account_id] = self._in_flight.get(account_id, 0) + 1
+
+    def decrement_in_flight(self, account_id: str) -> None:
+        if not account_id:
+            return
+        cur = self._in_flight.get(account_id, 0)
+        if cur <= 1:
+            self._in_flight.pop(account_id, None)
+        else:
+            self._in_flight[account_id] = cur - 1
+
+    def get_in_flight(self, account_id: str) -> int:
+        return self._in_flight.get(account_id, 0)
+
+    @staticmethod
+    def _is_ultra_only_model(
+        model: str | None,
+        required_tiers: tuple[str, ...] | list[str] | None = None,
+    ) -> bool:
+        """判断目标模型是否必须由 Ultra / Ultra_20X 账号承载。"""
+        from aistudio_api.infrastructure.account.cookie_parser import (
+            normalize_benefit_tier,
+        )
+
+        if required_tiers:
+            norm_tiers = {
+                normalize_benefit_tier(t).lower() for t in required_tiers if t
+            }
+            if norm_tiers:
+                return norm_tiers.issubset({"ultra", "ultra_20x"})
+        if not model:
+            return False
+        try:
+            from aistudio_api.infrastructure.gateway.model_discovery import (
+                model_discovery,
+            )
+
+            req_tier = model_discovery.get_required_tier(model)
+            if req_tier and normalize_benefit_tier(req_tier).lower() in {
+                "ultra",
+                "ultra_20x",
+            }:
+                return True
+        except Exception:
+            pass
+        norm_key = (normalize_model_key(model) or model).lower()
+        return any(m in norm_key for m in ("carbon", "veo", "ultra", "omni"))
 
     def get_account_stats(self, account_id: str) -> AccountStats | None:
         """获取指定账号的统计对象。"""
@@ -1016,23 +1071,66 @@ class AccountRotator:
                             return a
                 return candidates[0][0]
 
-            # 分模型严格轮换：每个模型维护一个独立指针，指向「本次该用哪个号」。
-            # 语义（用户明确要求）：
-            #   A 模型调用一次 → A 的指针从 1 号移到 2 号；
-            #   B 模型没被调用过 → B 的指针仍在 1 号，下次调 B 还走 1 号。
             from aistudio_api.infrastructure.gateway.model_defaults import (
                 get_configured_rotator_settings,
+                resolve_tier_quota_limits,
             )
 
             cfg = get_configured_rotator_settings()
             strategy = str(cfg.get("strategy") or "quota_balanced").strip().lower()
+            protect_ultra = bool(cfg.get("protect_ultra_tier", True))
 
-            if strategy in {"quota_balanced", "balanced"}:
-                from aistudio_api.infrastructure.gateway.model_defaults import (
-                    resolve_tier_quota_limits,
+            # Ultra 专号保护：非 Ultra 专属模型优先分配给仍有配额余量且并发未满的 Pro / Free 账号；
+            # 当非 Ultra 账号全部耗尽日配额、并发满载或进入冷却，且 Ultra 仍有空闲并发槽时自动兜底溢出；
+            # 若 Ultra 自身也并发满载（如正在跑 2 路 4-carbon），则继续留在非 Ultra 号排队，绝不打穿 Ultra。
+            if (
+                protect_ultra
+                and model
+                and not self._is_ultra_only_model(model, required_tiers)
+            ):
+                from aistudio_api.application.account_orchestrator import (
+                    PER_ACCOUNT_CONCURRENCY,
+                )
+                from aistudio_api.infrastructure.account.cookie_parser import (
+                    normalize_benefit_tier,
                 )
 
-                def _balanced_key(item: tuple[AccountMeta, AccountStats]) -> tuple[float, float, int, str]:
+                max_slot = max(1, int(PER_ACCOUNT_CONCURRENCY))
+                non_ultra_all: list[tuple[AccountMeta, AccountStats]] = []
+                non_ultra_headroom: list[tuple[AccountMeta, AccountStats]] = []
+                ultra_has_free_slot = False
+                for item in valid_candidates:
+                    acc, st = item
+                    is_ultra = normalize_benefit_tier(acc.tier).lower() in {
+                        "ultra",
+                        "ultra_20x",
+                    }
+                    in_f = self._in_flight.get(acc.id, 0)
+                    if is_ultra:
+                        if in_f < max_slot:
+                            ultra_has_free_slot = True
+                        continue
+                    non_ultra_all.append(item)
+                    m_st = st.get_model_daily(model)
+                    lim = resolve_tier_quota_limits(acc.tier, model)
+                    req_r = m_st.requests / max(1, lim.daily_limit)
+                    tok_r = (
+                        (m_st.total_tokens / lim.daily_token_limit)
+                        if lim.daily_token_limit and lim.daily_token_limit > 0
+                        else 0.0
+                    )
+                    if in_f < max_slot and max(req_r, tok_r) < 1.0:
+                        non_ultra_headroom.append(item)
+
+                if non_ultra_headroom:
+                    valid_candidates = non_ultra_headroom
+                elif non_ultra_all and not ultra_has_free_slot:
+                    valid_candidates = non_ultra_all
+
+            # 分模型严格轮换：每个模型维护一个独立指针，指向「本次该用哪个号」。
+            if strategy in {"quota_balanced", "balanced"}:
+
+                def _balanced_key(item: tuple[AccountMeta, AccountStats]) -> tuple[float, int, float, int, str]:
                     acc, st = item
                     m_st = st.get_model_daily(model)
                     lim = resolve_tier_quota_limits(acc.tier, model)
@@ -1043,13 +1141,16 @@ class AccountRotator:
                         else 0.0
                     )
                     used_ratio = max(req_ratio, tok_ratio)
+                    in_flight = self._in_flight.get(acc.id, 0)
                     penalty = (
                         (0.50 if m_st.drip_mode else 0.0)
                         + (st.auth_errors * 0.20)
                         + (m_st.errors * 0.05)
+                        + (in_flight * 0.12)
                     )
                     return (
                         round(used_ratio + penalty, 6),
+                        in_flight,
                         float(m_st.last_used),
                         int(m_st.requests),
                         acc.id,

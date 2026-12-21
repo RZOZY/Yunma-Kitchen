@@ -285,14 +285,14 @@ function Collect-CleanGoogleCookies([int]$CdpPort) {{
             $activePageWs = [string]$targetPages[0].webSocketDebuggerUrl
             $activePageUrl = [string]$targetPages[0].url
         }}
-        $urlsParam = '{{"urls":["https://aistudio.google.com/","https://accounts.google.com/","https://www.google.com/","https://makersuite.google.com/","https://alkalimakersuite-pa.clients6.google.com/"]}}'
+        $urlsParam = '{{"urls":["https://aistudio.google.com/","https://aistudio.google.com/prompts/new_chat","https://accounts.google.com/","https://www.google.com/","https://makersuite.google.com/","https://alkalimakersuite-pa.clients6.google.com/"]}}'
         foreach ($tp in $targetPages) {{
+            $rp1 = Invoke-CdpCommand $tp.webSocketDebuggerUrl 'Storage.getCookies' '{{}}'
+            if ($rp1 -and $rp1.cookies) {{ $rawAll += $rp1.cookies }}
             $r2 = Invoke-CdpCommand $tp.webSocketDebuggerUrl 'Network.getCookies' $urlsParam
             if ($r2 -and $r2.cookies) {{ $rawAll += $r2.cookies }}
-            if ($rawAll.Count -eq 0) {{
-                $r3 = Invoke-CdpCommand $tp.webSocketDebuggerUrl 'Network.getAllCookies' '{{}}'
-                if ($r3 -and $r3.cookies) {{ $rawAll += $r3.cookies }}
-            }}
+            $r3 = Invoke-CdpCommand $tp.webSocketDebuggerUrl 'Network.getAllCookies' '{{}}'
+            if ($r3 -and $r3.cookies) {{ $rawAll += $r3.cookies }}
         }}
     }} catch {{}}
 
@@ -484,8 +484,15 @@ while ($true) {{
             $hasSapi = $names.ContainsKey('SAPISID') -or $names.ContainsKey('__Secure-1PAPISID') -or $names.ContainsKey('__Secure-3PAPISID')
             $hasRot  = $names.ContainsKey('__Secure-1PSIDTS') -or $names.ContainsKey('__Secure-3PSIDTS') -or $names.ContainsKey('SIDCC') -or $names.ContainsKey('OSID') -or $names.ContainsKey('__Secure-OSID')
             if ($hasPsid -and $hasSapi -and $hasRot) {{
-                Write-Host '      已检测到 AI Studio 主界面与完整登录凭据，等待 3 秒稳定后自动入库...' -ForegroundColor Green
-                Start-Sleep -Seconds 3
+                Write-Host '      已检测到 AI Studio 主界面与登录凭据，等待 OSID 与旋转凭据落盘...' -ForegroundColor Green
+                for ($w = 0; $w -lt 5; $w++) {{
+                    Start-Sleep -Seconds 1
+                    $checkSnap = Collect-CleanGoogleCookies $CdpPort
+                    if ($checkSnap.names.ContainsKey('OSID') -or $checkSnap.names.ContainsKey('__Secure-OSID')) {{
+                        break
+                    }}
+                }}
+                Start-Sleep -Seconds 2
                 break
             }}
         }} catch {{}}

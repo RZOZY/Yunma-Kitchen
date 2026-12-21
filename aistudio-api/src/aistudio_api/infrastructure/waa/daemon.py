@@ -14,8 +14,10 @@ import asyncio
 import atexit
 import contextlib
 import ctypes
+import hashlib
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -105,6 +107,8 @@ class LocalSignerProcess:
     def _build_command(self, bin_path: Path) -> list[str]:
         from aistudio_api.config import resolve_data_dir, settings
 
+        with contextlib.suppress(Exception):
+            prune_orphan_waa_workers()
         state_dir = resolve_data_dir() / "waa_workers"
         state_dir.mkdir(parents=True, exist_ok=True)
         cmd = [str(bin_path), "-state-dir", str(state_dir)]
@@ -376,6 +380,56 @@ async def stop_signer_daemon() -> None:
     """Stop the shared local waa-signer IPC process cleanly."""
     if _signer_process is not None:
         await _signer_process.stop()
+
+
+def prune_orphan_waa_workers(*, allow_empty: bool = False) -> int:
+    """清理 data/aistudio/waa_workers 下已无对应在册账号的旧代际孤儿缓存目录，释放磁盘与句柄。"""
+    from aistudio_api.config import resolve_data_dir
+    from aistudio_api.infrastructure.account.account_store import AccountStore
+    from aistudio_api.infrastructure.account.cookie_parser import (
+        load_cookies_from_auth_file,
+    )
+
+    state_dir = resolve_data_dir() / "waa_workers"
+    if not state_dir.is_dir():
+        return 0
+    store = AccountStore()
+    accounts = store.list_accounts()
+    if not accounts and not allow_empty:
+        return 0
+
+    active_keys: set[str] = set()
+    for acc in accounts:
+        auth_path = store.get_auth_path(acc.id)
+        if not auth_path or not auth_path.is_file():
+            continue
+        cookies = load_cookies_from_auth_file(auth_path)
+        seed = (
+            cookies.get("SAPISID")
+            or cookies.get("__Secure-3PAPISID")
+            or cookies.get("SID")
+            or ""
+        )
+        if not seed:
+            continue
+        digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:12]
+        raw_au = str(acc.auth_user or "0").strip()
+        au_num = int(raw_au) if raw_au.isdigit() else 0
+        active_keys.add(f"acc_{digest}_u{au_num}")
+
+    if not active_keys and not allow_empty:
+        return 0
+
+    removed = 0
+    for child in list(state_dir.iterdir()):
+        if not child.is_dir() or not child.name.startswith("acc_"):
+            continue
+        if child.name not in active_keys:
+            shutil.rmtree(child, ignore_errors=True)
+            removed += 1
+    if removed:
+        logger.info("已清理过期孤儿 WAA Worker 目录: %d 个", removed)
+    return removed
 
 
 def _atexit_cleanup() -> None:

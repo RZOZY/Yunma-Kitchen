@@ -46,6 +46,7 @@ def test_quota_balanced_proportional_pro_and_ultra(monkeypatch, tmp_path: Path) 
         """
 rotator:
   strategy: quota_balanced
+  protect_ultra_tier: false
   cooldowns:
     rate_limited_short: 60
     rate_limited_drip: 300
@@ -119,3 +120,57 @@ tier_quotas:
     assert pro_row["models"]["gemini-4-neon"]["used"] == 11  # 10 success + 1 rate_limited
     assert pro_row["models"]["gemini-4-neon"]["available"] is False
     assert pro_row["models"]["gemini-4-hydrogen"]["available"] is True
+
+
+def test_default_protect_ultra_tier_reserves_ultra_until_pro_busy_or_exhausted(
+    monkeypatch, tmp_path: Path
+) -> None:
+    cfg_file = tmp_path / "config_protect.yaml"
+    cfg_file.write_text(
+        """
+rotator:
+  strategy: quota_balanced
+  protect_ultra_tier: true
+  cooldowns:
+    rate_limited_short: 60
+    rate_limited_drip: 300
+    rate_limited_drip_extended: 600
+tier_quotas:
+  Pro:
+    neon_models:
+      match: {contains: ["neon"]}
+      daily_limit: 5
+    default_limit: 5
+  Ultra:
+    neon_models:
+      match: {contains: ["neon"]}
+      daily_limit: 20
+    carbon_models:
+      match: {contains: ["carbon"]}
+      daily_limit: 20
+    default_limit: 20
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AISTUDIO_CONFIG_FILE", str(cfg_file))
+    monkeypatch.setenv("AISTUDIO_ROTATOR_STATE_FILE", str(tmp_path / "rotator_protect.json"))
+    invalidate_config_cache()
+
+    store = _FakeAccountStore(
+        [
+            _FakeAccount(id="acc_0ultra", name="Ultra-1", email="ultra@example.com", tier="Ultra"),
+            _FakeAccount(id="acc_9pro", name="Pro-1", email="pro@example.com", tier="Pro"),
+        ]
+    )
+    rotator = AccountRotator(store)  # type: ignore[arg-type]
+
+    # First 5 Neon calls stay 100% on Pro while Pro has headroom (< 5/5), sparing Ultra for 4-carbon
+    for _ in range(5):
+        picked = asyncio.run(rotator.get_next_account(model="gemini-4-neon"))
+        assert picked is not None and picked.id == "acc_9pro"
+        rotator.record_success(picked.id, model="gemini-4-neon")
+
+    # Once Pro reaches 5/5 (100% daily quota), call #6 automatically spills over to Ultra's 20 Neon pool!
+    spill = asyncio.run(rotator.get_next_account(model="gemini-4-neon"))
+    assert spill is not None and spill.id == "acc_0ultra"
+

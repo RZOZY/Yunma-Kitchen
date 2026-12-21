@@ -36,6 +36,7 @@ from aistudio_api.api.schemas import (
 from aistudio_api.api.state import runtime_state
 from aistudio_api.application.account_orchestrator import (
     MAX_RETRIES,
+    acquire_account_generation_slot,
     ensure_active_account,
     purge_unusable_account,
     record_rotator_event,
@@ -160,18 +161,18 @@ def _record_request_rotator_event(
 
 
 def _is_prepared_binding_current(prepared: PreparedRequest) -> bool:
-    """重放缓存签名时核对账户启用状态、代际、登录索引与订阅权益。"""
+    """重放缓存签名时核对请求自身绑定账号的启用状态、代际、登录索引与订阅权益（不受其他并发请求切换全局活跃号干扰）。"""
     account_svc = runtime_state.account_service
     if account_svc is None:
         return True
     ctx = prepared.ctx
-    account = account_svc.get_active_account()
+    if ctx is None or not ctx.auth_file:
+        return False
+    acc_id = Path(ctx.auth_file).parent.name
+    account = account_svc.get_account(acc_id)
     if (
-        ctx is None
-        or not ctx.auth_file
-        or account is None
+        account is None
         or not account.enabled
-        or Path(ctx.auth_file).parent.name != account.id
         or not _is_request_generation_current(ctx)
         or ctx.auth_user != account.auth_user
     ):
@@ -354,12 +355,22 @@ class Auth403RetryManager:
             )
             return True
 
-        # 3. 第 5 次 403: 切换备用账号
+        # 3. 第 5 次 403: 对持续无权限账号挂入 1 小时临时冷却，并切换备用账号
         if self.count == 5:
             self.current_prepared = None
             self.pinned_ctx = None
             self.force_recreate_signer = True
             _, failed_id = _request_account(request_ctx)
+            if failed_id and _is_request_generation_current(request_ctx):
+                rotator = runtime_state.rotator
+                if rotator is not None and hasattr(rotator, "record_restricted"):
+                    clean_err = clean_upstream_error_message(str(exc))
+                    if not is_region_restricted_payload(clean_err):
+                        rotator.record_restricted(
+                            failed_id,
+                            reason=f"连续 403 权限拒绝: {clean_err}",
+                            hours=1.0,
+                        )
             if await try_switch_account(
                 model=model,
                 failed_account_id=failed_id,
@@ -623,6 +634,51 @@ async def handle_attempt_exception(
 
         if not _is_request_generation_current(request_ctx):
             return True
+
+        # 防误杀门禁：在给磁盘真实账号打上永久 session_expired 标签前，强制用磁盘最新 auth.json 做一次 MakerSuite RPC 探活。
+        # 若磁盘凭据依然有效 (HTTP 200)，说明本次 401 只是并发轮换/瞬时上游波动，绝不误封 Ultra/Pro 健康号！
+        if account_svc is not None and active_acc is not None and failed_id:
+            try:
+                from aistudio_api.infrastructure.account.cookie_parser import (
+                    load_cookies_from_auth_file,
+                    verify_makersuite_auth,
+                )
+
+                verify_path = account_svc.get_account_auth_path(active_acc.id)
+                if verify_path is not None and verify_path.is_file():
+                    fresh_disk_cookies = load_cookies_from_auth_file(verify_path)
+                    if fresh_disk_cookies:
+                        still_alive, probe_code, _ = await verify_makersuite_auth(
+                            fresh_disk_cookies,
+                            auth_user=active_acc.auth_user or "0",
+                        )
+                        if still_alive:
+                            logger.warning(
+                                "账号 %s 收到偶发 401，但磁盘最新 Cookie 仍通过 MakerSuite RPC 校验 (HTTP %s)，拒绝误判失效！",
+                                active_acc.id,
+                                probe_code,
+                            )
+                            if (
+                                runtime_state.client is not None
+                                and runtime_state.client.session is not None
+                            ):
+                                await runtime_state.client.session.transition_to_account(
+                                    str(verify_path), force_refresh=True
+                                )
+                            can_retry_alive = MAX_RETRIES > 1 and not has_yielded_data
+                            if can_retry_alive:
+                                await try_switch_account(
+                                    model=target_model,
+                                    failed_account_id=failed_id,
+                                    is_session_expired=False,
+                                    expected_cookie_id=request_ctx.cookie_id
+                                    if request_ctx
+                                    else None,
+                                )
+                                return True
+            except Exception as verify_err:
+                logger.debug("401 二次磁盘凭据核验异常: %s", verify_err)
+
         logger.warning("账号登录态已失效（保留账号标记需重登）: account=%s, %s", failed_id, exc)
         expected_cid = request_ctx.cookie_id if request_ctx else None
         can_retry = MAX_RETRIES > 1 and not has_yielded_data
@@ -894,10 +950,12 @@ async def _do_generate_content(
             )
             request_ctx = prepared.ctx or effective_ctx
             _bind_request_account_log(request_ctx)
+            _, slot_acc_id = _request_account(request_ctx)
             auth_manager.current_prepared = prepared
-            output = await client.generate_content(
-                model=normalized.model, prepared=prepared
-            )
+            async with acquire_account_generation_slot(slot_acc_id):
+                output = await client.generate_content(
+                    model=normalized.model, prepared=prepared
+                )
             auth_manager.current_prepared = None
 
             final_fr = to_gemini_finish_reason(
@@ -1272,60 +1330,62 @@ def _build_gemini_streaming_response(
                     )
                     request_ctx = prepared.ctx or effective_ctx
                     _bind_request_account_log(request_ctx)
+                    _, slot_acc_id = _request_account(request_ctx)
                     auth_manager.current_prepared = prepared
-                    async with aclosing(
-                        client.stream_generate_content(
-                            model=normalized.model, prepared=prepared
-                        )
-                    ) as events:
-                        async for event_type, text in events:
-                            if event_type == "usage":
-                                final_usage = text if isinstance(text, dict) else None
-                            elif event_type == "finish_reason":
-                                if text not in (None, 0, 22):
-                                    final_finish_reason = (
-                                        to_gemini_finish_reason(text)
-                                        if isinstance(text, int)
-                                        else str(text)
-                                    )
-                            elif event_type == "response_id":
-                                latest_response_id = str(text)
-                            elif event_type == "thought_signature":
-                                if buffered_thought_sig:
-                                    # 连续的独立签名按到达顺序输出，不能互相覆盖。
+                    async with acquire_account_generation_slot(slot_acc_id):
+                        async with aclosing(
+                            client.stream_generate_content(
+                                model=normalized.model, prepared=prepared
+                            )
+                        ) as events:
+                            async for event_type, text in events:
+                                if event_type == "usage":
+                                    final_usage = text if isinstance(text, dict) else None
+                                elif event_type == "finish_reason":
+                                    if text not in (None, 0, 22):
+                                        final_finish_reason = (
+                                            to_gemini_finish_reason(text)
+                                            if isinstance(text, int)
+                                            else str(text)
+                                        )
+                                elif event_type == "response_id":
+                                    latest_response_id = str(text)
+                                elif event_type == "thought_signature":
+                                    if buffered_thought_sig:
+                                        # 连续的独立签名按到达顺序输出，不能互相覆盖。
+                                        chunk = format_sse_event(
+                                            "thought_signature",
+                                            buffered_thought_sig,
+                                            model_version=normalized.model,
+                                            response_id=latest_response_id,
+                                        )
+                                        if chunk:
+                                            has_yielded_data = True
+                                            yield chunk
+                                    buffered_thought_sig = str(text)
+                                elif event_type == "done":
+                                    continue
+                                else:
                                     chunk = format_sse_event(
-                                        "thought_signature",
-                                        buffered_thought_sig,
+                                        event_type,
+                                        text,
                                         model_version=normalized.model,
                                         response_id=latest_response_id,
+                                        thought_signature=buffered_thought_sig,
                                     )
                                     if chunk:
+                                        buffered_thought_sig = None
+                                        if not has_yielded_data:
+                                            ttft_ms = (
+                                                time.perf_counter() - stream_start_time
+                                            ) * 1000
+                                            logger.info(
+                                                "流式首包到达: model=%s, ttft=%.1fms",
+                                                normalized.model,
+                                                ttft_ms,
+                                            )
                                         has_yielded_data = True
                                         yield chunk
-                                buffered_thought_sig = str(text)
-                            elif event_type == "done":
-                                continue
-                            else:
-                                chunk = format_sse_event(
-                                    event_type,
-                                    text,
-                                    model_version=normalized.model,
-                                    response_id=latest_response_id,
-                                    thought_signature=buffered_thought_sig,
-                                )
-                                if chunk:
-                                    buffered_thought_sig = None
-                                    if not has_yielded_data:
-                                        ttft_ms = (
-                                            time.perf_counter() - stream_start_time
-                                        ) * 1000
-                                        logger.info(
-                                            "流式首包到达: model=%s, ttft=%.1fms",
-                                            normalized.model,
-                                            ttft_ms,
-                                        )
-                                    has_yielded_data = True
-                                    yield chunk
                     if buffered_thought_sig:
                         chunk = format_sse_event(
                             "thought_signature",
@@ -1487,11 +1547,13 @@ async def handle_gemini_decisions(
                     )
             request_ctx = prepared.ctx or effective_ctx
             _bind_request_account_log(request_ctx)
+            _, slot_acc_id = _request_account(request_ctx)
             auth_manager.current_prepared = prepared
-            result = await client.create_decision(
-                model=norm_model,
-                prepared=prepared,
-            )
+            async with acquire_account_generation_slot(slot_acc_id):
+                result = await client.create_decision(
+                    model=norm_model,
+                    prepared=prepared,
+                )
             auth_manager.current_prepared = None
 
             raw_usage = result.get("usage")

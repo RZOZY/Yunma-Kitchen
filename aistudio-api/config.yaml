@@ -7,6 +7,7 @@ logging:
 rotator:
   max_retries: 3
   strategy: quota_balanced
+  protect_ultra_tier: true
   stickiness_bonus: 400
   stickiness_threshold: 0.8
   drip_penalty: 500

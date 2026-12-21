@@ -776,6 +776,199 @@ def test_round7_warm_service_probe_rtt_and_manual_loopback_ua_exemption(tmp_path
     assert store.get_model_security_overview()["observed_uas"] == []
 
 
+def test_round8_ultra_tier_protection_concurrency_slot_401_guard_and_hot_reload(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import hashlib
+    import sys
+    from unittest.mock import AsyncMock, MagicMock
+
+    aistudio_src = str((Path(__file__).resolve().parents[3] / "aistudio-api" / "src").resolve())
+    if aistudio_src not in sys.path:
+        sys.path.insert(0, aistudio_src)
+
+    from aistudio_api.api import routes_accounts
+    from aistudio_api.api.state import runtime_state
+    from aistudio_api.application import account_orchestrator, api_service_gemini as gemini
+    from aistudio_api.application.account_rotator import AccountRotator
+    from aistudio_api.application.account_service import AccountService
+    from aistudio_api.domain.errors import AuthError, SessionExpiredError
+    from aistudio_api.infrastructure.account import cookie_parser
+    from aistudio_api.infrastructure.account.account_store import AccountStore
+    from aistudio_api.infrastructure.gateway.client import AIStudioClient, PreparedRequest
+    from aistudio_api.infrastructure.gateway.session import GatewaySession
+    from aistudio_api.infrastructure.waa import daemon as waa_daemon
+
+    monkeypatch.setenv("EGG_DATA_DIR", str(tmp_path / "egg_data"))
+    monkeypatch.setenv("AISTUDIO_DATA_DIR", str(tmp_path / "aistudio_data"))
+    monkeypatch.setenv("AISTUDIO_ROTATOR_STATE_FILE", str(tmp_path / "rotator_v105.json"))
+    acc_dir = tmp_path / "accounts_v105"
+    astore = AccountStore(accounts_dir=acc_dir)
+    svc = AccountService(astore)
+
+    ultra = svc.save_account_from_cookies(
+        account_id="acc_2000ultra",
+        name="Ultra Main",
+        email="ultra@example.test",
+        storage_state={"cookies": [{"name": "SAPISID", "value": "sap_ultra"}, {"name": "SID", "value": "sid_ultra"}]},
+        cookie_id="cid_u1",
+        tier="Ultra",
+    )
+    pro1 = svc.save_account_from_cookies(
+        account_id="acc_9001pro",
+        name="Pro 1",
+        email="pro1@example.test",
+        storage_state={"cookies": [{"name": "SAPISID", "value": "sap_pro1"}, {"name": "SID", "value": "sid_pro1"}]},
+        cookie_id="cid_p1",
+        tier="Pro",
+    )
+    pro2 = svc.save_account_from_cookies(
+        account_id="acc_9002pro",
+        name="Pro 2",
+        email="pro2@example.test",
+        storage_state={"cookies": [{"name": "SAPISID", "value": "sap_pro2"}, {"name": "SID", "value": "sid_pro2"}]},
+        cookie_id="cid_p2",
+        tier="Pro",
+    )
+    rotator = AccountRotator(astore)
+    session = GatewaySession()
+    client = MagicMock(spec=AIStudioClient)
+    client.session = session
+
+    from aistudio_api.infrastructure.gateway import model_defaults
+
+    model_defaults.invalidate_config_cache()
+    monkeypatch.setattr(runtime_state, "account_service", svc)
+    monkeypatch.setattr(runtime_state, "rotator", rotator)
+    monkeypatch.setattr(runtime_state, "client", client)
+    monkeypatch.setattr(
+        model_defaults,
+        "get_configured_rotator_settings",
+        lambda: {
+            "strategy": "quota_balanced",
+            "protect_ultra_tier": True,
+            "stickiness_bonus": 400,
+            "stickiness_threshold": 0.8,
+            "drip_penalty": 500,
+            "tier_weights": {"Free": 0, "Plus": 0.5, "Pro": 1, "Ultra": 2, "Ultra_20X": 3},
+            "cooldowns": {"rate_limited_short": 60, "rate_limited_drip": 300, "rate_limited_drip_extended": 600},
+        },
+    )
+
+    async def _scenario() -> None:
+        await svc.activate_account(ultra.id, session)
+
+        # 1. Ultra dedicated to 4-carbon; 4-neon & 3.8-flash prefer Pro accounts and spread by in-flight count!
+        c_carbon = await rotator.get_next_account(model="gemini-4-carbon")
+        assert c_carbon is not None and c_carbon.id == ultra.id
+
+        c_neon_1 = await rotator.get_next_account(model="gemini-4-neon")
+        assert c_neon_1 is not None and c_neon_1.id in {pro1.id, pro2.id}
+        rotator.increment_in_flight(c_neon_1.id)
+        c_neon_2 = await rotator.get_next_account(model="gemini-4-neon")
+        assert c_neon_2 is not None and c_neon_2.id in {pro1.id, pro2.id} and c_neon_2.id != c_neon_1.id
+        rotator.decrement_in_flight(c_neon_1.id)
+
+        # When all Pro accounts cool down, non-Ultra models cleanly spill over to Ultra
+        rotator.record_restricted(pro1.id, reason="verify", hours=1.0)
+        rotator.record_restricted(pro2.id, reason="verify", hours=1.0)
+        c_spill = await rotator.get_next_account(model="gemini-4-neon")
+        assert c_spill is not None and c_spill.id == ultra.id
+
+        # clear_cooldown clears restricted_until too!
+        rotator.clear_cooldown(pro1.id)
+        rotator.clear_cooldown(pro2.id)
+        assert rotator.is_account_available(pro1.id, "gemini-4-neon") is True
+
+        # 2. Isolated SessionContext survives concurrent switch / _clear_gateway_context, and _is_prepared_binding_current stays valid
+        ultra_ctx = await account_orchestrator.ensure_active_account(0, model="gemini-4-carbon")
+        assert ultra_ctx is not None and ultra_ctx.cookies.get("SAPISID") == "sap_ultra"
+        prep_ultra = PreparedRequest(
+            url="https://example.test/rpc", headers={}, body="[]", model="models/gemini-4-carbon", ctx=ultra_ctx
+        )
+        await svc.activate_account(pro1.id, session)
+        assert gemini._is_prepared_binding_current(prep_ultra) is True
+        account_orchestrator._clear_gateway_context()
+        assert ultra_ctx.cookies.get("SAPISID") == "sap_ultra"
+
+        # 3. Per-account concurrency semaphore caps simultaneous streams on Ultra at 2
+        active_now = 0
+        peak_seen = 0
+
+        async def _worker() -> None:
+            nonlocal active_now, peak_seen
+            async with account_orchestrator.acquire_account_generation_slot(ultra.id):
+                active_now += 1
+                peak_seen = max(peak_seen, active_now)
+                await asyncio.sleep(0.02)
+                active_now -= 1
+
+        await asyncio.gather(*(_worker() for _ in range(5)))
+        assert peak_seen == 2
+        assert rotator.get_in_flight(ultra.id) == 0
+
+        # 4. 401 secondary disk verification refuses to mark healthy Ultra account session_expired!
+        monkeypatch.setattr(
+            cookie_parser,
+            "verify_makersuite_auth",
+            AsyncMock(return_value=(True, 200, "")),
+        )
+        monkeypatch.setattr(
+            svc,
+            "rotate_account_cookies",
+            AsyncMock(return_value={"ok": False, "status": 0}),
+        )
+        retried = await gemini.handle_attempt_exception(
+            SessionExpiredError("HTTP 401: transient missing credential"),
+            attempt=0,
+            model_path="gemini-4-carbon",
+            normalized_model="models/gemini-4-carbon",
+            request_ctx=ultra_ctx,
+            has_yielded_data=False,
+        )
+        assert retried is True
+        u_st = rotator.get_account_stats(ultra.id)
+        assert u_st is not None and u_st.session_expired is False
+
+        # 5. Auth403RetryManager stage 5 cools down persistent 403 no-permission account for 1h
+        pro2_ctx = await account_orchestrator.ensure_active_account(0, model="gemini-3.8-flash")
+        assert pro2_ctx is not None
+        _, target_403_id = gemini._request_account(pro2_ctx)
+        assert target_403_id in {pro1.id, pro2.id}
+        mgr = gemini.Auth403RetryManager()
+        err_403 = AuthError("HTTP 403: The caller does not have permission")
+        for _ in range(5):
+            assert await mgr.handle_403(err_403, model="gemini-3.8-flash", client=client, request_ctx=pro2_ctx) is True
+        assert rotator.is_account_available(target_403_id, "gemini-3.8-flash") is False
+        rotator.clear_cooldown(target_403_id)
+        assert rotator.is_account_available(target_403_id, "gemini-3.8-flash") is True
+
+        # 6. reload_accounts revives stale session_expired account & prunes orphan waa_workers
+        rotator.record_session_expired(pro1.id)
+        assert rotator.get_account_stats(pro1.id).session_expired is True  # type: ignore[union-attr]
+
+        fake_data_dir = tmp_path / "aistudio_data"
+        workers_dir = fake_data_dir / "waa_workers"
+        keep_hash = hashlib.sha256(b"sap_ultra").hexdigest()[:12]
+        (workers_dir / f"acc_{keep_hash}_u0").mkdir(parents=True)
+        (workers_dir / "acc_deadbeef0000_u0").mkdir(parents=True)
+        monkeypatch.setattr("aistudio_api.config.resolve_data_dir", lambda: fake_data_dir)
+        monkeypatch.setattr(
+            "aistudio_api.infrastructure.account.account_store.AccountStore",
+            lambda *a, **kw: astore,
+        )
+
+        reload_res = await routes_accounts.reload_accounts(account_service=svc, runtime_state=runtime_state)
+        assert pro1.id in (reload_res.get("revived_account_ids") or [])
+        assert rotator.get_account_stats(pro1.id).session_expired is False  # type: ignore[union-attr]
+        assert (workers_dir / f"acc_{keep_hash}_u0").is_dir()
+        assert not (workers_dir / "acc_deadbeef0000_u0").exists()
+        assert waa_daemon.prune_orphan_waa_workers() == 0
+
+    asyncio.run(_scenario())
+
+
+
 
 
 
