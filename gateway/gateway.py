@@ -84,12 +84,26 @@ try:
     from gateway.zy import db as zy_db, admin_auth, vps_monitor
     from gateway.zy import discord_auth as zy_discord_auth
     from gateway.zy.request_origin import same_origin_write
+    from gateway.zy.buckets import (
+        MODEL_RETIRED_MESSAGE,
+        RETIRED_GOOGLE_MODELS,
+        is_google_family_model,
+        is_retired_ai_studio_model,
+        normalize_base_model as zy_normalize_base_model,
+    )
     from gateway.zy.buckets import is_model_allowed as zy_is_model_allowed, resolve_bucket as zy_resolve_bucket
     from gateway.zy.ui_theme import LOGIN_ZY_HTML
 except ModuleNotFoundError:
     from zy import db as zy_db, admin_auth, vps_monitor
     from zy import discord_auth as zy_discord_auth
     from zy.request_origin import same_origin_write
+    from zy.buckets import (
+        MODEL_RETIRED_MESSAGE,
+        RETIRED_GOOGLE_MODELS,
+        is_google_family_model,
+        is_retired_ai_studio_model,
+        normalize_base_model as zy_normalize_base_model,
+    )
     from zy.buckets import is_model_allowed as zy_is_model_allowed, resolve_bucket as zy_resolve_bucket
     from zy.ui_theme import LOGIN_ZY_HTML
 from urllib.parse import parse_qsl, urlencode
@@ -432,7 +446,7 @@ def _model_of(body: bytes) -> str:
     try:
         obj = json.loads(body)
         if isinstance(obj, dict):
-            return str(obj.get("model") or "")
+            return str(obj.get("model") or "").strip()
     except Exception:
         pass
     return ""
@@ -913,6 +927,12 @@ async def list_models(request: Request) -> Response:
             status_code=resp.status_code,
             headers=_back_headers(resp),
         )
+
+    items = [
+        {**item, "id": mid} for item in items
+        if isinstance(item, dict) and (mid := str(item.get("id") or "").strip())
+        and not is_retired_ai_studio_model(mid)
+    ]
 
     # 记录真实模型名（用于缓存列表展示）
     real_ids = [str(m.get("id")) for m in items if isinstance(m, dict) and m.get("id")]
@@ -3831,6 +3851,10 @@ async def proxy(request: Request, path: str) -> Response:
         try:
             parsed = json.loads(body)
             if isinstance(parsed, dict):
+                raw_model = parsed.get("model")
+                if isinstance(raw_model, str) and raw_model != raw_model.strip():
+                    parsed["model"] = raw_model.strip()
+                    body = json.dumps(parsed, ensure_ascii=False).encode("utf-8")
                 wants_stream = bool(parsed.get("stream"))
         except Exception:
             pass
@@ -3860,7 +3884,13 @@ async def proxy(request: Request, path: str) -> Response:
         body = _strip_search_tools_from_body(body)
 
     headers = _upstream_headers(headers)
-    model = (_model_of(body) if is_chat else gemini_model) if is_gen_call else ""
+    model = (_model_of(body) if is_chat else gemini_model.strip()) if is_gen_call else ""
+    if zy_normalize_base_model(model) in RETIRED_GOOGLE_MODELS or (
+        _zkey is not None
+        and is_google_family_model(model)
+        and zy_resolve_bucket(model, zy_db.get_store().list_buckets()) == "other"
+    ):
+        return _oa_error(400, MODEL_RETIRED_MESSAGE, "model_retired")
     protocol_name = "gemini" if is_gemini_gen else "openai"
 
     # ---------- 非对话生成路径（如 GET /v1beta/models 等）：纯透传 ----------

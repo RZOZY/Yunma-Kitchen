@@ -304,6 +304,21 @@ def _profile_from_mapping(raw: dict[str, object]) -> ModelProfile:
     )
 
 
+POOL_DEFAULTS = {
+    "strategy": "per_model_round_robin",
+    "resident_workers": 2,
+    "max_workers": 4,
+    "startup_concurrency": 2,
+    "per_account_concurrency": 4,
+    "switch_max_retries": 3,
+    "quota_exhausted_switch_limit": 0,
+    "min_switch_interval_sec": 0,
+    "queue_timeout_sec": 45,
+    "protect_ultra_tier": True,
+}
+
+
+
 def _default_config() -> dict[str, object]:
     return {
         "logging": {
@@ -352,8 +367,7 @@ def _default_config() -> dict[str, object]:
             "models": {},
         },
         "rotator": {
-            "max_retries": 5,
-            "strategy": "quota_balanced",
+            **POOL_DEFAULTS,
             "stickiness_bonus": 400.0,
             "stickiness_threshold": 0.8,
             "drip_penalty": 500.0,
@@ -386,16 +400,6 @@ def _default_config() -> dict[str, object]:
                     "match": {"contains": ["hydrogen"]},
                     "daily_limit": 50,
                     "daily_token_limit": 10_000_000,
-                },
-                "flash_35_lite_models": {
-                    "match": {"contains": ["3.5-flash-lite"]},
-                    "daily_limit": 100,
-                    "daily_token_limit": 11_000_000,
-                },
-                "flash_31_lite_models": {
-                    "match": {"contains": ["3.1-flash-lite"]},
-                    "daily_limit": 100,
-                    "daily_token_limit": 5_000_000,
                 },
                 "flash_models": {
                     "match": {"contains": ["flash"]},
@@ -434,11 +438,6 @@ def _default_config() -> dict[str, object]:
                     "match": {"contains": ["image", "imagen", "nano-banana"]},
                     "daily_limit": 50,
                 },
-                "flash_11m_models": {
-                    "match": {"contains": ["3-flash-preview", "3.1-flash-lite"]},
-                    "daily_limit": 100,
-                    "daily_token_limit": 11_000_000,
-                },
                 "flash_models": {
                     "match": {"contains": ["flash"]},
                     "daily_limit": 100,
@@ -472,11 +471,6 @@ def _default_config() -> dict[str, object]:
                     "daily_limit": 200,
                 },
                 "video_models": {"match": {"contains": ["veo"]}, "daily_limit": 50},
-                "flash_15m_models": {
-                    "match": {"contains": ["3-flash-preview", "3.1-flash-lite"]},
-                    "daily_limit": 150,
-                    "daily_token_limit": 15_000_000,
-                },
                 "flash_models": {
                     "match": {"contains": ["flash"]},
                     "daily_limit": 150,
@@ -510,11 +504,6 @@ def _default_config() -> dict[str, object]:
                     "daily_limit": 200,
                 },
                 "video_models": {"match": {"contains": ["veo"]}, "daily_limit": 50},
-                "flash_15m_models": {
-                    "match": {"contains": ["3-flash-preview", "3.1-flash-lite"]},
-                    "daily_limit": 150,
-                    "daily_token_limit": 15_000_000,
-                },
                 "flash_models": {
                     "match": {"contains": ["flash"]},
                     "daily_limit": 150,
@@ -1121,44 +1110,62 @@ def get_configured_rotator_settings(
     def_rotator = _default_config().get("rotator")
     if isinstance(def_rotator, dict):
         return def_rotator
-    return {"strategy": "quota_balanced", "cooldowns": {}}
+    return {**POOL_DEFAULTS, "cooldowns": {}}
+
+
+def get_pool_capacity_settings(
+    config_path: str | os.PathLike[str] | None = None,
+) -> dict[str, object]:
+    rot = get_configured_rotator_settings() if config_path is None else get_configured_rotator_settings(config_path)
+    return {key: rot.get(key, default) for key, default in POOL_DEFAULTS.items()}
+
+
+def update_pool_capacity_settings(
+    changes: dict[str, object],
+    config_path: str | os.PathLike[str] | None = None,
+) -> dict[str, object]:
+    if not isinstance(changes, dict) or changes.keys() - POOL_DEFAULTS.keys():
+        raise ValueError("无效的容量参数")
+    path = _resolve_config_path(config_path)
+    parsed = (yaml.safe_load(path.read_text(encoding="utf-8")) or {}) if path.exists() else {}
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("rotator", {}), dict):
+        raise ValueError("无效的 rotator 配置")
+    rot = parsed.setdefault("rotator", {})
+    values = {key: rot.get(key, default) for key, default in POOL_DEFAULTS.items()}
+    values.update(changes)
+    for key, value in values.items():
+        if key == "strategy":
+            if not isinstance(value, str) or value not in {
+                "quota_balanced", "balanced", "per_model_round_robin", "round_robin",
+                "least_used", "sticky", "rr", "round-robin", "least_used_per_model",
+            }:
+                raise ValueError("不支持的调度策略")
+        elif key == "protect_ultra_tier":
+            if not isinstance(value, bool):
+                raise ValueError(f"{key} 必须为布尔值")
+        elif key in {"min_switch_interval_sec", "queue_timeout_sec"}:
+            if type(value) not in (int, float) or not 0 <= value < float("inf"):
+                raise ValueError(f"{key} 必须是非负秒数")
+        else:
+            minimum = 0 if key in {"resident_workers", "quota_exhausted_switch_limit"} else 1
+            if type(value) is not int or value < minimum:
+                raise ValueError(f"{key} 必须是大于等于 {minimum} 的整数")
+    if values["resident_workers"] > values["max_workers"]:
+        raise ValueError("resident_workers 不能大于 max_workers")
+    rot.update(values)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(path, yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False))
+    invalidate_config_cache()
+    return values
 
 
 def update_configured_rotator_strategy(
     strategy: str,
     config_path: str | os.PathLike[str] | None = None,
 ) -> str:
-    """更新 config.yaml 中的 rotator.strategy 并立即刷新缓存。"""
     clean = str(strategy or "").strip().lower()
-    allowed = {
-        "quota_balanced",
-        "balanced",
-        "per_model_round_robin",
-        "round_robin",
-        "least_used",
-        "sticky",
-    }
-    if clean not in allowed:
-        raise ValueError(f"不支持的调度策略: {strategy}")
-    resolved_path = _resolve_config_path(config_path)
-    content = (
-        resolved_path.read_text(encoding="utf-8") if resolved_path.exists() else ""
-    )
-    parsed = yaml.safe_load(content) or {}
-    if not isinstance(parsed, dict):
-        parsed = {}
-    rot = parsed.get("rotator")
-    rot_dict = dict(rot) if isinstance(rot, dict) else {}
-    rot_dict["strategy"] = clean
-    parsed["rotator"] = rot_dict
-    resolved_path.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write_text(
-        resolved_path,
-        yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False),
-    )
-    invalidate_config_cache()
+    update_pool_capacity_settings({"strategy": clean}, config_path)
     return clean
-    return {}
 
 
 def get_configured_paid_model_rules(

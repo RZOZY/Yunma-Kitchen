@@ -260,7 +260,9 @@ async def chat_completions(
     if not isinstance(body, dict):
         return _openai_error(400, "请求体必须是 JSON 对象")
 
-    orig_model = str(body.get("model") or "")
+    orig_model = str(body.get("model") or "").strip()
+    if orig_model != body.get("model"):
+        body = {**body, "model": orig_model}
     req_api_key = _extract_request_token(request)
     stream = bool(body.get("stream"))
     _, is_cache_model = response_cache.split_cache_model(orig_model)
@@ -293,7 +295,7 @@ async def chat_completions(
             body = dict(body)
             body["model"] = segmented_real
 
-    raw_model = str(body.get("model") or "")
+    raw_model = str(body.get("model") or "").strip()
     real_model, mode = split_model_alias(raw_model)
     stream = bool(body.get("stream"))
     matched_upstream = moon_upstream.match_upstream(real_model)
@@ -318,6 +320,11 @@ async def chat_completions(
         if is_segmented and segmented_injected:
             return await _wrap_segmented_response(resp, orig_model, stream)
         return resp
+
+    from aistudio_api.application.gggateway_catalog import is_excluded_upstream_model
+
+    if is_excluded_upstream_model(real_model):
+        return _openai_error(400, "该小模型已下架，请切换至 pg-gemini-3.8-flash 及以上主力模型。", "model_retired")
 
     client = get_client()
     try:
@@ -537,7 +544,7 @@ async def list_models(
         data = {}
 
     for item in data.get("models", []):
-        model_id = item["name"].removeprefix("models/")
+        model_id = item["name"].strip().removeprefix("models/")
         base = split_model_alias(model_id)[0]
         if not model_filter.is_allowed(base):
             continue

@@ -1202,6 +1202,41 @@ __THEME_SHARED_CSS__
     #addAccountSection .hero-tile .row-flex .btn { flex: 1 1 0; min-width: 0; justify-content: center; }
   }
 
+  /* ==================== v1.0.6: 容量与调度卡片 + 验证状态提示 ==================== */
+  .cap-card { margin-bottom: 14px; }
+  .cap-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: nowrap; }
+  .cap-body { margin-top: 12px; }
+  .cap-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; min-width: 0; }
+  .cap-grid > * { min-width: 0; max-width: 100%; box-sizing: border-box; }
+  .cap-grid .fld { font-size: 0.74rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .cap-grid input, .cap-grid select { width: 100%; min-width: 0; max-width: 100%; box-sizing: border-box; }
+  .cap-switch-row {
+    grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 8px 11px; border-radius: 11px; border: 1px solid var(--border);
+    background: color-mix(in srgb, var(--surface-low) 55%, transparent);
+    min-width: 0; box-sizing: border-box;
+  }
+  .cap-switch-row span { font-size: 0.8rem; font-weight: 600; color: var(--text); }
+  .cap-foot {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border);
+  }
+  .cap-summary { font-size: 0.76rem; color: var(--muted); font-variant-numeric: tabular-nums; flex: 1 1 200px; min-width: 0; line-height: 1.45; }
+  .acc-verify-hint {
+    font-size: 0.73rem; color: var(--err); line-height: 1.4;
+    padding: 5px 8px; border-radius: 8px;
+    background: color-mix(in srgb, var(--err) 10%, transparent);
+    border: 1px solid color-mix(in srgb, var(--err) 25%, transparent);
+  }
+  @media (max-width: 960px) {
+    .cap-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  }
+  @media (max-width: 768px) {
+    .cap-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 10px; }
+    .cap-foot { align-items: center; }
+    .cap-foot .btn { flex-shrink: 0; }
+  }
+
   /* ==================== Round 4: 账号双视图 / 模型额度 / 配额上限三档列表 ==================== */
   .acc-view-seg { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; max-width: 320px; margin: 0 auto 14px; }
   .acc-view-seg button { min-width: 0; justify-content: center; text-align: center; }
@@ -1490,6 +1525,59 @@ __THEME_SHARED_CSS__
       </div>
       <div class="pool-bar" id="accPoolBar" style="margin-top:11px;">
         <div class="pool-seg" style="width:100%; background:var(--track);"></div>
+      </div>
+    </div>
+
+    <!-- v1.0.6 容量与调度可视化调控面板 -->
+    <div class="card cap-card" id="poolCapCard">
+      <div class="cap-head">
+        <span class="h-title">容量与调度 <span class="tip" tabindex="0" data-tip="调控并发容量、换号策略与专号保护">?</span></span>
+        <button class="btn btn-ghost btn-sm" type="button" id="capToggleBtn" aria-expanded="false" onclick="togglePoolCapacityCard()">展开</button>
+      </div>
+      <div class="cap-body hidden" id="poolCapBody">
+        <div class="cap-grid">
+          <div><label class="fld" for="cap_resident_workers">常驻 Worker</label><input id="cap_resident_workers" type="number" min="1" max="16" value="2" /></div>
+          <div><label class="fld" for="cap_max_workers">峰值 Worker</label><input id="cap_max_workers" type="number" min="1" max="24" value="4" /></div>
+          <div><label class="fld" for="cap_startup_concurrency">启动并发</label><input id="cap_startup_concurrency" type="number" min="1" max="8" value="2" /></div>
+          <div><label class="fld" for="cap_per_account_concurrency">单号并发</label><input id="cap_per_account_concurrency" type="number" min="1" max="10" value="4" /></div>
+          <div>
+            <label class="fld" for="cap_strategy">调度策略</label>
+            <select id="cap_strategy">
+              <option value="per_model_round_robin">轮询</option>
+              <option value="quota_balanced">配额均衡</option>
+              <option value="least_used">最少调用</option>
+              <option value="sticky">黏性优先</option>
+            </select>
+          </div>
+          <div><label class="fld" for="cap_switch_max_retries">换号上限</label><input id="cap_switch_max_retries" type="number" min="1" max="10" value="3" /></div>
+          <div>
+            <label class="fld" for="cap_quota_exhausted_switch_limit">额度耗尽换号</label>
+            <select id="cap_quota_exhausted_switch_limit">
+              <option value="0">不限</option>
+              <option value="1">1 次</option>
+              <option value="3">3 次</option>
+              <option value="5">5 次</option>
+            </select>
+          </div>
+          <div>
+            <label class="fld" for="cap_min_switch_interval_sec">换号间隔</label>
+            <select id="cap_min_switch_interval_sec">
+              <option value="0">关闭</option>
+              <option value="1">1 秒</option>
+              <option value="2">2 秒</option>
+              <option value="5">5 秒</option>
+            </select>
+          </div>
+          <div class="cap-switch-row">
+            <span>Ultra 专号保护</span>
+            <button type="button" role="switch" class="g-switch" id="cap_protect_ultra_tier" aria-checked="true"
+              onclick="this.setAttribute('aria-checked', this.getAttribute('aria-checked') === 'true' ? 'false' : 'true')"></button>
+          </div>
+        </div>
+      </div>
+      <div class="cap-foot">
+        <span class="cap-summary" id="poolCapSummary">最多同时处理 -- 路 · 可用 -- 号 · 在途 -- 路 · 指纹时区 Auto</span>
+        <button class="btn btn-primary btn-sm" type="button" id="capSaveBtn" onclick="savePoolCapacity()">保存</button>
       </div>
     </div>
 
@@ -3535,7 +3623,81 @@ function renderPoolQuotaView(mat) {
     </div>`;
   }).join('');
 }
+let _POOL_CAP_LAST = { queue_timeout_sec: 45 };
+function togglePoolCapacityCard(force) {
+  const body = document.getElementById('poolCapBody');
+  const btn = document.getElementById('capToggleBtn');
+  if (!body || !btn) return;
+  const open = typeof force === 'boolean' ? force : body.classList.contains('hidden');
+  body.classList.toggle('hidden', !open);
+  btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  btn.textContent = open ? '收起' : '展开';
+}
+function renderPoolCapacity(res) {
+  if (!res || typeof res !== 'object') return;
+  const c = res.capacity || {};
+  const rt = res.runtime || {};
+  _POOL_CAP_LAST = Object.assign({ queue_timeout_sec: 45 }, c);
+  const setVal = (id, v) => { const el = document.getElementById(id); if (el && v != null) el.value = String(v); };
+  setVal('cap_resident_workers', c.resident_workers ?? 2);
+  setVal('cap_max_workers', c.max_workers ?? 4);
+  setVal('cap_startup_concurrency', c.startup_concurrency ?? 2);
+  setVal('cap_per_account_concurrency', c.per_account_concurrency ?? 4);
+  setVal('cap_strategy', c.strategy || 'per_model_round_robin');
+  setVal('cap_switch_max_retries', c.switch_max_retries ?? 3);
+  setVal('cap_quota_exhausted_switch_limit', c.quota_exhausted_switch_limit ?? 0);
+  setVal('cap_min_switch_interval_sec', c.min_switch_interval_sec ?? 0);
+  const sw = document.getElementById('cap_protect_ultra_tier');
+  if (sw) sw.setAttribute('aria-checked', c.protect_ultra_tier === false ? 'false' : 'true');
+  const sum = document.getElementById('poolCapSummary');
+  if (sum) {
+    const maxC = rt.max_concurrent_requests != null ? rt.max_concurrent_requests : '--';
+    const actA = rt.active_accounts != null ? rt.active_accounts : '--';
+    const inF = rt.in_flight_total != null ? rt.in_flight_total : '--';
+    const tz = rt.proxy_timezone || 'Auto';
+    sum.textContent = `最多同时处理 ${maxC} 路 · 可用 ${actA} 号 · 在途 ${inF} 路 · 指纹时区 ${tz}`;
+  }
+  const matSel = document.getElementById('rotatorStrategySel');
+  if (matSel && c.strategy) matSel.value = c.strategy;
+}
+async function loadPoolCapacity() {
+  try {
+    const r = await api('/__zy/admin/pool-capacity');
+    renderPoolCapacity(r);
+  } catch {}
+}
+async function savePoolCapacity() {
+  const btn = document.getElementById('capSaveBtn');
+  if (btn) btn.disabled = true;
+  const clamp = (id, min, max, fb) => {
+    const n = Number(document.getElementById(id)?.value);
+    if (!Number.isFinite(n)) return fb;
+    return Math.max(min, Math.min(max, Math.round(n)));
+  };
+  const sw = document.getElementById('cap_protect_ultra_tier');
+  const payload = {
+    resident_workers: clamp('cap_resident_workers', 1, 16, 2),
+    max_workers: clamp('cap_max_workers', 1, 24, 4),
+    startup_concurrency: clamp('cap_startup_concurrency', 1, 8, 2),
+    per_account_concurrency: clamp('cap_per_account_concurrency', 1, 10, 4),
+    strategy: document.getElementById('cap_strategy')?.value || 'per_model_round_robin',
+    switch_max_retries: clamp('cap_switch_max_retries', 1, 10, 3),
+    quota_exhausted_switch_limit: Number(document.getElementById('cap_quota_exhausted_switch_limit')?.value || 0),
+    min_switch_interval_sec: Number(document.getElementById('cap_min_switch_interval_sec')?.value || 0),
+    queue_timeout_sec: Number(_POOL_CAP_LAST.queue_timeout_sec ?? 45),
+    protect_ultra_tier: sw ? sw.getAttribute('aria-checked') === 'true' : true,
+  };
+  try {
+    const r = await api('/__zy/admin/pool-capacity', {
+      method: 'PUT', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload)
+    });
+    renderPoolCapacity(r);
+    toast('容量与调度已生效');
+  } catch (e) { toast('保存失败: ' + e.message); }
+  finally { if (btn) btn.disabled = false; }
+}
 async function loadAccountsTab() {
+  loadPoolCapacity();
   try {
     const d = await api('/__zy/admin/accounts');
     const accs = d.accounts || [];
@@ -3546,9 +3708,10 @@ async function loadAccountsTab() {
     window._ACC_MATRIX = mat || null;
     renderPoolQuotaView(window._ACC_MATRIX);
     const total = accs.length;
-    const okCount = accs.filter(a => a.enabled && !a.session_expired).length;
-    const warnCount = accs.filter(a => !a.enabled && !a.session_expired).length;
-    const errCount = accs.filter(a => a.session_expired).length;
+    const stateOf = a => a.health_state || (a.session_expired ? 'login_required' : (!a.enabled ? 'disabled' : (Number(a.cooldown_remaining || 0) > 0 ? 'cooldown' : 'healthy')));
+    const okCount = accs.filter(a => stateOf(a) === 'healthy').length;
+    const errCount = accs.filter(a => { const s = stateOf(a); return s === 'login_required' || s === 'verify_required'; }).length;
+    const warnCount = Math.max(0, total - okCount - errCount);
     const todayCalls = accs.reduce((sum, a) => sum + Number(a.today_total_requests || 0), 0);
 
     document.getElementById('accAvailHero').textContent = String(okCount);
@@ -3586,9 +3749,26 @@ async function loadAccountsTab() {
       const t = (a.tier || 'Free');
       const tCls = t.toLowerCase().includes('ultra') ? 'b-ultra' : (t.toLowerCase() === 'pro' ? 'b-info' : 'b-dim');
       const cd = Number(a.cooldown_remaining || 0);
-      const stDot = a.session_expired ? '<span class="dot-st dot-err">需重新登录</span>' :
-                    (!a.enabled ? '<span class="dot-st dot-warn">已停用</span>' :
-                    (cd > 0 ? `<span class="dot-st dot-warn">冷却中 (${cd}s)</span>` : '<span class="dot-st dot-ok">已就绪</span>'));
+      const rr = Number(a.restricted_remaining || 0);
+      const inFlight = Number(a.in_flight || 0);
+      const reason = String(a.restricted_reason || '').trim();
+      const hs = stateOf(a);
+      let stDot = '<span class="dot-st dot-ok">在线可用</span>';
+      let verifyNote = '';
+      if (hs === 'verify_required') {
+        stDot = `<span class="dot-st dot-err" title="${escAttr(reason)}">需网页验证</span>`;
+        verifyNote = `<div class="acc-verify-hint">去 AI Studio 发消息验证后点清冷却${rr > 0 ? ` (${rr}s)` : ''}</div>`;
+      } else if (hs === 'restricted') {
+        stDot = `<span class="dot-st dot-warn" title="${escAttr(reason)}">受限${rr > 0 ? ` (${rr}s)` : ''}</span>`;
+      } else if (hs === 'cooldown') {
+        stDot = `<span class="dot-st dot-warn">限流冷却${cd > 0 ? ` (${cd}s)` : ''}</span>`;
+      } else if (hs === 'login_required') {
+        stDot = '<span class="dot-st dot-err">需重登</span>';
+      } else if (hs === 'disabled') {
+        stDot = '<span class="dot-st dot-warn">已停用</span>';
+      } else {
+        stDot = `<span class="dot-st dot-ok">在线可用${inFlight > 0 ? ` · 并发 ${inFlight}` : ''}</span>`;
+      }
       const email = a.email || '';
       const title = (a.name && a.name !== 'Google') ? a.name : (email || a.id);
       return `
@@ -3607,6 +3787,7 @@ async function loadAccountsTab() {
             ${stDot}
             <span class="muted mono" style="font-size:0.74rem; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escAttr(a.id)}</span>
           </div>
+          ${verifyNote}
           <div class="email-pill">
             <svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg>
             <span class="em-txt mono">${escAttr(email || '邮箱待探测')}</span>
@@ -4122,17 +4303,12 @@ function renderKeysOverview(d) {
   } catch (e) { toast(e.message); }
 }
 const MK_DEFAULT_BUCKETS = [
-  ['pg-gemini-4-carbon', 25],
-  ['pg-gemini-4-neon', 25],
-  ['pg-gemini-helium', 50],
-  ['pg-gemini-4-hydrogen', 50],
-  ['pg-gemini-3.8-flash', 50],
+  ['pg-gemini-4-carbon', 0],
+  ['pg-gemini-4-neon', 0],
   ['pg-gemini-3.1-pro-preview', 0],
-  ['pg-gemini-3.6-flash', 0],
-  ['pg-gemini-3-flash-preview', 0],
-  ['pg-gemini-3.5-flash-lite', 0],
-  ['pg-gemini-3.1-flash-lite', 0],
-  ['pg-gemini-robotics-er-2-preview', 0],
+  ['pg-gemini-4-hydrogen', 0],
+  ['pg-gemini-helium', 0],
+  ['pg-gemini-3.8-flash', 0],
 ];
 const MK_DEFAULT_VAL_MAP = Object.fromEntries(MK_DEFAULT_BUCKETS);
 function mkShortModelLabel(bid) {

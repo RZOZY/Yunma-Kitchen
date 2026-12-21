@@ -721,7 +721,8 @@ def test_round4_admin_accounts_matrix_tier_reference_and_retired_endpoints(pair,
         by_id = {r["model_id"]: r for r in d_tr["reference_rows"]}
         assert by_id["pg-gemini-4-neon"]["tiers"]["Free"]["available"] is False
         assert by_id["pg-gemini-4-neon"]["tiers"]["Pro"]["available"] is True
-        assert by_id["pg-gemma-4-31b-it"]["unknown"] is True
+        assert "pg-gemma-4-31b-it" not in by_id
+        assert len(by_id) == 6
 
         assert c.get(ROOT + "extension/download").status_code == 410
         assert c.get(ROOT + "weblogin/status").status_code == 410

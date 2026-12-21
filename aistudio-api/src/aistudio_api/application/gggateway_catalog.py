@@ -81,7 +81,7 @@ class BaseModelSpec:
         return f"pg-{self.upstream_model}"
 
 
-# Authoritative 10 built-in base models from GGGateway AppModels.swift
+# Approved Playground base models.
 GGGATEWAY_BASE_MODELS: tuple[BaseModelSpec, ...] = (
     BaseModelSpec(
         upstream_model="gemini-4-carbon",
@@ -137,43 +137,9 @@ GGGATEWAY_BASE_MODELS: tuple[BaseModelSpec, ...] = (
         default_max_claim=50,
         sort_order=50,
     ),
-    BaseModelSpec(
-        upstream_model="gemini-3.6-flash",
-        display_title="pg-gemini-3.6-flash",
-        min_tier="Free",
-        requires_paid_plan=False,
-        default_min_claim=30,
-        default_max_claim=50,
-        sort_order=60,
-    ),
-    BaseModelSpec(
-        upstream_model="gemini-3-flash-preview",
-        display_title="pg-gemini-3-flash-preview",
-        min_tier="Free",
-        requires_paid_plan=False,
-        default_min_claim=30,
-        default_max_claim=50,
-        sort_order=70,
-    ),
-    BaseModelSpec(
-        upstream_model="gemini-3.5-flash-lite",
-        display_title="pg-gemini-3.5-flash-lite",
-        min_tier="Free",
-        requires_paid_plan=False,
-        default_min_claim=30,
-        default_max_claim=50,
-        sort_order=80,
-    ),
-    BaseModelSpec(
-        upstream_model="gemini-3.1-flash-lite",
-        display_title="pg-gemini-3.1-flash-lite",
-        min_tier="Free",
-        requires_paid_plan=False,
-        default_min_claim=30,
-        default_max_claim=50,
-        sort_order=90,
-    ),
 )
+
+APPROVED_UPSTREAM_MODELS = frozenset(spec.upstream_model for spec in GGGATEWAY_BASE_MODELS)
 
 BASE_SPEC_BY_UPSTREAM: dict[str, BaseModelSpec] = {
     spec.upstream_model: spec for spec in GGGATEWAY_BASE_MODELS
@@ -195,13 +161,6 @@ def fallback_thinking_levels(upstream_model: str) -> list[str]:
         return ["MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"]
     if lower in ("gemini-4-hydrogen", "gemini-4-neon"):
         return ["LOW", "MEDIUM", "HIGH", "XHIGH"]
-    if lower in (
-        "gemini-3-flash-preview",
-        "gemini-3.1-flash-lite",
-        "gemini-3.5-flash-lite",
-        "gemini-3.6-flash",
-    ):
-        return ["MINIMAL", "LOW", "MEDIUM", "HIGH"]
     if lower.startswith("gemini-3") or lower.startswith("gemini-4"):
         return ["LOW", "MEDIUM", "HIGH"]
     return []
@@ -331,20 +290,7 @@ def canonical_pg_model(raw_name: str | None) -> str:
 
 
 def is_excluded_upstream_model(upstream_model: str) -> bool:
-    """Exclude ``-latest`` aliases, Gemma open-weight models, and non-chat media/decision models."""
-    m = (upstream_model or "").strip().lower().removeprefix("models/")
-    if m.startswith("pg-"):
-        m = m[3:]
-    if not m:
-        return True
-    if m.endswith("-latest"):
-        return True
-    if m == "gemma" or m.startswith("gemma-"):
-        return True
-    for bad in ("image", "imagen", "veo", "lyria", "tts", "omni", "decision", "embedding", "aqa"):
-        if bad in m:
-            return True
-    return False
+    return canonical_upstream_model(upstream_model) not in APPROVED_UPSTREAM_MODELS
 
 
 def is_chat_catalog_entry(model_info: Mapping[str, Any]) -> bool:
@@ -415,33 +361,5 @@ def built_in_quota_cap(upstream_model: str, tier: str | None) -> tuple[int, int]
             "pro": (100, 25_000_000),
             "ultra": (150, 30_000_000),
         },
-        "gemini-3.6-flash": {
-            "free": (50, 5_000_000),
-            "pro": (100, 25_000_000),
-            "ultra": (150, 30_000_000),
-        },
-        "gemini-3-flash-preview": {
-            "free": (50, 5_000_000),
-            "pro": (100, 11_000_000),
-            "ultra": (150, 15_000_000),
-        },
-        "gemini-3.5-flash-lite": {
-            "free": (100, 11_000_000),
-            "pro": (100, 25_000_000),
-            "ultra": (150, 30_000_000),
-        },
-        "gemini-3.1-flash-lite": {
-            "free": (100, 5_000_000),
-            "pro": (100, 11_000_000),
-            "ultra": (150, 15_000_000),
-        },
     }
-    if m in table:
-        return table[m][eff]
-    # Dynamic fallback for newly launched AI Studio chat models
-    fallback = {
-        "free": (50, 10_000_000),
-        "pro": (100, 20_000_000),
-        "ultra": (150, 30_000_000),
-    }
-    return fallback[eff]
+    return table[m][eff] if m in table else (0, 0)

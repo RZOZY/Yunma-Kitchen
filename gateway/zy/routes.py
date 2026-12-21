@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import json
 import re
 import secrets
 import time
@@ -1648,6 +1649,43 @@ def build_zy_router(
             hdrs["Authorization"] = f"Bearer {tok}"
         return hdrs
 
+    @router.get("/__zy/admin/pool-capacity")
+    @router.put("/__zy/admin/pool-capacity")
+    async def admin_pool_capacity(request: Request) -> Response:
+        if deny := require_admin_api(request):
+            return deny
+        client = get_http_client()
+        if client is None:
+            return JSONResponse({"detail": "client not ready"}, status_code=503)
+        payload = None
+        if request.method == "PUT":
+            try:
+                body = await request.json()
+                payload = body.get("capacity", body) if isinstance(body, dict) else None
+            except ValueError:
+                payload = None
+            if not isinstance(payload, dict):
+                return JSONResponse({"detail": "capacity 必须为对象"}, status_code=400)
+        try:
+            response = await client.request(
+                request.method, f"{get_upstream_url().rstrip('/')}/rotation/capacity",
+                headers=_up_headers(), json=payload, timeout=20.0,
+            )
+            result = response.json()
+        except (httpx.HTTPError, ValueError, TimeoutError):
+            return JSONResponse({"detail": "无法获取上游容量配置"}, status_code=502)
+        if not response.is_success:
+            return JSONResponse(result, status_code=response.status_code)
+        if not (isinstance(result, dict) and result.get("ok") is True
+                and isinstance(result.get("capacity"), dict) and isinstance(result.get("runtime"), dict)):
+            return JSONResponse({"detail": "上游容量响应格式错误"}, status_code=502)
+        if request.method == "PUT":
+            store = get_store()
+            store.set_settings({"pool_capacity_json": json.dumps(result["capacity"], ensure_ascii=False)})
+            store.peer.schedule_notify()
+        return JSONResponse({"ok": True, "capacity": result["capacity"], "runtime": result["runtime"]})
+
+
     @router.get("/__zy/admin/accounts")
     async def admin_list_accounts(request: Request) -> Any:
         deny = require_admin_api(request)
@@ -1677,9 +1715,16 @@ def build_zy_router(
                         a["today_total_requests"] = int(st.get("today_total_requests") or 0)
                         a["today_total_tokens"] = int(st.get("today_total_tokens") or 0)
                         a["cooldown_remaining"] = int(st.get("cooldown_remaining") or 0)
+                        a["in_flight"] = int(st.get("in_flight") or 0)
+                        a["restricted_remaining"] = int(st.get("restricted_remaining") or 0)
+                        reason = str(st.get("restricted_reason") or "")
+                        a["restricted_reason"] = reason
+                        verify = "verify-account" in reason.lower() or "身份验证" in reason
                         a["health_state"] = (
                             "disabled" if not a.get("enabled", True)
                             else "login_required" if a["session_expired"]
+                            else "verify_required" if a["restricted_remaining"] > 0 and verify
+                            else "restricted" if a["restricted_remaining"] > 0
                             else "cooldown" if a["cooldown_remaining"] > 0
                             else "healthy"
                         )
@@ -1875,10 +1920,6 @@ def build_zy_router(
             {"model_id": "pg-gemini-4-hydrogen", "upstream_id": "gemini-4-hydrogen", "family": "pg-gemini-4-hydrogen", "thinking_levels": "low / medium / high / xhigh", "min_tier": "Free+", "free": "50 次 / 10M tok", "plus": "50 次 / 10M tok", "pro": "100 次 / 25M tok", "ultra": "150 次 / 35M tok"},
             {"model_id": "pg-gemini-helium", "upstream_id": "gemini-helium", "family": "pg-gemini-helium", "thinking_levels": "minimal / low / medium / high / xhigh", "min_tier": "Free+", "free": "50 次 / 10M tok", "plus": "50 次 / 10M tok", "pro": "100 次 / 25M tok", "ultra": "150 次 / 35M tok"},
             {"model_id": "pg-gemini-3.8-flash", "upstream_id": "gemini-3.8-flash", "family": "pg-gemini-3.8-flash", "thinking_levels": "low / medium / high", "min_tier": "Free+", "free": "50 次 / 5M tok", "plus": "50 次 / 5M tok", "pro": "100 次 / 25M tok", "ultra": "150 次 / 30M tok"},
-            {"model_id": "pg-gemini-3.6-flash", "upstream_id": "gemini-3.6-flash", "family": "pg-gemini-3.6-flash", "thinking_levels": "minimal / low / medium / high", "min_tier": "Free+", "free": "50 次 / 5M tok", "plus": "50 次 / 5M tok", "pro": "100 次 / 25M tok", "ultra": "150 次 / 30M tok"},
-            {"model_id": "pg-gemini-3-flash-preview", "upstream_id": "gemini-3-flash-preview", "family": "pg-gemini-3-flash-preview", "thinking_levels": "minimal / low / medium / high", "min_tier": "Free+", "free": "50 次 / 5M tok", "plus": "50 次 / 5M tok", "pro": "100 次 / 11M tok", "ultra": "150 次 / 15M tok"},
-            {"model_id": "pg-gemini-3.5-flash-lite", "upstream_id": "gemini-3.5-flash-lite", "family": "pg-gemini-3.5-flash-lite", "thinking_levels": "minimal / low / medium / high", "min_tier": "Free+", "free": "100 次 / 11M tok", "plus": "100 次 / 11M tok", "pro": "100 次 / 25M tok", "ultra": "150 次 / 30M tok"},
-            {"model_id": "pg-gemini-3.1-flash-lite", "upstream_id": "gemini-3.1-flash-lite", "family": "pg-gemini-3.1-flash-lite", "thinking_levels": "minimal / low / medium / high", "min_tier": "Free+", "free": "100 次 / 5M tok", "plus": "100 次 / 5M tok", "pro": "100 次 / 11M tok", "ultra": "150 次 / 15M tok"},
         ]
         # Probe live discovered models from upstream /v1beta/models to mark live availability
         live_ids: set[str] = set()
@@ -1912,15 +1953,7 @@ def build_zy_router(
                 k: {"text": row[k.lower()], "available": row[k.lower()] != "—"}
                 for k in tiers
             }
-        known_ids = {row["upstream_id"] for row in live_rows}
-        for up_id in sorted(live_ids - known_ids):
-            live_rows.append({
-                "model_id": f"pg-{up_id}", "upstream_id": up_id, "family": f"pg-{up_id}",
-                "thinking_levels": "—", "min_tier": "未知",
-                "free": "未知", "plus": "未知", "pro": "未知", "ultra": "未知",
-                "live_discovered": True, "unknown": True,
-                "tiers": {k: {"text": "未知", "available": True, "unknown": True} for k in tiers},
-            })
+        live_ids.intersection_update(row["upstream_id"] for row in live_rows)
         return {
             "account_tier_counts": account_tier_counts,
             "buckets": get_store().list_buckets(),

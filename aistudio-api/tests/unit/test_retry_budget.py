@@ -184,8 +184,9 @@ async def test_interleaved_auth_and_transport_exhaustion_keeps_transport_error(
 
     assert error == {"code": 502, "message": str(failure), "status": "UNAVAILABLE"}
     assert _generation_calls(request_runtime.client, stream) == 2 * gemini.MAX_RETRIES
-    # 第五次 403 切号一次，加上前四次传输失败的切号。
-    assert request_runtime.switch.await_count == gemini.MAX_RETRIES
+    # 当 403 累计满 5 次时切号一次，加上前 (MAX_RETRIES - 1) 次传输失败的切号。
+    auth_switches = 1 if gemini.MAX_RETRIES >= gemini.AUTH_403_MAX_RETRIES else 0
+    assert request_runtime.switch.await_count == (gemini.MAX_RETRIES - 1) + auth_switches
 
 
 @pytest.mark.asyncio

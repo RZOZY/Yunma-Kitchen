@@ -304,15 +304,13 @@ class AccountStats:
         if self.is_available(model):
             return 0.0
         now = time.time()
+        max_cd = max(0.0, self.restricted_until - now)
         if model:
-            max_cd = 0.0
             for key in self._quota_siblings(model):
                 m_stats = self.daily_models.get(key)
                 if m_stats and m_stats.cooldown_until > now:
                     max_cd = max(max_cd, m_stats.cooldown_until - now)
-            if max_cd > 0.0:
-                return max_cd
-        return get_seconds_until_pacific_midnight()
+        return max_cd
 
     def record_success(
         self, model: str | None = None, usage: dict[str, object] | None = None
@@ -826,6 +824,7 @@ class AccountRotator:
                     "is_available": rem_cd == 0,
                 }
             result[account.id] = {
+                "in_flight": self.get_in_flight(account.id),
                 "name": account.name,
                 "email": account.email,
                 "auth_user": account.auth_user,
@@ -1077,7 +1076,10 @@ class AccountRotator:
             )
 
             cfg = get_configured_rotator_settings()
-            strategy = str(cfg.get("strategy") or "quota_balanced").strip().lower()
+            from aistudio_api.application.account_orchestrator import account_concurrency_limit
+
+            max_slot = account_concurrency_limit()
+            strategy = str(cfg.get("strategy") or "per_model_round_robin").strip().lower()
             protect_ultra = bool(cfg.get("protect_ultra_tier", True))
 
             # Ultra 专号保护：非 Ultra 专属模型优先分配给仍有配额余量且并发未满的 Pro / Free 账号；
@@ -1088,14 +1090,10 @@ class AccountRotator:
                 and model
                 and not self._is_ultra_only_model(model, required_tiers)
             ):
-                from aistudio_api.application.account_orchestrator import (
-                    PER_ACCOUNT_CONCURRENCY,
-                )
                 from aistudio_api.infrastructure.account.cookie_parser import (
                     normalize_benefit_tier,
                 )
 
-                max_slot = max(1, int(PER_ACCOUNT_CONCURRENCY))
                 non_ultra_all: list[tuple[AccountMeta, AccountStats]] = []
                 non_ultra_headroom: list[tuple[AccountMeta, AccountStats]] = []
                 ultra_has_free_slot = False
@@ -1124,8 +1122,11 @@ class AccountRotator:
 
                 if non_ultra_headroom:
                     valid_candidates = non_ultra_headroom
-                elif non_ultra_all and not ultra_has_free_slot:
-                    valid_candidates = non_ultra_all
+                elif non_ultra_all:
+                    if ultra_has_free_slot:
+                        valid_candidates = [item for item in valid_candidates if item not in non_ultra_all]
+                    else:
+                        valid_candidates = non_ultra_all
 
             # 分模型严格轮换：每个模型维护一个独立指针，指向「本次该用哪个号」。
             if strategy in {"quota_balanced", "balanced"}:
@@ -1195,19 +1196,14 @@ class AccountRotator:
                 self._model_pool[key] = pool
                 cursor = self._model_cursor.get(key)
 
-                chosen: AccountMeta | None = None
-                if cursor in by_id:
-                    chosen = by_id[cursor]
-                elif cursor in pool:
-                    # 指针指向的号本次不可用（失败/冷却/被过滤）→ 顺延到池里下一个可用号
-                    start = pool.index(cursor)
-                    for step in range(1, len(pool) + 1):
-                        candidate_id = pool[(start + step) % len(pool)]
-                        if candidate_id in by_id:
-                            chosen = by_id[candidate_id]
-                            break
-                if chosen is None:
-                    chosen = by_id[pool[0]]
+                # Resume at the next sorted ID if the cursor account became unavailable.
+                start = next((n for n, aid in enumerate(pool) if aid >= (cursor or "")), 0)
+                ordered = pool[start:] + pool[:start]
+                chosen_id = next((aid for aid in ordered if self.get_in_flight(aid) < max_slot), None)
+                if chosen_id is None:
+                    chosen_id = min(ordered, key=self.get_in_flight)
+                chosen = by_id[chosen_id]
+
 
                 # 派号即推进：不依赖 success 事件（历史上有 success 被世代检查丢弃，
                 # 导致指针永远不动、同一模型死磕同一个号）。每次派号只推进一次，
@@ -1291,7 +1287,7 @@ class AccountRotator:
         from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
 
         rot_cfg = get_configured_rotator_settings()
-        strategy = str(rot_cfg.get("strategy") or "quota_balanced").strip().lower()
+        strategy = str(rot_cfg.get("strategy") or "per_model_round_robin").strip().lower()
         current_la = get_pacific_date_key()
         now = time.time()
 
@@ -1299,23 +1295,12 @@ class AccountRotator:
             GGGATEWAY_BASE_MODELS,
             built_in_quota_cap,
             canonical_upstream_model,
-            is_chat_catalog_entry,
         )
 
-        # 100% aligned with GGGateway 10 built-in base models + live ListModels chat entries
         catalog = [
             (spec.upstream_model, spec.pg_id, spec.min_tier)
             for spec in GGGATEWAY_BASE_MODELS
         ]
-        seen_cat = {c[0] for c in catalog}
-        for disc_item in getattr(model_discovery, "_cached_models", []) or []:
-            if not isinstance(disc_item, dict) or not is_chat_catalog_entry(disc_item):
-                continue
-            up = canonical_upstream_model(str(disc_item.get("id") or disc_item.get("name") or ""))
-            if up and up not in seen_cat:
-                seen_cat.add(up)
-                catalog.append((up, f"pg-{up}", model_discovery.get_required_tier(up) or "Free"))
-
         default_models = [c[0] for c in catalog]
         label_map = {c[0]: c[1] for c in catalog}
         req_tier_map = {c[0]: c[2] for c in catalog}
@@ -1329,18 +1314,8 @@ class AccountRotator:
             except Exception:
                 pass
 
-        observed: list[str] = list(models) if models else list(default_models)
-        seen_models = {normalize_model_key(m) or m for m in observed}
-        for acc in self._store.list_accounts():
-            st = self._stats.get(acc.id)
-            if not st:
-                continue
-            st._check_date_reset(current_la)
-            for mk in st.daily_models:
-                if mk not in seen_models:
-                    observed.append(mk)
-                    seen_models.add(mk)
-                    label_map.setdefault(mk, mk)
+        requested = {canonical_upstream_model(m) for m in models or []}
+        observed = [m for m in default_models if not models or m in requested]
 
         def _tier_allows(model_name: str, tier_str: str) -> tuple[bool, str]:
             norm_tier = normalize_benefit_tier(tier_str).lower()

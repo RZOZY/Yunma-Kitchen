@@ -21,6 +21,8 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from aistudio_api.domain.errors import TransportError
@@ -61,6 +63,98 @@ def _missing_binary_message(bin_path: Path) -> str:
         f"未检测到本地 WAA 签名器二进制文件: {bin_path}。"
         f"请先运行一键安装编译脚本: {install_cmd}"
     )
+
+
+def _accept_language_for_locale(locale_tag: str) -> str:
+    clean = (locale_tag or "en-US").strip()
+    low = clean.lower()
+    if low.startswith("zh-tw") or low.startswith("zh-hant"):
+        return "zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7"
+    if low.startswith("zh-hk"):
+        return "zh-HK,zh-TW;q=0.9,en-US;q=0.8,en;q=0.7"
+    if low.startswith("zh"):
+        return "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7"
+    if low.startswith("ja"):
+        return "ja-JP,ja;q=0.9,en-US;q=0.8,en;q=0.7"
+    if low.startswith("ko"):
+        return "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7"
+    if low.startswith("en-sg"):
+        return "en-SG,en-US;q=0.9,en;q=0.8"
+    return f"{clean},en;q=0.9" if not low.startswith("en-us") else "en-US,en;q=0.9"
+
+
+def _geo_from_region_hint(hint: str) -> tuple[str, str] | None:
+    text = (hint or "").strip()
+    if not text:
+        return None
+    up = text.upper()
+    if any(k in up for k in ("TW", "TAIWAN", "TAIPEI")) or any(k in text for k in ("台湾", "台北", "台中", "新北")):
+        return ("Asia/Taipei", "zh-TW")
+    if any(k in up for k in ("HK", "HONG KONG", "HONGKONG")) or "香港" in text:
+        return ("Asia/Hong_Kong", "zh-HK")
+    if any(k in up for k in ("JP", "JAPAN", "TOKYO", "OSAKA")) or any(k in text for k in ("日本", "东京", "大阪")):
+        return ("Asia/Tokyo", "ja-JP")
+    if any(k in up for k in ("SG", "SINGAPORE", "SGP")) or any(k in text for k in ("新加坡", "狮城")):
+        return ("Asia/Singapore", "en-SG")
+    if any(k in up for k in ("KR", "KOREA", "SEOUL")) or any(k in text for k in ("韩国", "首尔")):
+        return ("Asia/Seoul", "ko-KR")
+    if any(k in up for k in ("US", "USA", "LAX", "SJC", "SEA")) or "美国" in text:
+        return ("America/Los_Angeles", "en-US")
+    return None
+
+
+def resolve_proxy_geo_profile() -> tuple[str, str, str]:
+    """Resolve consistent (timezone_iana, locale_tag, accept_language) aligned with the active proxy exit region."""
+    env_tz = os.getenv("AISTUDIO_TIMEZONE", "").strip()
+    env_loc = (os.getenv("AISTUDIO_LOCALE") or os.getenv("WAA_LOCALE") or "").strip()
+    if env_tz and env_loc:
+        return env_tz, env_loc, _accept_language_for_locale(env_loc)
+
+    cfg_tz = ""
+    cfg_loc = ""
+    with contextlib.suppress(Exception):
+        from aistudio_api.infrastructure.gateway.model_defaults import (
+            get_configured_rotator_settings,
+        )
+
+        rot = get_configured_rotator_settings()
+        cfg_tz = str(rot.get("proxy_timezone") or "").strip()
+        cfg_loc = str(rot.get("proxy_locale") or "").strip()
+
+    hint_geo: tuple[str, str] | None = None
+    with contextlib.suppress(Exception):
+        from aistudio_api.config import resolve_data_dir
+
+        data_parent = resolve_data_dir().resolve().parent
+        prof_path = data_parent / "mihomo" / "profiles.json"
+        if prof_path.is_file():
+            pdata = json.loads(prof_path.read_text(encoding="utf-8"))
+            active_id = str(pdata.get("active_profile_id") or "")
+            for prof in pdata.get("profiles") or []:
+                if isinstance(prof, dict) and (not active_id or prof.get("id") == active_id):
+                    sel = prof.get("selected_map") or {}
+                    if isinstance(sel, dict):
+                        for grp_key in ("Google", "Gemini", "AI 策略总组", "Proxy", "Auto TW", "GLOBAL"):
+                            if grp_key in sel and sel[grp_key]:
+                                hint_geo = _geo_from_region_hint(str(sel[grp_key]))
+                                if hint_geo:
+                                    break
+                        if not hint_geo:
+                            for val in sel.values():
+                                hint_geo = _geo_from_region_hint(str(val))
+                                if hint_geo:
+                                    break
+                    break
+
+    if not hint_geo:
+        sys_tz = os.getenv("TZ", "").strip()
+        if sys_tz in ("Asia/Taipei", "Asia/Shanghai"):
+            hint_geo = ("Asia/Taipei", "zh-TW")
+
+    default_tz, default_loc = hint_geo or ("America/Los_Angeles", "en-US")
+    final_tz = env_tz or cfg_tz or default_tz
+    final_loc = env_loc or cfg_loc or default_loc
+    return final_tz, final_loc, _accept_language_for_locale(final_loc)
 
 
 def _set_parent_death_signal() -> None:
@@ -104,6 +198,14 @@ class LocalSignerProcess:
     def is_running(self) -> bool:
         return self._proc is not None and self._proc.returncode is None
 
+    @property
+    def geo_matches_current(self) -> bool:
+        active_geo = getattr(self, "_active_geo", None)
+        if active_geo is None:
+            return True
+        tz_now, loc_now, _ = resolve_proxy_geo_profile()
+        return active_geo == (tz_now, loc_now)
+
     def _build_command(self, bin_path: Path) -> list[str]:
         from aistudio_api.config import resolve_data_dir, settings
 
@@ -122,12 +224,12 @@ class LocalSignerProcess:
         ).strip()
         if proxy:
             cmd.extend(["-proxy", proxy])
-        timezone = os.getenv("AISTUDIO_TIMEZONE", "").strip()
-        if timezone:
-            cmd.extend(["-timezone", timezone])
-        locale = (os.getenv("AISTUDIO_LOCALE") or os.getenv("WAA_LOCALE") or "").strip()
-        if locale:
-            cmd.extend(["-locale", locale])
+        tz_val, loc_val, _ = resolve_proxy_geo_profile()
+        self._active_geo: tuple[str, str] = (tz_val, loc_val)
+        if tz_val:
+            cmd.extend(["-timezone", tz_val])
+        if loc_val:
+            cmd.extend(["-locale", loc_val])
         return cmd
 
     async def ensure_started(self) -> None:
@@ -136,7 +238,14 @@ class LocalSignerProcess:
         assert self._start_lock is not None
         async with self._start_lock:
             if self.is_running:
-                return
+                if self.geo_matches_current:
+                    return
+                logger.info(
+                    "代理地区变更 (%s -> %s)，热重启 WAA 签名进程对齐时区与语言指纹",
+                    getattr(self, "_active_geo", None),
+                    resolve_proxy_geo_profile()[:2],
+                )
+                await self.stop()
 
             bin_path = self._resolve_binary()
             if not (
@@ -353,15 +462,179 @@ class LocalSignerProcess:
             proc.terminate()
 
 
-_signer_process: LocalSignerProcess | None = None
+def account_worker_key(cookies: dict[str, str], auth_user: str) -> str:
+    seed = cookies.get("SAPISID") or cookies.get("__Secure-3PAPISID") or cookies.get("SID")
+    if not seed:
+        seed = json.dumps(cookies, sort_keys=True)
+    digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:12]
+    user = str(auth_user).strip()
+    return f"acc_{digest}_u{int(user) if user.isdigit() else 0}"
 
 
-def get_signer_process() -> LocalSignerProcess:
-    """Return the shared singleton local IPC signer process manager."""
+@dataclass
+class _Slot:
+    process: LocalSignerProcess = field(default_factory=lambda: LocalSignerProcess())
+    in_flight: int = 0
+    last_used: float = field(default_factory=time.monotonic)
+    warm: bool = False
+
+
+class SignerProcessPool:
+    """Reserve one process per key. Never evict a leased process."""
+
+    def __init__(self, resident_workers: int, max_workers: int, startup_concurrency: int):
+        self.slots: dict[str, _Slot] = {}
+        self.resident_workers = resident_workers
+        self.max_workers = max_workers
+        self.startup_concurrency = startup_concurrency
+        self._condition = asyncio.Condition()
+        self._starting = 0
+        self._reaper: asyncio.Task[None] | None = None
+        self._closed = False
+
+    @property
+    def is_running(self) -> bool:
+        return any(slot.process.is_running for slot in self.slots.values())
+
+    async def ensure_started(self) -> None:
+        async with self._condition:
+            if not self.slots:
+                # First account inherits the startup process, without an extra child.
+                self.slots[""] = _Slot()
+                await self.slots[""].process.ensure_started()
+                self._schedule_reaper()
+
+    def _oldest_idle(self) -> str | None:
+        return min(
+            (key for key, slot in self.slots.items() if not slot.in_flight),
+            key=lambda key: self.slots[key].last_used,
+            default=None,
+        )
+
+    async def _evict(self, key: str) -> None:
+        slot = self.slots.pop(key)
+        task = asyncio.create_task(slot.process.stop())
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await task
+            raise
+        finally:
+            self._condition.notify_all()
+
+    async def _trim(self) -> None:
+        while len(self.slots) > self.resident_workers:
+            key = self._oldest_idle()
+            if key is None:
+                break
+            if len(self.slots) <= self.max_workers and time.monotonic() - self.slots[key].last_used < 180:
+                break
+            await self._evict(key)
+
+    def _schedule_reaper(self) -> None:
+        if len(self.slots) > self.resident_workers and (self._reaper is None or self._reaper.done()):
+            self._reaper = asyncio.create_task(self._reap())
+
+    async def _reap(self) -> None:
+        while len(self.slots) > self.resident_workers:
+            await asyncio.sleep(5)
+            async with self._condition:
+                await self._trim()
+
+    async def resize(self, resident_workers: int, max_workers: int, startup_concurrency: int) -> None:
+        async with self._condition:
+            self.resident_workers = resident_workers
+            self.max_workers = max_workers
+            self.startup_concurrency = startup_concurrency
+            await self._trim()
+            self._schedule_reaper()
+            self._condition.notify_all()
+
+    async def _reserve(self, key: str) -> tuple[_Slot, bool]:
+        # A condition implements a resizable semaphore without discarding outstanding permits.
+        async with self._condition:
+            while not self._closed:
+                slot = self.slots.get(key)
+                if slot and slot.warm and slot.process.is_running and slot.process.geo_matches_current:
+                    slot.in_flight += 1
+                    return slot, False
+                if self._starting >= self.startup_concurrency or (slot and slot.in_flight):
+                    await self._condition.wait()
+                    continue
+                if slot is None:
+                    if "" not in self.slots and len(self.slots) >= self.max_workers:
+                        victim = self._oldest_idle()
+                        if victim is None:
+                            await self._condition.wait()
+                            continue
+                        await self._evict(victim)
+                    slot = self.slots.pop("", None) or _Slot()
+                    self.slots[key] = slot
+                slot.in_flight += 1
+                slot.warm = False
+                self._starting += 1
+                self._schedule_reaper()
+                return slot, True
+            raise TransportError("Signer pool is closed")
+
+    async def request(
+        self, method: str, params: dict[str, object], *, account_key: str, timeout: float = 95.0,
+    ) -> dict[str, object]:
+        slot, cold = await self._reserve(account_key)
+        try:
+            result = await slot.process.request(method, params, timeout=timeout)
+            if cold:
+                slot.warm = bool(result.get("ok"))
+            return result
+        finally:
+            async with self._condition:
+                if cold:
+                    self._starting -= 1
+                slot.in_flight -= 1
+                slot.last_used = time.monotonic()
+                self._condition.notify_all()
+                if len(self.slots) > self.max_workers:
+                    await self._trim()
+
+    async def stop(self) -> None:
+        self._closed = True
+        if self._reaper:
+            self._reaper.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._reaper
+        async with self._condition:
+            self._condition.notify_all()
+            await asyncio.gather(*(slot.process.stop() for slot in self.slots.values()))
+            self.slots.clear()
+
+    def stop_sync(self) -> None:
+        for slot in self.slots.values():
+            slot.process.stop_sync()
+
+
+_signer_process: SignerProcessPool | None = None
+
+
+def get_signer_process() -> SignerProcessPool:
     global _signer_process
     if _signer_process is None:
-        _signer_process = LocalSignerProcess()
+        from aistudio_api.infrastructure.gateway.model_defaults import get_pool_capacity_settings
+
+        cfg = get_pool_capacity_settings()
+        _signer_process = SignerProcessPool(
+            int(cfg["resident_workers"]), int(cfg["max_workers"]), int(cfg["startup_concurrency"])
+        )
     return _signer_process
+
+
+def get_active_worker_count() -> int:
+    if _signer_process is None:
+        return 0
+    return sum(bool(key) and slot.process.is_running for key, slot in _signer_process.slots.items())
+
+
+async def apply_worker_pool_limits(resident_workers: int, max_workers: int, startup_concurrency: int) -> None:
+    await get_signer_process().resize(resident_workers, max_workers, startup_concurrency)
 
 
 async def ensure_signer_ready() -> None:
@@ -378,8 +651,10 @@ async def ensure_signer_ready() -> None:
 
 async def stop_signer_daemon() -> None:
     """Stop the shared local waa-signer IPC process cleanly."""
+    global _signer_process
     if _signer_process is not None:
         await _signer_process.stop()
+        _signer_process = None
 
 
 def prune_orphan_waa_workers(*, allow_empty: bool = False) -> int:
@@ -412,10 +687,7 @@ def prune_orphan_waa_workers(*, allow_empty: bool = False) -> int:
         )
         if not seed:
             continue
-        digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:12]
-        raw_au = str(acc.auth_user or "0").strip()
-        au_num = int(raw_au) if raw_au.isdigit() else 0
-        active_keys.add(f"acc_{digest}_u{au_num}")
+        active_keys.add(account_worker_key(cookies, str(acc.auth_user or "0")))
 
     if not active_keys and not allow_empty:
         return 0

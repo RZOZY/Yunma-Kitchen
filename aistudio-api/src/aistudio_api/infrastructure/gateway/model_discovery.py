@@ -130,34 +130,6 @@ _FALLBACK_MODELS = [
         "capabilityCodes": [1, 10, 12, 25, 52],
         "thinkingLevels": [1, 2, 3],
     },
-    {
-        "id": "gemini-3.6-flash",
-        "displayName": "Gemini 3.6 Flash",
-        "description": "High throughput Gemini 3.6 Flash model",
-        "capabilityCodes": [1, 10, 12, 25, 52],
-        "thinkingLevels": [4, 1, 2, 3],
-    },
-    {
-        "id": "gemini-3-flash-preview",
-        "displayName": "Gemini 3 Flash Preview",
-        "description": "Gemini 3 Flash Preview text model",
-        "capabilityCodes": [1, 10, 12, 25, 52],
-        "thinkingLevels": [4, 1, 2, 3],
-    },
-    {
-        "id": "gemini-3.5-flash-lite",
-        "displayName": "Gemini 3.5 Flash Lite",
-        "description": "Ultra fast and lightweight Gemini 3.5 Flash Lite model",
-        "capabilityCodes": [1, 10, 12, 25, 52],
-        "thinkingLevels": [4, 1, 2, 3],
-    },
-    {
-        "id": "gemini-3.1-flash-lite",
-        "displayName": "Gemini 3.1 Flash Lite",
-        "description": "Fast lightweight Gemini 3.1 Flash Lite model",
-        "capabilityCodes": [1, 10, 12, 25, 52],
-        "thinkingLevels": [4, 1, 2, 3],
-    },
 ]
 
 

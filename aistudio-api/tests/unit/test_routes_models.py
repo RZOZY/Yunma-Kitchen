@@ -33,20 +33,27 @@ async def test_list_models_returns_gemini_format(monkeypatch):
 async def test_get_single_model_returns_model_object(monkeypatch):
     monkeypatch.setattr(settings, "api_keys", frozenset())
     async with _build_client() as client:
-        response = await client.get("/v1beta/models/gemini-3.7-flash")
+        response = await client.get("/v1beta/models/gemini-3.8-flash")
         assert response.status_code == 200
         data = response.json()
-        assert data["name"] == "models/gemini-3.7-flash"
+        assert data["name"] == "models/gemini-3.8-flash"
         assert "displayName" in data
         assert "supportedGenerationMethods" in data
 
+        retired = await client.get("/v1beta/models/gemini-3.6-flash")
+        assert retired.status_code == 404
+
 
 @pytest.mark.asyncio
-async def test_v1_models_endpoint_is_removed(monkeypatch):
+async def test_v1_models_endpoint_returns_six_approved_pg_models(monkeypatch):
     monkeypatch.setattr(settings, "api_keys", frozenset())
     async with _build_client() as client:
         response = await client.get("/v1/models")
-        assert response.status_code == 404
+        assert response.status_code == 200
+        ids = [m["id"] for m in response.json()["data"]]
+        assert "pg-gemini-3.8-flash" in ids
+        assert "pg-gemini-3.6-flash" not in ids
+        assert "pg-gemini-3.5-flash-lite" not in ids
 
 
 @pytest.mark.asyncio

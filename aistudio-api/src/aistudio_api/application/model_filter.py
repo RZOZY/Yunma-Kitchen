@@ -29,13 +29,14 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from aistudio_api.application.gggateway_catalog import APPROVED_UPSTREAM_MODELS
 from aistudio_api.config import resolve_data_dir
 from aistudio_api.infrastructure.utils.common import atomic_write_json
 from aistudio_api.infrastructure.utils.logger import get_logger
 
 logger = get_logger("model_filter")
 
-DEFAULT_VERSIONS = ("3", "3.1", "3.5", "3.6", "3.8", "4")
+DEFAULT_VERSIONS = ("3.1", "3.8", "4")
 _LEGACY_8_SET = frozenset(
     {
         "gemini-3.1-flash-lite",
@@ -48,18 +49,7 @@ _LEGACY_8_SET = frozenset(
         "gemini-4-neon",
     }
 )
-DEFAULT_WHITELIST_MODELS = (
-    "gemini-3-flash-preview",
-    "gemini-3.1-flash-lite",
-    "gemini-3.1-pro-preview",
-    "gemini-3.5-flash-lite",
-    "gemini-3.6-flash",
-    "gemini-3.8-flash",
-    "gemini-4-carbon",
-    "gemini-4-hydrogen",
-    "gemini-4-neon",
-    "gemini-helium",
-)
+DEFAULT_WHITELIST_MODELS = tuple(sorted(APPROVED_UPSTREAM_MODELS))
 _lock = threading.Lock()
 _cache: dict[str, Any] | None = None
 
@@ -152,11 +142,11 @@ def is_allowed(base_model: str) -> bool:
 
     cfg = load()
     mode = cfg["mode"]
-    if mode == "all":
-        return True
     name = canonical_upstream_model(base_model)
-    if mode == "gggateway":
-        return not is_excluded_upstream_model(name)
+    if is_excluded_upstream_model(name):
+        return False
+    if mode in {"gggateway", "all"}:
+        return True
     if mode == "explicit":
         allowed_set = {canonical_upstream_model(m) for m in cfg["models"]}
         return name in allowed_set

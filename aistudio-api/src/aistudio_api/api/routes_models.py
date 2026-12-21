@@ -80,10 +80,8 @@ async def list_models(
     from aistudio_api.application.gggateway_catalog import (
         GGGATEWAY_BASE_MODELS,
         canonical_upstream_model,
-        effective_thinking_levels,
         is_chat_catalog_entry,
     )
-    from aistudio_api.application.model_alias import aliases_for
     from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
 
     discovered = await model_discovery.get_models(session=session)
@@ -100,7 +98,7 @@ async def list_models(
         seen_upstreams.add(up)
         catalog_entries.append((up, item))
 
-    # Ensure all 10 GGGateway built-in base models are always present
+    # Keep the full approved set even when discovery is incomplete.
     for spec in GGGATEWAY_BASE_MODELS:
         if spec.upstream_model not in seen_upstreams:
             seen_upstreams.add(spec.upstream_model)
@@ -138,12 +136,15 @@ async def get_model(
     runtime_state: RuntimeState = Depends(get_runtime_state),
 ) -> GeminiModelResponse:
     session = runtime_state.client.session if runtime_state.client else None
-    from aistudio_api.application.gggateway_catalog import canonical_upstream_model
+    from aistudio_api.application.gggateway_catalog import canonical_upstream_model, is_excluded_upstream_model
     from aistudio_api.application.model_alias import split_model_alias
     from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
 
+    model_id = model_id.strip()
     real_id, _ = split_model_alias(model_id)
     upstream_id = canonical_upstream_model(real_id)
+    if is_excluded_upstream_model(upstream_id):
+        raise HTTPException(status_code=404, detail="Model not found")
     model_info = await model_discovery.get_model_by_id(upstream_id, session=session)
     if model_info is not None:
         logger.debug("返回模型详情: model=%s -> %s", model_id, upstream_id)

@@ -28,6 +28,8 @@ from aistudio_api.infrastructure.gateway.wire_types import (
 from aistudio_api.infrastructure.utils.logger import get_logger
 from aistudio_api.infrastructure.waa.daemon import (
     LocalSignerProcess,
+    SignerProcessPool,
+    account_worker_key,
     get_signer_process,
 )
 
@@ -145,11 +147,13 @@ class LocalIpcProofSigner:
         for attempt in range(1, max_attempts + 1):
             try:
                 t0 = time.perf_counter()
-                data = await self._process.request(
-                    "proof.mint",
-                    payload,
-                    timeout=self.timeout,
-                )
+                if isinstance(self._process, SignerProcessPool):
+                    data = await self._process.request(
+                        "proof.mint", payload, timeout=self.timeout,
+                        account_key=account_worker_key(cookies, auth_user),
+                    )
+                else:
+                    data = await self._process.request("proof.mint", payload, timeout=self.timeout)
                 elapsed_ms = (time.perf_counter() - t0) * 1000
 
                 if not data.get("ok") or not data.get("proof"):

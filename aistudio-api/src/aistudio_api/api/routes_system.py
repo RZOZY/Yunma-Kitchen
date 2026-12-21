@@ -207,34 +207,9 @@ async def stats_quotas(
         t = str(acc.tier or "Free")
         tier_counts[t] = tier_counts.get(t, 0) + 1
 
-    session = runtime_state.client.session if runtime_state.client else None
-    discovered = await model_discovery.get_models(session=session)
-    model_ids: list[str] = []
-    seen: set[str] = set()
-    for item in discovered:
-        raw = str(item.get("id") or item.get("name") or "").removeprefix("models/").strip()
-        low = raw.lower()
-        if not raw or low in seen or not model_filter.is_allowed(raw):
-            continue
-        seen.add(low)
-        model_ids.append(raw)
+    from aistudio_api.application.gggateway_catalog import GGGATEWAY_BASE_MODELS
 
-    # 补充 GGGateway 10 大标准对话模型（当上游暂未缓存时兜底）
-    for fallback_m in (
-        "gemini-4-carbon",
-        "gemini-4-neon",
-        "gemini-3.1-pro-preview",
-        "gemini-4-hydrogen",
-        "gemini-helium",
-        "gemini-3.8-flash",
-        "gemini-3.6-flash",
-        "gemini-3-flash-preview",
-        "gemini-3.5-flash-lite",
-        "gemini-3.1-flash-lite",
-    ):
-        if fallback_m not in seen and model_filter.is_allowed(fallback_m):
-            seen.add(fallback_m)
-            model_ids.append(fallback_m)
+    model_ids = [spec.upstream_model for spec in GGGATEWAY_BASE_MODELS if model_filter.is_allowed(spec.upstream_model)]
 
     rows: list[dict[str, object]] = []
     for mid in model_ids:
@@ -317,6 +292,67 @@ class ClearCooldownRequest(BaseModel):
     model: str | None = None
 
 
+@protected_router.get("/rotation/capacity")
+async def get_rotation_capacity(
+    runtime_state: RuntimeState = Depends(get_runtime_state),
+) -> dict[str, object]:
+    from aistudio_api.application.account_orchestrator import account_concurrency_limit
+    from aistudio_api.infrastructure.gateway.model_defaults import get_pool_capacity_settings
+    from aistudio_api.infrastructure.waa.daemon import (
+        get_active_worker_count,
+        resolve_proxy_geo_profile,
+    )
+
+    capacity = get_pool_capacity_settings()
+    geo_tz, geo_loc, _ = resolve_proxy_geo_profile()
+    rotator = runtime_state.rotator
+    stats = rotator.get_all_stats() if rotator else {}
+    if not stats and runtime_state.account_service:
+        stats = {acc.id: {"enabled": acc.enabled} for acc in runtime_state.account_service.list_accounts()}
+    active = sum(
+        bool(row.get("enabled", True) and not row.get("session_expired")
+             and not row.get("restricted_remaining") and not row.get("cooldown_remaining"))
+        for row in stats.values()
+    )
+    return {
+        "ok": True,
+        "capacity": capacity,
+        "runtime": {
+            "active_accounts": active,
+            "total_accounts": len(stats),
+            "max_concurrent_requests": active * account_concurrency_limit(),
+            "in_flight_total": sum(int(row.get("in_flight") or 0) for row in stats.values()),
+            "active_workers": get_active_worker_count(),
+            "proxy_timezone": geo_tz,
+            "proxy_locale": geo_loc,
+        },
+    }
+
+
+@protected_router.put("/rotation/capacity")
+async def put_rotation_capacity(
+    body: dict[str, object],
+    runtime_state: RuntimeState = Depends(get_runtime_state),
+) -> dict[str, object]:
+    from aistudio_api.application.account_orchestrator import notify_capacity_change
+    from aistudio_api.infrastructure.gateway.model_defaults import update_pool_capacity_settings
+    from aistudio_api.infrastructure.waa.daemon import apply_worker_pool_limits
+
+    changes = body.get("capacity", body)
+    if not isinstance(changes, dict):
+        raise HTTPException(400, detail="capacity 必须为对象")
+    try:
+        capacity = update_pool_capacity_settings(changes)
+    except ValueError as exc:
+        raise HTTPException(400, detail=str(exc)) from exc
+    notify_capacity_change()
+    await apply_worker_pool_limits(
+        int(capacity["resident_workers"]), int(capacity["max_workers"]), int(capacity["startup_concurrency"])
+    )
+    return await get_rotation_capacity(runtime_state)
+
+
+
 @protected_router.get("/rotation")
 async def get_rotation_status(
     runtime_state: RuntimeState = Depends(get_runtime_state),
@@ -343,7 +379,7 @@ async def get_rotation_status(
 
     return {
         "enabled": True,
-        "mode": str(get_configured_rotator_settings().get("strategy") or "sticky"),
+        "mode": str(get_configured_rotator_settings().get("strategy") or "per_model_round_robin"),
         "accounts": rotator.get_all_stats(),
         # 每个模型各自的号池指针（下次该用哪个号）
         "model_cursors": rotator.get_all_model_cursors(),

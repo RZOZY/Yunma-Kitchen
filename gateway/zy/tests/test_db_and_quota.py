@@ -23,10 +23,6 @@ def test_default_buckets_and_model_matching(tmp_path: Path) -> None:
         "pg-gemini-4-hydrogen",
         "pg-gemini-helium",
         "pg-gemini-3.8-flash",
-        "pg-gemini-3.6-flash",
-        "pg-gemini-3-flash-preview",
-        "pg-gemini-3.5-flash-lite",
-        "pg-gemini-3.1-flash-lite",
     ]
     by_id = {b["id"]: b for b in buckets}
     assert by_id["pg-gemini-4-carbon"]["min_claim"] == 10 and by_id["pg-gemini-4-carbon"]["max_claim"] == 30
@@ -39,7 +35,7 @@ def test_default_buckets_and_model_matching(tmp_path: Path) -> None:
     assert normalize_base_model("models/pg-gemini-4-carbon-high") == "gemini-4-carbon"
     assert normalize_base_model("流式扛截断-pg-gemini-4-neon-xhigh") == "gemini-4-neon"
     assert normalize_base_model("pg-gemini-helium-minimal") == "gemini-helium"
-    # 1:1 per-model resolution (never lumping 3.8-flash / 3.6-flash / 3-flash-preview or 3.5-flash-lite / 3.1-flash-lite)
+    # Thinking variants are accepted only for approved bases.
     assert resolve_bucket("gemini-4-carbon-high", buckets) == "pg-gemini-4-carbon"
     assert resolve_bucket("pg-gemini-4-neon-xhigh", buckets) == "pg-gemini-4-neon"
     assert resolve_bucket("pg-gemini-helium-xhigh", buckets) == "pg-gemini-helium"
@@ -47,10 +43,8 @@ def test_default_buckets_and_model_matching(tmp_path: Path) -> None:
     assert resolve_bucket("models/gemini-4-hydrogen-low", buckets) == "pg-gemini-4-hydrogen"
     assert resolve_bucket("pg-gemini-3.1-pro-preview-high", buckets) == "pg-gemini-3.1-pro-preview"
     assert resolve_bucket("pg-gemini-3.8-flash-medium", buckets) == "pg-gemini-3.8-flash"
-    assert resolve_bucket("pg-gemini-3.6-flash-minimal", buckets) == "pg-gemini-3.6-flash"
-    assert resolve_bucket("pg-gemini-3-flash-preview-low", buckets) == "pg-gemini-3-flash-preview"
-    assert resolve_bucket("pg-gemini-3.5-flash-lite-minimal", buckets) == "pg-gemini-3.5-flash-lite"
-    assert resolve_bucket("pg-gemini-3.1-flash-lite-high", buckets) == "pg-gemini-3.1-flash-lite"
+    for retired in ("3.6-flash-minimal", "3-flash-preview-low", "3.5-flash-lite-minimal", "3.1-flash-lite-high"):
+        assert resolve_bucket(f"pg-gemini-{retired}", buckets) == "other"
     assert resolve_bucket("gemini-nano-banana-3", buckets) == "other"
     assert resolve_bucket("gemma-4-31b-it", buckets) == "other"
 

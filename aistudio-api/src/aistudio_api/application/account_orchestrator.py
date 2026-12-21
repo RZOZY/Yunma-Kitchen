@@ -8,6 +8,9 @@ from contextlib import asynccontextmanager
 import os
 import time
 
+from fastapi import HTTPException
+
+from aistudio_api.infrastructure.gateway.model_defaults import get_pool_capacity_settings
 from aistudio_api.api.state import runtime_state
 from aistudio_api.infrastructure.gateway.session import GatewaySession, SessionContext
 from aistudio_api.infrastructure.utils.logger import get_logger
@@ -25,54 +28,72 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
-# 失败后是否自动换号重试。**默认 1 = 不重试**：请求失败就直接返回错误，
-# 由客户端（用户）自己决定何时再发。设成 2~5 才会自动换号重试。
-# 注意：这里的「重试」只指「请求失败后换号再打一次」，
-# 不影响 ensure_active_account 在请求前挑选可用账号。
 MAX_RETRIES = _env_int("AISTUDIO_MAX_RETRIES", 3)
-PER_ACCOUNT_CONCURRENCY = _env_int("AISTUDIO_PER_ACCOUNT_CONCURRENCY", 2)
+PER_ACCOUNT_CONCURRENCY = _env_int("AISTUDIO_PER_ACCOUNT_CONCURRENCY", 4)
 
 _switch_lock: asyncio.Lock | None = None
 _switch_lock_loop: asyncio.AbstractEventLoop | None = None
 _last_switch_time: float = 0.0
-_account_semaphores: dict[str, asyncio.Semaphore] = {}
-_account_semaphores_loop: asyncio.AbstractEventLoop | None = None
 
 
-def _get_account_semaphore(account_id: str) -> asyncio.Semaphore:
-    global _account_semaphores, _account_semaphores_loop
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        loop = None
-    if _account_semaphores_loop is not loop:
-        _account_semaphores = {}
-        _account_semaphores_loop = loop
-    sem = _account_semaphores.get(account_id)
-    if sem is None:
-        sem = asyncio.Semaphore(max(1, PER_ACCOUNT_CONCURRENCY))
-        _account_semaphores[account_id] = sem
-    return sem
+def account_concurrency_limit() -> int:
+    if PER_ACCOUNT_CONCURRENCY != 4 or os.getenv("AISTUDIO_PER_ACCOUNT_CONCURRENCY"):
+        return PER_ACCOUNT_CONCURRENCY
+    return max(1, int(get_pool_capacity_settings()["per_account_concurrency"]))
+
+
+class _GenerationQueue:
+    def __init__(self) -> None:
+        self.active = 0
+        self.changed = asyncio.Event()
+
+    def notify(self) -> None:
+        self.changed.set()
+        self.changed = asyncio.Event()
+
+
+_queues: dict[str, _GenerationQueue] = {}
+_queue_loop: asyncio.AbstractEventLoop | None = None
+
+
+def notify_capacity_change() -> None:
+    for queue in _queues.values():
+        queue.notify()
 
 
 @asynccontextmanager
 async def acquire_account_generation_slot(account_id: str | None) -> AsyncIterator[None]:
-    """限制单账号并发上游生成流数（默认 2 路排队），防止单账号特别是 Ultra 号被并发尖峰打掉线。"""
+    """Keep active leases counted across limit changes, including a live shrink."""
+    global _queue_loop
     if not account_id:
         yield
         return
-    sem = _get_account_semaphore(account_id)
-    await sem.acquire()
-    rotator = runtime_state.rotator
-    if rotator is not None and hasattr(rotator, "increment_in_flight"):
-        rotator.increment_in_flight(account_id)
+    loop = asyncio.get_running_loop()
+    if loop is not _queue_loop:
+        _queues.clear()
+        _queue_loop = loop
+    queue = _queues.setdefault(account_id, _GenerationQueue())
+    timeout = float(get_pool_capacity_settings()["queue_timeout_sec"])
     try:
+        async with asyncio.timeout(timeout):
+            while queue.active >= account_concurrency_limit():
+                await queue.changed.wait()
+    except TimeoutError as exc:
+        raise HTTPException(429, detail={
+            "message": "当前模型并发队列繁忙，请稍后重试。",
+            "type": "rate_limit_exceeded",
+        }) from exc
+    queue.active += 1
+    rotator = runtime_state.rotator
+    try:
+        if rotator is not None and hasattr(rotator, "increment_in_flight"):
+            rotator.increment_in_flight(account_id)
         yield
     finally:
-        cur_rotator = runtime_state.rotator
-        if cur_rotator is not None and hasattr(cur_rotator, "decrement_in_flight"):
-            cur_rotator.decrement_in_flight(account_id)
-        sem.release()
+        queue.active -= 1
+        queue.notify()
+        if rotator is not None and hasattr(rotator, "decrement_in_flight"):
+            rotator.decrement_in_flight(account_id)
 
 
 def _get_switch_lock() -> asyncio.Lock:
@@ -290,6 +311,11 @@ async def _try_switch_account_with_context(
             )
             ok = await _ensure_bound_account(current_id)
             return ok, (_clone_active_session_context() if ok else None)
+        if not is_session_expired:
+            interval = float(get_pool_capacity_settings()["min_switch_interval_sec"])
+            remaining = interval - (time.time() - _last_switch_time)
+            if interval > 0 and remaining > 0:
+                await asyncio.sleep(min(5.0, remaining))
         next_account = await rotator.get_next_account(
             model=model,
             current_account_id=current_id,
@@ -415,7 +441,7 @@ def _rotator_strategy() -> str:
         cfg = get_configured_rotator_settings()
     except Exception:  # noqa: BLE001
         return "sticky"
-    return str(cfg.get("strategy") or "sticky").strip().lower()
+    return str(cfg.get("strategy") or "per_model_round_robin").strip().lower()
 
 
 async def ensure_active_account(
@@ -588,7 +614,10 @@ def record_rotator_event(
     if event == "success":
         rotator.record_success(target_account_id, model=model, usage=usage)
     elif event == "rate_limited":
-        rotator.record_rate_limited(target_account_id, model=model, message=message)
+        if message is not None:
+            rotator.record_rate_limited(target_account_id, model=model, message=message)
+        else:
+            rotator.record_rate_limited(target_account_id, model=model)
     elif event == "auth_error":
         rotator.record_auth_error(target_account_id, model=model)
     elif event == "error":

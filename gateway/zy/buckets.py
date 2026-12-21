@@ -2,7 +2,7 @@
 
 Every AI Studio Playground chat model has its own independent daily quota counter on Google's side,
 so each model entry is represented 1:1 by its GGGateway canonical ID ``pg-<upstreamModel>``
-(never lumping 3.8-flash / 3.6-flash / 3-flash-preview or 3.5-flash-lite / 3.1-flash-lite together).
+.
 Thinking-level variants (``-minimal``, ``-low``, ``-medium``, ``-high``, ``-xhigh``) and transport
 prefixes (``抗截断-``, ``流式扛截断-``) resolve back to their parent ``pg-<upstreamModel>`` entry.
 """
@@ -79,51 +79,13 @@ DEFAULT_MODEL_BUCKETS: list[dict[str, Any]] = [
         "enabled": True,
         "sort_order": 50,
     },
-    {
-        "id": "pg-gemini-3.6-flash",
-        "display_name": "pg-gemini-3.6-flash",
-        "match_patterns": ["gemini-3.6-flash", "pg-gemini-3.6-flash"],
-        "default_daily_limit": 50,
-        "min_claim": 30,
-        "max_claim": 50,
-        "daily_pool_override": -1,
-        "enabled": True,
-        "sort_order": 60,
-    },
-    {
-        "id": "pg-gemini-3-flash-preview",
-        "display_name": "pg-gemini-3-flash-preview",
-        "match_patterns": ["gemini-3-flash-preview", "pg-gemini-3-flash-preview"],
-        "default_daily_limit": 50,
-        "min_claim": 30,
-        "max_claim": 50,
-        "daily_pool_override": -1,
-        "enabled": True,
-        "sort_order": 70,
-    },
-    {
-        "id": "pg-gemini-3.5-flash-lite",
-        "display_name": "pg-gemini-3.5-flash-lite",
-        "match_patterns": ["gemini-3.5-flash-lite", "pg-gemini-3.5-flash-lite"],
-        "default_daily_limit": 50,
-        "min_claim": 30,
-        "max_claim": 50,
-        "daily_pool_override": -1,
-        "enabled": True,
-        "sort_order": 80,
-    },
-    {
-        "id": "pg-gemini-3.1-flash-lite",
-        "display_name": "pg-gemini-3.1-flash-lite",
-        "match_patterns": ["gemini-3.1-flash-lite", "pg-gemini-3.1-flash-lite"],
-        "default_daily_limit": 50,
-        "min_claim": 30,
-        "max_claim": 50,
-        "daily_pool_override": -1,
-        "enabled": True,
-        "sort_order": 90,
-    },
 ]
+
+APPROVED_GOOGLE_MODELS = frozenset(b["id"].removeprefix("pg-") for b in DEFAULT_MODEL_BUCKETS)
+RETIRED_GOOGLE_MODELS = frozenset({
+    "gemini-3.6-flash", "gemini-3-flash-preview", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite",
+})
+MODEL_RETIRED_MESSAGE = "该小模型已下架，请切换至 pg-gemini-3.8-flash 及以上主力模型。"
 
 # Legacy 7-series IDs -> GGGateway standardized 1:1 pg- IDs for seamless DB & API migration
 LEGACY_BUCKET_TO_PG_ID: dict[str, str] = {
@@ -202,7 +164,7 @@ def is_excluded_ai_studio_model(upstream_model: str | None) -> bool:
     m = (upstream_model or "").strip().lower().removeprefix("models/")
     if m.startswith("pg-"):
         m = m[3:]
-    if not m or m.endswith("-latest"):
+    if not m or is_retired_ai_studio_model(m) or m.endswith("-latest"):
         return True
     if m == "gemma" or m.startswith("gemma-"):
         return True
@@ -212,7 +174,14 @@ def is_excluded_ai_studio_model(upstream_model: str | None) -> bool:
 def is_google_family_model(model: str | None) -> bool:
     """Return True if ``model`` targets Google Gemini / Gemma / Veo / Imagen rather than external upstreams."""
     norm = normalize_base_model(model)
-    return norm.startswith(("gemini-", "gemma-", "veo-", "imagen-", "learnlm-"))
+    return norm.startswith(("gemini-", "gemma-", "veo-", "imagen-", "learnlm-", "lyria-", "robotics-"))
+
+
+def is_retired_ai_studio_model(model: str | None) -> bool:
+    base = normalize_base_model(model)
+    return base in RETIRED_GOOGLE_MODELS or (
+        is_google_family_model(base) and base not in APPROVED_GOOGLE_MODELS
+    )
 
 
 def resolve_bucket(model: str | None, buckets: list[dict[str, Any]] | None = None) -> str:

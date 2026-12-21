@@ -31,7 +31,7 @@ from gateway.zy import db as zy_db, mihomo_mgr  # noqa: E402
 
 
 def test_gggateway_catalog_thinking_levels_xhigh_wire_and_1to1_quotas() -> None:
-    # 1. Exact GGGateway 10 base models & thinking level matrices
+    # Approved catalog and thinking levels.
     assert [s.pg_id for s in gggateway_catalog.GGGATEWAY_BASE_MODELS] == [
         "pg-gemini-4-carbon",
         "pg-gemini-4-neon",
@@ -39,10 +39,6 @@ def test_gggateway_catalog_thinking_levels_xhigh_wire_and_1to1_quotas() -> None:
         "pg-gemini-4-hydrogen",
         "pg-gemini-helium",
         "pg-gemini-3.8-flash",
-        "pg-gemini-3.6-flash",
-        "pg-gemini-3-flash-preview",
-        "pg-gemini-3.5-flash-lite",
-        "pg-gemini-3.1-flash-lite",
     ]
     assert gggateway_catalog.fallback_thinking_levels("gemini-helium") == [
         "MINIMAL",
@@ -67,16 +63,15 @@ def test_gggateway_catalog_thinking_levels_xhigh_wire_and_1to1_quotas() -> None:
     req = GeminiGenerateContentRequest.model_validate(
         {"contents": [{"role": "user", "parts": [{"text": "hello helium"}]}]}
     )
-    norm_req = normalize_gemini_request(req, "pg-gemini-helium-xhigh")
+    norm_req = normalize_gemini_request(req, " pg-gemini-helium-xhigh  ")
     assert norm_req.model == "models/gemini-helium"
     assert norm_req.generation_config_overrides is not None
     assert norm_req.generation_config_overrides["thinking_config"] == [1, None, None, 6]
 
-    # 3. 1:1 distinct AI Studio Playground quota caps (3.5-flash-lite != 3.1-flash-lite; 3.6-flash != 3-flash-preview)
-    assert gggateway_catalog.built_in_quota_cap("gemini-3.5-flash-lite", "Free") == (100, 11_000_000)
-    assert gggateway_catalog.built_in_quota_cap("gemini-3.1-flash-lite", "Free") == (100, 5_000_000)
-    assert gggateway_catalog.built_in_quota_cap("gemini-3.6-flash", "Pro") == (100, 25_000_000)
-    assert gggateway_catalog.built_in_quota_cap("gemini-3-flash-preview", "Pro") == (100, 11_000_000)
+    assert gggateway_catalog.built_in_quota_cap("gemini-3.8-flash", "Pro") == (100, 25_000_000)
+    for base in ("gemini-3.6-flash", "gemini-3.1-flash-lite", "gemini-robotics-er-2-preview", "gemini-2.5-pro"):
+        assert not gggateway_catalog.is_chat_catalog_entry({"id": base, "capabilityCodes": [1]})
+        assert gggateway_catalog.built_in_quota_cap(base, "Pro") == (0, 0)
     assert gggateway_catalog.built_in_quota_cap("gemini-4-neon", "Ultra") == (100, 15_000_000)
     assert gggateway_catalog.built_in_quota_cap("gemini-helium", "Ultra") == (150, 35_000_000)
 
@@ -479,7 +474,7 @@ def test_small_pool_smart_window_floor_and_stale_legacy_caps_migration(tmp_path:
     # 2. End-to-end ZyStore test with stale pre-migration `upstream_bucket_caps_json` keys ("4N": 50, "4C": 0)
     store = zy_db.ZyStore(tmp_path / "smart_floor.db")
     store.set_settings({"upstream_bucket_caps_json": json.dumps({"4N": 50, "4C": 0, "4He": 100})})
-    assert store.has_complete_upstream_caps() is False  # triggers auto-refresh in routes because 3.6-flash etc. missing
+    assert store.has_complete_upstream_caps() is False
 
     w1_ts = datetime(2026, 12, 19, 8, 5, 0, tzinfo=timezone.utc).timestamp()
     st = store.get_portal_lottery_state(now=w1_ts)
@@ -845,7 +840,7 @@ def test_round8_ultra_tier_protection_concurrency_slot_401_guard_and_hot_reload(
         model_defaults,
         "get_configured_rotator_settings",
         lambda: {
-            "strategy": "quota_balanced",
+            "strategy": "per_model_round_robin",
             "protect_ultra_tier": True,
             "stickiness_bonus": 400,
             "stickiness_threshold": 0.8,
@@ -891,7 +886,7 @@ def test_round8_ultra_tier_protection_concurrency_slot_401_guard_and_hot_reload(
         account_orchestrator._clear_gateway_context()
         assert ultra_ctx.cookies.get("SAPISID") == "sap_ultra"
 
-        # 3. Per-account concurrency semaphore caps simultaneous streams on Ultra at 2
+        # Default per-account generation slots.
         active_now = 0
         peak_seen = 0
 
@@ -904,7 +899,7 @@ def test_round8_ultra_tier_protection_concurrency_slot_401_guard_and_hot_reload(
                 active_now -= 1
 
         await asyncio.gather(*(_worker() for _ in range(5)))
-        assert peak_seen == 2
+        assert peak_seen == 4
         assert rotator.get_in_flight(ultra.id) == 0
 
         # 4. 401 secondary disk verification refuses to mark healthy Ultra account session_expired!
@@ -966,6 +961,183 @@ def test_round8_ultra_tier_protection_concurrency_slot_401_guard_and_hot_reload(
         assert waa_daemon.prune_orphan_waa_workers() == 0
 
     asyncio.run(_scenario())
+
+
+def test_round9_v106_six_models_capacity_round_robin_and_geo_headers(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import sys
+    from fastapi.testclient import TestClient
+    from gateway import gateway as gw
+    from gateway.zy import buckets as zy_buckets
+    from gateway.zy.admin_zy_ui import ADMIN_ZY_HTML
+
+    aistudio_src = str((Path(__file__).resolve().parents[3] / "aistudio-api" / "src").resolve())
+    if aistudio_src not in sys.path:
+        sys.path.insert(0, aistudio_src)
+
+    from aistudio_api.application import gggateway_catalog
+    from aistudio_api.application.account_rotator import AccountRotator
+    from aistudio_api.application.account_service import AccountService
+    from aistudio_api.infrastructure.account.account_store import AccountStore
+    from aistudio_api.infrastructure.account.cookie_parser import build_makersuite_headers
+    from aistudio_api.infrastructure.gateway import model_defaults
+    from aistudio_api.infrastructure.waa import daemon as waa_daemon
+
+    # 1. Strictly 6 approved core models across catalog, buckets, and Admin UI
+    expected_6 = [
+        "pg-gemini-4-carbon",
+        "pg-gemini-4-neon",
+        "pg-gemini-3.1-pro-preview",
+        "pg-gemini-4-hydrogen",
+        "pg-gemini-helium",
+        "pg-gemini-3.8-flash",
+    ]
+    assert [s.pg_id for s in gggateway_catalog.GGGATEWAY_BASE_MODELS] == expected_6
+    assert [b["id"] for b in zy_buckets.DEFAULT_MODEL_BUCKETS] == expected_6
+    for retired in ("gemini-3.6-flash", "gemini-3-flash-preview", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-robotics-er-2-preview"):
+        assert gggateway_catalog.is_excluded_upstream_model(retired) is True
+        assert f"pg-{retired}" not in ADMIN_ZY_HTML
+    assert "/__zy/admin/pool-capacity" in ADMIN_ZY_HTML
+    assert "verify_required" in ADMIN_ZY_HTML and "需网页验证" in ADMIN_ZY_HTML
+
+    # 2. Existing DB migration retires 4 small models, exempts grants from midnight waste audit, and blocks API calls
+    db_path = tmp_path / "v106_retire.db"
+    store = zy_db.reset_store_for_test(db_path)
+    assert [b["id"] for b in store.list_buckets()] == expected_6
+    mkey = store.create_manual_key(name="tester")
+    dec_retired = store.acquire_quota_slot(mkey["key_value"], "pg-gemini-3.6-flash")
+    assert dec_retired.allowed is False
+    assert "已下架" in dec_retired.message
+    dec_ok = store.acquire_quota_slot(mkey["key_value"], "pg-gemini-3.8-flash")
+    assert dec_ok.allowed is True
+
+    # 3. Geo-profile & Firefox 152 XHR header alignment (TW proxy -> Asia/Taipei + zh-TW + Sec-Fetch-*)
+    monkeypatch.setenv("AISTUDIO_TIMEZONE", "Asia/Taipei")
+    monkeypatch.setenv("AISTUDIO_LOCALE", "zh-TW")
+    tz_v, loc_v, lang_v = waa_daemon.resolve_proxy_geo_profile()
+    assert tz_v == "Asia/Taipei" and loc_v == "zh-TW" and "zh-TW" in lang_v
+    hdrs = build_makersuite_headers({"SAPISID": "sap_1", "SID": "sid_1"})
+    assert hdrs["Sec-Fetch-Dest"] == "empty"
+    assert hdrs["Sec-Fetch-Mode"] == "cors"
+    assert hdrs["Sec-Fetch-Site"] == "same-site"
+    assert hdrs["TE"] == "trailers"
+    assert "zh-TW" in hdrs["Accept-Language"]
+
+    # 4. Figure-1 aligned per_model_round_robin + concurrency slot skip + Ultra protection
+    cfg_path = tmp_path / "config_v106.yaml"
+    monkeypatch.setenv("AISTUDIO_CONFIG_FILE", str(cfg_path))
+    monkeypatch.setenv("AISTUDIO_ROTATOR_STATE_FILE", str(tmp_path / "rot_v106.json"))
+    model_defaults.invalidate_config_cache()
+    saved_cap = model_defaults.update_pool_capacity_settings(
+        {
+            "resident_workers": 2,
+            "max_workers": 4,
+            "startup_concurrency": 2,
+            "per_account_concurrency": 4,
+            "strategy": "per_model_round_robin",
+            "switch_max_retries": 3,
+            "quota_exhausted_switch_limit": 0,
+            "min_switch_interval_sec": 0,
+            "queue_timeout_sec": 45,
+            "protect_ultra_tier": True,
+        }
+    )
+    assert saved_cap["per_account_concurrency"] == 4 and saved_cap["strategy"] == "per_model_round_robin"
+
+    astore = AccountStore(accounts_dir=tmp_path / "accs_rr")
+    svc = AccountService(astore)
+    u1 = svc.save_account_from_cookies(account_id="acc_0ultra", name="U1", email="u1@example.test", storage_state={"cookies": [{"name": "SID", "value": "u"}]}, tier="Ultra")
+    p1 = svc.save_account_from_cookies(account_id="acc_1pro", name="P1", email="p1@example.test", storage_state={"cookies": [{"name": "SID", "value": "p1"}]}, tier="Pro")
+    p2 = svc.save_account_from_cookies(account_id="acc_2pro", name="P2", email="p2@example.test", storage_state={"cookies": [{"name": "SID", "value": "p2"}]}, tier="Pro")
+    p3 = svc.save_account_from_cookies(account_id="acc_3pro", name="P3", email="p3@example.test", storage_state={"cookies": [{"name": "SID", "value": "p3"}]}, tier="Pro")
+    rot = AccountRotator(astore)
+
+    # Round-robin strictly cycles p1 -> p2 -> p3 -> p1 while keeping Ultra reserved for 4-carbon!
+    seq = [asyncio.run(rot.get_next_account(model="gemini-4-neon")).id for _ in range(4)]  # type: ignore[union-attr]
+    assert seq == [p1.id, p2.id, p3.id, p1.id]
+    # Mark p2 at full concurrency (4/4) -> round-robin automatically skips p2 and picks p3!
+    for _ in range(4):
+        rot.increment_in_flight(p2.id)
+    skipped = asyncio.run(rot.get_next_account(model="gemini-4-neon"))
+    assert skipped is not None and skipped.id == p3.id
+    assert asyncio.run(rot.get_next_account(model="gemini-4-carbon")).id == u1.id  # type: ignore[union-attr]
+
+    # 5. Admin /__zy/admin/accounts verify_required badge & /__zy/admin/pool-capacity proxy contract
+    class _UpstreamMock:
+        async def aclose(self):
+            return None
+
+        async def get(self, url: str, headers=None, timeout=None):
+            import httpx
+
+            if url.endswith("/api/accounts"):
+                return httpx.Response(200, json=[{"id": "acc_v1", "name": "V1", "email": "v1@example.test", "created_at": "", "tier": "Pro", "enabled": True}])
+            if url.endswith("/rotation"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "accounts": {
+                            "acc_v1": {
+                                "session_expired": False,
+                                "today_total_requests": 2,
+                                "today_total_tokens": 0,
+                                "cooldown_remaining": 3500,
+                                "restricted_remaining": 3500,
+                                "restricted_reason": "需要身份验证: Verify at https://aistudio.google.com/verify-account",
+                                "in_flight": 1,
+                            }
+                        }
+                    },
+                )
+            if url.endswith("/rotation/matrix"):
+                return httpx.Response(200, json={"pool_totals": {}})
+            return httpx.Response(404, json={})
+
+        async def request(self, method: str, url: str, headers=None, json=None, timeout=None, content=None):
+            import httpx
+
+            if url.endswith("/rotation/capacity"):
+                cap = dict(saved_cap)
+                if method == "PUT" and isinstance(json, dict):
+                    cap.update(json)
+                return httpx.Response(
+                    200,
+                    json={
+                        "ok": True,
+                        "capacity": cap,
+                        "runtime": {
+                            "active_accounts": 8,
+                            "total_accounts": 8,
+                            "max_concurrent_requests": 8 * int(cap["per_account_concurrency"]),
+                            "in_flight_total": 1,
+                            "active_workers": 2,
+                            "proxy_timezone": "Asia/Taipei",
+                            "proxy_locale": "zh-TW",
+                        },
+                    },
+                )
+            return httpx.Response(404, json={})
+
+    monkeypatch.setenv("GATEWAY_ADMIN_PASSWORD", "test-v106-pw")
+    monkeypatch.setattr(gw, "_LOGIN_FAILS", {})
+    monkeypatch.setattr(gw, "GATEWAY_ADMIN_HOST", "admin.charity.example.org")
+    with TestClient(gw.app, base_url="https://admin.charity.example.org", follow_redirects=False) as tc:
+        monkeypatch.setattr(gw, "_client", _UpstreamMock())
+        r_login = tc.post("/__gateway/login", json={"password": "test-v106-pw"})
+        assert r_login.status_code == 200
+        tc.headers["X-CSRF-Token"] = tc.cookies["gw_csrf"]
+        r_accs = tc.get("/__zy/admin/accounts")
+        assert r_accs.status_code == 200
+        acc_item = r_accs.json()["accounts"][0]
+        assert acc_item["health_state"] == "verify_required"
+        assert acc_item["in_flight"] == 1
+
+        r_cap = tc.put("/__zy/admin/pool-capacity", json={"per_account_concurrency": 4, "resident_workers": 2, "max_workers": 4})
+        assert r_cap.status_code == 200
+        assert r_cap.json()["runtime"]["max_concurrent_requests"] == 32
+        assert r_cap.json()["runtime"]["proxy_timezone"] == "Asia/Taipei"
+
 
 
 

@@ -716,6 +716,7 @@ def normalize_gemini_request(
     )
     from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
 
+    requested_model = requested_model.strip()
     parsed_gg = parse_model_name(requested_model)
     suffix_thinking_level: str | None = None
     if parsed_gg is not None:

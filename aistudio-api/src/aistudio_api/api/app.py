@@ -144,7 +144,8 @@ async def lifespan(_app: FastAPI):
         now_ts = time.time()
         all_accounts = [a for a in account_store.list_accounts() if getattr(a, "enabled", True)]
         if all_accounts:
-            sem_health = asyncio.Semaphore(4)
+            sem_health = asyncio.Semaphore(1)
+            health_started = False
             async with httpx.AsyncClient(
                 timeout=8.0,
                 proxy=settings.proxy_url,
@@ -152,10 +153,14 @@ async def lifespan(_app: FastAPI):
             ) as health_client:
 
                 async def _probe_health(acc_item):
+                    nonlocal health_started
                     apath_h = account_store.get_auth_path(acc_item.id)
                     if not apath_h:
                         return
                     async with sem_health:
+                        if health_started and "pytest" not in sys.modules:
+                            await asyncio.sleep(1.2)
+                        health_started = True
                         try:
                             cdict_h = load_cookies_from_auth_file(apath_h)
                             if not cdict_h:
@@ -194,7 +199,8 @@ async def lifespan(_app: FastAPI):
         logger.info("校验账号邮箱与订阅等级: 待检测=%d", len(accounts_to_check))
         upgraded_count = 0
         checked_count = 0
-        sem = asyncio.Semaphore(4)
+        sem = asyncio.Semaphore(1)
+        tier_started = False
 
         async with httpx.AsyncClient(
             timeout=8.0,
@@ -204,11 +210,14 @@ async def lifespan(_app: FastAPI):
         ) as probe_client:
 
             async def _check_one(a):
-                nonlocal checked_count, upgraded_count
+                nonlocal checked_count, upgraded_count, tier_started
                 apath = account_store.get_auth_path(a.id)
                 if not apath:
                     return
                 async with sem:
+                    if tier_started and "pytest" not in sys.modules:
+                        await asyncio.sleep(1.2)
+                    tier_started = True
                     try:
                         cdict = load_cookies_from_auth_file(apath)
                         if not cdict:
@@ -311,6 +320,7 @@ async def lifespan(_app: FastAPI):
                 now_ts = time.time()
                 seen_anchors: set[tuple[str, str]] = set()
                 accounts = account_store.list_accounts()
+                rotated = False
                 async with httpx.AsyncClient(
                     timeout=15.0,
                     proxy=settings.proxy_url,
@@ -339,6 +349,9 @@ async def lifespan(_app: FastAPI):
                             if session_key in seen_anchors:
                                 continue
                             seen_anchors.add(session_key)
+                        if rotated and "pytest" not in sys.modules:
+                            await asyncio.sleep(1.5)
+                        rotated = True
                         rot_res = await account_service.rotate_account_cookies(
                             acc.id, client.session, client=rot_client
                         )
@@ -567,7 +580,23 @@ app.include_router(
     accounts_router, prefix="/api", dependencies=[Depends(require_web_auth)]
 )
 app.include_router(accounts_router, dependencies=[Depends(require_web_auth)])
-app.include_router(gemini_router, dependencies=[Depends(require_api_key)])
+
+
+async def _require_catalog_model(request: Request) -> None:
+    from aistudio_api.application.gggateway_catalog import is_excluded_upstream_model
+    from aistudio_api.application.model_alias import split_model_alias
+
+    model_path = request.path_params.get("model_path")
+    if model_path is not None:
+        real_model, _ = split_model_alias(model_path.strip())
+        if is_excluded_upstream_model(real_model):
+            raise HTTPException(400, detail={
+                "type": "model_retired",
+                "message": "该小模型已下架，请切换至 pg-gemini-3.8-flash 及以上主力模型。",
+            })
+
+
+app.include_router(gemini_router, dependencies=[Depends(require_api_key), Depends(_require_catalog_model)])
 app.include_router(models_router, dependencies=[Depends(require_api_key)])
 app.include_router(openai_router, dependencies=[Depends(require_api_key)])
 

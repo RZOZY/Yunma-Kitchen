@@ -30,9 +30,11 @@ from urllib.parse import urlsplit
 from .peer_sync import PeerConfig, PeerSync
 from .buckets import (
     DEFAULT_MODEL_BUCKETS,
+    APPROVED_GOOGLE_MODELS,
+    MODEL_RETIRED_MESSAGE,
+    is_retired_ai_studio_model,
     LEGACY_BUCKET_TO_PG_ID,
     canonicalize_bucket_id,
-    is_excluded_ai_studio_model,
     is_google_family_model,
     is_model_allowed,
     normalize_base_model,
@@ -545,7 +547,21 @@ class ZyStore:
                         conn.execute("DELETE FROM daily_usage WHERE bucket_id = ?", (old_id,))
                         conn.execute("UPDATE request_logs SET bucket_id = ? WHERE bucket_id = ?", (pg_id, old_id))
 
-                # Seed all 10 GGGateway 1:1 standardized pg-* model entries
+                # Include grants whose bucket was already deleted on another node.
+                historical_ids = conn.execute(
+                    "SELECT id FROM model_buckets UNION SELECT DISTINCT bucket_id FROM quota_grants"
+                ).fetchall()
+                for (bid,) in historical_ids:
+                    if str(bid).lower() != "flash-lite" and not is_retired_ai_studio_model(bid):
+                        continue
+                    conn.execute(
+                        """UPDATE quota_grants SET audit_status='exempt_retired', updated_at=?,
+                           status=CASE WHEN status='active' THEN 'expired' ELSE status END
+                           WHERE bucket_id=? AND audit_status != 'exempt_retired'""",
+                        (now, bid),
+                    )
+                    conn.execute("DELETE FROM model_buckets WHERE id=?", (bid,))
+
                 for b in DEFAULT_MODEL_BUCKETS:
                     conn.execute(
                         """
@@ -1034,6 +1050,8 @@ class ZyStore:
         bid = canonicalize_bucket_id(bucket_id)
         if not bid:
             raise ValueError("bucket_id cannot be empty")
+        if is_retired_ai_studio_model(bid):
+            raise ValueError(MODEL_RETIRED_MESSAGE)
         now = time.time()
         with self._lock:
             conn = self._connect()
@@ -2560,7 +2578,7 @@ class ZyStore:
             if not isinstance(pt, dict):
                 continue
             up = normalize_base_model(str(m_name))
-            if not up or is_excluded_ai_studio_model(up):
+            if up not in APPROVED_GOOGLE_MODELS:
                 continue
             pg_id = f"pg-{up}"
             if pg_id.lower() not in existing_ids:
@@ -3528,7 +3546,7 @@ class ZyStore:
                     """
                     SELECT * FROM lottery_windows
                     WHERE pt_date=? AND status='pending' AND start_ts <= ? AND end_ts > ?
-                    ORDER BY start_ts ASC, window_idx ASC LIMIT 1
+                    ORDER BY start_ts DESC, window_idx ASC LIMIT 1
                     """,
                     (pt_today, ts, ts),
                 ).fetchone()
@@ -3618,7 +3636,7 @@ class ZyStore:
                     """
                     SELECT window_idx FROM lottery_windows
                     WHERE pt_date=? AND status='pending' AND start_ts <= ? AND end_ts > ?
-                    ORDER BY start_ts ASC, window_idx ASC LIMIT 1
+                    ORDER BY start_ts DESC, window_idx ASC LIMIT 1
                     """,
                     (pt_today, ts, ts),
                 ).fetchone()
@@ -3918,7 +3936,8 @@ class ZyStore:
                         "seconds_until_open": max(0, int(s_ts - ts)) if live_state == "upcoming" else 0,
                     }
                     windows_out.append(item)
-                    if live_state == "open" and current_open is None:
+                    # A manually opened window can overlap the automatic schedule.
+                    if live_state == "open" and (current_open is None or s_ts > current_open["start_ts"]):
                         current_open = item
                     elif live_state == "upcoming" and next_upcoming is None:
                         next_upcoming = item
@@ -4524,6 +4543,13 @@ class ZyStore:
                 )
 
         buckets = policy["buckets"]
+        model = model.strip()
+        bucket_id = resolve_bucket(model, buckets)
+        if bucket_id == "other" and is_google_family_model(model):
+            return AccessDecision(
+                allowed=False, status_code=400, error_type="model_retired",
+                message=MODEL_RETIRED_MESSAGE, key_row=key_row, policy=policy,
+            )
         if not is_model_allowed(model, policy["allowed_models"], buckets):
             return AccessDecision(
                 allowed=False,
@@ -4534,7 +4560,6 @@ class ZyStore:
                 policy=policy,
             )
 
-        bucket_id = resolve_bucket(model, buckets)
         subject_id = policy["subject_id"]
 
         if check_rpm:

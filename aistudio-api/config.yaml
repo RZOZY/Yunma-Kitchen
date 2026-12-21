@@ -5,8 +5,15 @@ logging:
   dump_to_file: false
   dump_dir: dumps
 rotator:
-  max_retries: 3
-  strategy: quota_balanced
+  strategy: per_model_round_robin
+  resident_workers: 2
+  max_workers: 4
+  startup_concurrency: 2
+  per_account_concurrency: 4
+  switch_max_retries: 3
+  quota_exhausted_switch_limit: 0
+  min_switch_interval_sec: 0
+  queue_timeout_sec: 45
   protect_ultra_tier: true
   stickiness_bonus: 400
   stickiness_threshold: 0.8
@@ -93,18 +100,6 @@ tier_quotas:
           - hydrogen
       daily_limit: 50
       daily_token_limit: 10000000
-    flash_35_lite_models:
-      match:
-        contains:
-          - 3.5-flash-lite
-      daily_limit: 100
-      daily_token_limit: 11000000
-    flash_31_lite_models:
-      match:
-        contains:
-          - 3.1-flash-lite
-      daily_limit: 100
-      daily_token_limit: 5000000
     flash_models:
       match:
         contains:
@@ -156,13 +151,6 @@ tier_quotas:
           - imagen
           - nano-banana
       daily_limit: 50
-    flash_11m_models:
-      match:
-        contains:
-          - 3-flash-preview
-          - 3.1-flash-lite
-      daily_limit: 100
-      daily_token_limit: 11000000
     flash_models:
       match:
         contains:
@@ -207,13 +195,6 @@ tier_quotas:
         contains:
           - veo
       daily_limit: 50
-    flash_15m_models:
-      match:
-        contains:
-          - 3-flash-preview
-          - 3.1-flash-lite
-      daily_limit: 150
-      daily_token_limit: 15000000
     flash_models:
       match:
         contains:
@@ -258,13 +239,6 @@ tier_quotas:
         contains:
           - veo
       daily_limit: 50
-    flash_15m_models:
-      match:
-        contains:
-          - 3-flash-preview
-          - 3.1-flash-lite
-      daily_limit: 150
-      daily_token_limit: 15000000
     flash_models:
       match:
         contains:

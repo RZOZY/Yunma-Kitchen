@@ -228,8 +228,8 @@ async def _prepare_content_request(
 
 
 AUTH_403_MAX_RETRIES = _env_int(
-    "AISTUDIO_MAX_RETRIES", 1
-)  # 403 阶梯重试：默认 1 = 只打一次，失败直接返回
+    "AISTUDIO_AUTH_403_MAX_RETRIES", 5
+)  # 403 阶梯重试：2 次重放 + 2 次重签 + 第 5 次挂 1h 冷却并切备用号
 
 # 分钟级短冷却阈值：冷却时长不超过该值视为瞬时 RPM 限流，而非今日配额耗尽
 SHORT_RATE_LIMIT_COOLDOWN_SECONDS = 600
@@ -542,6 +542,32 @@ def classify_gemini_error_payload(exc: Exception) -> tuple[int, str, str]:
     return 500, str(exc), "INTERNAL"
 
 
+def _retry_limit() -> int:
+    from aistudio_api.application import account_orchestrator
+    from aistudio_api.infrastructure.gateway.model_defaults import get_pool_capacity_settings
+
+    if MAX_RETRIES != 3:
+        return MAX_RETRIES
+    if account_orchestrator.MAX_RETRIES != 3 or os.getenv("AISTUDIO_MAX_RETRIES"):
+        return account_orchestrator.MAX_RETRIES
+    return max(1, int(get_pool_capacity_settings()["switch_max_retries"]))
+
+
+def _max_quota_switches() -> int:
+    from aistudio_api.infrastructure.gateway.model_defaults import get_pool_capacity_settings
+
+    quota_cap = int(get_pool_capacity_settings()["quota_exhausted_switch_limit"])
+    if quota_cap > 0:
+        return quota_cap
+    account_svc = runtime_state.account_service
+    if account_svc is not None and hasattr(account_svc, "list_accounts"):
+        try:
+            return max(4, len(account_svc.list_accounts()))
+        except Exception:
+            pass
+    return 8
+
+
 async def handle_attempt_exception(
     exc: Exception,
     *,
@@ -550,11 +576,15 @@ async def handle_attempt_exception(
     normalized_model: str | None,
     request_ctx: SessionContext | None = None,
     has_yielded_data: bool = False,
+    quota_switches: int = 0,
 ) -> bool:
     """Handle per-attempt error classification and account switching.
 
     Returns True if the operation should be retried, or raises HTTPException / re-raises.
     """
+    retry_limit = _retry_limit()
+    if isinstance(exc, HTTPException):
+        raise exc
     target_model = normalized_model or model_path
     if isinstance(exc, StaleSessionError):
         if not has_yielded_data:
@@ -665,7 +695,7 @@ async def handle_attempt_exception(
                                 await runtime_state.client.session.transition_to_account(
                                     str(verify_path), force_refresh=True
                                 )
-                            can_retry_alive = MAX_RETRIES > 1 and not has_yielded_data
+                            can_retry_alive = retry_limit > 1 and not has_yielded_data
                             if can_retry_alive:
                                 await try_switch_account(
                                     model=target_model,
@@ -681,7 +711,7 @@ async def handle_attempt_exception(
 
         logger.warning("账号登录态已失效（保留账号标记需重登）: account=%s, %s", failed_id, exc)
         expected_cid = request_ctx.cookie_id if request_ctx else None
-        can_retry = MAX_RETRIES > 1 and not has_yielded_data
+        can_retry = retry_limit > 1 and not has_yielded_data
         switched = await try_switch_account(
             model=target_model,
             failed_account_id=failed_id,
@@ -689,7 +719,7 @@ async def handle_attempt_exception(
             expected_cookie_id=expected_cid,
         )
         if can_retry and switched:
-            logger.info("已切换账号重试 (%d/%d)", attempt + 1, MAX_RETRIES)
+            logger.info("已切换账号重试 (%d/%d)", attempt + 1, retry_limit)
             return True
         raise HTTPException(
             401,
@@ -749,7 +779,7 @@ async def handle_attempt_exception(
                     exc,
                 )
         if (
-            MAX_RETRIES > 1
+            retry_limit > 1
             and not has_yielded_data
             and await try_switch_account(
                 model=target_model,
@@ -757,7 +787,7 @@ async def handle_attempt_exception(
                 expected_cookie_id=request_ctx.cookie_id if request_ctx else None,
             )
         ):
-            logger.info("已切换账号重试 (%d/%d)", attempt + 1, MAX_RETRIES)
+            logger.info("已切换账号重试 (%d/%d)", attempt + 1, retry_limit)
             return True
         raise HTTPException(
             403, detail={"message": str(exc), "type": "auth_error"}
@@ -786,14 +816,19 @@ async def handle_attempt_exception(
         logger.warning(
             "账号触发 429 限流: model=%s, detail=%s", target_model, upstream_detail
         )
-        # MAX_RETRIES<=1 时不换号，直接把 429 抛给客户端，等用户自己决定重发
-        if MAX_RETRIES > 1 and not has_yielded_data and await try_switch_account(
-            model=target_model, failed_account_id=failed_id
+        max_q_switches = _max_quota_switches()
+        if (
+            retry_limit > 1
+            and quota_switches < max_q_switches
+            and not has_yielded_data
+            and await try_switch_account(
+                model=target_model, failed_account_id=failed_id
+            )
         ):
             logger.warning(
                 "触发 429 限流，切换账号重试 (%d/%d): model=%s",
-                attempt + 1,
-                MAX_RETRIES,
+                quota_switches + 1,
+                max_q_switches,
                 target_model,
             )
             return True
@@ -831,7 +866,7 @@ async def handle_attempt_exception(
     if (
         isinstance(exc, RequestError)
         and exc.status == 204
-        and attempt < MAX_RETRIES - 1
+        and attempt < retry_limit - 1
         and not has_yielded_data
     ):
         logger.warning("收到上游 204 空响应，立即重试")
@@ -842,28 +877,28 @@ async def handle_attempt_exception(
     if (
         is_transient_rpc_error(exc)
         and not has_yielded_data
-        and attempt < MAX_RETRIES - 1
+        and attempt < retry_limit - 1
     ):
         logger.warning(
             "上游 404 路由抖动，立即重试 (%d/%d): %s",
             attempt + 1,
-            MAX_RETRIES,
+            retry_limit,
             clean_upstream_error_message(str(exc)),
         )
         return True
     if is_transport_error(exc):
         # 传输失败只能使用普通预算，最后一次失败或已发出内容时不再切号。
-        if not has_yielded_data and attempt < MAX_RETRIES - 1:
+        if not has_yielded_data and attempt < retry_limit - 1:
             logger.warning(
                 "传输或签名异常，切换账号重试 (%d/%d): %s",
                 attempt + 1,
-                MAX_RETRIES,
+                retry_limit,
                 exc,
             )
             if await try_switch_account(
                 model=target_model, failed_account_id=failed_id
             ):
-                logger.info("已切换账号重试 (%d/%d)", attempt + 1, MAX_RETRIES)
+                logger.info("已切换账号重试 (%d/%d)", attempt + 1, retry_limit)
                 return True
         runtime_state.record(target_model, "errors")
         _record_request_rotator_event(
@@ -915,12 +950,15 @@ async def _do_generate_content(
     client: AIStudioClient,
 ) -> GeminiGenerateContentResponse:
     last_error: Exception | None = None
+    retry_limit = _retry_limit()
+    quota_limit = _max_quota_switches()
     auth_manager = Auth403RetryManager()
-    total_attempts = MAX_RETRIES + AUTH_403_MAX_RETRIES
+    total_attempts = retry_limit + AUTH_403_MAX_RETRIES + quota_limit
     ordinary_attempt = 0
+    quota_switches = 0
 
     for attempt in range(total_attempts):
-        if ordinary_attempt >= MAX_RETRIES:
+        if ordinary_attempt >= retry_limit:
             break
         ensured_ctx = await ensure_active_account(attempt, model=model_path)
         effective_ctx = auth_manager.pinned_ctx or (
@@ -1033,9 +1071,13 @@ async def _do_generate_content(
                 model_path=model_path,
                 normalized_model=normalized.model if normalized else None,
                 request_ctx=request_ctx,
+                quota_switches=quota_switches,
             ):
-                # 403 单独计数，普通失败不能借用认证重试预算。
-                ordinary_attempt += 1
+                if isinstance(exc, UsageLimitExceeded):
+                    quota_switches += 1
+                else:
+                    # 403 与 429 配额耗尽单独计数，普通失败不能借用认证重试预算。
+                    ordinary_attempt += 1
                 auth_manager.current_prepared = None
                 auth_manager.pinned_ctx = None
                 continue
@@ -1096,6 +1138,7 @@ async def handle_gemini_generate_content(
     stream: bool,
     post_transform: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ):
+    model_path = model_path.strip()
     if stream:
         return _build_gemini_streaming_response(
             client=client, req=req, model_path=model_path
@@ -1296,11 +1339,14 @@ def _build_gemini_streaming_response(
             buffered_thought_sig: str | None = None
             stream_completed = False
             last_stream_error: Exception | None = None
+            retry_limit = _retry_limit()
+            quota_limit = _max_quota_switches()
             auth_manager = Auth403RetryManager()
-            total_attempts = MAX_RETRIES + AUTH_403_MAX_RETRIES
+            total_attempts = retry_limit + AUTH_403_MAX_RETRIES + quota_limit
             ordinary_attempt = 0
+            quota_switches = 0
             for stream_attempt in range(total_attempts):
-                if ordinary_attempt >= MAX_RETRIES:
+                if ordinary_attempt >= retry_limit:
                     break
                 has_yielded_data = False
                 last_stream_error = None
@@ -1431,8 +1477,12 @@ def _build_gemini_streaming_response(
                         normalized_model=normalized.model if normalized else None,
                         request_ctx=request_ctx,
                         has_yielded_data=has_yielded_data,
+                        quota_switches=quota_switches,
                     ):
-                        ordinary_attempt += 1
+                        if isinstance(exc, UsageLimitExceeded):
+                            quota_switches += 1
+                        else:
+                            ordinary_attempt += 1
                         auth_manager.current_prepared = None
                         auth_manager.pinned_ctx = None
                         continue
@@ -1486,8 +1536,9 @@ async def handle_gemini_decisions(
     client: AIStudioClient,
 ) -> GeminiCreateDecisionResponse:
     last_error: Exception | None = None
+    retry_limit = _retry_limit()
     auth_manager = Auth403RetryManager()
-    total_attempts = MAX_RETRIES + AUTH_403_MAX_RETRIES
+    total_attempts = retry_limit + AUTH_403_MAX_RETRIES
     ordinary_attempt = 0
     raw_model = req.model or "gemini-decision-1"
     norm_model = raw_model if raw_model.startswith("models/") else f"models/{raw_model}"
@@ -1497,7 +1548,7 @@ async def handle_gemini_decisions(
     }
 
     for attempt in range(total_attempts):
-        if ordinary_attempt >= MAX_RETRIES:
+        if ordinary_attempt >= retry_limit:
             break
         ensured_ctx = await ensure_active_account(attempt, model=norm_model)
         effective_ctx = auth_manager.pinned_ctx or (
@@ -1668,7 +1719,8 @@ async def handle_gemini_count_tokens(
 
     normalized = normalize_gemini_request(effective_req, model_path)
     last_error: Exception | None = None
-    for attempt in range(MAX_RETRIES):
+    retry_limit = _retry_limit()
+    for attempt in range(retry_limit):
         ensured_ctx = await ensure_active_account(attempt, model=normalized.model)
         # 在请求进入客户端前绑定实际账号，失败时不读取已切换的全局会话。
         request_ctx = (

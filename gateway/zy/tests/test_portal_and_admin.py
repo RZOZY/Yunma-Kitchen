@@ -118,10 +118,6 @@ def test_portal_sillytavern_only_and_mihomo_hardening_and_migration(tmp_path: Pa
             "pg-gemini-4-hydrogen",
             "pg-gemini-helium",
             "pg-gemini-3.8-flash",
-            "pg-gemini-3.6-flash",
-            "pg-gemini-3-flash-preview",
-            "pg-gemini-3.5-flash-lite",
-            "pg-gemini-3.1-flash-lite",
         ]
 
     # Mihomo Clash YAML sanitization MUST force bind-address=127.0.0.1 and allow-lan=False

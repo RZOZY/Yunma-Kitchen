@@ -359,8 +359,17 @@ def build_makersuite_headers(
     tier: str | None = None,
     include_visit_id: bool = False,
 ) -> dict[str, str]:
-    """Build standard Google AI Studio MakerSuiteService RPC headers."""
+    """Build standard Google AI Studio MakerSuiteService RPC headers aligned with Firefox 152 XHR profile."""
+    accept_lang = "en-US,en;q=0.9"
+    try:
+        from aistudio_api.infrastructure.waa.daemon import resolve_proxy_geo_profile
+
+        _, _, accept_lang = resolve_proxy_geo_profile()
+    except Exception:
+        pass
     headers: dict[str, str] = {
+        "Accept": "*/*",
+        "Accept-Language": accept_lang,
         "Content-Type": "application/json+protobuf",
         "X-User-Agent": DEFAULT_USER_AGENT,
         "X-Goog-Api-Key": DEFAULT_API_KEY,
@@ -368,6 +377,10 @@ def build_makersuite_headers(
         "X-Goog-Ext-519733851-bin": DEFAULT_EXT_BIN,
         "Origin": DEFAULT_ORIGIN,
         "Referer": f"{DEFAULT_ORIGIN}/",
+        "Sec-Fetch-Dest": "empty",
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Site": "same-site",
+        "TE": "trailers",
         "User-Agent": DEFAULT_BROWSER_USER_AGENT,
     }
     if include_visit_id:

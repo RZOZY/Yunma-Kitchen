@@ -723,6 +723,10 @@ async def import_cookies(
         not had_active_account or (active_acc and active_acc.id == account.id)
     ):
         await account_service.activate_account(account.id, gateway_session)
+    from aistudio_api.infrastructure.waa.daemon import prune_orphan_waa_workers
+
+    with contextlib.suppress(OSError):
+        prune_orphan_waa_workers()
     return ImportCookiesResponse(
         account_id=account.id,
         name=account.name,
@@ -966,6 +970,10 @@ async def probe_and_import(
         if gateway_session is not None:
             await account_service.activate_account(reload_id, gateway_session)
     log.info("Cookie 探活完成: 导入账号数=%d", len(imported_accounts))
+    from aistudio_api.infrastructure.waa.daemon import prune_orphan_waa_workers
+
+    with contextlib.suppress(OSError):
+        prune_orphan_waa_workers()
     return ProbeAndImportResponse(
         imported_count=len(imported_accounts),
         accounts=imported_accounts,
@@ -1120,6 +1128,10 @@ async def import_bundle(
         if client_obj is not None and client_obj.session is not None:
             await account_service.activate_account(reload_id, client_obj.session)
     log.info("批量导入完成: 导入账号数=%d", len(imported_accounts))
+    from aistudio_api.infrastructure.waa.daemon import prune_orphan_waa_workers
+
+    with contextlib.suppress(OSError):
+        prune_orphan_waa_workers()
     return ImportBundleResponse(
         imported_count=len(imported_accounts),
         accounts=imported_accounts,

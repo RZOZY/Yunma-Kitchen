@@ -129,7 +129,7 @@ def test_default_protect_ultra_tier_reserves_ultra_until_pro_busy_or_exhausted(
     cfg_file.write_text(
         """
 rotator:
-  strategy: quota_balanced
+  strategy: per_model_round_robin
   protect_ultra_tier: true
   cooldowns:
     rate_limited_short: 60
