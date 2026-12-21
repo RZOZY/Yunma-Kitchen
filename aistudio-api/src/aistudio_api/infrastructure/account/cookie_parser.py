@@ -967,27 +967,73 @@ async def rotate_google_cookies(
         return {"ok": False, "status": 0, "updated": []}
 
     effective_ua = user_agent or DEFAULT_BROWSER_USER_AGENT
-    headers = {
-        "Cookie": cookie_header,
-        "User-Agent": effective_ua,
-        "Content-Type": "application/json",
-        "Origin": "https://accounts.google.com",
-        "Referer": "https://accounts.google.com/RotateCookiesPage",
-    }
-    body = '[null,"-1234567890",0]'
+    accept_lang = "zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7"
+    try:
+        from aistudio_api.infrastructure.waa.daemon import resolve_proxy_geo_profile
+
+        _, _, accept_lang = resolve_proxy_geo_profile()
+    except Exception:
+        pass
+
+    page_url = "https://accounts.google.com/RotateCookiesPage?origin=https://aistudio.google.com"
 
     async def _do_rotate(http_client: httpx.AsyncClient) -> dict[str, object]:
+        updated: list[str] = []
+        tok19 = ""
+        try:
+            page_resp = await http_client.get(
+                page_url,
+                headers={
+                    "Cookie": cookie_header,
+                    "User-Agent": effective_ua,
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    "Accept-Language": accept_lang,
+                    "Referer": "https://aistudio.google.com/",
+                    "Sec-Fetch-Dest": "iframe",
+                    "Sec-Fetch-Mode": "navigate",
+                    "Sec-Fetch-Site": "same-site",
+                },
+            )
+            page_sc = page_resp.headers.get_list("set-cookie")
+            for k in apply_set_cookies(cookies, page_sc):
+                if k not in updated:
+                    updated.append(k)
+            if page_resp.status_code == 200 and page_resp.text:
+                m_tok = re.search(r"init\(\s*['\"]([^'\"]+)['\"]", page_resp.text)
+                if m_tok:
+                    tok19 = m_tok.group(1).strip()
+        except Exception:
+            tok19 = ""
+
+        latest_map = filter_minimal_cookies(cookies, include_account_host=True)
+        latest_cookie_hdr = "; ".join(f"{k}={v}" for k, v in latest_map.items()) or cookie_header
+        body = json.dumps([None, tok19]) if tok19 else '[null,"-1234567890",0]'
+        headers = {
+            "Cookie": latest_cookie_hdr,
+            "User-Agent": effective_ua,
+            "Accept": "*/*",
+            "Accept-Language": accept_lang,
+            "Content-Type": "application/json",
+            "Origin": "https://accounts.google.com",
+            "Referer": page_url,
+            "Sec-Fetch-Dest": "empty",
+            "Sec-Fetch-Mode": "cors",
+            "Sec-Fetch-Site": "same-origin",
+        }
         resp = await http_client.post(
             "https://accounts.google.com/RotateCookies",
             headers=headers,
             content=body,
         )
         set_cookies = resp.headers.get_list("set-cookie")
-        updated = apply_set_cookies(cookies, set_cookies)
+        for k in apply_set_cookies(cookies, set_cookies):
+            if k not in updated:
+                updated.append(k)
         return {
             "ok": resp.status_code == 200,
             "status": resp.status_code,
             "updated": updated,
+            "has_dynamic_token": bool(tok19),
         }
 
     try:

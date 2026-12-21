@@ -480,136 +480,97 @@ class _Slot:
 
 
 class SignerProcessPool:
-    """Reserve one process per key. Never evict a leased process."""
+    """Shared single-process Go WAA WorkerPool wrapper with startup-concurrency gating.
+
+    Go's ``waa-signer`` already maintains an isolated per-account ``WorkerPool`` in ~95 MB RSS total
+    for 8+ accounts, avoiding multi-process LRU cold-start thrashing under round-robin scheduling.
+    """
 
     def __init__(self, resident_workers: int, max_workers: int, startup_concurrency: int):
         self.slots: dict[str, _Slot] = {}
+        self._shared: LocalSignerProcess = LocalSignerProcess()
+        self._warm_keys: set[str] = set()
+        self._key_in_flight: dict[str, int] = {}
         self.resident_workers = resident_workers
         self.max_workers = max_workers
-        self.startup_concurrency = startup_concurrency
+        self.startup_concurrency = max(1, startup_concurrency)
         self._condition = asyncio.Condition()
         self._starting = 0
-        self._reaper: asyncio.Task[None] | None = None
         self._closed = False
 
     @property
     def is_running(self) -> bool:
-        return any(slot.process.is_running for slot in self.slots.values())
+        return self._shared.is_running
 
     async def ensure_started(self) -> None:
         async with self._condition:
-            if not self.slots:
-                # First account inherits the startup process, without an extra child.
-                self.slots[""] = _Slot()
-                await self.slots[""].process.ensure_started()
-                self._schedule_reaper()
-
-    def _oldest_idle(self) -> str | None:
-        return min(
-            (key for key, slot in self.slots.items() if not slot.in_flight),
-            key=lambda key: self.slots[key].last_used,
-            default=None,
-        )
-
-    async def _evict(self, key: str) -> None:
-        slot = self.slots.pop(key)
-        task = asyncio.create_task(slot.process.stop())
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError:
-            await task
-            raise
-        finally:
-            self._condition.notify_all()
-
-    async def _trim(self) -> None:
-        while len(self.slots) > self.resident_workers:
-            key = self._oldest_idle()
-            if key is None:
-                break
-            if len(self.slots) <= self.max_workers and time.monotonic() - self.slots[key].last_used < 180:
-                break
-            await self._evict(key)
-
-    def _schedule_reaper(self) -> None:
-        if len(self.slots) > self.resident_workers and (self._reaper is None or self._reaper.done()):
-            self._reaper = asyncio.create_task(self._reap())
-
-    async def _reap(self) -> None:
-        while len(self.slots) > self.resident_workers:
-            await asyncio.sleep(5)
-            async with self._condition:
-                await self._trim()
+            if not self._shared.is_running or not self._shared.geo_matches_current:
+                self._warm_keys.clear()
+                await self._shared.ensure_started()
 
     async def resize(self, resident_workers: int, max_workers: int, startup_concurrency: int) -> None:
         async with self._condition:
             self.resident_workers = resident_workers
             self.max_workers = max_workers
-            self.startup_concurrency = startup_concurrency
-            await self._trim()
-            self._schedule_reaper()
+            self.startup_concurrency = max(1, startup_concurrency)
             self._condition.notify_all()
 
-    async def _reserve(self, key: str) -> tuple[_Slot, bool]:
-        # A condition implements a resizable semaphore without discarding outstanding permits.
+    async def _reserve(self, key: str, *, force_cold: bool = False) -> bool:
         async with self._condition:
             while not self._closed:
-                slot = self.slots.get(key)
-                if slot and slot.warm and slot.process.is_running and slot.process.geo_matches_current:
-                    slot.in_flight += 1
-                    return slot, False
-                if self._starting >= self.startup_concurrency or (slot and slot.in_flight):
+                if self._shared.is_running and not self._shared.geo_matches_current:
+                    if sum(self._key_in_flight.values()) > 0:
+                        await self._condition.wait()
+                        continue
+                    self._warm_keys.clear()
+                    await self._shared.stop()
+                if force_cold:
+                    self._warm_keys.discard(key)
+                is_warm = (not force_cold) and key in self._warm_keys and self._shared.is_running
+                if is_warm:
+                    self._key_in_flight[key] = self._key_in_flight.get(key, 0) + 1
+                    return False
+                if self._starting >= self.startup_concurrency or self._key_in_flight.get(key, 0) > 0:
                     await self._condition.wait()
                     continue
-                if slot is None:
-                    if "" not in self.slots and len(self.slots) >= self.max_workers:
-                        victim = self._oldest_idle()
-                        if victim is None:
-                            await self._condition.wait()
-                            continue
-                        await self._evict(victim)
-                    slot = self.slots.pop("", None) or _Slot()
-                    self.slots[key] = slot
-                slot.in_flight += 1
-                slot.warm = False
+                self._key_in_flight[key] = self._key_in_flight.get(key, 0) + 1
                 self._starting += 1
-                self._schedule_reaper()
-                return slot, True
+                return True
             raise TransportError("Signer pool is closed")
 
     async def request(
         self, method: str, params: dict[str, object], *, account_key: str, timeout: float = 95.0,
     ) -> dict[str, object]:
-        slot, cold = await self._reserve(account_key)
+        cold = await self._reserve(account_key, force_cold=bool(params.get("forceRecreate")))
         try:
-            result = await slot.process.request(method, params, timeout=timeout)
-            if cold:
-                slot.warm = bool(result.get("ok"))
+            result = await self._shared.request(method, params, timeout=timeout)
+            if bool(result.get("ok")):
+                self._warm_keys.add(account_key)
+            else:
+                self._warm_keys.discard(account_key)
             return result
         finally:
             async with self._condition:
                 if cold:
                     self._starting -= 1
-                slot.in_flight -= 1
-                slot.last_used = time.monotonic()
+                rem = self._key_in_flight.get(account_key, 1) - 1
+                if rem <= 0:
+                    self._key_in_flight.pop(account_key, None)
+                else:
+                    self._key_in_flight[account_key] = rem
                 self._condition.notify_all()
-                if len(self.slots) > self.max_workers:
-                    await self._trim()
 
     async def stop(self) -> None:
         self._closed = True
-        if self._reaper:
-            self._reaper.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._reaper
         async with self._condition:
+            self._warm_keys.clear()
+            self._key_in_flight.clear()
             self._condition.notify_all()
-            await asyncio.gather(*(slot.process.stop() for slot in self.slots.values()))
-            self.slots.clear()
+            await self._shared.stop()
 
     def stop_sync(self) -> None:
-        for slot in self.slots.values():
-            slot.process.stop_sync()
+        self._warm_keys.clear()
+        self._shared.stop_sync()
 
 
 _signer_process: SignerProcessPool | None = None
@@ -628,9 +589,9 @@ def get_signer_process() -> SignerProcessPool:
 
 
 def get_active_worker_count() -> int:
-    if _signer_process is None:
+    if _signer_process is None or not _signer_process.is_running:
         return 0
-    return sum(bool(key) and slot.process.is_running for key, slot in _signer_process.slots.items())
+    return max(1, len(_signer_process._warm_keys))
 
 
 async def apply_worker_pool_limits(resident_workers: int, max_workers: int, startup_concurrency: int) -> None:

@@ -78,6 +78,8 @@ def build_zy_router(
             "discord_configured": bool(cid and csec),
             "login_url": "/auth/discord/login",
             "activation_cycle_days": store.get_activation_cycle_days(),
+            "maintenance_closed": store.is_maintenance_closed(),
+            "maintenance_message": store.get_maintenance_message(),
         }
 
     def _gate_401(
@@ -305,6 +307,8 @@ def build_zy_router(
             **quota_clock(),
             "site_title": store.get_setting("site_title", "雲妈小锅饭"),
             "site_announcement": store.get_setting("site_announcement", ""),
+            "maintenance_closed": store.is_maintenance_closed(),
+            "maintenance_message": store.get_maintenance_message(),
             "discord_guild_name": store.get_setting("discord_guild_name", "类脑ΟΔΥΣΣΕΙΑ"),
             "discord_guild_invite_url": "",
             "public_base_url": _public_origin(request),
@@ -432,6 +436,8 @@ def build_zy_router(
         except (TypeError, ValueError):
             return JSONResponse({"ok": False, "message": "申请份额必须是有效整数"}, status_code=400)
         store = get_store()
+        if store.is_maintenance_closed():
+            return JSONResponse({"ok": False, "error": "site_maintenance", "message": store.get_maintenance_message()}, status_code=503)
         try:
             res = store.submit_or_update_lottery_application(user["discord_id"], bucket_id, req_q)
             store.peer.schedule_notify()
@@ -565,6 +571,9 @@ def build_zy_router(
             return RedirectResponse(url=f"/portal?reason=rate_limited&error={msg}", status_code=302)
 
         store = get_store()
+        if store.is_maintenance_closed():
+            msg = quote(store.get_maintenance_message())
+            return RedirectResponse(url=f"/portal?reason=site_maintenance&error={msg}", status_code=302)
         client_id = store.get_setting("discord_client_id", "").strip()
         client_secret = store.get_setting("discord_client_secret", "").strip()
         if not client_id or not client_secret:
@@ -598,6 +607,9 @@ def build_zy_router(
     async def discord_callback(request: Request, code: str = "", state: str = "", error: str = "") -> Response:
         if state.startswith("admin.") and admin_oauth_callback:
             return await admin_oauth_callback(request, code, state, error)
+        if get_store().is_maintenance_closed():
+            msg = quote(get_store().get_maintenance_message())
+            return RedirectResponse(url=f"/portal?reason=site_maintenance&error={msg}", status_code=302)
         if error:
             msg = quote(f"Discord 授权已取消（{error}）")
             return RedirectResponse(url=f"/portal?reason=oauth_cancelled&error={msg}", status_code=302)

@@ -1139,6 +1139,68 @@ def test_round9_v106_six_models_capacity_round_robin_and_geo_headers(
         assert r_cap.json()["runtime"]["proxy_timezone"] == "Asia/Taipei"
 
 
+def test_round10_v107_anti_dbsc_dynamic_rotate_and_maintenance_close(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from gateway.zy import local_login_script
+    from aistudio_api.infrastructure.account.cookie_parser import rotate_google_cookies
+
+    ps1 = local_login_script.render_windows_ps1(
+        gateway_url="https://charity.example.org",
+        sync_token="tok_test",
+    )
+    assert "BoundSessionCredentialsKillSwitch" in ps1
+    assert "DeviceBoundSessions," in ps1
+    assert "Network.enableDeviceBoundSessions" in ps1
+    assert "Firefox/152.0" in ps1
+
+    # Verify dynamic 2-step RotateCookiesPage -> RotateCookies token extraction
+    seen_bodies: list[str] = []
+
+    def _rot_handler(req: httpx.Request) -> httpx.Response:
+        if "RotateCookiesPage" in str(req.url):
+            return httpx.Response(
+                200,
+                text="<script>init('3391827364519283746', 0.0, 0.0, 0.0, 600.0);</script>",
+                headers=[("set-cookie", "__Host-GAPS=gaps_val; Path=/; Secure; HttpOnly")],
+            )
+        seen_bodies.append(req.content.decode("utf-8"))
+        return httpx.Response(
+            200,
+            text=")]}'\n[[\"identity.hfcr\",600]]",
+            headers=[("set-cookie", "__Secure-1PSIDTS=fresh_ts_val; Domain=.google.com; Path=/; Secure; HttpOnly")],
+        )
+
+    cookies = {"SAPISID": "sap", "SID": "sid", "LSID": "lsid_seed", "__Secure-1PSIDTS": "old_ts"}
+    async def _run_rot():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_rot_handler)) as cli:
+            return await rotate_google_cookies(cookies, client=cli)
+
+    res = asyncio.run(_run_rot())
+    assert res["ok"] is True and res["has_dynamic_token"] is True
+    assert seen_bodies == ['[null, "3391827364519283746"]']
+    assert cookies["__Secure-1PSIDTS"] == "fresh_ts_val"
+
+    # Verify Technical Maintenance Close blocks Discord community keys & exempts pending grants while allowing manual admin keys
+    store = zy_db.ZyStore(tmp_path / "maint.db")
+    mkey = store.create_manual_key(name="自用")
+    _, dkey = store.issue_or_get_discord_key(discord_id="999001", username="member_maint")
+    with store._connect() as conn:
+        conn.execute(
+            "INSERT INTO quota_grants (pt_date, window_idx, discord_id, bucket_id, granted_quota, used_valid, status, audit_status, created_at, updated_at) VALUES ('2026-12-20', 1, '999001', 'pg-gemini-3.8-flash', 40, 0, 'active', 'pending', 1, 1)"
+        )
+        conn.commit()
+    store.set_settings({"site_maintenance_closed": "1"})
+    assert store.is_maintenance_closed() is True
+    dec_discord = store.acquire_quota_slot(dkey["key_value"], "pg-gemini-3.8-flash")
+    assert dec_discord.allowed is False and dec_discord.status_code == 503 and dec_discord.error_type == "site_maintenance"
+    dec_manual = store.acquire_quota_slot(mkey["key_value"], "pg-gemini-3.8-flash")
+    assert dec_manual.allowed is True
+    with store._connect() as conn:
+        audit_st = conn.execute("SELECT audit_status FROM quota_grants WHERE discord_id='999001'").fetchone()[0]
+    assert audit_st == "exempt_outage"
+
+
 
 
 

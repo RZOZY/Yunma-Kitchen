@@ -335,7 +335,7 @@ async def lifespan(_app: FastAPI):
                             continue
                         cookie_id = acc.cookie_id or ""
                         last_rot = acc.last_rotated_at or 0.0
-                        if last_rot and (now_ts - last_rot < 1800.0):
+                        if last_rot and (now_ts - last_rot < 540.0):
                             continue
                         apath = account_store.get_auth_path(acc.id)
                         cdict = load_cookies_from_auth_file(apath) if apath else {}

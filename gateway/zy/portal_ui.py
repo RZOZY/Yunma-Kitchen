@@ -151,8 +151,25 @@ __THEME_SHARED_CSS__
   }
   .gate-cta svg { width: 18px; height: 18px; fill: currentColor; flex-shrink: 0; }
   .gate-cta.disabled, .gate-cta[aria-disabled="true"] {
-    opacity: 0.55; pointer-events: none;
+    opacity: 0.52; pointer-events: none; filter: grayscale(0.35);
   }
+  .maint-banner {
+    display: flex; align-items: flex-start; gap: 11px;
+    padding: 13px 15px; border-radius: 16px; margin-bottom: 14px;
+    background: var(--liquid-sheen), color-mix(in srgb, var(--warn) 12%, var(--liquid-bg, var(--surface)));
+    -webkit-backdrop-filter: blur(var(--liquid-blur, 28px)) saturate(205%) contrast(104%);
+    backdrop-filter: blur(var(--liquid-blur, 28px)) saturate(205%) contrast(104%);
+    border: 1px solid color-mix(in srgb, var(--warn) 42%, var(--glass-border));
+    box-shadow: inset 0 1.5px 0.5px var(--glass-rim), var(--shadow-glass);
+    color: var(--text); text-align: left;
+  }
+  .maint-banner svg {
+    width: 18px; height: 18px; stroke: var(--warn); fill: none; stroke-width: 1.9;
+    stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; margin-top: 2px;
+  }
+  .maint-banner-body { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 3px; }
+  .maint-banner-title { font-size: 0.88rem; font-weight: 700; color: var(--text); display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .maint-banner-msg { font-size: 0.8rem; color: var(--muted); line-height: 1.5; word-break: break-word; }
   .gate-foot {
     margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border);
     display: flex; align-items: center; justify-content: center; gap: 10px;
@@ -1095,6 +1112,14 @@ __THEME_SHARED_CSS__
       </div>
     </div>
 
+    <div id="gateMaintenanceBox" class="maint-banner hidden" role="status">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
+      <div class="maint-banner-body">
+        <div class="maint-banner-title"><span>技术性闭站维护中</span><span class="badge b-warn">维护</span></div>
+        <div class="maint-banner-msg" id="gateMaintenanceMsg"></div>
+      </div>
+    </div>
+
     <div id="gateAlert" class="notice notice-err hidden" role="alert"></div>
 
     <div class="gate-rules">
@@ -1216,6 +1241,13 @@ __THEME_SHARED_CSS__
 
       <!-- ==================== 页面 1：开锅摇号 (#lottery) ==================== -->
       <section id="p-page-lottery" class="p-page active">
+        <div id="portalMaintenanceBox" class="maint-banner hidden" role="status">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
+          <div class="maint-banner-body">
+            <div class="maint-banner-title"><span>技术性闭站维护中</span><span class="badge b-warn">暂不扣罚未用饭票</span></div>
+            <div class="maint-banner-msg" id="portalMaintenanceMsg"></div>
+          </div>
+        </div>
         <div id="announcementBox" class="notice notice-info hidden"></div>
         <div id="expiredQuickBanner" class="notice notice-err hidden" style="justify-content:space-between;align-items:center;flex-wrap:wrap;">
           <span>饭票已到期暂停调用，一键续期即可立刻恢复酒馆使用（不改 API Key）。</span>
@@ -1659,14 +1691,27 @@ function showGateView(gate, reason, message) {
     : '当前无需定期续期饭票，验证通过即可长期使用。';
 
   const loginBtn = document.getElementById('gateLoginBtn');
+  const loginSpan = loginBtn ? loginBtn.querySelector('span') : null;
   const loginUrl = g.login_url || '/auth/discord/login';
   loginBtn.href = loginUrl.includes('?') ? loginUrl : `${loginUrl}?return_to=/portal`;
   const configured = g.discord_configured !== false;
-  loginBtn.classList.toggle('disabled', !configured);
-  loginBtn.setAttribute('aria-disabled', configured ? 'false' : 'true');
-  document.getElementById('gateFootHint').textContent = configured
-    ? '通过 OAuth2 安全授权进入'
-    : '等待管理员配置 Discord OAuth2';
+  const maintClosed = Boolean(g.maintenance_closed);
+  const maintMsg = String(g.maintenance_message || '').trim() || '雲妈小锅饭当前处于技术性闭站维护与号池调优中，期间暂停摇号与社区调用（已中签未用额度自动豁免违规审计），整备完成后重新开锅！';
+  STATE.maintenanceClosed = maintClosed;
+  STATE.maintenanceMessage = maintMsg;
+  const gMaintBox = document.getElementById('gateMaintenanceBox');
+  const gMaintMsg = document.getElementById('gateMaintenanceMsg');
+  if (gMaintBox) gMaintBox.classList.toggle('hidden', !maintClosed);
+  if (gMaintMsg) gMaintMsg.textContent = maintMsg;
+  const canLogin = configured && !maintClosed;
+  loginBtn.classList.toggle('disabled', !canLogin);
+  loginBtn.setAttribute('aria-disabled', canLogin ? 'false' : 'true');
+  if (canLogin) loginBtn.removeAttribute('tabindex');
+  else loginBtn.setAttribute('tabindex', '-1');
+  if (loginSpan) loginSpan.textContent = maintClosed ? '技术性闭站维护中' : '用 Discord 验证类脑身份进入';
+  document.getElementById('gateFootHint').textContent = maintClosed
+    ? '维护期间已中签未用额度自动豁免违规审计'
+    : (configured ? '通过 OAuth2 安全授权进入' : '等待管理员配置 Discord OAuth2');
 
   // Only show alert when explicit reason/error comes from URL or non-trivial 401 reason
   if (reason === 'unauthenticated') {
@@ -2735,7 +2780,8 @@ function renderLotteryApplyBox() {
   }
 
   let disabledReason = '';
-  if (daySettled) disabledReason = `今日四锅已收锅，北京时间 ${STATE.resetHm || '16:00'} 刷新`;
+  if (STATE.maintenanceClosed) disabledReason = '技术性闭站维护中，暂不可报名';
+  else if (daySettled) disabledReason = `今日四锅已收锅，北京时间 ${STATE.resetHm || '16:00'} 刷新`;
   else if (!openW) disabledReason = (nextW && nextW.label_bjt) ? `待开锅，${nextW.label_bjt} 开放申领` : '当前不在开窗期，请等待下一锅开放';
   else if (frozen) disabledReason = '申请窗口已因惩罚冻结，请先提交申诉';
   else if (hasGrant) disabledReason = '今日碗里已有饭票，每人每日仅持有一个模型';
@@ -2794,6 +2840,7 @@ function renderLotteryApplyBox() {
 }
 
 async function submitLotteryApply() {
+  if (STATE.maintenanceClosed) return showToast('技术性闭站维护中，暂不可报名');
   if (!STATE.selectedBucketId) return;
   try {
     const r = await fetch('/api/portal/lottery/apply', {
@@ -2894,6 +2941,15 @@ function renderStatus(stRes) {
     if (mobTitle) mobTitle.textContent = stRes.site_title;
     document.title = stRes.site_title;
   }
+  const maintClosed = Boolean(stRes.maintenance_closed);
+  const maintMsg = String(stRes.maintenance_message || '').trim() || '雲妈小锅饭当前处于技术性闭站维护与号池调优中，期间暂停摇号与社区调用（已中签未用额度自动豁免违规审计），整备完成后重新开锅！';
+  STATE.maintenanceClosed = maintClosed;
+  STATE.maintenanceMessage = maintMsg;
+  const pMaintBox = document.getElementById('portalMaintenanceBox');
+  const pMaintMsg = document.getElementById('portalMaintenanceMsg');
+  if (pMaintBox) pMaintBox.classList.toggle('hidden', !maintClosed);
+  if (pMaintMsg) pMaintMsg.textContent = maintMsg;
+  if (STATE.lottery) { try { renderLotteryApplyBox(); } catch {} }
   const ab = document.getElementById('announcementBox');
   if (stRes.site_announcement) {
     ab.innerHTML = `<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg><span>${escHtml(stRes.site_announcement)}</span>`;
@@ -3375,6 +3431,7 @@ function arenaUpdateSimReadout() {
   }
 }
 async function arenaSubmitApply(bid, quota) {
+  if (STATE.maintenanceClosed) return showToast('技术性闭站维护中，暂不可报名');
   if (ARENA_STATE.busy || !bid) return;
   ARENA_STATE.busy = true;
   try {

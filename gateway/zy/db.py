@@ -641,6 +641,8 @@ class ZyStore:
                     "site_title": "雲妈小锅饭",
                     "gate_subtitle": "",
                     "site_announcement": "欢迎来到雲妈小锅饭！请通过 Discord 验证目标服务器成员身份领取专属 Key，每日北京时间 15:00 或 16:00 自动刷新。",
+                    "site_maintenance_closed": os.getenv("SITE_MAINTENANCE_CLOSED", "0"),
+                    "site_maintenance_message": "雲妈小锅饭当前处于技术性闭站维护与号池调优中，期间暂停摇号与社区调用（已中签未用额度自动豁免违规审计），整备完成后重新开锅！",
                     "discord_client_id": os.getenv("DISCORD_CLIENT_ID", ""),
                     "discord_client_secret": os.getenv("DISCORD_CLIENT_SECRET", ""),
                     "discord_redirect_uri": os.getenv("DISCORD_REDIRECT_URI", "").strip(),
@@ -1002,6 +1004,23 @@ class ZyStore:
                         """,
                         (key_str, val, now),
                     )
+                    if key_str == "site_maintenance_closed" and val.strip() in ("1", "true", "True", "yes"):
+                        conn.execute(
+                            """
+                            UPDATE quota_grants
+                            SET audit_status='exempt_outage', updated_at=?
+                            WHERE audit_status='pending'
+                            """,
+                            (now,),
+                        )
+                        conn.execute(
+                            """
+                            UPDATE lottery_applications
+                            SET status='cancelled', note='技术性闭站自动退回免责', updated_at=?
+                            WHERE status='pending'
+                            """,
+                            (now,),
+                        )
                 conn.commit()
             finally:
                 conn.close()
@@ -2543,6 +2562,13 @@ class ZyStore:
     def is_lottery_mode_enabled(self) -> bool:
         return self.get_setting("lottery_mode_enabled", "1").strip() != "0"
 
+    def is_maintenance_closed(self) -> bool:
+        return self.get_setting("site_maintenance_closed", "0").strip() in ("1", "true", "True", "yes")
+
+    def get_maintenance_message(self) -> str:
+        msg = self.get_setting("site_maintenance_message", "").strip()
+        return msg or "雲妈小锅饭当前处于技术性闭站维护与号池调优中，期间暂停摇号与社区调用（已中签未用额度自动豁免违规审计），整备完成后重新开锅！"
+
     def get_lottery_config(self) -> dict[str, Any]:
         def _f(key: str, default: float, lo: float, hi: float) -> float:
             try:
@@ -2837,6 +2863,15 @@ class ZyStore:
         ).fetchall()
         if not pending_grants:
             return 0
+        maint_row = conn.execute(
+            "SELECT value FROM system_settings WHERE key='site_maintenance_closed' LIMIT 1"
+        ).fetchone()
+        if maint_row and str(maint_row["value"] or "").strip() in ("1", "true", "True", "yes"):
+            conn.execute(
+                "UPDATE quota_grants SET status=CASE WHEN status='active' THEN 'expired' ELSE status END, audit_status='exempt_outage', updated_at=? WHERE pt_date < ? AND audit_status='pending'",
+                (ts, pt_today),
+            )
+            return len(pending_grants)
         buckets_by_id = {
             str(r["id"]): int(r["min_claim"] or 10)
             for r in conn.execute("SELECT id, min_claim FROM model_buckets").fetchall()
@@ -3494,6 +3529,8 @@ class ZyStore:
         self.tick_lottery_and_audits(now=ts)
         if not self.is_lottery_mode_enabled():
             raise ValueError("当前站点未开启分时抽签模式。")
+        if self.is_maintenance_closed():
+            raise ValueError(self.get_maintenance_message())
 
         did = str(discord_id).strip()
         bid = canonicalize_bucket_id(bucket_id)
@@ -4417,6 +4454,8 @@ class ZyStore:
     ) -> tuple[bool, int, str, str, dict[str, Any]]:
         """Validate key status, ban, guild membership, activation lease, and UA for non-generation endpoints (e.g. /v1/models)."""
         ts = time.time() if now is None else float(now)
+        if key_row.get("owner_type") == "discord" and self.is_maintenance_closed():
+            return False, 503, "site_maintenance", self.get_maintenance_message(), {}
         if not key_row.get("enabled", True):
             return False, 403, "key_disabled", "该 API 密钥已被停用。", {}
         if key_row.get("expires_at") is not None and ts >= float(key_row["expires_at"]):
@@ -4492,6 +4531,14 @@ class ZyStore:
                 status_code=403,
                 error_type="key_expired",
                 message="该 API 密钥已过期。",
+                key_row=key_row,
+            )
+        if key_row.get("owner_type") == "discord" and self.is_maintenance_closed():
+            return AccessDecision(
+                allowed=False,
+                status_code=503,
+                error_type="site_maintenance",
+                message=self.get_maintenance_message(),
                 key_row=key_row,
             )
 

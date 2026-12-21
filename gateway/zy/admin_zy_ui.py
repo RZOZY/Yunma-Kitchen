@@ -1222,6 +1222,15 @@ __THEME_SHARED_CSS__
     margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border);
   }
   .cap-summary { font-size: 0.76rem; color: var(--muted); font-variant-numeric: tabular-nums; flex: 1 1 200px; min-width: 0; line-height: 1.45; }
+  .maint-card { border-color: var(--glass-border); transition: border-color .2s ease, box-shadow .2s ease; }
+  .maint-card.is-closed {
+    border-color: color-mix(in srgb, var(--warn) 55%, transparent);
+    box-shadow: inset 0 1.5px 0.5px var(--glass-rim), 0 0 0 1px color-mix(in srgb, var(--warn) 22%, transparent), var(--shadow-glass);
+  }
+  .maint-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
+  .maint-head-left { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .maint-head-right { display: inline-flex; align-items: center; gap: 10px; }
+  .maint-sub { font-size: 0.76rem; color: var(--muted); line-height: 1.45; margin-bottom: 10px; }
   .acc-verify-hint {
     font-size: 0.73rem; color: var(--err); line-height: 1.4;
     padding: 5px 8px; border-radius: 8px;
@@ -2190,6 +2199,24 @@ __THEME_SHARED_CSS__
   <section id="tab-settings" class="panel">
     <div class="page-head">
       <button class="btn btn-primary" onclick="saveSettings()">保存全部设置</button>
+    </div>
+
+    <div class="card maint-card" id="maintSettingCard">
+      <div class="maint-head">
+        <div class="maint-head-left">
+          <span class="h-title">技术性闭站 <span class="tip" tabindex="0" data-tip="闭站暂停社区调用，免未用饭票审计">?</span></span>
+          <span class="badge b-ok" id="maintStatusBadge">正常营业</span>
+        </div>
+        <div class="maint-head-right">
+          <input type="hidden" id="set_site_maintenance_closed" value="0" />
+          <button type="button" role="switch" class="g-switch" id="set_site_maintenance_closed_sw" aria-checked="false" aria-label="切换技术性闭站" onclick="toggleMaintClosedSwitch()"></button>
+        </div>
+      </div>
+      <div class="maint-sub">开启后暂停社区 Discord 登录、摇号与社区 Key 调用；管理员后台与手动自用 Key 不受影响，闭站期间未用中签额度自动豁免违规审计。</div>
+      <div>
+        <label class="fld" for="set_site_maintenance_message">闭站维护公告</label>
+        <textarea id="set_site_maintenance_message" rows="2" placeholder="雲妈小锅饭当前处于技术性闭站维护与号池调优中，期间暂停摇号与社区调用（已中签未用额度自动豁免违规审计），整备完成后重新开锅！"></textarea>
+      </div>
     </div>
 
     <div class="card">
@@ -6740,13 +6767,34 @@ async function loadLogsTab() {
       (rows || '<tr><td colspan="8" class="muted tc">暂无调用记录</td></tr>') + '</tbody>';
   } catch (e) { toast(e.message); }
 }
+const DEFAULT_MAINT_MSG = '雲妈小锅饭当前处于技术性闭站维护与号池调优中，期间暂停摇号与社区调用（已中签未用额度自动豁免违规审计），整备完成后重新开锅！';
 const SETTINGS_KEYS = [
   'site_title', 'public_base_url', 'discord_client_id', 'discord_allowed_guild_ids',
   'discord_guild_name', 'discord_redirect_uri',
   'discord_auth_mode', 'global_save_payload', 'site_announcement',
   'gate_subtitle', 'discord_required_role_ids', 'discord_blocked_role_ids',
   'portal_activation_days', 'discord_reverify_hours',
+  'site_maintenance_closed', 'site_maintenance_message',
 ];
+function syncMaintSwitchUi() {
+  const inp = document.getElementById('set_site_maintenance_closed');
+  const sw = document.getElementById('set_site_maintenance_closed_sw');
+  const badge = document.getElementById('maintStatusBadge');
+  const card = document.getElementById('maintSettingCard');
+  const closed = inp && String(inp.value) === '1';
+  if (sw) sw.setAttribute('aria-checked', closed ? 'true' : 'false');
+  if (badge) {
+    badge.className = 'badge ' + (closed ? 'b-warn' : 'b-ok');
+    badge.textContent = closed ? '技术性闭站中' : '正常营业';
+  }
+  if (card) card.classList.toggle('is-closed', closed);
+}
+function toggleMaintClosedSwitch() {
+  const inp = document.getElementById('set_site_maintenance_closed');
+  if (!inp) return;
+  inp.value = String(inp.value) === '1' ? '0' : '1';
+  syncMaintSwitchUi();
+}
 async function loadSettingsTab() {
   try {
     const s = await api('/__zy/admin/settings');
@@ -6754,6 +6802,9 @@ async function loadSettingsTab() {
       const el = document.getElementById('set_' + k);
       if (el && s[k] !== undefined) el.value = s[k];
     }
+    const msgEl = document.getElementById('set_site_maintenance_message');
+    if (msgEl && !String(msgEl.value || '').trim()) msgEl.value = DEFAULT_MAINT_MSG;
+    syncMaintSwitchUi();
   } catch (e) { toast(e.message); }
 }
 async function saveSettings() {
