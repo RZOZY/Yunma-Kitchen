@@ -1364,14 +1364,6 @@ __THEME_SHARED_CSS__
             </div>
           </div>
         </section>
-
-        <div class="sec-head">
-          <span class="sec-title">全站标准 pg-* 模型池实时健康度</span>
-          <span class="muted" style="font-size:0.78rem;" id="poolResetHint">北京时间 16:00 刷新</span>
-        </div>
-        <div class="grid-cards" id="poolStatusGrid">
-          <div class="stat-tile"><span class="muted">正在同步模型池...</span></div>
-        </div>
       </section>
 
 
@@ -1419,7 +1411,6 @@ __THEME_SHARED_CSS__
             </div>
             <div class="rec-seg rec-seg-full" id="recStatusSeg" role="tablist" aria-label="状态筛选"></div>
             <div class="rec-filter-row"><span class="rec-filter-lbl">时间</span><div class="rec-pills" id="recRangePills"></div></div>
-            <div class="rec-filter-row"><span class="rec-filter-lbl">协议</span><div class="rec-pills" id="recProtoPills"></div></div>
             <div class="rec-filter-row hidden" id="recModelRow"><span class="rec-filter-lbl">模型</span><div class="rec-pills" id="recModelPills"></div></div>
             <div class="rec-active" id="recActiveChips"></div>
           </div>
@@ -1620,8 +1611,6 @@ function syncResetHmLabels() {
   const hm = STATE.resetHm || '16:00';
   const t = document.getElementById('ticketResetHint');
   if (t) t.textContent = `北京时间 ${hm} 刷新`;
-  const p = document.getElementById('poolResetHint');
-  if (p) p.textContent = `北京时间 ${hm} 刷新`;
 }
 function fmtLocalTime(ts) {
   return fmtBjtDateTime(ts);
@@ -1956,8 +1945,7 @@ function renderRecFilters() {
     `<button type="button" class="rec-pill${active ? ' active' : ''}" onclick="setRecFilter('${key}','${val}')">${escHtml(label)}</button>`;
   const rEl = document.getElementById('recRangePills');
   if (rEl) rEl.innerHTML = REC_RANGES.map(([v, l]) => pill('range', v, l, REC.range === v)).join('');
-  const pEl = document.getElementById('recProtoPills');
-  if (pEl) pEl.innerHTML = REC_PROTOS.map(([v, l]) => pill('protocol', v, l, REC.protocol === v)).join('');
+  REC.protocol = '';
   const mRow = document.getElementById('recModelRow');
   const mEl = document.getElementById('recModelPills');
   if (mEl && mRow) {
@@ -1971,7 +1959,6 @@ function renderRecFilters() {
   if (REC.q) chips.push(chip('q', '搜索：' + REC.q));
   if (REC.status !== 'all') chips.push(chip('status', REC.status === 'success' ? '仅成功' : '仅失败'));
   if (REC.range !== 'current_cycle') chips.push(chip('range', (REC_RANGES.find(x => x[0] === REC.range) || ['', REC.range])[1]));
-  if (REC.protocol) chips.push(chip('protocol', (REC_PROTOS.find(x => x[0] === REC.protocol) || ['', REC.protocol])[1]));
   if (REC.model) chips.push(chip('model', REC.model));
   const aEl = document.getElementById('recActiveChips');
   if (aEl) aEl.innerHTML = chips.length ? chips.join('') + '<button type="button" class="rec-clear-all" onclick="clearAllRecFilters()">全部清除</button>' : '';
@@ -2427,9 +2414,13 @@ function renderLotteryHall(lot) {
       ? '当前退回可并入下锅并免计浪费度'
       : '今日窗口已全部结束，此时退回不免计浪费度';
     const wastePct = Number(cfg.waste_threshold_pct ?? 40);
+    const eggQ = Number(grant.easter_egg_quota || 0);
     bowlEl.className = 'bowl-card';
     bowlEl.innerHTML = `
-      <span class="badge b-primary">我的碗里饭票 · 第 ${escHtml(grant.window_idx)} 锅中签</span>
+      <div style="display:flex;align-items:center;justify-content:center;gap:6px;flex-wrap:wrap;">
+        <span class="badge b-primary">我的碗里饭票 · 第 ${escHtml(grant.window_idx)} 锅中签</span>
+        ${eggQ > 0 ? `<span class="badge b-ok tnum" title="彩蛋额度免计浪费度">彩蛋免责 +${escHtml(eggQ)} 次</span>` : ''}
+      </div>
       <div class="bowl-model mono" title="${escHtml(grant.display_name || grant.bucket_id)}">${escHtml(shortBucketTitle(grant.display_name, grant.bucket_id))}</div>
       <div class="bowl-num">剩余 ${escHtml(gRem)} / ${escHtml(gTotal)} 次</div>
       <div class="muted tnum" style="font-size:0.79rem;">有效调用 ${escHtml(gUsed)} 次 · 有效至北京时间 ${escHtml(STATE.resetHm || '16:00')}${grant.junk_strikes > 0 ? ` · <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/></svg>水字告警 ${grant.junk_strikes} 次` : ''}</div>
@@ -2551,6 +2542,8 @@ function renderLotteryHall(lot) {
   }
 
   const gridEl = document.getElementById('lotPoolsGrid');
+  const hasGrant = Boolean(grant);
+  const frozen = Boolean(my.application_frozen);
   if (pools.length) {
     gridEl.innerHTML = pools.map(p => {
       const ratio = Number(p.demand_ratio || 0);
@@ -2558,25 +2551,51 @@ function renderLotteryHall(lot) {
       const rMin = Number(p.min_claim || 1);
       const rMax = Number(p.max_claim || rMin);
       const effMax = Number(p.effective_max_claim ?? 0);
-      const canJoin = avail >= rMin && effMax >= rMin && p.can_apply !== false;
-      const heatCls = !canJoin ? 'b-dim' : (ratio <= 1.0 ? 'b-ok' : (ratio <= 2.0 ? 'b-warn' : 'b-err'));
-      const heatTxt = !canJoin ? '暂无可抽' : (ratio <= 1.0 ? '充裕' : (ratio <= 2.0 ? '竞争' : '火爆'));
-      const isSel = STATE.selectedBucketId === p.id;
+      const dailyTot = Number(p.daily_pool_total || 0);
+      const remDaily = p.daily_pool_remaining != null ? Number(p.daily_pool_remaining) : dailyTot;
+      const rollover = Number(p.rollover_from_prev || 0);
+      const daySettled = p.block_reason === 'day_settled' || (!openW && !nextW);
+      const upcoming = p.block_reason === 'upcoming_window' || (!openW && Boolean(nextW));
       const isApplied = Boolean(curApp && curApp.bucket_id === p.id);
+      const canJoin = Boolean(openW) && !hasGrant && !frozen && avail >= rMin && effMax >= rMin && p.can_apply !== false;
+
+      let stCls = 'b-dim', stTxt = '余量不足', ctaCls = 'b-dim', ctaHint = '本锅余量不足起申线';
+      if (isApplied) {
+        stCls = 'b-ok'; stTxt = '已报名'; ctaCls = 'b-ok'; ctaHint = '已报名 · 点击修改';
+      } else if (canJoin) {
+        stCls = ratio <= 1.0 ? 'b-ok' : (ratio <= 2.0 ? 'b-warn' : 'b-err');
+        stTxt = (ratio <= 1.0 ? '充裕' : (ratio <= 2.0 ? '竞争' : '火爆')) + ' ' + ratio.toFixed(2) + 'x';
+        ctaCls = 'b-primary'; ctaHint = '点击弹出申报台';
+      } else if (openW && hasGrant) {
+        stCls = 'b-info'; stTxt = '持票中'; ctaCls = 'b-info'; ctaHint = '持有有效饭票中';
+      } else if (openW && frozen) {
+        stCls = 'b-err'; stTxt = '已冻结'; ctaCls = 'b-err'; ctaHint = '申领权限冻结中';
+      } else if (daySettled) {
+        stCls = 'b-dim'; stTxt = '已收锅'; ctaCls = 'b-dim'; ctaHint = `${STATE.resetHm || '16:00'} 新周期刷新`;
+      } else if (upcoming && avail >= rMin) {
+        stCls = 'b-info'; stTxt = '待开锅'; ctaCls = 'b-info';
+        ctaHint = (nextW && nextW.label_bjt) ? `${nextW.label_bjt} 开锅可申` : '等待下一锅开放';
+      }
+
+      const mainNum = daySettled ? remDaily : avail;
+      const mainUnit = openW ? '次本锅可抽' : (nextW ? '次下锅可抽' : (remDaily > 0 ? '次今日余量' : '次 · 今日收锅'));
+      const dailyLine = remDaily >= dailyTot
+        ? `今日总上限 ${dailyTot} 次`
+        : `总上限 ${dailyTot} 次 · 余 ${remDaily} 次`;
+      const isSel = STATE.selectedBucketId === p.id;
       const fullTitle = p.display_name || p.id;
       const shortTitle = shortBucketTitle(p.display_name, p.id);
-      const ctaHint = isApplied ? '已报名 · 点击修改志愿' : (canJoin ? '点击弹出申报台' : '本锅余量不足起申线');
       return `<div class="lot-pool-card ${isSel ? 'selected' : ''} ${isApplied ? 'applied' : ''}" data-bid="${escHtml(p.id)}" onclick="selectLotteryPool(this.dataset.bid, true)">
         <div class="lot-pool-name" title="${escHtml(fullTitle)}">${escHtml(shortTitle)}</div>
-        <div class="lot-pool-avail">${escHtml(avail)} <span style="font-size:0.76rem;font-weight:500;color:var(--muted);">次可抽</span></div>
+        <div class="lot-pool-avail tnum">${escHtml(mainNum)} <span style="font-size:0.74rem;font-weight:500;color:var(--muted);">${mainUnit}</span></div>
+        <div class="lot-pool-sub tnum" style="font-weight:600;color:var(--text);">${dailyLine}</div>
         <div class="lot-pool-tags">
-          <span class="badge ${heatCls}">${heatTxt}${canJoin ? ' ' + ratio.toFixed(2) + 'x' : ''}</span>
-          ${Number(p.rollover_from_prev || 0) > 0 ? `<span class="badge b-info tnum">+${escHtml(p.rollover_from_prev)} 滚存</span>` : ''}
-          ${isApplied ? '<span class="badge b-ok">已报名</span>' : ''}
+          <span class="badge ${stCls}">${escHtml(stTxt)}</span>
+          ${rollover > 0 && !daySettled ? `<span class="badge b-info tnum">+${escHtml(rollover)} 滚存</span>` : ''}
         </div>
         <div class="lot-pool-sub">${escHtml(p.applicants_count || 0)} 人报名 · 申领 ${escHtml(p.requested_sum || 0)} 次</div>
         <div class="lot-pool-sub">规则区间 ${escHtml(rMin)} ~ ${escHtml(rMax)} 次</div>
-        <span class="badge ${isApplied ? 'b-ok' : (canJoin ? 'b-primary' : 'b-dim')}" style="margin-top:2px;font-size:0.7rem;">${ctaHint}</span>
+        <span class="badge ${ctaCls}" style="margin-top:2px;font-size:0.7rem;">${escHtml(ctaHint)}</span>
       </div>`;
     }).join('');
   } else {
@@ -2597,11 +2616,16 @@ function renderLotteryHall(lot) {
   };
   document.getElementById('lotHistoryList').innerHTML = hist.length ? hist.map(h => {
     const [cls, txt] = stMap[h.status] || ['b-dim', h.status];
+    const noteStr = String(h.note || '').trim();
+    const eggBadge = noteStr.includes('彩蛋')
+      ? `<span class="badge b-ok" style="margin-left:6px;" title="${escHtml(noteStr)}">${escHtml(noteStr.length <= 10 ? noteStr : '彩蛋')}</span>`
+      : '';
     return `<div class="pen-item" style="margin-bottom:6px;">
       <div>
         <span class="badge b-dim">第${escHtml(h.window_idx)}锅</span>
         <b class="mono" style="margin-left:6px;font-size:0.82rem;">${escHtml(shortBucketTitle(h.display_name, h.bucket_id))}</b>
         <span class="muted tnum" style="margin-left:8px;">申请 ${escHtml(h.requested_quota)} 次${h.granted_quota > 0 ? ` → 中签 ${escHtml(h.granted_quota)} 次` : ''}</span>
+        ${eggBadge}
       </div>
       <span class="badge ${cls}">${txt}</span>
     </div>`;
@@ -2685,7 +2709,10 @@ function renderLotteryApplyBox() {
   const ruleMax = Math.max(ruleMin, Number(pool.max_claim || ruleMin));
   const avail = Number(pool.window_pool_available || 0);
   const effMax = Number(pool.effective_max_claim ?? 0);
+  const nextW = lot.next_window || null;
+  const daySettled = pool.block_reason === 'day_settled' || (!openW && !nextW);
   const dailyTotal = Number(pool.daily_pool_total || 0);
+  const remDaily = pool.daily_pool_remaining != null ? Number(pool.daily_pool_remaining) : dailyTotal;
   const insufficient = avail < ruleMin || effMax < ruleMin;
   const fixedOnly = !insufficient && effMax === ruleMin;
   const sliderMin = ruleMin;
@@ -2696,7 +2723,10 @@ function renderLotteryApplyBox() {
 
   let rangeBadgeCls = 'b-primary';
   let rangeBadgeTxt = `可申区间 ${ruleMin} ~ ${effMax} 次`;
-  if (insufficient) {
+  if (daySettled) {
+    rangeBadgeCls = 'b-dim';
+    rangeBadgeTxt = `今日已收锅（规则 ${ruleMin} ~ ${ruleMax} 次）`;
+  } else if (insufficient) {
     rangeBadgeCls = 'b-warn';
     rangeBadgeTxt = `本锅暂无可申配额（规则 ${ruleMin} ~ ${ruleMax} 次）`;
   } else if (fixedOnly) {
@@ -2705,7 +2735,8 @@ function renderLotteryApplyBox() {
   }
 
   let disabledReason = '';
-  if (!openW) disabledReason = '当前不在开窗期，请等待下一锅开放';
+  if (daySettled) disabledReason = `今日四锅已收锅，北京时间 ${STATE.resetHm || '16:00'} 刷新`;
+  else if (!openW) disabledReason = (nextW && nextW.label_bjt) ? `待开锅，${nextW.label_bjt} 开放申领` : '当前不在开窗期，请等待下一锅开放';
   else if (frozen) disabledReason = '申请窗口已因惩罚冻结，请先提交申诉';
   else if (hasGrant) disabledReason = '今日碗里已有饭票，每人每日仅持有一个模型';
   else if (insufficient) {
@@ -2715,6 +2746,8 @@ function renderLotteryApplyBox() {
   } else if (pool.can_apply === false) {
     disabledReason = '当前暂不可申报该模型';
   }
+  const winAvailTxt = openW ? `本锅可抽 ${avail} 次` : (nextW ? `下锅可抽 ${avail} 次` : `今日余 ${remDaily} 次`);
+  const capSummaryTxt = `${winAvailTxt} · 总上限 ${dailyTotal} 次 · 报名 ${pool.applicants_count || 0} 人`;
 
   const sliderDisabled = insufficient || fixedOnly;
   const isEditing = Boolean(curApp);
@@ -2732,7 +2765,7 @@ function renderLotteryApplyBox() {
     </div>
     <div style="margin-bottom:10px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
       <span class="badge ${rangeBadgeCls} tnum">${escHtml(rangeBadgeTxt)}</span>
-      <span class="muted tnum" style="font-size:0.76rem;">本锅可抽 ${avail} 次 · 报名 ${escHtml(pool.applicants_count || 0)} 人</span>
+      <span class="muted tnum" style="font-size:0.76rem;">${escHtml(capSummaryTxt)}</span>
     </div>
     <div class="lot-slider-row">
       <button class="btn btn-ghost btn-sm" type="button" onclick="updateSelectedQuota(STATE.selectedQuota - 1)" ${sliderDisabled ? 'disabled' : ''}>−</button>
@@ -2878,35 +2911,15 @@ function renderStatus(stRes) {
   syncResetHmLabels();
   syncCountdownText();
 
-  const grid = document.getElementById('poolStatusGrid');
   const poolModels = stRes.buckets || [];
   const okCount = poolModels.filter(m => m.health !== 'cooldown').length;
-  document.getElementById('heroBucketMetric').textContent = `${okCount} / ${poolModels.length}`;
+  const bmEl = document.getElementById('heroBucketMetric');
+  if (bmEl) bmEl.textContent = `${okCount} / ${poolModels.length}`;
   const pctValues = poolModels.map(m => m.pool_remaining_pct).filter(v => v != null).map(Number);
-  document.getElementById('heroPoolPct').textContent = pctValues.length
+  const ppEl = document.getElementById('heroPoolPct');
+  if (ppEl) ppEl.textContent = pctValues.length
     ? Math.round(pctValues.reduce((a, b) => a + b, 0) / pctValues.length) + '%'
     : '--%';
-
-  if (poolModels.length) {
-    grid.innerHTML = poolModels.map(m => {
-      const dotCls = m.health === 'ok' ? 'dot-ok' : (m.health === 'busy' ? 'dot-warn' : 'dot-err');
-      const label = m.health === 'ok' ? '正常' : (m.health === 'busy' ? '紧张' : '冷却中');
-      const pct = m.pool_remaining_pct == null ? 100 : Math.max(0, Math.min(100, Number(m.pool_remaining_pct)));
-      const fillCls = m.health === 'cooldown' ? 'err' : (m.health === 'busy' ? 'warn' : '');
-      const fullTitle = m.display_name || m.id;
-      const shortTitle = shortBucketTitle(m.display_name, m.id);
-      return `<div class="stat-tile">
-        <div class="stat-top">
-          <span class="stat-name" title="${escHtml(fullTitle)}">${escHtml(shortTitle)}</span>
-          <span class="dot-st ${dotCls}">${label}</span>
-        </div>
-        <div class="muted tnum" style="font-size:0.79rem;">默认 ${escHtml(m.default_daily_limit)} 次/天 · 余量 ${m.pool_remaining_pct ?? '--'}%</div>
-        <div class="bar-track"><div class="bar-fill ${fillCls}" style="width:${pct}%"></div></div>
-      </div>`;
-    }).join('');
-  } else {
-    grid.innerHTML = `<div class="card" style="grid-column: 1 / -1;"><div class="empty-state"><div class="empty-cat-pad">__SLEEPY_CAT_SVG__</div><div class="empty-title">雲妈打盹备锅中</div><div class="empty-sub">暂无可用模型池数据，稍后刷新再来看看。</div></div></div>`;
-  }
 }
 
 async function loadPortal() {
@@ -3495,7 +3508,9 @@ function arenaRenderPools(d) {
   const selBid = sel ? arenaBucketId(sel) : '';
   const cards = pools.map(p => {
     const bid = arenaBucketId(p);
-    const ratio = arenaNum(p.crowding_ratio ?? (arenaNum(p.pool_available, 0) > 0 ? arenaNum(p.total_requested, 0) / arenaNum(p.pool_available, 1) : 0), 0);
+    const avail = arenaNum(p.window_pool_available ?? p.pool_available, 0);
+    const dailyTot = arenaNum(p.daily_pool_total, 0);
+    const ratio = arenaNum(p.crowding_ratio ?? (avail > 0 ? arenaNum(p.total_requested, 0) / avail : 0), 0);
     const cCls = ratio < 1 ? 'safe' : (ratio <= 1.8 ? 'mid' : 'hot');
     const cLbl = ratio < 1 ? '稳中' : (ratio <= 1.8 ? '争夺' : '修罗场');
     const entryP = p.entry_prob_at_min_pct != null ? `${arenaNormProb(p.entry_prob_at_min_pct).toFixed(0)}%` : '--';
@@ -3505,8 +3520,8 @@ function arenaRenderPools(d) {
         <span class="arena-crowd ${cCls}">${ratio.toFixed(1)}x ${cLbl}</span>
       </div>
       <div class="arena-pool-sub">
-        <span>${arenaNum(p.total_requested, 0)} / ${arenaNum(p.pool_available, 0)}</span>
-        <span>入场约 ${entryP}</span>
+        <span>${arenaNum(p.total_requested, 0)} / ${avail}</span>
+        <span>${dailyTot > 0 ? `总上限 ${dailyTot}` : `入场约 ${entryP}`}</span>
       </div>
     </button>`;
   }).join('');
@@ -3575,8 +3590,10 @@ function arenaRenderSettlementAndBoards(d) {
   const stRows = stEntries.length ? stEntries.map(e => {
     const won = Boolean(e.won ?? e.is_winner);
     const prob = e.win_prob_pct != null ? arenaNormProb(e.win_prob_pct) : null;
-    const rawTag = String(e.tag || '').trim();
-    const tag = rawTag || (prob != null && won && prob < 35 ? '神抽' : (prob != null && !won && prob >= 70 ? '翻车' : ''));
+    const rawTag = String(e.highlight_tag || e.tag || '').trim();
+    const isEgg = Boolean(e.is_easter_egg) || rawTag.includes('彩蛋');
+    const tag = rawTag || (isEgg ? '彩蛋' : (prob != null && won && prob < 35 ? '神抽' : (prob != null && !won && prob >= 70 ? '翻车' : '')));
+    const tagCls = (tag === '神抽' || isEgg) ? 'god' : (tag === '翻车' ? 'flip' : 'lost');
     const q = arenaNum(e.granted_quota ?? e.requested_quota ?? e.quota, 0);
     return `<div class="arena-settle-row">
       <div class="arena-who">
@@ -3584,7 +3601,7 @@ function arenaRenderSettlementAndBoards(d) {
         <div class="arena-name-line">
           <span class="arena-name">${escHtml(String(e.display_name || e.username || '成员'))}</span>
           ${arenaTitlePill(e.title_label || e.luck_title || e.title)}
-          ${tag ? `<span class="arena-res-pill ${tag === '神抽' ? 'god' : (tag === '翻车' ? 'flip' : 'lost')}">${escHtml(tag)}</span>` : ''}
+          ${tag ? `<span class="arena-res-pill ${tagCls}">${escHtml(tag)}</span>` : ''}
         </div>
       </div>
       <div style="display:flex;align-items:center;gap:6px;">

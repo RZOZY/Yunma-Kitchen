@@ -485,9 +485,9 @@ def test_small_pool_smart_window_floor_and_stale_legacy_caps_migration(tmp_path:
     st = store.get_portal_lottery_state(now=w1_ts)
     pools_by_id = {p["id"]: p for p in st["pools"]}
 
-    # Stale "4N": 50 was seamlessly canonicalized to "pg-gemini-4-neon" -> 42 daily -> Window 1 gets full 30 (effective_max_claim=30, NOT 10!)
+    # Stale "4N": 50 was seamlessly canonicalized to "pg-gemini-4-neon" -> 50 daily (100% pool ratio) -> Window 1 gets full 30 (effective_max_claim=30, NOT 12!)
     neon = pools_by_id["pg-gemini-4-neon"]
-    assert neon["daily_pool_total"] == 42
+    assert neon["daily_pool_total"] == 50
     assert neon["window_pool_available"] == 30
     assert neon["min_claim"] == 10 and neon["effective_max_claim"] == 30 and neon["can_apply"] is True
 
@@ -495,5 +495,139 @@ def test_small_pool_smart_window_floor_and_stale_legacy_caps_migration(tmp_path:
     carbon = pools_by_id["pg-gemini-4-carbon"]
     assert carbon["window_pool_available"] == 0
     assert carbon["effective_max_claim"] == 0 and carbon["can_apply"] is False
+
+
+def test_round5_manual_key_deduction_rollover_bonus_pot_and_easter_egg(tmp_path: Path) -> None:
+    from datetime import datetime, timezone
+
+    # 1. Legacy 0.85 setting auto-migrates once to 1.0 on existing DBs
+    db_file = tmp_path / "round5.db"
+    store = zy_db.ZyStore(db_file)
+    assert store.get_lottery_config()["pool_safety_ratio"] == 1.0
+
+    # Configure 8-account-like caps: 4-carbon=150, 4-neon=450, 3.1-pro=450
+    store.set_settings(
+        {
+            "upstream_bucket_caps_json": json.dumps(
+                {
+                    "pg-gemini-4-carbon": 150,
+                    "pg-gemini-4-neon": 450,
+                    "pg-gemini-3.1-pro-preview": 450,
+                    "pg-gemini-3.8-flash": 100,
+                }
+            )
+        }
+    )
+    store.upsert_bucket("pg-gemini-3.8-flash", min_claim=10, max_claim=30, daily_pool_override=100)
+
+    # 2. Permanent manual key deducts ONLY configured buckets (4-carbon: 25, 4-neon: 25), leaving 3.1-pro untouched at 450
+    mkey = store.create_manual_key(
+        name="owner-perm",
+        bucket_limits_override={"pg-gemini-4-carbon": 25, "pg-gemini-4-neon": 25, "pg-gemini-3.1-pro-preview": 0},
+    )
+    # BJT 2026-12-19 16:05 (UTC 08:05) -> Window 1 open
+    w1_open = datetime(2026, 12, 19, 8, 5, 0, tzinfo=timezone.utc).timestamp()
+    st1 = store.get_portal_lottery_state(now=w1_open)
+    pmap1 = {p["id"]: p for p in st1["pools"]}
+    assert pmap1["pg-gemini-4-carbon"]["raw_upstream_cap"] == 150
+    assert pmap1["pg-gemini-4-carbon"]["manual_reserved_quota"] == 25
+    assert pmap1["pg-gemini-4-carbon"]["daily_pool_total"] == 125
+    # floor(125 * 0.25) = 31 for Pot 1!
+    assert pmap1["pg-gemini-4-carbon"]["window_pool_available"] == 31
+    assert pmap1["pg-gemini-4-neon"]["daily_pool_total"] == 425
+    assert pmap1["pg-gemini-3.1-pro-preview"]["daily_pool_total"] == 450
+
+    # Disabling manual key restores full 150 ceiling immediately; re-enabling deducts 25 again
+    store.update_key(mkey["id"], {"enabled": False})
+    assert {p["id"]: p for p in store.get_portal_lottery_state(now=w1_open)["pools"]}["pg-gemini-4-carbon"]["daily_pool_total"] == 150
+    store.update_key(mkey["id"], {"enabled": True})
+    assert {p["id"]: p for p in store.get_portal_lottery_state(now=w1_open)["pools"]}["pg-gemini-4-carbon"]["daily_pool_total"] == 125
+
+    # 3. Progressive rollover + early return + Temporary Bonus Pot R between Pot 1 (16:00) and Pot 2 (20:00) on 3.8-flash (T=100, S=25)
+    for idx, uid in enumerate(("u1", "u2", "u3", "u4", "u5"), start=1):
+        store.issue_or_get_discord_key(discord_id=f"90000{idx}", username=uid, global_name=f"Member{idx}")
+
+    # Pot 1 (16:05 BJT): pool=25. u1 claims 20 -> 5 left; then u1 returns remaining 5 early (used 15, returned 5) -> A = 5 + 5 = 10!
+    store.submit_or_update_lottery_application("900001", "pg-gemini-3.8-flash", 20, now=w1_open)
+    w1_close = datetime(2026, 12, 19, 8, 35, 0, tzinfo=timezone.utc).timestamp()
+    store.tick_lottery_and_audits(now=w1_close)
+    with store._connect() as conn:
+        conn.execute("UPDATE quota_grants SET used_valid=15 WHERE discord_id='900001'")
+        conn.commit()
+    ret_res = store.release_active_grant("900001", now=w1_close + 60)
+    assert ret_res["returned"] == 5 and ret_res["exempt"] is True
+
+    # Open Temporary Bonus Pot R at 18:00 BJT (UTC 10:00, between Pot 1 and Pot 2): inherits 25% + A = 25 + 10 = 35!
+    r_open = datetime(2026, 12, 19, 10, 0, 0, tzinfo=timezone.utc).timestamp()
+    store.admin_open_bonus_window(duration_minutes=30, label="临时加开R", now=r_open)
+    st_r = store.get_portal_lottery_state(now=r_open + 10)
+    flash_r = {p["id"]: p for p in st_r["pools"]}["pg-gemini-3.8-flash"]
+    assert flash_r["window_pool_available"] == 35 and flash_r["rollover_from_prev"] == 10
+    # u2 wins 30 in R -> leaves F = 5!
+    store.submit_or_update_lottery_application("900002", "pg-gemini-3.8-flash", 30, now=r_open + 10)
+    store.tick_lottery_and_audits(now=r_open + 35 * 60)
+
+    # Pot 2 (20:05 BJT, UTC 12:05): gets 25% + F = 25 + 5 = 30! u3 wins 30 -> leaves B = 0
+    w2_open = datetime(2026, 12, 19, 12, 5, 0, tzinfo=timezone.utc).timestamp()
+    flash_2 = {p["id"]: p for p in store.get_portal_lottery_state(now=w2_open)["pools"]}["pg-gemini-3.8-flash"]
+    assert flash_2["window_pool_available"] == 30 and flash_2["rollover_from_prev"] == 5
+    store.submit_or_update_lottery_application("900003", "pg-gemini-3.8-flash", 30, now=w2_open)
+    store.tick_lottery_and_audits(now=w2_open + 30 * 60)
+
+    # Pot 3 (00:05 BJT next calendar day, UTC 16:05): gets 4th 25% chunk + B = 25 + 0 = 25! Nobody applies -> leaves C = 25
+    w3_open = datetime(2026, 12, 19, 16, 5, 0, tzinfo=timezone.utc).timestamp()
+    flash_3 = {p["id"]: p for p in store.get_portal_lottery_state(now=w3_open)["pools"]}["pg-gemini-3.8-flash"]
+    assert flash_3["window_pool_available"] == 25
+    store.tick_lottery_and_audits(now=w3_open + 30 * 60)
+
+    # Pot 4 (10:05 BJT, UTC 2026-12-20 02:05): total ceiling 100 was already unlocked (15 + 30 + 30 + 25 = 100), so Pot 4 draws remaining all = C = 25 (no over-issuance!)
+    # AND test Easter-Egg Lucky Draw:
+    # - On pg-gemini-3.8-flash (pool=25): u4 applies 15 (wins 15), u5 applies 20 (loses normal draw because 10 < 20, then wins remaining 10 as Priority-1 Easter Egg!)
+    # - On pg-gemini-4-carbon (pool=125, max_claim=30): u1 applies 20 (wins 20 normal -> 105 left; since u4 & u5 & u1 all hold grants now, Priority-3 gives u1 +30 Easter-Egg add-on meal!)
+    w4_open = datetime(2026, 12, 20, 2, 5, 0, tzinfo=timezone.utc).timestamp()
+    st4 = store.get_portal_lottery_state(now=w4_open)
+    pmap4 = {p["id"]: p for p in st4["pools"]}
+    assert pmap4["pg-gemini-3.8-flash"]["window_pool_available"] == 25
+    assert pmap4["pg-gemini-4-carbon"]["window_pool_available"] == 125
+
+    store.submit_or_update_lottery_application("900004", "pg-gemini-3.8-flash", 15, now=w4_open)
+    store.submit_or_update_lottery_application("900005", "pg-gemini-3.8-flash", 20, now=w4_open)
+    store.submit_or_update_lottery_application("900001", "pg-gemini-4-carbon", 20, now=w4_open)
+
+    w4_close = datetime(2026, 12, 20, 2, 35, 0, tzinfo=timezone.utc).timestamp()
+    store.tick_lottery_and_audits(now=w4_close)
+
+    # Check post-Pot-4 day_settled state
+    st_after = store.get_portal_lottery_state("900005", now=w4_close + 60)
+    assert all(p["block_reason"] == "day_settled" and p["can_apply"] is False for p in st_after["pools"])
+    u5_grant = st_after["my_status"]["active_grant"]
+    assert u5_grant is not None
+    # One of u4/u5 won normal draw and the other won the remaining flash pool via Priority-1 Easter Egg!
+    st_u4 = store.get_portal_lottery_state("900004", now=w4_close + 60)
+    u4_grant = st_u4["my_status"]["active_grant"]
+    assert u4_grant is not None
+    assert sorted([u4_grant["easter_egg_quota"] > 0, u5_grant["easter_egg_quota"] > 0]) == [False, True]
+    assert u4_grant["granted_quota"] + u5_grant["granted_quota"] == 25
+
+    # u1 won 20 normal + 30 Priority-3 Easter-Egg add-on on 4-carbon = 50 total (30 exempt!)
+    st_u1 = store.get_portal_lottery_state("900001", now=w4_close + 60)
+    u1_grant = st_u1["my_status"]["active_grant"]
+    assert u1_grant["granted_quota"] == 50 and u1_grant["easter_egg_quota"] == 30
+
+    # Arena bulletin highlights Easter-Egg winners
+    arena = store.get_lottery_arena("900005", now=w4_close + 60)
+    tags = {p["highlight_tag"] for p in arena["latest_settlement"]["participants"] if p["is_easter_egg"]}
+    assert "彩蛋" in tags and "彩蛋加餐" in tags
+
+    # Next PT day (BJT 16:05): Easter-Egg winner with 0 calls gets ZERO waste penalty; u1 using 20/20 normal (0/30 add-on) also gets ZERO penalty!
+    with store._connect() as conn:
+        conn.execute("UPDATE quota_grants SET used_valid=20 WHERE discord_id='900001' AND bucket_id='pg-gemini-4-carbon'")
+        conn.commit()
+    next_day_ts = datetime(2026, 12, 20, 8, 5, 0, tzinfo=timezone.utc).timestamp()
+    store.tick_lottery_and_audits(now=next_day_ts)
+    egg_loser_did = "900005" if u5_grant["easter_egg_quota"] > 0 else "900004"
+    assert store.get_discord_user(egg_loser_did)["penalty_stacks"] == 0
+    assert store.get_discord_user("900001")["penalty_stacks"] == 0
+
 
 

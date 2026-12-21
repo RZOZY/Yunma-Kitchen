@@ -7,6 +7,9 @@ so backup and VPS migration (Altare -> GitHub Student Pack DigitalOcean/Azure) i
 from __future__ import annotations
 
 import hashlib
+import hmac
+import random
+from fnmatch import fnmatchcase
 import math
 import re
 import json
@@ -52,10 +55,8 @@ from .lottery_engine import (
     estimate_bucket_win_probabilities,
     simulate_single_candidate_prob,
     title_badge,
-    cumulative_unlocked_pool,
     inspect_request_for_junk,
     run_weighted_bucket_draw,
-    split_daily_pool,
 )
 from .rate_limit import SlidingWindowRateLimiter
 from .time_utils import bjt_now, next_pt_midnight_ts, next_reset_bjt_hm, pt_date_key, quota_clock, seconds_until_pt_midnight
@@ -401,6 +402,7 @@ class ZyStore:
                         discord_id TEXT NOT NULL,
                         bucket_id TEXT NOT NULL,
                         granted_quota INTEGER NOT NULL,
+                        easter_egg_quota INTEGER NOT NULL DEFAULT 0,
                         used_valid INTEGER NOT NULL DEFAULT 0,
                         returned_quota INTEGER NOT NULL DEFAULT 0,
                         returned_eligible INTEGER NOT NULL DEFAULT 0,
@@ -447,6 +449,7 @@ class ZyStore:
 
                 # Idempotent column migrations for existing deployments
                 self._ensure_columns(conn, "vps_metrics_history", [("cpu_quota_percent", "INTEGER NOT NULL DEFAULT 100")])
+                self._ensure_columns(conn, "quota_grants", [("easter_egg_quota", "INTEGER NOT NULL DEFAULT 0")])
                 self._ensure_columns(conn, "lottery_windows", [("manual_override", "INTEGER NOT NULL DEFAULT 0")])
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_logs_user_time ON request_logs(discord_id, ts DESC)")
                 self._ensure_columns(
@@ -662,6 +665,16 @@ class ZyStore:
                         "INSERT OR IGNORE INTO system_settings (key, value, updated_at) VALUES (?, ?, ?)",
                         (k, str(v), 0 if self.peer.enabled or k.startswith("admin_") else now),
                     )
+                migrated = conn.execute("""
+                    INSERT OR IGNORE INTO system_settings (key, value, updated_at)
+                    VALUES ('migration_pool_safety_ratio_100_v1', '1', 0)
+                """).rowcount
+                env_ratio = os.getenv("LOTTERY_POOL_SAFETY_RATIO", "").strip()
+                if migrated and (not env_ratio or re.fullmatch(r"1(?:[.]0*)?", env_ratio)):
+                    conn.execute("""
+                        UPDATE system_settings SET value='1.0', updated_at=?
+                        WHERE key='lottery_pool_safety_ratio' AND TRIM(value) IN ('0.85','0.850')
+                    """, (now,))
                 # Migrate only the verbatim shipped defaults. Preserve customized copy.
                 conn.execute("UPDATE quota_tiers SET description=? WHERE id='default' AND description=?",
                              (tier_description, "社区服务器成员默认每日配额（太平洋时间 00:00 自动刷新）"))
@@ -2198,7 +2211,7 @@ class ZyStore:
             daily_total_limit = int(key_row["daily_total_override"])
         if isinstance(key_row.get("bucket_limits_override"), dict):
             for bid, val in key_row["bucket_limits_override"].items():
-                bucket_limits[str(bid)] = int(val)
+                bucket_limits[canonicalize_bucket_id(str(bid))] = int(val)
         if key_row.get("rpm_override") is not None:
             rpm_limit = int(key_row["rpm_override"])
         if key_row.get("allowed_models"):
@@ -2571,7 +2584,56 @@ class ZyStore:
         enabled_ids = [b["id"] for b in self.list_buckets() if b.get("enabled", True)]
         return all(bid in caps for bid in enabled_ids)
 
+    def _compute_manual_key_deductions_locked(
+        self, conn: sqlite3.Connection, *, pt_day: str, buckets: list[dict[str, Any]], ts: float
+    ) -> dict[str, int]:
+        usage = {(r["subject_id"], r["bucket_id"]): int(r["success_count"]) for r in conn.execute("""
+            SELECT subject_id, bucket_id, success_count FROM daily_usage
+            WHERE pt_date=? AND subject_id LIKE 'key:%'
+        """, (pt_day,))}
+        deductions = {b["id"]: 0 for b in buckets}
+        for key in conn.execute("""
+            SELECT id, key_id, enabled, expires_at, total_limit, total_used,
+                   allowed_models_json, bucket_limits_override_json
+            FROM api_keys WHERE owner_type='manual' OR discord_id IS NULL
+        """):
+            total, spent = int(key["total_limit"]), int(key["total_used"])
+            active = (bool(key["enabled"]) and (key["expires_at"] is None or ts < float(key["expires_at"]))
+                      and (total == UNLIMITED or spent < total))
+            allowed = (_json_loads(key["allowed_models_json"], []) or []) if active else []
+            allowed_ids = {canonicalize_bucket_id(str(m)) for m in allowed}
+            overrides = (_json_loads(key["bucket_limits_override_json"], {}) or {}) if active else {}
+            limits = {canonicalize_bucket_id(str(k)): int(v) for k, v in overrides.items()}
+            for b in buckets:
+                bid = b["id"]
+                # Standalone stores use the numeric row ID, peers use the stable key ID.
+                used = usage.get((f"key:{key['key_id']}", bid), 0)
+                if not self.peer.enabled:
+                    used += usage.get((f"key:{key['id']}", bid), 0)
+                reserve = limits.get(bid, 0)
+                if reserve > 0 and allowed and bid not in allowed_ids:
+                    if not any(resolve_bucket(m, [b]) == bid or fnmatchcase(bid, m)
+                               or any(fnmatchcase(pattern, m) for pattern in b.get("match_patterns", []))
+                               for m in allowed):
+                        reserve = 0
+                if total != UNLIMITED:
+                    reserve = min(reserve, max(0, total - spent) + used)
+                deductions[bid] += max(used, reserve)
+        return deductions
+
     def resolve_bucket_daily_pool(
+        self, bucket: dict[str, Any], *, caps_map: dict[str, int] | None = None,
+        safety_ratio: float | None = None, manual_deductions: dict[str, int] | None = None,
+    ) -> int:
+        if manual_deductions is None:
+            ts = time.time()
+            with closing(self._connect()) as conn:
+                manual_deductions = self._compute_manual_key_deductions_locked(
+                    conn, pt_day=pt_date_key(ts), buckets=[bucket], ts=ts)
+        raw = self._raw_bucket_daily_pool(bucket, caps_map=caps_map, safety_ratio=safety_ratio)
+        return max(0, raw - manual_deductions.get(bucket["id"], 0))
+
+    def _raw_bucket_daily_pool(
         self,
         bucket: dict[str, Any],
         *,
@@ -2714,6 +2776,10 @@ class ZyStore:
         ).fetchall()
 
     def _audit_past_grants_locked(self, conn: sqlite3.Connection, pt_today: str, ts: float) -> int:
+        conn.execute("""
+            UPDATE quota_grants SET status='expired', updated_at=?
+            WHERE pt_date < ? AND status='active' AND audit_status != 'pending'
+        """, (ts, pt_today))
         pending_grants = conn.execute(
             "SELECT * FROM quota_grants WHERE pt_date < ? AND audit_status = 'pending' ORDER BY id ASC",
             (pt_today,),
@@ -2766,10 +2832,20 @@ class ZyStore:
                 audited_count += 1
                 continue
 
-            q_eff = max(0, int(g["granted_quota"]) - int(g["returned_eligible"] or 0))
-            if q_eff <= 0:
+            non_returned_q = max(0, int(g["granted_quota"]) - int(g["returned_eligible"] or 0))
+            if non_returned_q <= 0:
                 conn.execute(
                     "UPDATE quota_grants SET status=CASE WHEN status='active' THEN 'returned' ELSE status END, audit_status='exempt_returned', waste_ratio=0.0, updated_at=? WHERE id=?",
+                    (ts, gid),
+                )
+                audited_count += 1
+                continue
+
+            easter_egg_q = max(0, int(g["easter_egg_quota"] or 0))
+            q_eff = max(0, non_returned_q - easter_egg_q)
+            if q_eff <= 0:
+                conn.execute(
+                    "UPDATE quota_grants SET status=CASE WHEN status='active' THEN 'expired' ELSE status END, audit_status='exempt_easter_egg', waste_ratio=0.0, updated_at=? WHERE id=?",
                     (ts, gid),
                 )
                 audited_count += 1
@@ -2839,48 +2915,70 @@ class ZyStore:
         buckets: list[dict[str, Any]],
         caps_map: dict[str, int],
         safety_ratio: float,
+        ts: float | None = None,
     ) -> dict[str, dict[str, int]]:
-        """Compute `{bucket_id: {daily_total, base_share, unlocked_cum, net_used_prior, available, rollover}}`."""
-        prior_rows = conn.execute(
-            """
-            SELECT bucket_id, SUM(granted_quota - returned_eligible) AS net_alloc
-            FROM quota_grants
-            WHERE pt_date = ? AND window_idx < ?
-            GROUP BY bucket_id
-            """,
-            (pt_day, window_idx if not is_bonus else 9999),
-        ).fetchall()
-        prior_map = {str(r["bucket_id"]): max(0, int(r["net_alloc"] or 0)) for r in prior_rows}
-
-        out: dict[str, dict[str, int]] = {}
+        rows = conn.execute("""
+            SELECT window_idx, is_bonus, start_ts, end_ts, status FROM lottery_windows
+            WHERE pt_date=? ORDER BY window_idx ASC
+        """, (pt_day,)).fetchall()
+        reg_rows = [w for w in rows if not int(w["is_bonus"] or 0)]
+        bon_rows = sorted(
+            (w for w in rows if int(w["is_bonus"] or 0)),
+            key=lambda w: (float(w["start_ts"]), int(w["window_idx"])),
+        )
+        ordered: list[Any] = []
+        b_cur = 0
+        for rw in reg_rows:
+            while b_cur < len(bon_rows) and float(bon_rows[b_cur]["start_ts"]) <= float(rw["start_ts"]):
+                ordered.append(bon_rows[b_cur])
+                b_cur += 1
+            ordered.append(rw)
+        ordered.extend(bon_rows[b_cur:])
+        target = next((i for i, w in enumerate(ordered) if w["window_idx"] == window_idx), len(ordered))
+        if target == len(ordered):
+            ordered.append({"window_idx": window_idx, "is_bonus": is_bonus})
+        regular = [i for i, w in enumerate(ordered) if not w["is_bonus"]]
+        num_reg = max(1, len(regular))
+        last_reg = regular[-1] if regular else len(ordered) - 1
+        # A bonus after the penultimate regular pot inherits the final sweep.
+        penultimate = regular[-2] if len(regular) >= 2 else -1
+        net = {(r["window_idx"], r["bucket_id"]): max(0, int(r["net_alloc"]))
+               for r in conn.execute("""
+                   SELECT window_idx, bucket_id, COALESCE(SUM(granted_quota - returned_eligible), 0) AS net_alloc
+                   FROM quota_grants WHERE pt_date=? GROUP BY window_idx, bucket_id
+               """, (pt_day,))}
+        deductions = self._compute_manual_key_deductions_locked(
+            conn, pt_day=pt_day, buckets=buckets, ts=time.time() if ts is None else ts)
+        out = {}
         for b in buckets:
             if not b.get("enabled", True):
                 continue
             bid = b["id"]
-            daily_tot = self.resolve_bucket_daily_pool(b, caps_map=caps_map, safety_ratio=safety_ratio)
-            # Smart small-pool floor: only engage when caller configured explicit upstream caps (not manual override tests expecting exact /4)
-            use_smart_floor = int(b.get("daily_pool_override", -1)) < 0
-            floor_q = int(b.get("max_claim", 30)) if use_smart_floor else 0
-            shares = split_daily_pool(daily_tot, num_regular_windows, min_window_floor=floor_q)
-            if is_bonus:
-                base_share = 0
-                unlocked = daily_tot
-            else:
-                pos = max(1, min(window_idx, len(shares)))
-                base_share = shares[pos - 1]
-                unlocked = cumulative_unlocked_pool(
-                    daily_tot, pos, num_regular_windows, min_window_floor=floor_q
-                )
-            net_prior = prior_map.get(bid, 0)
-            avail = max(0, unlocked - net_prior)
-            rollover = max(0, avail - base_share)
+            raw = self._raw_bucket_daily_pool(b, caps_map=caps_map, safety_ratio=safety_ratio)
+            total = max(0, raw - deductions[bid])
+            floor_q = int(b.get("max_claim", 30)) if int(b.get("daily_pool_override", -1)) < 0 else 0
+            step = min(total, floor_q) if 0 < total < floor_q * num_reg else total // num_reg
+            allocations = [net.get((w["window_idx"], bid), 0) for w in ordered]
+            unlocked = prior = 0
+            for pos, w in enumerate(ordered[:target + 1]):
+                unlocked = max(unlocked, prior)
+                budget = max(0, total - unlocked)
+                sweep = pos >= last_reg or (w["is_bonus"] and regular and pos > penultimate)
+                share = budget if sweep else min(step, budget)
+                unlocked += share
+                if pos < target:
+                    prior += allocations[pos]
+            available = max(0, unlocked - prior)
             out[bid] = {
-                "daily_total": daily_tot,
-                "base_share": base_share,
+                "raw_daily": raw,
+                "manual_reserved": deductions[bid],
+                "daily_total": total,
+                "daily_remaining": max(0, total - sum(allocations)),
+                "base_share": share,
                 "unlocked_cum": unlocked,
-                "net_used_prior": net_prior,
-                "available": avail,
-                "rollover": rollover,
+                "net_used_prior": prior,
+                "available": available,
+                "rollover": max(0, available - share),
             }
         return out
 
@@ -2925,7 +3023,7 @@ class ZyStore:
             num_regular_windows=num_reg,
             buckets=buckets,
             caps_map=caps_map,
-            safety_ratio=cfg["pool_safety_ratio"],
+            safety_ratio=cfg["pool_safety_ratio"], ts=ts,
         )
         buckets_by_id = {b["id"]: b for b in buckets}
 
@@ -2934,10 +3032,14 @@ class ZyStore:
             (w_day, w_idx),
         ).fetchall()
 
-        active_grant_users = {
-            str(r["discord_id"])
+        is_final_regular = not is_bonus and not conn.execute("""
+            SELECT 1 FROM lottery_windows WHERE pt_date=? AND is_bonus=0
+            AND window_idx > ? LIMIT 1
+        """, (w_day, w_idx)).fetchone()
+        active_grant_map: dict[str, tuple[int, str]] = {
+            str(r["discord_id"]): (int(r["id"]), r["bucket_id"])
             for r in conn.execute(
-                "SELECT discord_id FROM quota_grants WHERE pt_date=? AND status='active' AND (granted_quota - returned_quota - used_valid) > 0",
+                "SELECT id, discord_id, bucket_id FROM quota_grants WHERE pt_date=? AND status='active' AND (granted_quota - returned_quota - used_valid) > 0",
                 (w_day,),
             ).fetchall()
         }
@@ -2951,12 +3053,12 @@ class ZyStore:
             b_spec = buckets_by_id.get(bid)
             if (
                 urow is None
-                or b_spec is None
+                or b_spec is None or bid not in pools
                 or bool(urow["is_banned"])
                 or str(urow["guild_status"] or "active") != "active"
                 or bool(urow["application_frozen"])
                 or int(urow["penalty_stacks"] or 0) >= FREEZE_PENALTY_STACKS
-                or did in active_grant_users
+                or did in active_grant_map
             ):
                 conn.execute(
                     "UPDATE lottery_applications SET status='disqualified', note='结算时账号不符合申领条件或已持有有效额度', updated_at=? WHERE id=?",
@@ -2986,6 +3088,8 @@ class ZyStore:
             )
 
         summary: dict[str, Any] = {}
+        all_valid_cands = {}
+        rem_by_bucket = {}
         for bid, pinfo in pools.items():
             cands = by_bucket_apps.get(bid, [])
             drawn, rem_pool = run_weighted_bucket_draw(
@@ -3000,6 +3104,7 @@ class ZyStore:
             granted_sum = 0
             for item in drawn:
                 did = item["discord_id"]
+                all_valid_cands[did] = {**item, "bucket_id": bid}
                 if item["won"]:
                     winners_cnt += 1
                     g_q = int(item["granted_quota"])
@@ -3012,7 +3117,7 @@ class ZyStore:
                         """,
                         (g_q, item["weight"], round(float(item["score"]), 6), ts, item["app_id"]),
                     )
-                    conn.execute(
+                    grant = conn.execute(
                         """
                         INSERT INTO quota_grants
                         (pt_date, window_idx, discord_id, bucket_id, granted_quota, used_valid,
@@ -3021,6 +3126,7 @@ class ZyStore:
                         """,
                         (w_day, w_idx, did, bid, g_q, ts, ts),
                     )
+                    active_grant_map[did] = (grant.lastrowid, bid)
                     conn.execute(
                         "UPDATE discord_users SET loss_streak_date=?, daily_loss_streak=0, updated_at=? WHERE discord_id=?",
                         (w_day, ts, did),
@@ -3039,6 +3145,7 @@ class ZyStore:
                         "UPDATE discord_users SET loss_streak_date=?, daily_loss_streak=?, updated_at=? WHERE discord_id=?",
                         (w_day, new_streak, ts, did),
                     )
+            rem_by_bucket[bid] = rem_pool
             summary[bid] = {
                 "pool_available": pinfo["available"],
                 "applicants": len(cands),
@@ -3046,6 +3153,77 @@ class ZyStore:
                 "granted_sum": granted_sum,
                 "rolled_over": rem_pool,
             }
+
+        # Finish every normal draw first, then run global Priority 1 (same-bucket losers)
+        # -> Priority 2 (cross-bucket losers) -> Priority 3 (same-bucket winners add-on).
+        if is_final_regular and all_valid_cands:
+            awards_by_bucket: dict[str, list[dict[str, Any]]] = {b_id: [] for b_id in rem_by_bucket}
+            for kind in ("easter_egg", "easter_egg_cross", "easter_egg_addon"):
+                for bid in list(rem_by_bucket):
+                    rem_left = rem_by_bucket[bid]
+                    if rem_left <= 0:
+                        continue
+                    cap_gift = max(1, int(buckets_by_id[bid].get("max_claim", 30)))
+                    rng = random.Random(hmac.new(
+                        seed.encode("utf-8"), f"easter_egg:{kind}:{w_day}:{w_idx}:{bid}".encode("utf-8"),
+                        hashlib.sha256,
+                    ).digest())
+                    candidates: list[str] = []
+                    for did, cand in sorted(all_valid_cands.items()):
+                        if kind == "easter_egg":
+                            if not cand["won"] and cand["bucket_id"] == bid and did not in active_grant_map:
+                                candidates.append(did)
+                        elif kind == "easter_egg_cross":
+                            if not cand["won"] and cand["bucket_id"] != bid and did not in active_grant_map:
+                                candidates.append(did)
+                        else:
+                            if cand["won"] and cand["bucket_id"] == bid and active_grant_map.get(did, (0, ""))[1] == bid:
+                                candidates.append(did)
+                    if not candidates:
+                        continue
+                    rng.shuffle(candidates)
+                    for did in candidates:
+                        if not rem_left:
+                            break
+                        gift = min(rem_left, cap_gift)
+                        rem_left -= gift
+                        app_id = all_valid_cands[did]["app_id"]
+                        if kind == "easter_egg_addon":
+                            gid = active_grant_map[did][0]
+                            conn.execute("""
+                                UPDATE quota_grants SET granted_quota=granted_quota+?,
+                                    easter_egg_quota=easter_egg_quota+?, updated_at=? WHERE id=?
+                            """, (gift, gift, ts, gid))
+                            note = f"彩蛋加餐：额外幸运获赠 +{gift} 次（加餐免浪费核算）"
+                            conn.execute("""
+                                UPDATE lottery_applications SET granted_quota=granted_quota+?,
+                                    note=?, updated_at=? WHERE id=?
+                            """, (gift, note, ts, app_id))
+                        else:
+                            grant = conn.execute("""
+                                INSERT INTO quota_grants (pt_date, window_idx, discord_id, bucket_id,
+                                    granted_quota, easter_egg_quota, status, audit_status, created_at, updated_at)
+                                VALUES (?, ?, ?, ?, ?, ?, 'active', 'exempt_easter_egg', ?, ?)
+                            """, (w_day, w_idx, did, bid, gift, gift, ts, ts))
+                            active_grant_map[did] = (grant.lastrowid, bid)
+                            source = "尾盘" if kind == "easter_egg" else "跨池"
+                            note = f"彩蛋锦鲤：{source}幸运获赠 {gift} 次（免浪费核算）"
+                            conn.execute("""
+                                UPDATE lottery_applications SET bucket_id=?, status='won', granted_quota=?,
+                                    note=?, updated_at=? WHERE id=?
+                            """, (bid, gift, note, ts, app_id))
+                            conn.execute("""
+                                UPDATE discord_users SET daily_loss_streak=0, loss_streak_date=?,
+                                    updated_at=? WHERE discord_id=?
+                            """, (w_day, ts, did))
+                            summary[bid]["winners"] += 1
+                        awards_by_bucket[bid].append({"discord_id": did, "quota": gift, "kind": kind})
+                    rem_by_bucket[bid] = rem_left
+            for bid, awards in awards_by_bucket.items():
+                gifted = sum(a["quota"] for a in awards)
+                summary[bid].update(rolled_over=rem_by_bucket[bid], easter_egg_granted_sum=gifted,
+                                    easter_egg_awards=awards)
+                summary[bid]["granted_sum"] += gifted
 
         conn.execute(
             "UPDATE lottery_windows SET status='settled', settled_at=?, summary_json=? WHERE pt_date=? AND window_idx=?",
@@ -3072,7 +3250,7 @@ class ZyStore:
                     audited = self._audit_past_grants_locked(conn, pt_today, ts)
                 self._ensure_day_windows_locked(conn, pt_today, cfg, ts)
                 due_rows = conn.execute(
-                    "SELECT * FROM lottery_windows WHERE status='pending' AND end_ts <= ? ORDER BY pt_date ASC, window_idx ASC",
+                    "SELECT * FROM lottery_windows WHERE status='pending' AND end_ts <= ? ORDER BY pt_date ASC, start_ts ASC, window_idx ASC",
                     (ts,),
                 ).fetchall()
                 draw_primary = self.peer.is_draw_primary() if due_rows and self.peer.enabled else True
@@ -3317,7 +3495,7 @@ class ZyStore:
                     """
                     SELECT * FROM lottery_windows
                     WHERE pt_date=? AND status='pending' AND start_ts <= ? AND end_ts > ?
-                    ORDER BY window_idx ASC LIMIT 1
+                    ORDER BY start_ts ASC, window_idx ASC LIMIT 1
                     """,
                     (pt_today, ts, ts),
                 ).fetchone()
@@ -3345,7 +3523,7 @@ class ZyStore:
                     num_regular_windows=num_reg,
                     buckets=buckets,
                     caps_map=caps_map,
-                    safety_ratio=cfg["pool_safety_ratio"],
+                    safety_ratio=cfg["pool_safety_ratio"], ts=ts,
                 )
                 avail = pools.get(bid, {}).get("available", 0)
                 if avail < min_c:
@@ -3407,7 +3585,7 @@ class ZyStore:
                     """
                     SELECT window_idx FROM lottery_windows
                     WHERE pt_date=? AND status='pending' AND start_ts <= ? AND end_ts > ?
-                    ORDER BY window_idx ASC LIMIT 1
+                    ORDER BY start_ts ASC, window_idx ASC LIMIT 1
                     """,
                     (pt_today, ts, ts),
                 ).fetchone()
@@ -3712,6 +3890,7 @@ class ZyStore:
                     elif live_state == "upcoming" and next_upcoming is None:
                         next_upcoming = item
 
+                day_settled = current_open is None and next_upcoming is None
                 target_win = current_open or next_upcoming or (windows_out[-1] if windows_out else None)
                 t_idx = int(target_win["window_idx"]) if target_win else 1
                 t_bonus = bool(target_win["is_bonus"]) if target_win else False
@@ -3723,7 +3902,7 @@ class ZyStore:
                     num_regular_windows=reg_cnt,
                     buckets=buckets,
                     caps_map=caps_map,
-                    safety_ratio=cfg["pool_safety_ratio"],
+                    safety_ratio=cfg["pool_safety_ratio"], ts=ts,
                 )
 
                 agg_rows = conn.execute(
@@ -3740,11 +3919,17 @@ class ZyStore:
                 pools_out = []
                 for b in buckets:
                     bid = b["id"]
-                    pinfo = pools_calc.get(bid, {})
-                    avail = int(pinfo.get("available", 0))
+                    pinfo = pools_calc[bid]
+                    avail = pinfo["daily_remaining" if day_settled else "available"]
                     app_cnt, req_sum = agg_map.get(bid, (0, 0))
                     min_c = int(b["min_claim"])
                     max_c = int(b["max_claim"])
+                    if day_settled:
+                        reason = "day_settled"
+                    elif avail < min_c:
+                        reason = "insufficient_pool"
+                    else:
+                        reason = "open" if current_open is not None else "upcoming_window"
                     demand_ratio = round(req_sum / float(avail), 2) if avail > 0 else (99.0 if req_sum > 0 else 0.0)
                     pools_out.append(
                         {
@@ -3752,19 +3937,23 @@ class ZyStore:
                             "display_name": b["display_name"],
                             "min_claim": min_c,
                             "max_claim": max_c,
-                            "effective_max_claim": min(max_c, avail) if avail >= min_c else 0,
+                            "effective_max_claim": min(max_c, avail) if not day_settled and avail >= min_c else 0,
+                            "raw_upstream_cap": pinfo["raw_daily"],
+                            "manual_reserved_quota": pinfo["manual_reserved"],
+                            "daily_pool_remaining": pinfo["daily_remaining"],
+                            "block_reason": reason,
                             "daily_pool_total": int(pinfo.get("daily_total", 0)),
                             "window_base_share": int(pinfo.get("base_share", 0)),
-                            "rollover_from_prev": int(pinfo.get("rollover", 0)),
+                            "rollover_from_prev": 0 if day_settled else pinfo["rollover"],
                             "window_pool_available": avail,
                             "applicants_count": app_cnt,
                             "requested_sum": req_sum,
                             "demand_ratio": demand_ratio,
-                            "can_apply": bool(current_open is not None and avail >= min_c),
+                            "can_apply": reason == "open",
                         }
                     )
 
-                has_later_window_today = any(w["state"] in ("open", "upcoming") for w in windows_out)
+                has_later_window_today = not day_settled
 
                 my_status: dict[str, Any] | None = None
                 if discord_id:
@@ -3795,6 +3984,7 @@ class ZyStore:
                                     "bucket_id": g_row["bucket_id"],
                                     "display_name": b_name_map.get(g_row["bucket_id"], g_row["bucket_id"]),
                                     "granted_quota": eff_g,
+                                    "easter_egg_quota": int(g_row["easter_egg_quota"] or 0),
                                     "used_valid": used_g,
                                     "remaining": rem_g,
                                     "junk_strikes": int(g_row["junk_strikes"] or 0),
@@ -3920,7 +4110,7 @@ class ZyStore:
                     AND a.window_idx=w.window_idx AND a.status IN ('won','lost'))
                 ORDER BY settled_at DESC,pt_date DESC,window_idx DESC LIMIT 1""").fetchone()
             results = conn.execute("""SELECT discord_id,bucket_id,requested_quota,granted_quota,
-                status,final_weight,weight_preview FROM lottery_applications WHERE pt_date=?
+                status,final_weight,weight_preview,note FROM lottery_applications WHERE pt_date=?
                 AND window_idx=? AND status IN ('won','lost') ORDER BY bucket_id,discord_id""",
                 (latest["pt_date"], latest["window_idx"])).fetchall() if latest else []
             history = conn.execute("""WITH ranked AS (
@@ -4044,12 +4234,17 @@ class ZyStore:
             participants = []
             for row in results:
                 did, bid, status = row["discord_id"], row["bucket_id"], row["status"]
-                chance = chances[bid][did]
-                tag = "神抽" if status == "won" and chance < 30 else "翻车" if status == "lost" and chance > 70 else ""
+                chance = chances.get(bid, {}).get(did, 0.0)
+                note = row["note"] or ""
+                is_easter_egg = note.startswith("彩蛋")
+                if is_easter_egg:
+                    tag = "彩蛋加餐" if "加餐" in note else "彩蛋"
+                else:
+                    tag = "神抽" if status == "won" and chance < 30 else "翻车" if status == "lost" and chance > 70 else ""
                 participants.append(dict(**public(did), bucket_id=bid, bucket_name=names.get(bid, bid),
                     requested_quota=row["requested_quota"], granted_quota=row["granted_quota"],
                     status=status, won=(status == "won"), pre_win_prob_pct=chance, win_prob_pct=chance,
-                    highlight_tag=tag, tag=tag))
+                    highlight_tag=tag, tag=tag, is_easter_egg=is_easter_egg))
             bulletin = {k: latest[k] for k in ("pt_date", "window_idx", "label_bjt", "settled_at")}
             bulletin["window_label"] = f"第 {latest['window_idx']} 锅 ({latest['label_bjt']})" if latest["label_bjt"] else f"第 {latest['window_idx']} 锅"
             bulletin["participants"] = participants

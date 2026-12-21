@@ -1562,7 +1562,7 @@ __THEME_SHARED_CSS__
   <section id="tab-keys" class="panel">
     <div class="page-head">
       <div class="row-flex">
-        <button class="btn btn-primary" onclick="openModal('modalNewKey')">签发密钥</button>
+        <button class="btn btn-primary" onclick="openKeyModal(null)">签发密钥</button>
         <button class="btn btn-ghost" onclick="loadKeysTab()">刷新</button>
       </div>
     </div>
@@ -1691,7 +1691,7 @@ __THEME_SHARED_CSS__
             <div class="lot-adv-grid">
               <div>
                 <label class="fld">号池安全投放系数 (0.1~1.0)</label>
-                <input id="lot_pool_safety_ratio" type="number" step="0.05" min="0.1" max="1" value="0.85" oninput="syncLotUi()" />
+                <input id="lot_pool_safety_ratio" type="number" step="0.05" min="0.1" max="1" value="1.0" oninput="syncLotUi()" />
               </div>
               <div>
                 <label class="fld">反比权重指数 alpha</label>
@@ -2342,17 +2342,13 @@ __THEME_SHARED_CSS__
 
 <div class="modal-bg" id="modalNewKey" onclick="if(event.target===this)closeModal('modalNewKey')">
   <div class="modal">
-    <h3><span>签发手工独立 Key</span><button class="btn btn-ghost btn-sm" onclick="closeModal('modalNewKey')" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
+    <h3><span id="mkModalTitle">签发手工独立 Key</span><button class="btn btn-ghost btn-sm" onclick="closeModal('modalNewKey')" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
+    <input type="hidden" id="mkEditKeyId" value="" />
     <div class="modal-grid-2">
       <div style="grid-column: 1 / -1;"><label class="fld">备注名</label><input id="mkName" placeholder="如 亲友A" /></div>
       <div><label class="fld">每分钟限速 (RPM)</label><input id="mkRpm" type="number" value="10" /></div>
       <div><label class="fld">生命周期总次 (-1 不限)</label><input id="mkTotal" type="number" value="-1" /></div>
-      <div><label class="fld">4-carbon 日额</label><input id="mk4C" type="number" value="25" /></div>
-      <div><label class="fld">4-neon 日额</label><input id="mk4N" type="number" value="25" /></div>
-      <div><label class="fld">helium 日额</label><input id="mk4He" type="number" value="50" /></div>
-      <div><label class="fld">4-hydrogen 日额</label><input id="mk4H" type="number" value="50" /></div>
-      <div><label class="fld">3.8-flash 日额</label><input id="mkFlash" type="number" value="50" /></div>
-      <div>
+      <div id="mkExpWrap" style="grid-column: 1 / -1;">
         <label class="fld">有效期</label>
         <select id="mkExpHours">
           <option value="">永久有效</option><option value="24">1 天</option>
@@ -2360,13 +2356,15 @@ __THEME_SHARED_CSS__
         </select>
       </div>
     </div>
+    <div class="muted" style="font-size:0.74rem; margin:10px 0 6px;">日额填 0 不占用摇号公池；填 -1 按实际调用扣减</div>
+    <div class="modal-grid-2" id="mkBucketsGrid"></div>
     <div style="margin-top:10px;">
       <label class="fld">模型白名单（留空全部可用，逗号分隔）</label>
       <input id="mkModels" class="mono" placeholder="留空表示全部模型可用" />
     </div>
     <div class="row-flex" style="justify-content:flex-end; margin-top:14px;">
       <button class="btn btn-ghost" onclick="closeModal('modalNewKey')">取消</button>
-      <button class="btn btn-primary" onclick="createManualKey()">创建并复制 Key</button>
+      <button class="btn btn-primary" id="mkSubmitBtn" onclick="createManualKey()">创建并复制 Key</button>
     </div>
   </div>
 </div>
@@ -2399,7 +2397,7 @@ __THEME_SHARED_CSS__
       <div style="grid-column: 1 / -1;"><label class="fld">展示名称</label><input id="bkName" placeholder="pg-gemini-3.7-flash" /></div>
       <div><label class="fld">最低起申 (min_claim)</label><input id="bkMinClaim" type="number" min="1" value="10" /></div>
       <div><label class="fld">最高申请 (max_claim)</label><input id="bkMaxClaim" type="number" min="1" value="30" /></div>
-      <div><label class="fld">总池覆写 (-1=自动85%)</label><input id="bkPoolOverride" type="number" min="-1" value="-1" /></div>
+      <div><label class="fld">总池覆写 (-1=自动100%)</label><input id="bkPoolOverride" type="number" min="-1" value="-1" /></div>
       <div><label class="fld">默认日额 (0关/-1不限)</label><input id="bkLimit" type="number" value="25" /></div>
       <div style="grid-column: 1 / -1;"><label class="fld">匹配关键词（逗号分隔，如 gemini-3.7-flash）</label><input id="bkPatterns" class="mono" placeholder="gemini-3.7-flash" /></div>
     </div>
@@ -4091,8 +4089,11 @@ function renderKeysOverview(d) {
       (uRows || '<tr><td colspan="10" class="muted tc">暂无 Discord 领取记录</td></tr>') + '</tbody>';
     syncDuSelectionUi();
 
+    window._KEYS_BY_ID = {};
     const kRows = (d.keys || []).map(k => {
+      window._KEYS_BY_ID[k.id] = k;
       const stCls = k.status_label === 'active' ? 'b-ok' : (k.status_label === 'disabled' ? 'b-warn' : 'b-err');
+      const isManual = k.owner_type === 'manual' || !k.discord_id;
       return `<tr>
         <td><b>${escAttr(k.name)}</b><div class="muted mono" style="font-size:0.76rem;">${escAttr(k.owner_type)} · ${escAttr(k.key_preview)}</div></td>
         <td class="tc nowrap">
@@ -4109,6 +4110,7 @@ function renderKeysOverview(d) {
           </button>
         </td>
         <td class="tc"><div class="row-flex jc">
+          ${isManual ? `<button class="btn btn-ghost btn-sm" onclick="openKeyModal(window._KEYS_BY_ID[${k.id}])">编辑</button>` : ''}
           <button class="btn btn-tonal btn-sm" data-kv="${escAttr(k.key_value)}" onclick="navigator.clipboard.writeText(this.dataset.kv);toast('已复制 Key')">复制</button>
           <button class="btn btn-red btn-sm" onclick="deleteKey(${k.id})">删除</button>
         </div></td>
@@ -4119,29 +4121,110 @@ function renderKeysOverview(d) {
       (kRows || '<tr><td colspan="5" class="muted tc">暂无 API Key</td></tr>') + '</tbody>';
   } catch (e) { toast(e.message); }
 }
+const MK_DEFAULT_BUCKETS = [
+  ['pg-gemini-4-carbon', 25],
+  ['pg-gemini-4-neon', 25],
+  ['pg-gemini-helium', 50],
+  ['pg-gemini-4-hydrogen', 50],
+  ['pg-gemini-3.8-flash', 50],
+  ['pg-gemini-3.1-pro-preview', 0],
+  ['pg-gemini-3.6-flash', 0],
+  ['pg-gemini-3-flash-preview', 0],
+  ['pg-gemini-3.5-flash-lite', 0],
+  ['pg-gemini-3.1-flash-lite', 0],
+  ['pg-gemini-robotics-er-2-preview', 0],
+];
+const MK_DEFAULT_VAL_MAP = Object.fromEntries(MK_DEFAULT_BUCKETS);
+function mkShortModelLabel(bid) {
+  return String(bid || '')
+    .replace(/^pg-gemini-/, '')
+    .replace(/-preview$/, '');
+}
+function mkResolvedBuckets() {
+  const list = [];
+  const seen = new Set();
+  const live = Array.isArray(window._BUCKETS) ? window._BUCKETS.filter(b => b && b.enabled !== false && b.id) : [];
+  for (const b of live) {
+    const id = String(b.id);
+    if (!seen.has(id)) { seen.add(id); list.push(id); }
+  }
+  for (const [id] of MK_DEFAULT_BUCKETS) {
+    if (!seen.has(id)) { seen.add(id); list.push(id); }
+  }
+  return list;
+}
+function renderMkBucketsGrid(valuesMap, isEdit) {
+  const grid = document.getElementById('mkBucketsGrid');
+  if (!grid) return;
+  const ids = mkResolvedBuckets();
+  const ov = (valuesMap && typeof valuesMap === 'object') ? valuesMap : {};
+  grid.innerHTML = ids.map(bid => {
+    let val;
+    if (isEdit) val = ov[bid] != null ? Number(ov[bid]) : 0;
+    else val = ov[bid] != null ? Number(ov[bid]) : (MK_DEFAULT_VAL_MAP[bid] != null ? MK_DEFAULT_VAL_MAP[bid] : 0);
+    if (!Number.isFinite(val)) val = 0;
+    return `<div><label class="fld" title="${escAttr(bid)}">${escAttr(mkShortModelLabel(bid))} 日额</label><input type="number" data-mk-bucket="${escAttr(bid)}" value="${val}" /></div>`;
+  }).join('');
+}
+async function openKeyModal(keyObj = null) {
+  if (!Array.isArray(window._BUCKETS) || !window._BUCKETS.length) {
+    try {
+      const tr = await api('/__zy/admin/tier-reference');
+      if (tr && Array.isArray(tr.buckets)) window._BUCKETS = tr.buckets;
+    } catch {}
+  }
+  const isEdit = Boolean(keyObj && keyObj.id != null);
+  document.getElementById('mkEditKeyId').value = isEdit ? String(keyObj.id) : '';
+  document.getElementById('mkModalTitle').textContent = isEdit ? '编辑独立 Key' : '签发手工独立 Key';
+  document.getElementById('mkSubmitBtn').textContent = isEdit ? '保存修改' : '创建并复制 Key';
+  const expWrap = document.getElementById('mkExpWrap');
+  if (expWrap) expWrap.classList.toggle('hidden', isEdit);
+  document.getElementById('mkName').value = isEdit ? (keyObj.name || '') : '';
+  document.getElementById('mkRpm').value = isEdit ? String(keyObj.rpm_override != null ? keyObj.rpm_override : 10) : '10';
+  document.getElementById('mkTotal').value = isEdit ? String(keyObj.total_limit != null ? keyObj.total_limit : -1) : '-1';
+  document.getElementById('mkExpHours').value = '';
+  const am = isEdit ? (Array.isArray(keyObj.allowed_models) ? keyObj.allowed_models.join(', ') : String(keyObj.allowed_models || '')) : '';
+  document.getElementById('mkModels').value = am;
+  renderMkBucketsGrid(isEdit ? keyObj.bucket_limits_override : null, isEdit);
+  openModal('modalNewKey');
+}
+function mkParseNum(el, fb) {
+  if (!el) return fb;
+  const raw = String(el.value).trim();
+  if (raw === '') return fb;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : fb;
+}
 async function createManualKey() {
+  const editId = document.getElementById('mkEditKeyId') ? document.getElementById('mkEditKeyId').value.trim() : '';
   const expH = document.getElementById('mkExpHours').value;
   const models = document.getElementById('mkModels').value.split(',').map(s => s.trim()).filter(Boolean);
+  const limits = {};
+  document.querySelectorAll('#mkBucketsGrid input[data-mk-bucket]').forEach(inp => {
+    const bid = inp.getAttribute('data-mk-bucket');
+    if (bid) limits[bid] = mkParseNum(inp, 0);
+  });
   const body = {
     name: document.getElementById('mkName').value.trim() || 'friend',
-    bucket_limits_override: {
-      'pg-gemini-4-carbon': Number(document.getElementById('mk4C').value || 25),
-      'pg-gemini-4-neon': Number(document.getElementById('mk4N').value || 25),
-      'pg-gemini-helium': Number(document.getElementById('mk4He').value || 50),
-      'pg-gemini-4-hydrogen': Number(document.getElementById('mk4H').value || 50),
-      'pg-gemini-3.8-flash': Number(document.getElementById('mkFlash').value || 50),
-    },
-    rpm_override: Number(document.getElementById('mkRpm').value || 10),
-    total_limit: Number(document.getElementById('mkTotal').value || -1),
-    expires_in_hours: expH ? Number(expH) : null,
+    bucket_limits_override: limits,
+    rpm_override: mkParseNum(document.getElementById('mkRpm'), 10),
+    total_limit: mkParseNum(document.getElementById('mkTotal'), -1),
     allowed_models: models,
   };
   try {
-    const r = await api('/__zy/admin/keys', {
-      method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body)
-    });
-    await navigator.clipboard.writeText(r.key.key_value).catch(() => {});
-    toast('已创建并复制: ' + r.key.key_preview);
+    if (editId) {
+      await api(`/__zy/admin/keys/${encodeURIComponent(editId)}`, {
+        method: 'PATCH', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body)
+      });
+      toast('已保存独立 Key 修改');
+    } else {
+      body.expires_in_hours = expH ? Number(expH) : null;
+      const r = await api('/__zy/admin/keys', {
+        method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body)
+      });
+      await navigator.clipboard.writeText(r.key.key_value).catch(() => {});
+      toast('已创建并复制: ' + r.key.key_preview);
+    }
     closeModal('modalNewKey');
     loadKeysTab();
   } catch (e) { toast(e.message); }
@@ -4206,7 +4289,7 @@ const LOT_FIELD = {
 };
 const LOT_PRESETS = {
   minutes: [[15, '15 分钟'], [30, '30 分钟'], [45, '45 分钟'], [60, '60 分钟']],
-  safety: [[0.70, '70%'], [0.85, '85% 推荐'], [0.95, '95%'], [1.00, '100%']],
+  safety: [[0.70, '70%'], [0.85, '85%'], [0.95, '95%'], [1.00, '100% 推荐']],
   alpha: [[0.8, '0.8 温和'], [1.2, '1.2 标准'], [1.8, '1.8 抑大额']],
   pity: [[1.0, '1.0x 关'], [1.25, '1.25x'], [1.5, '1.5x 强']],
   penalty: [[0.7, '0.7x 轻'], [0.5, '0.5x'], [0.3, '0.3x 严']],
@@ -4405,7 +4488,7 @@ function renderAdminLotteryPanel(lot) {
   document.getElementById('lot_enabled').value = cfg.enabled ? '1' : '0';
   document.getElementById('lot_window_times_bjt').value = cfg.window_times_bjt || '16:00,20:00,00:00,10:00';
   document.getElementById('lot_window_minutes').value = cfg.window_minutes ?? 30;
-  document.getElementById('lot_pool_safety_ratio').value = cfg.pool_safety_ratio ?? 0.85;
+  document.getElementById('lot_pool_safety_ratio').value = cfg.pool_safety_ratio ?? 1.0;
   document.getElementById('lot_weight_alpha').value = cfg.weight_alpha ?? 1.2;
   document.getElementById('lot_pity_multiplier').value = cfg.pity_multiplier ?? 1.25;
   document.getElementById('lot_penalty_factor').value = cfg.penalty_factor ?? 0.5;
@@ -4466,7 +4549,7 @@ async function saveLotteryConfig() {
     enabled: document.getElementById('lot_enabled').value === '1',
     window_times_bjt: document.getElementById('lot_window_times_bjt').value.trim(),
     window_minutes: Number(document.getElementById('lot_window_minutes').value || 30),
-    pool_safety_ratio: Number(document.getElementById('lot_pool_safety_ratio').value || 0.85),
+    pool_safety_ratio: Number(document.getElementById('lot_pool_safety_ratio').value || 1.0),
     weight_alpha: Number(document.getElementById('lot_weight_alpha').value || 1.2),
     pity_multiplier: Number(document.getElementById('lot_pity_multiplier').value || 1.25),
     penalty_factor: Number(document.getElementById('lot_penalty_factor').value || 0.5),
@@ -4540,13 +4623,20 @@ async function loadModelsTab() {
     ]);
     window._BUCKETS = d.buckets || [];
     renderAdminLotteryPanel(lotRes);
+    const lotPoolMap = {};
+    if (lotRes && Array.isArray(lotRes.pools)) {
+      lotRes.pools.forEach(p => { if (p && p.id) lotPoolMap[p.id] = p; });
+    }
     document.getElementById('bucketsGrid').innerHTML = window._BUCKETS.map((b, idx) => {
       const fullTitle = b.display_name || b.id;
       const shortTitle = shortBucketTitle(b.display_name, b.id);
       const minC = b.min_claim ?? 10;
       const maxC = b.max_claim ?? 30;
       const ov = b.daily_pool_override ?? -1;
-      const poolText = ov >= 0 ? `每日总池: ${ov} (手动)` : '每日总池: 自动 85%';
+      const lp = lotPoolMap[b.id] || null;
+      const resv = lp ? Number(lp.manual_reserved_quota || 0) : 0;
+      const basePoolText = ov >= 0 ? `每日总池: ${ov} (手动)` : (lp && lp.daily_pool_total != null ? `每日总池: ${lp.daily_pool_total}` : '每日总池: 自动 100%');
+      const poolText = resv > 0 ? `${basePoolText} · 已扣独立Key ${resv}` : basePoolText;
       const tipText = `${fullTitle}｜固定日额 ${b.default_daily_limit < 0 ? '不限' : b.default_daily_limit}｜匹配关键词：${(b.match_patterns || []).join(', ') || b.id}`;
       return `<div class="kpi bucket-card">
         <div class="lbl" title="${escAttr(fullTitle)}">

@@ -515,10 +515,12 @@ class PeerSync:
             conn.execute("""DELETE FROM api_keys WHERE EXISTS (SELECT 1 FROM peer_tombstones
                 WHERE entity_type='api_key' AND entity_key=api_keys.key_id AND deleted_at>=api_keys.updated_at)""")
             for table, keys in _TABLES.items():
-                columns = [r[1] for r in conn.execute(f"PRAGMA table_info({table})")
-                           if r[1] != "id" or "id" in keys]
+                # Peers may run different schema versions. Keep local surrogate IDs local.
+                table_cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+                if "id" not in keys:
+                    table_cols.discard("id")
                 for incoming in snapshot.get(table, []):
-                    row = {k: incoming[k] for k in columns if k in incoming}
+                    row = {k: v for k, v in incoming.items() if k in table_cols}
                     values = tuple(row[k] for k in keys)
                     if table == "system_settings" and values[0] in _LOCAL_SETTINGS:
                         continue
