@@ -443,6 +443,8 @@ _REASONING_EFFORT_TO_LEVEL: dict[str, ThinkingLevel] = {
     "LOW": ThinkingLevel.LOW,
     "MEDIUM": ThinkingLevel.MEDIUM,
     "HIGH": ThinkingLevel.HIGH,
+    "XHIGH": ThinkingLevel.XHIGH,
+    "EXTRA_HIGH": ThinkingLevel.XHIGH,
 }
 
 
@@ -686,18 +688,18 @@ def _normalize_gemini_safety_settings(
         if raw_cat is None or raw_thresh is None:
             if drop_unsupported:
                 continue
-            raise ValueError(f"Unsupported safety setting entry: {item!r}")
+            raise ValueError("Unsupported safety setting entry")
 
         category = _GEMINI_SAFETY_CATEGORY_MAP.get(str(raw_cat).strip().upper())
         if category is None:
             if drop_unsupported:
                 continue
-            raise ValueError(f"Unsupported safety category: {raw_cat}")
+            raise ValueError("Unsupported safety category")
         threshold = _GEMINI_SAFETY_THRESHOLD_MAP.get(str(raw_thresh).strip().upper())
         if threshold is None:
             if drop_unsupported:
                 continue
-            raise ValueError(f"Unsupported safety threshold: {raw_thresh}")
+            raise ValueError("Unsupported safety threshold")
         normalized.append([None, None, category, threshold])
     return normalized
 
@@ -708,11 +710,21 @@ def normalize_gemini_request(
     if not req.contents:
         raise ValueError("contents is required")
 
-    model = (
-        requested_model
-        if requested_model.startswith("models/")
-        else f"models/{requested_model}"
+    from aistudio_api.application.gggateway_catalog import (
+        clamp_thinking_level,
+        parse_model_name,
     )
+    from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
+
+    parsed_gg = parse_model_name(requested_model)
+    suffix_thinking_level: str | None = None
+    if parsed_gg is not None:
+        upstream_id = parsed_gg.upstream_model
+        suffix_thinking_level = parsed_gg.thinking_level
+    else:
+        upstream_id = requested_model.removeprefix("models/")
+    disc_info = model_discovery.get_cached_model_info(upstream_id)
+    model = f"models/{upstream_id}"
     contents: list[AistudioContent] = []
 
     for content in req.contents:
@@ -999,9 +1011,14 @@ def normalize_gemini_request(
                 generation_config.mediaResolution
             )
         if generation_config.thinkingConfig is not None:
-            normalized_thinking = _normalize_gemini_thinking_config(
-                generation_config.thinkingConfig
-            )
+            tc_raw = generation_config.thinkingConfig
+            if isinstance(tc_raw, dict):
+                raw_lv = tc_raw.get("thinkingLevel", tc_raw.get("thinking_level", tc_raw.get("level")))
+                if isinstance(raw_lv, str) and raw_lv.strip().upper() not in ("NONE", "OFF", "DISABLE", "DISABLED"):
+                    clamped_tc = clamp_thinking_level(raw_lv, upstream_id, disc_info)
+                    if clamped_tc:
+                        tc_raw = {**tc_raw, "thinkingLevel": clamped_tc}
+            normalized_thinking = _normalize_gemini_thinking_config(tc_raw)
             if normalized_thinking is not None:
                 generation_config_overrides["thinking_config"] = normalized_thinking
             elif "thinking_config" in generation_config_overrides:
@@ -1070,14 +1087,21 @@ def normalize_gemini_request(
                 effective_effort = _lv
         except Exception:  # noqa: BLE001
             pass
-    if effective_effort is not None and (
+    if suffix_thinking_level is not None:
+        clamped_suffix = clamp_thinking_level(suffix_thinking_level, upstream_id, disc_info) or suffix_thinking_level
+        parsed_lv = _parse_thinking_level(clamped_suffix)
+        if parsed_lv is not None:
+            if generation_config_overrides is None:
+                generation_config_overrides = {}
+            generation_config_overrides["thinking_config"] = AistudioThinkingConfig(
+                level=parsed_lv, mode=1
+            ).to_wire()
+    elif effective_effort is not None and (
         generation_config is None or generation_config.thinkingConfig is None
     ):
-        level = _parse_thinking_level(effective_effort)
-        # MINIMAL 只有部分模型支持，实测 gemini-4-neon 会直接 400
-        # （"Thinking level MINIMAL is not supported"）。统一降级到 LOW，
-        # 避免「面板选了最小档 → 该模型所有请求都失败」。
-        if level is ThinkingLevel.MINIMAL:
+        clamped_eff = clamp_thinking_level(str(effective_effort), upstream_id, disc_info)
+        level = _parse_thinking_level(clamped_eff or effective_effort)
+        if clamped_eff is None and level is ThinkingLevel.MINIMAL:
             level = ThinkingLevel.LOW
         if level is not None:
             if generation_config_overrides is None:

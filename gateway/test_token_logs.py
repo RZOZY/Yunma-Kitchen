@@ -14,6 +14,7 @@ import atexit
 import json
 import os
 import sys
+import tempfile
 import time
 import unittest
 import uuid
@@ -22,25 +23,20 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent))
 
-# 本沙箱不允许写「进程新建的子目录」，但允许在工作区根目录建/删文件，
-# 所以临时文件直接放在网关目录下，用一次性前缀，退出时清理。
-_RUN = uuid.uuid4().hex[:8]
+_TEMP = tempfile.TemporaryDirectory(prefix="egg-gateway-tests-")
+_DATA = Path(_TEMP.name)
 
 
 def _tmp_path(name: str) -> Path:
-    return HERE / ("_gwtmp_%s_%s" % (_RUN, name))
+    return _DATA / name
 
 
-def _cleanup_tmp() -> None:
-    for path in HERE.glob("_gwtmp_%s_*" % _RUN):
-        try:
-            path.unlink()
-        except Exception:
-            pass
-
-
-atexit.register(_cleanup_tmp)
+atexit.register(_TEMP.cleanup)
+os.environ["EGG_DATA_DIR"] = str(_DATA)
+os.environ["GATEWAY_DB_PATH"] = str(_tmp_path("egg_relay.db"))
+os.environ["GATEWAY_PUBLIC_REQUIRE_PORTAL"] = "0"
 os.environ["GATEWAY_CACHE_FILE"] = str(_tmp_path("responses.json"))
 os.environ["GATEWAY_QUOTA_FILE"] = str(_tmp_path("quotas.json"))
 os.environ["GATEWAY_TOKENS_FILE"] = str(_tmp_path("tokens.json"))
@@ -52,7 +48,7 @@ os.environ["GATEWAY_QUOTA"] = "0"  # 测试不关心配额
 from fastapi.testclient import TestClient  # noqa: E402
 
 import cache_store  # noqa: E402
-import gateway  # noqa: E402
+from gateway import gateway  # noqa: E402
 import log_store  # noqa: E402
 
 ADMIN_HOST = "http://admin.example.com"
@@ -908,8 +904,11 @@ class TestQuickTunnel(unittest.TestCase):
         r = self.quick.get("/v1/models", headers={"Authorization": KEY})
         self.assertEqual(r.status_code, 200)
 
-    def test_quick_host_rejects_non_v1_and_admin_paths(self):
-        for path in ("/", "/console", "/console/log", "/login", "/logs",
+    def test_quick_host_serves_public_portal_and_rejects_admin_paths(self):
+        root = self.quick.get("/")
+        self.assertEqual(root.status_code, 200)
+        self.assertEqual(root.content, self.quick.get("/portal").content)
+        for path in ("/admin", "/admin-legacy", "/console", "/console/log", "/login", "/logs",
                      "/quota", "/slug", "/__gateway/logs"):
             r = self.quick.get(path)
             self.assertEqual(r.status_code, 404, path)
@@ -964,7 +963,8 @@ class TestNativeAdminUi(unittest.TestCase):
             client.cookies.set("gw_admin", "adm-native", domain=domain)
             ok = client.get(f"{ADMIN_HOST}/admin")
             self.assertEqual(ok.status_code, 200)
-            self.assertIn("Egg Relay", ok.text)
+            self.assertIn("/__zy/admin/upstreams", ok.text)
+            self.assertIn("Egg Relay", client.get(f"{ADMIN_HOST}/admin-legacy").text)
         finally:
             gateway._ADMIN_SESSIONS.pop("adm-native", None)
 
@@ -1294,7 +1294,7 @@ class TestOpenSourceOutOfBox(unittest.TestCase):
         try:
             client = TestClient(gateway.app, base_url=ADMIN_HOST)
             client.cookies.set("gw_admin", "ut-oss2", domain="admin.example.com")
-            html = client.get("/admin").text
+            html = client.get("/admin-legacy").text
             self.assertIn("btn-quick-rotate", html)
             self.assertNotIn("New API 会话已过期", html)
         finally:
@@ -1385,7 +1385,7 @@ class TestOpenSourceOutOfBox(unittest.TestCase):
             self.assertIn("/upstream/assets/idx.js", resp.text)
             self.assertNotIn("x-frame-options", {k.lower() for k in resp.headers.keys()})
 
-            ui_html = adm.get("/admin").text
+            ui_html = adm.get("/admin-legacy").text
             self.assertIn('data-tab="upstream"', ui_html)
             self.assertIn("admin-access-box", ui_html)
             self.assertIn("ov-upstream-box", ui_html)

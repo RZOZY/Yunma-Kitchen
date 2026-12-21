@@ -1,23 +1,23 @@
-"""Unit tests for automatic pruning of unusable and duplicate accounts."""
+"""Unit tests verifying non-destructive account lifecycle (zero auto-delete) and in-place re-import."""
 
 from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import HTTPException
 
 from aistudio_api.api import app as app_module
-from aistudio_api.api import routes_accounts
-from aistudio_api.api.routes_accounts import ProbeAndImportRequest, probe_and_import
+from aistudio_api.api.routes_accounts import (
+    ProbeAndImportRequest,
+    probe_and_import,
+    reload_accounts,
+)
 from aistudio_api.api.state import runtime_state
 from aistudio_api.application import api_service_gemini as gemini
-from aistudio_api.application.account_orchestrator import (
-    purge_existing_unusable_accounts,
-    purge_unusable_account,
-)
+from aistudio_api.application.account_orchestrator import purge_unusable_account
 from aistudio_api.application.account_rotator import AccountRotator
 from aistudio_api.application.account_service import AccountService
 from aistudio_api.domain.errors import SessionExpiredError
@@ -30,11 +30,12 @@ def _cookies_state(sid: str) -> dict[str, object]:
         "cookies": [
             {"name": "SID", "value": sid},
             {"name": "SAPISID", "value": f"sap-{sid}"},
+            {"name": "OSID", "value": f"osid-{sid}"},
         ]
     }
 
 
-def test_save_account_deduplicates_by_email_across_auth_user_shift(tmp_path):
+def test_save_account_deduplicates_by_email_and_initializes_last_rotated_at(tmp_path):
     store = AccountStore(accounts_dir=tmp_path / "accounts")
     first = store.save_account(
         name="Google Account (u/0)",
@@ -46,6 +47,8 @@ def test_save_account_deduplicates_by_email_across_auth_user_shift(tmp_path):
         group="vip",
         notes="keep-me",
     )
+    assert first.last_rotated_at is not None and first.last_rotated_at > 0
+
     updated = store.save_account(
         name="Google Account (u/1)",
         email="user@example.com",
@@ -65,114 +68,34 @@ def test_save_account_deduplicates_by_email_across_auth_user_shift(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_purge_existing_unusable_accounts_cleans_expired_empty_and_duplicates(
-    tmp_path,
-):
-    store = AccountStore(accounts_dir=tmp_path / "accounts")
-    service = AccountService(store)
-
-    expired_acc = service.save_account_from_cookies(
-        name="Expired",
-        email="dead@example.test",
-        storage_state=_cookies_state("sid-dead"),
-        auth_user="0",
-        cookie_id="c1",
-    )
-    empty_acc = service.save_account_from_cookies(
-        name="Empty",
-        email="empty@example.test",
-        storage_state={"cookies": []},
-        auth_user="1",
-        cookie_id="c1",
-    )
-    dup_old = store.save_account(
-        name="Dup Old",
-        email="dup1@example.test",
-        storage_state=_cookies_state("sid-dup1"),
-        auth_user="2",
-        cookie_id="c1",
-    )
-    # Force an old duplicate record sharing the same email as dup_old.
-    dup_new = store.save_account(
-        name="Dup New",
-        email="dup1@example.test",
-        storage_state=_cookies_state("sid-dup2"),
-        account_id="acc_dup_newer",
-        auth_user="0",
-        cookie_id="c2",
-    )
-    healthy_acc = service.save_account_from_cookies(
-        name="Healthy",
-        email="healthy@example.test",
-        storage_state=_cookies_state("sid-ok"),
-        auth_user="3",
-        cookie_id="c2",
-    )
-    disabled_acc = service.save_account_from_cookies(
-        name="Disabled",
-        email="disabled@example.test",
-        storage_state=_cookies_state("sid-disabled"),
-        auth_user="4",
-        cookie_id="c2",
-        enabled=False,
-    )
-
-    rotator = AccountRotator(store)
-    rotator.record_session_expired(expired_acc.id, model="gemini-3.8-flash")
-    rotator._model_pool["gemini-3.8-flash"] = [expired_acc.id, healthy_acc.id]
-    rotator._model_cursor["gemini-3.8-flash"] = expired_acc.id
-    rotator._model_cursor["gemini-legacy"] = "acc_ghost_cursor_only"
-    assert "acc_ghost_cursor_only" in rotator.cleanup_ghost_accounts()
-    assert rotator.get_model_cursor("gemini-legacy") is None
-
-    service.set_active_account(expired_acc.id)
-    session = GatewaySession()
-    await service.activate_account(expired_acc.id, session)
-    client = SimpleNamespace(session=session)
-
-    deleted_ids = await purge_existing_unusable_accounts(
-        probe_sessions=False,
-        account_service=service,
-        rotator=rotator,
-        client=client,
-    )
-
-    assert set(deleted_ids) == {expired_acc.id, empty_acc.id, dup_old.id}
-    remaining_ids = {a.id for a in service.list_accounts()}
-    assert remaining_ids == {dup_new.id, healthy_acc.id, disabled_acc.id}
-    assert rotator.get_model_cursor("gemini-3.8-flash") == healthy_acc.id
-    assert expired_acc.id not in rotator._model_pool["gemini-3.8-flash"]
-    assert not (tmp_path / "accounts" / expired_acc.id).exists()
-    active_now = service.get_active_account()
-    assert active_now is not None and active_now.id in {dup_new.id, healthy_acc.id}
-
-
-@pytest.mark.asyncio
-async def test_purge_unusable_account_respects_cookie_generation_guard(tmp_path):
+async def test_purge_unusable_account_is_strictly_non_destructive(tmp_path):
     store = AccountStore(accounts_dir=tmp_path / "accounts")
     service = AccountService(store)
     acc = service.save_account_from_cookies(
-        name="Gen",
-        email="gen@example.test",
-        storage_state=_cookies_state("sid-new"),
-        cookie_id="cookie_new",
+        name="Retained",
+        email="keep@example.test",
+        storage_state=_cookies_state("sid-keep"),
+        cookie_id="cookie_keep",
     )
     rotator = AccountRotator(store)
 
     purged = await purge_unusable_account(
         acc.id,
         reason="session_expired",
-        expected_cookie_id="cookie_old",
+        expected_cookie_id="cookie_keep",
         account_service=service,
         rotator=rotator,
         client=None,
     )
     assert purged is False
     assert service.get_account(acc.id) is not None
+    assert (tmp_path / "accounts" / acc.id / "auth.json").is_file()
 
 
 @pytest.mark.asyncio
-async def test_runtime_session_expired_auto_deletes_account(tmp_path, monkeypatch):
+async def test_runtime_session_expired_marks_login_required_and_switches_without_deleting(
+    tmp_path, monkeypatch
+):
     store = AccountStore(accounts_dir=tmp_path / "accounts")
     service = AccountService(store)
     dead = service.save_account_from_cookies(
@@ -206,8 +129,9 @@ async def test_runtime_session_expired_auto_deletes_account(tmp_path, monkeypatc
         monkeypatch.setattr(runtime_state, "rotator", rotator)
         monkeypatch.setattr(runtime_state, "client", client)
         monkeypatch.setattr(
-            "aistudio_api.infrastructure.account.cookie_parser.probe_aistudio_session",
-            AsyncMock(return_value=(False, "signed_out")),
+            service,
+            "rotate_account_cookies",
+            AsyncMock(return_value={"ok": False, "status": 401, "updated": []}),
         )
         monkeypatch.setattr(gemini, "MAX_RETRIES", 1)
 
@@ -221,7 +145,9 @@ async def test_runtime_session_expired_auto_deletes_account(tmp_path, monkeypatc
             )
 
         assert err.value.status_code == 401
-        assert service.get_account(dead.id) is None
+        # Account MUST NOT be deleted from disk or registry!
+        assert service.get_account(dead.id) is not None
+        assert rotator.get_account_stats(dead.id).session_expired is True
         assert service.get_account(backup.id) is not None
         assert service.get_active_account().id == backup.id
     finally:
@@ -231,20 +157,21 @@ async def test_runtime_session_expired_auto_deletes_account(tmp_path, monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_probe_and_import_cleans_previously_expired_accounts(
+async def test_probe_and_import_preserves_other_accounts_and_revives_expired_account(
     tmp_path, monkeypatch
 ):
     store = AccountStore(accounts_dir=tmp_path / "accounts")
     service = AccountService(store)
-    old_dead = service.save_account_from_cookies(
-        name="Dead",
-        email="dead-gone@example.test",
-        storage_state=_cookies_state("sid-gone"),
+    old_expired = service.save_account_from_cookies(
+        name="OldExpired",
+        email="revive@example.test",
+        storage_state=_cookies_state("sid-old"),
         auth_user="0",
         cookie_id="c_old",
     )
     rotator = AccountRotator(store)
-    rotator.record_session_expired(old_dead.id)
+    rotator.record_session_expired(old_expired.id)
+    assert rotator.get_account_stats(old_expired.id).session_expired is True
     runtime = SimpleNamespace(client=SimpleNamespace(session=None), rotator=rotator)
 
     monkeypatch.setattr(
@@ -261,17 +188,44 @@ async def test_probe_and_import_cleans_previously_expired_accounts(
     )
 
     resp = await probe_and_import(
-        ProbeAndImportRequest(cookies="SID=sid-fresh; SAPISID=sap-fresh"),
+        ProbeAndImportRequest(cookies="SID=sid-fresh; SAPISID=sap-fresh; OSID=osid-fresh"),
         account_service=service,
         runtime_state=runtime,
     )
     assert resp.imported_count == 1
-    assert service.get_account(old_dead.id) is None
-    assert [a.email for a in service.list_accounts()] == ["fresh@example.test"]
+    # Existing expired account is retained (NOT deleted!) until admin explicitly deletes or re-logins
+    assert service.get_account(old_expired.id) is not None
+    assert {a.email for a in service.list_accounts()} == {"revive@example.test", "fresh@example.test"}
+
+    # Re-importing fresh cookies for revive@example.test updates in-place and clears session_expired!
+    monkeypatch.setattr(
+        "aistudio_api.infrastructure.account.cookie_parser.verify_makersuite_auth",
+        AsyncMock(return_value=(True, 200, "ok")),
+    )
+    monkeypatch.setattr(
+        "aistudio_api.infrastructure.account.cookie_parser.probe_account_benefit_tier",
+        AsyncMock(return_value="Ultra"),
+    )
+    resp_revive = await probe_and_import(
+        ProbeAndImportRequest(
+            cookies='{"SAPISID":"sap-revived","SID":"sid-revived","OSID":"osid-revived"}',
+            auth_user="0",
+            email="revive@example.test",
+        ),
+        account_service=service,
+        runtime_state=runtime,
+    )
+    assert resp_revive.imported_count == 1
+    assert resp_revive.accounts[0].id == old_expired.id
+    assert resp_revive.accounts[0].tier == "Ultra"
+    assert rotator.get_account_stats(old_expired.id).session_expired is False
+
+    reload_res = await reload_accounts(account_service=service, runtime_state=runtime)
+    assert reload_res["ok"] is True and reload_res["account_count"] == 2
 
 
 @pytest.mark.asyncio
-async def test_background_probe_signed_out_deletes_unusable_account(
+async def test_background_rotation_401_marks_expired_only_on_rpc_401_and_never_deletes(
     tmp_path, monkeypatch
 ):
     from aistudio_api.application import account_rotator, account_service
@@ -280,12 +234,16 @@ async def test_background_probe_signed_out_deletes_unusable_account(
 
     store = AccountStore(accounts_dir=tmp_path / "accounts")
     service = AccountService(store)
-    dead = service.save_account_from_cookies(
+    acc = service.save_account_from_cookies(
         name="DeadBG",
         email="deadbg@example.test",
         storage_state=_cookies_state("sid-deadbg"),
         cookie_id="c_bg",
     )
+    # Force rotation due immediately
+    store._registry.accounts[acc.id].last_rotated_at = 1.0
+    store._save_registry(store._registry)
+
     rotator = AccountRotator(store)
     session = GatewaySession()
     client = SimpleNamespace(session=session, switch_auth=AsyncMock(), close=AsyncMock())
@@ -318,8 +276,8 @@ async def test_background_probe_signed_out_deletes_unusable_account(
     monkeypatch.setattr(app_module, "AIStudioClient", lambda: client)
     monkeypatch.setattr(
         cookie_parser,
-        "probe_aistudio_session",
-        AsyncMock(return_value=(False, "signed_out")),
+        "verify_makersuite_auth",
+        AsyncMock(return_value=(False, 401, "unauthenticated")),
     )
     monkeypatch.setattr(
         app_module,
@@ -336,7 +294,9 @@ async def test_background_probe_signed_out_deletes_unusable_account(
     try:
         async with app_module.lifespan(app_module.app):
             await asyncio.wait_for(cycle_finished.wait(), timeout=2.0)
-            assert service.get_account(dead.id) is None
+            # Account is RETAINED on disk & registry, only marked session_expired!
+            assert service.get_account(acc.id) is not None
+            assert rotator.get_account_stats(acc.id).session_expired is True
     finally:
         for t in tasks:
             t.cancel()

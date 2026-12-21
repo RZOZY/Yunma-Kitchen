@@ -37,7 +37,7 @@ from aistudio_api.infrastructure.utils.logger import get_logger
 
 logger = get_logger("thinking")
 
-LEVELS: tuple[str, ...] = ("off", "minimal", "low", "medium", "high")
+LEVELS: tuple[str, ...] = ("off", "minimal", "low", "medium", "high", "xhigh")
 DEFAULT_LEVEL = "low"
 
 _lock = threading.Lock()

@@ -5,8 +5,8 @@ logging:
   dump_to_file: false
   dump_dir: dumps
 rotator:
-  max_retries: 2
-  strategy: round_robin
+  max_retries: 3
+  strategy: quota_balanced
   stickiness_bonus: 400
   stickiness_threshold: 0.8
   drip_penalty: 500
@@ -32,7 +32,8 @@ paid_model_rules:
       - Ultra_20X
   pro_required:
     contains:
-      - argon
+      - neon
+      - nano-banana
       - image
       - imagen
       - gemini-3.1-pro
@@ -48,6 +49,7 @@ model_defaults:
         contains:
           - image
           - imagen
+          - nano-banana
       is_image_model: true
       disable_safety_settings: true
     - name: video_models
@@ -146,17 +148,12 @@ tier_quotas:
           - neon
       daily_limit: 50
       daily_token_limit: 15000000
-    argon_models:
-      match:
-        contains:
-          - argon
-      daily_limit: 50
-      daily_token_limit: 15000000
     image_models:
       match:
         contains:
           - image
           - imagen
+          - nano-banana
       daily_limit: 50
     flash_11m_models:
       match:
@@ -191,12 +188,6 @@ tier_quotas:
           - neon
       daily_limit: 100
       daily_token_limit: 20000000
-    argon_models:
-      match:
-        contains:
-          - argon
-      daily_limit: 150
-      daily_token_limit: 20000000
     carbon_models:
       match:
         contains:
@@ -208,6 +199,7 @@ tier_quotas:
         contains:
           - image
           - imagen
+          - nano-banana
       daily_limit: 200
     video_models:
       match:
@@ -247,12 +239,6 @@ tier_quotas:
           - neon
       daily_limit: 100
       daily_token_limit: 20000000
-    argon_models:
-      match:
-        contains:
-          - argon
-      daily_limit: 150
-      daily_token_limit: 20000000
     carbon_models:
       match:
         contains:
@@ -264,6 +250,7 @@ tier_quotas:
         contains:
           - image
           - imagen
+          - nano-banana
       daily_limit: 200
     video_models:
       match:

@@ -140,6 +140,8 @@ class ImportCookiesResponse(BaseModel):
 class ProbeAndImportRequest(BaseModel):
     cookies: str
     name_prefix: str | None = None
+    auth_user: str | None = None
+    email: str | None = None
 
 
 class ProbeAndImportResponse(BaseModel):
@@ -796,20 +798,92 @@ async def cdp_import(
     return await import_cookies(payload, account_service, runtime_state)
 
 
+@router.post("/reload")
+async def reload_accounts(
+    account_service: AccountService = Depends(get_account_service),
+    runtime_state: RuntimeState = Depends(get_runtime_state),
+) -> dict[str, object]:
+    """从磁盘安全重载账号注册表与预设，同步更新内存调度器与活跃会话。"""
+    res = account_service.reload_from_disk()
+    accounts = account_service.list_accounts()
+    current_ids = {a.id for a in accounts}
+    rotator = getattr(runtime_state, "rotator", None)
+    if rotator is not None:
+        existing_stats = getattr(rotator, "_stats", {})
+        for stale_id in list(existing_stats.keys()):
+            if stale_id not in current_ids:
+                rotator.remove_account(stale_id)
+        for acc in accounts:
+            rotator.add_account(acc.id)
+    client_obj = getattr(runtime_state, "client", None)
+    session = client_obj.session if client_obj is not None else None
+    active = account_service.get_active_account()
+    if session is not None:
+        if active is not None:
+            auth_path = account_service.get_account_auth_path(active.id)
+            ctx = getattr(session, "active_context", None)
+            if auth_path is not None and str(getattr(ctx, "auth_file", "") or "") != str(auth_path):
+                await session.switch_auth(str(auth_path))
+        else:
+            await session.switch_auth(None)
+    return res
+
+
 @router.post("/probe-import", response_model=ProbeAndImportResponse)
 async def probe_and_import(
     req: ProbeAndImportRequest,
     account_service: AccountService = Depends(get_account_service),
     runtime_state: RuntimeState = Depends(get_runtime_state),
 ) -> ProbeAndImportResponse:
-    """探测 Cookie 中的多个已登录账号并批量导入。"""
+    """探测 Cookie 中的多个已登录账号并批量导入（支持指定 /u/ 序号与本地 DOM 邮箱直传）。"""
     from aistudio_api.infrastructure.account.cookie_parser import (
+        calculate_sapisid_hash,
         parse_cookie_string,
+        parse_raw_cookies,
+        probe_account_benefit_tier,
+        probe_account_email,
         probe_google_accounts_infinite,
+        verify_makersuite_auth,
     )
 
     had_active_account = account_service.get_active_account() is not None
-    probed = await probe_google_accounts_infinite(req.cookies)
+    explicit_au = (req.auth_user or "").strip()
+    hint_email = (req.email or "").strip().lower() or None
+    cookie_dict = parse_raw_cookies(req.cookies)
+    if not cookie_dict:
+        raise HTTPException(status_code=400, detail="未能解析出有效的 Google Cookie")
+
+    probed: list[dict[str, object]] = []
+    if explicit_au != "":
+        if not explicit_au.isdigit():
+            raise HTTPException(status_code=400, detail="Google 账号序号必须是非负整数")
+        alive, rpc_code, _ = await verify_makersuite_auth(cookie_dict, auth_user=explicit_au)
+        if not alive:
+            raise HTTPException(status_code=400, detail=f"指定序号 u/{explicit_au} 登录凭据无效或已过期 (HTTP {rpc_code})")
+        em = hint_email
+        if not em:
+            with contextlib.suppress(Exception):
+                em = await probe_account_email(cookie_dict, auth_user=explicit_au)
+        tier = "Free"
+        with contextlib.suppress(Exception):
+            tier = await probe_account_benefit_tier(cookie_dict, auth_user=explicit_au) or "Free"
+        probed = [{"auth_user": explicit_au, "status_code": 200, "name": f"Google Account (u/{explicit_au})", "email": em, "tier": tier}]
+    else:
+        probed = await probe_google_accounts_infinite(req.cookies)
+        if not probed and calculate_sapisid_hash(cookie_dict):
+            alive, _, _ = await verify_makersuite_auth(cookie_dict, auth_user="0")
+            if alive:
+                em = hint_email
+                if not em:
+                    with contextlib.suppress(Exception):
+                        em = await probe_account_email(cookie_dict, auth_user="0")
+                tier = "Free"
+                with contextlib.suppress(Exception):
+                    tier = await probe_account_benefit_tier(cookie_dict, auth_user="0") or "Free"
+                probed = [{"auth_user": "0", "status_code": 200, "name": "Google Account (u/0)", "email": em, "tier": tier}]
+        elif len(probed) == 1 and hint_email and not probed[0].get("email"):
+            probed[0]["email"] = hint_email
+
     if not probed:
         raise HTTPException(status_code=400, detail="未探测到有效已登录 Google 账号")
 
@@ -831,17 +905,6 @@ async def probe_and_import(
             rotator.clear_cooldown(meta.id)
 
     client_obj = getattr(runtime_state, "client", None)
-    from aistudio_api.application.account_orchestrator import (
-        purge_existing_unusable_accounts,
-    )
-
-    await purge_existing_unusable_accounts(
-        probe_sessions=False,
-        account_service=account_service,
-        rotator=rotator,
-        client=client_obj,
-    )
-
     imported_accounts = [to_account_response(account) for account in metas]
 
     active_account = account_service.get_active_account()

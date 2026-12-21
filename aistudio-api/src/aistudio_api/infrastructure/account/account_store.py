@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import threading
+import time
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from os.path import basename, join, realpath
@@ -283,6 +284,60 @@ class AccountStore:
                 self._registry = Registry(accounts={})
             return self._registry
 
+    def reload_from_disk(self) -> dict[str, object]:
+        """刷新本地注册表与预设，文件未到齐时保留已有记录。"""
+        with self._lock:
+            current = self._registry or Registry(accounts={})
+            try:
+                data = json.loads(self._registry_path.read_text(encoding="utf-8"))
+                if not isinstance(data, dict) or not isinstance(data.get("accounts"), dict):
+                    raise ValueError("Invalid registry")
+                candidate = Registry.from_dict(data)
+                if len(candidate.accounts) != len(data["accounts"]):
+                    raise ValueError("Invalid account entry")
+                for aid, acc in list(candidate.accounts.items()):
+                    if acc.id != aid:
+                        raise ValueError("Account ID mismatch")
+                    directory = _safe_account_dir(self._accounts_dir, aid)
+                    if not (directory / "auth.json").is_file():
+                        if aid in current.accounts:
+                            candidate.accounts[aid] = current.accounts[aid]
+                        else:
+                            del candidate.accounts[aid]
+                        continue
+                    try:
+                        meta = json.loads((directory / "meta.json").read_text(encoding="utf-8"))
+                        if not isinstance(meta, dict):
+                            continue
+                        if not acc.email and meta.get("email"):
+                            acc.email = str(meta["email"])
+                        checked = float(meta.get("tier_checked_at") or 0)
+                        if meta.get("tier") and (
+                            checked > (acc.tier_checked_at or 0)
+                            or (not acc.tier_checked_at and acc.tier == "Free")
+                        ):
+                            acc.tier = str(meta["tier"])
+                            acc.tier_checked_at = checked or None
+                    except (OSError, ValueError, TypeError):
+                        continue
+                if candidate.active_account_id not in candidate.accounts:
+                    candidate.active_account_id = None
+                current = candidate
+            except (OSError, ValueError, TypeError):
+                pass
+            self._registry = current
+
+            if self._presets_path.is_file():
+                try:
+                    self._presets = self._read_presets(_load_system_presets_from_config())
+                except (OSError, ValueError, TypeError, KeyError):
+                    pass
+            return {
+                "ok": True,
+                "account_count": len(current.accounts),
+                "active_account_id": current.active_account_id,
+            }
+
     def _save_registry(self, registry: Registry) -> None:
         """保存注册表（线程安全+原子写入）。"""
         with self._lock:
@@ -437,7 +492,7 @@ class AccountStore:
             cookie_id=cookie_id or (existing_meta.cookie_id if existing_meta else None),
             tier=resolved_tier,
             tier_checked_at=existing_meta.tier_checked_at if existing_meta else None,
-            last_rotated_at=existing_meta.last_rotated_at if existing_meta else None,
+            last_rotated_at=time.time(),
             enabled=resolved_enabled,
             group=resolved_group,
             notes=resolved_notes,
@@ -828,6 +883,22 @@ class AccountStore:
         if defaults:
             self._save_presets(defaults)
 
+    def _read_presets(
+        self, system_presets: list[AccountPreset]
+    ) -> dict[str, AccountPreset]:
+        raw = json.loads(self._presets_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("Invalid presets")
+        presets = {
+            pid: AccountPreset.from_dict(data)
+            for pid, data in raw.items()
+            if isinstance(data, dict)
+        }
+        for preset in system_presets:
+            if preset.id not in presets or presets[preset.id].is_system:
+                presets[preset.id] = preset
+        return presets
+
     def _load_presets(self) -> dict[str, AccountPreset]:
         with self._lock:
             if self._presets is not None:
@@ -840,16 +911,7 @@ class AccountStore:
                 self._presets = defaults
                 return self._presets
             try:
-                raw = json.loads(self._presets_path.read_text(encoding="utf-8"))
-                presets: dict[str, AccountPreset] = {}
-                if isinstance(raw, dict):
-                    for pid, pdata in raw.items():
-                        if isinstance(pdata, dict):
-                            presets[str(pid)] = AccountPreset.from_dict(pdata)
-                for sys_p in sys_presets:
-                    if sys_p.id not in presets or presets[sys_p.id].is_system:
-                        presets[sys_p.id] = sys_p
-                self._presets = presets
+                self._presets = self._read_presets(sys_presets)
             except Exception:
                 self._presets = {p.id: p for p in sys_presets}
             return self._presets

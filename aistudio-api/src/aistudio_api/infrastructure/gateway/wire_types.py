@@ -33,6 +33,7 @@ class ThinkingLevel(IntEnum):
     MEDIUM = 2
     HIGH = 3
     MINIMAL = 4
+    XHIGH = 6
 
 
 class MediaResolution(IntEnum):

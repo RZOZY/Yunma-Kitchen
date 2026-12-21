@@ -35,14 +35,30 @@ from aistudio_api.infrastructure.utils.logger import get_logger
 
 logger = get_logger("model_filter")
 
-DEFAULT_VERSIONS = ("3.6", "3.8", "4")
+DEFAULT_VERSIONS = ("3", "3.1", "3.5", "3.6", "3.8", "4")
+_LEGACY_8_SET = frozenset(
+    {
+        "gemini-3.1-flash-lite",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-pro-preview",
+        "gemini-3.8-flash",
+        "gemini-4-carbon",
+        "gemini-4-helium",
+        "gemini-4-hydrogen",
+        "gemini-4-neon",
+    }
+)
 DEFAULT_WHITELIST_MODELS = (
+    "gemini-3-flash-preview",
     "gemini-3.1-flash-lite",
+    "gemini-3.1-pro-preview",
+    "gemini-3.5-flash-lite",
+    "gemini-3.6-flash",
     "gemini-3.8-flash",
-    "gemini-4-argon",
     "gemini-4-carbon",
     "gemini-4-hydrogen",
     "gemini-4-neon",
+    "gemini-helium",
 )
 _lock = threading.Lock()
 _cache: dict[str, Any] | None = None
@@ -56,11 +72,13 @@ def _default_config() -> dict[str, Any]:
     raw = os.getenv("AISTUDIO_OPENAI_MODEL_VERSIONS")
     if raw is None or not raw.strip():
         return {
-            "mode": "explicit",
+            "mode": "gggateway",
             "versions": list(DEFAULT_VERSIONS),
             "models": list(DEFAULT_WHITELIST_MODELS),
         }
     text = raw.strip()
+    if text.lower() in {"gggateway", "pg"}:
+        return {"mode": "gggateway", "versions": list(DEFAULT_VERSIONS), "models": list(DEFAULT_WHITELIST_MODELS)}
     if text.lower() in {"all", "*", "any"}:
         return {"mode": "all", "versions": [], "models": []}
     versions = [v.strip() for v in text.split(",") if v.strip()]
@@ -68,7 +86,7 @@ def _default_config() -> dict[str, Any]:
 
 
 def load() -> dict[str, Any]:
-    """读配置（带内存缓存）。"""
+    """读配置（带内存缓存，自动升级旧版 8 模型写死列表为 GGGateway 动态对话目录模式）。"""
     global _cache
     with _lock:
         if _cache is not None:
@@ -78,11 +96,16 @@ def load() -> dict[str, Any]:
     if path.is_file():
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-            cfg = {
-                "mode": str(data.get("mode") or "versions"),
-                "versions": [str(v) for v in (data.get("versions") or [])],
-                "models": [str(m) for m in (data.get("models") or [])],
-            }
+            loaded_mode = str(data.get("mode") or "gggateway").lower()
+            loaded_models = [str(m) for m in (data.get("models") or [])]
+            if loaded_mode == "explicit" and {m.lower() for m in loaded_models} == _LEGACY_8_SET:
+                cfg = _default_config()
+            else:
+                cfg = {
+                    "mode": loaded_mode,
+                    "versions": [str(v) for v in (data.get("versions") or [])],
+                    "models": loaded_models,
+                }
         except Exception as exc:  # noqa: BLE001
             logger.warning("读取模型过滤配置失败，用默认值: %s", exc)
             cfg = _default_config()
@@ -96,9 +119,9 @@ def load() -> dict[str, Any]:
 def save(cfg: dict[str, Any]) -> dict[str, Any]:
     """保存配置。非法值会被规整。"""
     global _cache
-    mode = str(cfg.get("mode") or "versions").lower()
-    if mode not in {"versions", "explicit", "all"}:
-        mode = "versions"
+    mode = str(cfg.get("mode") or "gggateway").lower()
+    if mode not in {"gggateway", "versions", "explicit", "all"}:
+        mode = "gggateway"
     normalized = {
         "mode": mode,
         "versions": sorted({str(v).strip() for v in (cfg.get("versions") or []) if str(v).strip()}),
@@ -121,14 +144,22 @@ def save(cfg: dict[str, Any]) -> dict[str, Any]:
 
 
 def is_allowed(base_model: str) -> bool:
-    """``base_model`` 是去掉抗截断前缀后的真实模型名。"""
+    """``base_model`` 是去掉抗截断前缀后的模型名（支持 pg- 与思考后缀）。"""
+    from aistudio_api.application.gggateway_catalog import (
+        canonical_upstream_model,
+        is_excluded_upstream_model,
+    )
+
     cfg = load()
     mode = cfg["mode"]
     if mode == "all":
         return True
-    name = (base_model or "").lower()
+    name = canonical_upstream_model(base_model)
+    if mode == "gggateway":
+        return not is_excluded_upstream_model(name)
     if mode == "explicit":
-        return name in {m.lower() for m in cfg["models"]}
+        allowed_set = {canonical_upstream_model(m) for m in cfg["models"]}
+        return name in allowed_set
     for ver in cfg["versions"]:
         v = ver.lower()
         if f"-{v}-" in name or f"-{v}." in name or name.endswith(f"-{v}"):

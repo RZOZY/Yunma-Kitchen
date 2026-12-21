@@ -131,10 +131,13 @@ def next_quota_reset_at() -> datetime:
 
 
 def normalize_model_key(model: str | None) -> str | None:
-    """统一模型标识（去除 models/ 前缀并转小写），确保单模型统计准确隔离。"""
+    """统一模型标识（剥离 models/、pg- 前缀及 -minimal/-low/-medium/-high/-xhigh 思考后缀并转小写）。"""
     if not model:
         return None
-    return normalize_model_name(model)
+    from aistudio_api.application.gggateway_catalog import canonical_upstream_model
+
+    norm = canonical_upstream_model(model)
+    return norm or normalize_model_name(model)
 
 
 @dataclass(slots=True)
@@ -1022,7 +1025,62 @@ class AccountRotator:
             )
 
             cfg = get_configured_rotator_settings()
-            if str(cfg.get("strategy") or "sticky").strip().lower() in {
+            strategy = str(cfg.get("strategy") or "quota_balanced").strip().lower()
+
+            if strategy in {"quota_balanced", "balanced"}:
+                from aistudio_api.infrastructure.gateway.model_defaults import (
+                    resolve_tier_quota_limits,
+                )
+
+                def _balanced_key(item: tuple[AccountMeta, AccountStats]) -> tuple[float, float, int, str]:
+                    acc, st = item
+                    m_st = st.get_model_daily(model)
+                    lim = resolve_tier_quota_limits(acc.tier, model)
+                    req_ratio = m_st.requests / max(1, lim.daily_limit)
+                    tok_ratio = (
+                        (m_st.total_tokens / lim.daily_token_limit)
+                        if lim.daily_token_limit and lim.daily_token_limit > 0
+                        else 0.0
+                    )
+                    used_ratio = max(req_ratio, tok_ratio)
+                    penalty = (
+                        (0.50 if m_st.drip_mode else 0.0)
+                        + (st.auth_errors * 0.20)
+                        + (m_st.errors * 0.05)
+                    )
+                    return (
+                        round(used_ratio + penalty, 6),
+                        float(m_st.last_used),
+                        int(m_st.requests),
+                        acc.id,
+                    )
+
+                best_account, _ = min(valid_candidates, key=_balanced_key)
+                if current_account_id and best_account.id != current_account_id:
+                    logger.info(
+                        "按模型额度比例均衡调度: %s -> %s (tier=%s), model=%s",
+                        current_account_id,
+                        best_account.id,
+                        best_account.tier,
+                        model,
+                    )
+                return best_account
+
+            if strategy in {"least_used", "least_used_per_model"}:
+                def _least_used_key(item: tuple[AccountMeta, AccountStats]) -> tuple[int, int, float, str]:
+                    acc, st = item
+                    m_st = st.get_model_daily(model)
+                    return (
+                        1 if m_st.drip_mode else 0,
+                        int(m_st.requests),
+                        float(m_st.last_used),
+                        acc.id,
+                    )
+
+                best_account, _ = min(valid_candidates, key=_least_used_key)
+                return best_account
+
+            if strategy in {
                 "round_robin",
                 "round-robin",
                 "rr",
@@ -1118,6 +1176,199 @@ class AccountRotator:
     def get_all_model_cursors(self) -> dict[str, str]:
         """返回 {模型: 下次该用的账号 id}，供控制台展示。"""
         return dict(self._model_cursor)
+
+    def get_quota_matrix(self, models: list[str] | None = None) -> dict[str, object]:
+        """生成「账号 × 全系列模型」实时配额效用矩阵（含次数上限、Token 上限与订阅档位准入）。"""
+        from aistudio_api.infrastructure.account.cookie_parser import (
+            normalize_benefit_tier,
+        )
+        from aistudio_api.infrastructure.gateway.model_defaults import (
+            get_configured_rotator_settings,
+            get_configured_tier_quotas,
+            resolve_tier_quota_limits,
+        )
+        from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
+
+        rot_cfg = get_configured_rotator_settings()
+        strategy = str(rot_cfg.get("strategy") or "quota_balanced").strip().lower()
+        current_la = get_pacific_date_key()
+        now = time.time()
+
+        from aistudio_api.application.gggateway_catalog import (
+            GGGATEWAY_BASE_MODELS,
+            built_in_quota_cap,
+            canonical_upstream_model,
+            is_chat_catalog_entry,
+        )
+
+        # 100% aligned with GGGateway 10 built-in base models + live ListModels chat entries
+        catalog = [
+            (spec.upstream_model, spec.pg_id, spec.min_tier)
+            for spec in GGGATEWAY_BASE_MODELS
+        ]
+        seen_cat = {c[0] for c in catalog}
+        for disc_item in getattr(model_discovery, "_cached_models", []) or []:
+            if not isinstance(disc_item, dict) or not is_chat_catalog_entry(disc_item):
+                continue
+            up = canonical_upstream_model(str(disc_item.get("id") or disc_item.get("name") or ""))
+            if up and up not in seen_cat:
+                seen_cat.add(up)
+                catalog.append((up, f"pg-{up}", model_discovery.get_required_tier(up) or "Free"))
+
+        default_models = [c[0] for c in catalog]
+        label_map = {c[0]: c[1] for c in catalog}
+        req_tier_map = {c[0]: c[2] for c in catalog}
+
+        # Enrich required tiers dynamically from live model_discovery when available
+        for m_id in list(default_models):
+            try:
+                disc_req = model_discovery.get_required_tier(m_id)
+                if disc_req:
+                    req_tier_map[m_id] = disc_req
+            except Exception:
+                pass
+
+        observed: list[str] = list(models) if models else list(default_models)
+        seen_models = {normalize_model_key(m) or m for m in observed}
+        for acc in self._store.list_accounts():
+            st = self._stats.get(acc.id)
+            if not st:
+                continue
+            st._check_date_reset(current_la)
+            for mk in st.daily_models:
+                if mk not in seen_models:
+                    observed.append(mk)
+                    seen_models.add(mk)
+                    label_map.setdefault(mk, mk)
+
+        def _tier_allows(model_name: str, tier_str: str) -> tuple[bool, str]:
+            norm_tier = normalize_benefit_tier(tier_str).lower()
+            try:
+                allowed_by_disc = model_discovery.is_model_allowed_for_tier(model_name, tier_str)
+            except Exception:
+                allowed_by_disc = True
+            req_t = req_tier_map.get(model_name, "")
+            if not req_t:
+                try:
+                    req_t = model_discovery.get_required_tier(model_name) or "Free"
+                except Exception:
+                    req_t = "Free"
+            if req_t == "Ultra" and norm_tier not in ("ultra", "ultra_20x"):
+                return False, "Ultra"
+            if req_t == "Pro" and norm_tier not in ("pro", "ultra", "ultra_20x"):
+                return False, "Pro"
+            return bool(allowed_by_disc), req_t or "Free"
+
+        rows: list[dict[str, object]] = []
+        pool_totals: dict[str, dict[str, object]] = {
+            m: {
+                "label": label_map.get(m, m),
+                "required_tier": req_tier_map.get(m, "Free"),
+                "used": 0,
+                "limit": 0,
+                "remaining": 0,
+                "tokens_used": 0,
+                "token_limit": 0,
+                "available_accounts": 0,
+                "cooling_accounts": 0,
+            }
+            for m in observed
+        }
+
+        for acc in self._store.list_accounts():
+            st = self._stats.get(acc.id, AccountStats(account_id=acc.id))
+            st._check_date_reset(current_la)
+            tier_str = getattr(acc, "tier", "Free") or "Free"
+            cells: dict[str, dict[str, object]] = {}
+            for m in observed:
+                norm_m = normalize_model_key(m) or m
+                m_st = st.daily_models.get(norm_m)
+                supported, req_tier = _tier_allows(norm_m, tier_str)
+                gg_req_cap, gg_tok_cap = built_in_quota_cap(norm_m, tier_str)
+                lim = resolve_tier_quota_limits(tier_str, norm_m)
+                used = int(m_st.requests) if m_st else 0
+                tok_used = int(m_st.total_tokens) if m_st else 0
+                if supported and gg_req_cap > 0:
+                    daily_lim = gg_req_cap
+                    tok_lim = gg_tok_cap if gg_tok_cap > 0 else int(lim.daily_token_limit or 0)
+                else:
+                    daily_lim = max(1, int(lim.daily_limit)) if supported else 0
+                    tok_lim = int(lim.daily_token_limit or 0) if supported else 0
+                rem = max(0, daily_lim - used) if supported else 0
+                rem_pct = round((rem / max(1, daily_lim)) * 100.0, 1) if supported else 0.0
+                tok_rem_pct = (
+                    round((max(0, tok_lim - tok_used) / max(1, tok_lim)) * 100.0, 1)
+                    if (supported and tok_lim > 0)
+                    else None
+                )
+                cd_rem = (
+                    max(0, int(m_st.cooldown_until - now))
+                    if m_st and m_st.cooldown_until > now
+                    else 0
+                )
+                acc_avail = bool(
+                    supported
+                    and acc.enabled
+                    and not st.session_expired
+                    and st.restricted_until <= now
+                    and cd_rem == 0
+                )
+                cells[m] = {
+                    "supported": supported,
+                    "required_tier": req_tier,
+                    "used": used,
+                    "limit": daily_lim,
+                    "remaining": rem,
+                    "remaining_pct": rem_pct,
+                    "tokens_used": tok_used,
+                    "token_limit": tok_lim,
+                    "token_remaining_pct": tok_rem_pct,
+                    "cooldown_remaining": cd_rem,
+                    "drip_mode": bool(m_st.drip_mode) if m_st else False,
+                    "available": acc_avail,
+                }
+                if supported and acc.enabled and not st.session_expired:
+                    pt = pool_totals[m]
+                    pt["used"] = int(pt["used"]) + used
+                    pt["limit"] = int(pt["limit"]) + daily_lim
+                    pt["remaining"] = int(pt["remaining"]) + (rem if cd_rem == 0 else 0)
+                    pt["tokens_used"] = int(pt["tokens_used"]) + tok_used
+                    pt["token_limit"] = int(pt["token_limit"]) + tok_lim
+                    if cd_rem == 0 and st.restricted_until <= now:
+                        pt["available_accounts"] = int(pt["available_accounts"]) + 1
+                    else:
+                        pt["cooling_accounts"] = int(pt["cooling_accounts"]) + 1
+
+            rows.append(
+                {
+                    "account_id": acc.id,
+                    "name": acc.name or acc.email or acc.id,
+                    "email": acc.email or "",
+                    "tier": tier_str,
+                    "enabled": bool(acc.enabled),
+                    "session_expired": bool(st.session_expired),
+                    "restricted_remaining": max(0, int(st.restricted_until - now))
+                    if st.restricted_until > now
+                    else 0,
+                    "models": cells,
+                }
+            )
+
+        tier_ref: dict[str, object] = {}
+        try:
+            tier_ref = get_configured_tier_quotas()
+        except Exception:
+            tier_ref = {}
+
+        return {
+            "strategy": strategy,
+            "pt_date": current_la,
+            "models": observed,
+            "model_labels": label_map,
+            "accounts": rows,
+            "pool_totals": pool_totals,
+            "tier_quotas": tier_ref,
+        }
 
     def record_success(
         self,

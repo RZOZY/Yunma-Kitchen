@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import os
 import time
 
@@ -28,7 +27,7 @@ def _env_int(name: str, default: int) -> int:
 # 由客户端（用户）自己决定何时再发。设成 2~5 才会自动换号重试。
 # 注意：这里的「重试」只指「请求失败后换号再打一次」，
 # 不影响 ensure_active_account 在请求前挑选可用账号。
-MAX_RETRIES = _env_int("AISTUDIO_MAX_RETRIES", 1)
+MAX_RETRIES = _env_int("AISTUDIO_MAX_RETRIES", 3)
 
 _switch_lock: asyncio.Lock | None = None
 _switch_lock_loop: asyncio.AbstractEventLoop | None = None
@@ -427,9 +426,18 @@ async def ensure_active_account(
         and rotator is not None
         and model
         and attempt == 0
-        and _rotator_strategy() in ("round_robin", "round-robin", "rr", "per_model_round_robin")
+        and _rotator_strategy()
+        in (
+            "quota_balanced",
+            "balanced",
+            "least_used",
+            "round_robin",
+            "round-robin",
+            "rr",
+            "per_model_round_robin",
+        )
     ):
-        # 分模型严格轮换：取号、绑定与上下文快照都在切号锁内完成，避免并发协程互相踩踏。
+        # 动态按模型选号（额度均衡 / 最少使用 / 分模型轮换）：取号、绑定与快照均在切号锁内完成
         async with _get_switch_lock():
             latest = account_svc.get_active_account() if account_svc else None
             best = await rotator.get_next_account(
@@ -444,7 +452,8 @@ async def ensure_active_account(
                 ):
                     if latest is None or latest.id != best.id:
                         logger.info(
-                            "分模型轮换: %s -> %s, model=%s",
+                            "按模型动态调度(%s): %s -> %s, model=%s",
+                            _rotator_strategy(),
                             latest.id if latest else current.id,
                             best.id,
                             model,
@@ -527,77 +536,6 @@ def record_rotator_event(
         rotator.record_error(target_account_id, model=model)
 
 
-def _pick_duplicate_survivor(group: list[object]) -> object:
-    """在同一邮箱的重复账号中选择保留最健康/最新一条。"""
-    rotator = runtime_state.rotator
-
-    def _rank(acc: object) -> tuple[bool, bool, float, str, str]:
-        acc_id = str(getattr(acc, "id", "") or "")
-        enabled = bool(getattr(acc, "enabled", False))
-        st = rotator.get_account_stats(acc_id) if rotator and acc_id else None
-        healthy = not bool(
-            st and getattr(st, "session_expired", False) is True
-        )
-        rotated = float(getattr(acc, "last_rotated_at", 0.0) or 0.0)
-        created = str(getattr(acc, "created_at", "") or "")
-        last_used = str(getattr(acc, "last_used", "") or "")
-        return (enabled, healthy, rotated, created, last_used)
-
-    return max(group, key=_rank)
-
-
-async def _rebind_session_after_delete(
-    account_service: object,
-    rotator: object | None,
-    client: object | None,
-    deleted_ids: set[str],
-    deleted_paths: set[str],
-) -> None:
-    """删号后若活跃会话受影响，自动交接到健康备用账号或清空会话。"""
-    session = getattr(client, "session", None) if client is not None else None
-    active_acc = account_service.get_active_account()
-    active_id = active_acc.id if active_acc is not None else None
-    ctx = getattr(session, "active_context", None) if session is not None else None
-    ctx_file = str(getattr(ctx, "auth_file", "") or "")
-    affected = (
-        active_id is None
-        or active_id in deleted_ids
-        or (ctx_file and any(p and p == ctx_file for p in deleted_paths))
-    )
-    if not affected:
-        return
-
-    next_acc = None
-    if rotator is not None and hasattr(rotator, "get_next_account"):
-        next_res = rotator.get_next_account(current_account_id=None)
-        if inspect.isawaitable(next_res):
-            next_acc = await next_res
-    if next_acc is None or not getattr(next_acc, "id", None):
-        raw_accounts = account_service.list_accounts()
-        accounts = raw_accounts if isinstance(raw_accounts, list) else []
-        next_acc = next((a for a in accounts if getattr(a, "enabled", False)), None)
-
-    if next_acc is not None:
-        if hasattr(account_service, "set_active_account"):
-            account_service.set_active_account(next_acc.id)
-        if session is not None and hasattr(session, "switch_auth"):
-            next_path = account_service.get_account_auth_path(next_acc.id)
-            res = session.switch_auth(str(next_path) if next_path else None)
-            if inspect.isawaitable(res):
-                await res
-            if hasattr(session, "ensure_ready"):
-                ready_res = session.ensure_ready()
-                if inspect.isawaitable(ready_res):
-                    await ready_res
-        return
-
-    _clear_gateway_context()
-    if session is not None and hasattr(session, "switch_auth"):
-        res = session.switch_auth(None)
-        if inspect.isawaitable(res):
-            await res
-
-
 async def purge_unusable_account(
     account_id: str,
     *,
@@ -607,140 +545,13 @@ async def purge_unusable_account(
     rotator: object | None = None,
     client: object | None = None,
 ) -> bool:
-    """在确认凭据代际仍一致的前提下，自动删除不可用账号并交接活跃会话。"""
-    if not account_id:
-        return False
-    async with _get_switch_lock():
-        svc = account_service or runtime_state.account_service
-        rot = rotator if rotator is not None else runtime_state.rotator
-        cli = client if client is not None else runtime_state.client
-        if svc is None:
-            return False
-
-        acc = svc.get_account(account_id)
-        if acc is None:
-            if rot is not None and hasattr(rot, "remove_account"):
-                rot.remove_account(account_id)
-            return False
-
-        if expected_cookie_id is not None and not svc.is_cookie_generation_current(
-            account_id, expected_cookie_id
-        ):
-            logger.info("忽略过期代际的自动删号请求: account=%s", account_id)
-            return False
-
-        auth_path = svc.get_account_auth_path(account_id)
-        deleted_paths = {str(auth_path)} if auth_path else set()
-        deleted = bool(svc.delete_account(account_id))
-        if rot is not None and hasattr(rot, "remove_account"):
-            rot.remove_account(account_id)
-        if deleted:
-            logger.warning(
-                "已自动删除不可用账号: id=%s, email=%s, reason=%s",
-                account_id,
-                getattr(acc, "email", None) or "-",
-                reason,
-            )
-            await _rebind_session_after_delete(
-                svc, rot, cli, {account_id}, deleted_paths
-            )
-        return deleted
-
-
-async def purge_existing_unusable_accounts(
-    *,
-    probe_sessions: bool = False,
-    account_service: object | None = None,
-    rotator: object | None = None,
-    client: object | None = None,
-) -> list[str]:
-    """清理库中已失效、缺凭据或同邮箱重复的账号。"""
-    from aistudio_api.infrastructure.account.cookie_parser import (
-        load_cookies_from_auth_file,
-        probe_aistudio_session,
-    )
-
-    svc = account_service or runtime_state.account_service
-    rot = rotator if rotator is not None else runtime_state.rotator
-    cli = client if client is not None else runtime_state.client
-    if svc is None:
-        return []
-
-    raw_accounts = svc.list_accounts()
-    accounts = list(raw_accounts) if isinstance(raw_accounts, list) else []
-    if not accounts:
-        return []
-
-    targets: dict[str, tuple[str, str]] = {}
-    survivors_by_email: dict[str, list[object]] = {}
-
-    for acc in accounts:
-        cid = str(getattr(acc, "cookie_id", None) or "")
-        apath = svc.get_account_auth_path(acc.id)
-        cdict = load_cookies_from_auth_file(apath) if apath else {}
-        if not cdict:
-            targets[acc.id] = ("empty_cookies", cid)
-            continue
-        st = rot.get_account_stats(acc.id) if rot is not None else None
-        if st is not None and getattr(st, "session_expired", False) is True:
-            targets[acc.id] = ("session_expired", cid)
-            continue
-        norm_email = str(getattr(acc, "email", None) or "").strip().lower()
-        if norm_email:
-            survivors_by_email.setdefault(norm_email, []).append(acc)
-
-    for norm_email, group in survivors_by_email.items():
-        if len(group) <= 1:
-            continue
-        keep = _pick_duplicate_survivor(group)
-        for acc in group:
-            if acc.id != keep.id:
-                targets[acc.id] = (
-                    f"duplicate_email:{norm_email}",
-                    str(getattr(acc, "cookie_id", None) or ""),
-                )
-
-    if probe_sessions:
-        sem = asyncio.Semaphore(4)
-        to_probe = [
-            (acc.id, str(getattr(acc, "cookie_id", None) or ""), svc.get_account_auth_path(acc.id))
-            for acc in accounts
-            if acc.id not in targets and getattr(acc, "enabled", False)
-        ]
-
-        async def _probe_one(aid: str, cid: str, apath: object) -> tuple[str, str, bool, str]:
-            cdict = load_cookies_from_auth_file(apath) if apath else {}
-            if not cdict:
-                return aid, cid, False, "no_cookies"
-            async with sem:
-                alive, reason = await probe_aistudio_session(cdict)
-                return aid, cid, alive, reason
-
-        probe_results = await asyncio.gather(
-            *(_probe_one(aid, cid, apath) for aid, cid, apath in to_probe)
-        )
-        for aid, cid, alive, reason in probe_results:
-            if not alive:
-                targets[aid] = (f"probe_{reason}", cid)
-
-    deleted_ids: list[str] = []
-    for aid, (reason, cid) in targets.items():
-        if await purge_unusable_account(
-            aid,
-            reason=reason,
-            expected_cookie_id=cid,
-            account_service=svc,
-            rotator=rot,
-            client=cli,
-        ):
-            deleted_ids.append(aid)
-    return deleted_ids
+    """兼容旧调用方；账号仅允许通过显式删除操作移除。"""
+    return False
 
 
 __all__ = [
     "MAX_RETRIES",
     "ensure_active_account",
-    "purge_existing_unusable_accounts",
     "purge_unusable_account",
     "record_rotator_event",
     "try_switch_account",

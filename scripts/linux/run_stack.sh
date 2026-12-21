@@ -1,0 +1,371 @@
+#!/usr/bin/env bash
+# Native stack for containers without an init/service manager.
+set -euo pipefail
+umask 077
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+SCRIPT="$ROOT_DIR/scripts/linux/run_stack.sh"
+cd "$ROOT_DIR"
+DATA_OWNER="$(stat -c '%U' "$ROOT_DIR/data" 2>/dev/null || true)"
+if [[ $(id -u) == 0 && -n "$DATA_OWNER" && "$DATA_OWNER" != root ]] && id "$DATA_OWNER" &>/dev/null; then
+  if [[ -f .env && ! -L .env && $(stat -c %u .env) == 0 ]]; then
+    chmod 600 .env
+    chown "$DATA_OWNER" .env
+  fi
+  exec runuser -u "$DATA_OWNER" -- bash "$SCRIPT" "$@"
+fi
+# An injected secret takes precedence over the empty placeholder in .env.
+injected_token="${CLOUDFLARE_TUNNEL_TOKEN:-}"
+injected_peer_token="${CLOUDFLARE_PEER_TUNNEL_TOKEN:-}"
+if [[ -f "$ROOT_DIR/.env" ]]; then
+  chmod 600 "$ROOT_DIR/.env"
+  set -a
+  source "$ROOT_DIR/.env"
+  set +a
+fi
+if [[ -n ${injected_token//[[:space:]]/} ]]; then
+  CLOUDFLARE_TUNNEL_TOKEN=$injected_token
+fi
+if [[ -n ${injected_peer_token//[[:space:]]/} ]]; then
+  CLOUDFLARE_PEER_TUNNEL_TOKEN=$injected_peer_token
+fi
+unset injected_token injected_peer_token
+
+LOG_DIR="$ROOT_DIR/data/logs"
+PID_DIR="$ROOT_DIR/data/pids"
+BACKUP_DIR="$ROOT_DIR/data/backups"
+URL_FILE="$ROOT_DIR/cloudflared/current-url.txt"
+mkdir -p -m 700 "$BACKUP_DIR" "$PID_DIR" "$LOG_DIR"
+chmod 700 "$BACKUP_DIR" "$PID_DIR"
+export EGG_DATA_DIR="$ROOT_DIR/data"
+export AISTUDIO_DATA_DIR="$EGG_DATA_DIR/aistudio"
+export AISTUDIO_ACCOUNTS_DIR="$AISTUDIO_DATA_DIR/accounts"
+export AISTUDIO_STATS_FILE="$AISTUDIO_DATA_DIR/stats.json"
+export AISTUDIO_ROTATOR_STATE_FILE="$AISTUDIO_DATA_DIR/rotator_state.json"
+export AISTUDIO_CONFIG_FILE="$AISTUDIO_DATA_DIR/config.yaml"
+export AISTUDIO_PORT="${AISTUDIO_PORT:-8080}" AISTUDIO_HOST=127.0.0.1
+export GATEWAY_PORT="${GATEWAY_PORT:-3001}" GATEWAY_HOST=127.0.0.1
+export GATEWAY_UPSTREAM="http://127.0.0.1:$AISTUDIO_PORT"
+PY="$ROOT_DIR/.venv/bin/python"
+AI_PY="$ROOT_DIR/aistudio-api/.venv/bin/python"
+[[ -x "$AI_PY" ]] || AI_PY="$PY"
+components=(mihomo aistudio gateway cloudflared)
+if [[ -n ${CLOUDFLARE_PEER_TUNNEL_TOKEN:-} ]]; then
+  components+=(cloudflared_peer)
+fi
+declare -A urls=(
+  [mihomo]="http://127.0.0.1:9090/version"
+  [aistudio]="$GATEWAY_UPSTREAM/health"
+  [gateway]="http://127.0.0.1:$GATEWAY_PORT/api/portal/gate"
+  [cloudflared]="http://127.0.0.1:20241/metrics"
+  [cloudflared_peer]="http://127.0.0.1:20242/metrics"
+)
+declare -A grace=([mihomo]=30 [aistudio]=45 [gateway]=30 [cloudflared]=30)
+grace[cloudflared_peer]=30
+declare -A started=() failures=()
+unset TUNNEL_TOKEN
+RESOLVED_CF_TOKEN="${CLOUDFLARE_TUNNEL_TOKEN:-}"
+export -n CLOUDFLARE_TUNNEL_TOKEN RESOLVED_CF_TOKEN
+export -n CLOUDFLARE_PEER_TUNNEL_TOKEN GATEWAY_PEER_SECRET
+MODE=Disabled
+
+resolve_tunnel() {
+  local db="${GATEWAY_DB_PATH:-$EGG_DATA_DIR/gateway/egg_relay.db}"
+  if [[ -z ${RESOLVED_CF_TOKEN//[[:space:]]/} && -f "$db" ]]; then
+    if ! RESOLVED_CF_TOKEN="$("$PY" - "$db" <<'PYTHON'
+import sqlite3, sys
+from pathlib import Path
+
+with sqlite3.connect(Path(sys.argv[1]).resolve().as_uri() + "?mode=ro", uri=True) as db:
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='system_settings'").fetchone():
+        settings = dict(db.execute("SELECT key, value FROM system_settings WHERE key IN ('tunnel_mode','tunnel_token')"))
+        if settings.get("tunnel_mode", "").strip() == "named":
+            print(settings.get("tunnel_token", "").strip())
+PYTHON
+)"; then
+      echo "Cannot read tunnel settings; refusing automatic Quick Tunnel fallback." >&2
+      MODE="Configuration error"
+      return 0
+    fi
+  fi
+  if [[ -n ${RESOLVED_CF_TOKEN//[[:space:]]/} ]]; then
+    MODE="Named Tunnel"
+  elif [[ ${AUTO_QUICK_TUNNEL:-1} != 0 ]]; then
+    MODE="Quick Tunnel"
+  fi
+}
+
+tunnel_standby() {
+  [[ -f "$PID_DIR/tunnel.desired" && $(tr -d '[:space:]' < "$PID_DIR/tunnel.desired" 2>/dev/null) == "standby" ]]
+}
+
+enabled() {
+  case "$1" in
+    mihomo) [[ -x "$ROOT_DIR/bin/mihomo" ]] ;;
+    aistudio) [[ -f "$ROOT_DIR/aistudio-api/main.py" ]] ;;
+    gateway) return 0 ;;
+    cloudflared) [[ -x "$ROOT_DIR/bin/cloudflared" && "$MODE" == *Tunnel ]] && ! tunnel_standby ;;
+    cloudflared_peer) [[ -x "$ROOT_DIR/bin/cloudflared" && -n ${CLOUDFLARE_PEER_TUNNEL_TOKEN:-} ]] ;;
+  esac
+}
+
+# Match the Linux process start tick as well as its PID after a container restart.
+process_tick() {
+  local stat
+  IFS= read -r stat 2>/dev/null < "/proc/$1/stat" || return 1
+  stat=${stat##*) }
+  [[ $stat != Z* ]] || return 1
+  set -- $stat
+  echo "${20}"
+}
+
+running() {
+  local name=$1 pid tick
+  [[ -s "$PID_DIR/$name.pid" ]] || return 1
+  pid=$(<"$PID_DIR/$name.pid")
+  [[ $pid =~ ^[1-9][0-9]*$ && $pid != 1 ]] && kill -0 "$pid" 2>/dev/null || return 1
+  tick=$(process_tick "$pid") || return 1
+  [[ ! -f "$PID_DIR/$name.tick" || $(<"$PID_DIR/$name.tick") == "$tick" ]]
+}
+
+record_pid() {
+  local name=$1 pid=$2 tick
+  tick=$(process_tick "$pid") || return 1
+  echo "$tick" > "$PID_DIR/$name.tick"
+  echo "$pid" > "$PID_DIR/$name.pid"
+}
+
+start_one() {
+  local name=$1
+  local -a command
+  enabled "$name" || return 0
+  running "$name" && return 0
+  case "$name" in
+    mihomo) command=("$ROOT_DIR/bin/mihomo" -d "$EGG_DATA_DIR/mihomo") ;;
+    aistudio)
+      command=(bash -c 'cd "$1" && exec "$2" main.py server --port "$3"' _ "$ROOT_DIR/aistudio-api" "$AI_PY" "$AISTUDIO_PORT")
+      ;;
+    gateway)
+      local -x CLOUDFLARE_TUNNEL_TOKEN="${CLOUDFLARE_TUNNEL_TOKEN:-}"
+      local -x GATEWAY_PEER_SECRET="${GATEWAY_PEER_SECRET:-}"
+      command=("$PY" "$ROOT_DIR/gateway/gateway.py")
+      ;;
+    cloudflared_peer)
+      local -x TUNNEL_TOKEN="$CLOUDFLARE_PEER_TUNNEL_TOKEN"
+      command=("$ROOT_DIR/bin/cloudflared" tunnel --no-autoupdate --protocol http2 --edge-ip-version 4 --metrics 127.0.0.1:20242 run)
+      ;;
+    cloudflared)
+      command=("$ROOT_DIR/bin/cloudflared" tunnel --no-autoupdate --protocol http2 --edge-ip-version 4 --metrics 127.0.0.1:20241)
+      if [[ $MODE == "Named Tunnel" ]]; then
+        rm -f "$URL_FILE" "$PID_DIR/quick.offset"
+        local -x TUNNEL_TOKEN="$RESOLVED_CF_TOKEN"
+        command+=(run)
+      else
+        rm -f "$URL_FILE"
+        mkdir -p "$ROOT_DIR/cloudflared"
+        # Only parse URLs printed by this launch, never a previous tunnel.
+        stat -c %s "$LOG_DIR/cloudflared.log" 2>/dev/null > "$PID_DIR/quick.offset" || echo 0 > "$PID_DIR/quick.offset"
+        command+=(--url "http://127.0.0.1:$GATEWAY_PORT")
+      fi
+      ;;
+  esac
+  # Neither the CLI lock nor the watchdog lock may follow a long-lived child.
+  nohup "${command[@]}" 8>&- 9>&- </dev/null >> "$LOG_DIR/$name.log" 2>&1 &
+  local pid=$!
+  started[$name]=$SECONDS
+  failures[$name]=0
+  record_pid "$name" "$pid" || { echo "$name exited during launch" >&2; return 0; }
+  echo "[start] $name PID $pid"
+}
+
+publish_quick_url() {
+  local offset url
+  [[ $MODE == "Quick Tunnel" && -f "$PID_DIR/quick.offset" ]] || return 0
+  offset=$(<"$PID_DIR/quick.offset")
+  url=$(tail -c "+$((offset+1))" "$LOG_DIR/cloudflared.log" | grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' | tail -n 1) || return 0
+  [[ -n $url ]] || return 0
+  echo "$url" > "$URL_FILE"
+  rm -f "$PID_DIR/quick.offset"
+  echo "Public portal: $url/portal"
+}
+
+stop_one() {
+  local name=$1 pid i
+  if running "$name"; then
+    pid=$(<"$PID_DIR/$name.pid")
+    kill -TERM "$pid" 2>/dev/null || true
+    for ((i=0; i<60; i++)); do
+      running "$name" || break
+      sleep 0.25
+    done
+    if running "$name"; then
+      kill -KILL "$pid" 2>/dev/null || true
+      for ((i=0; i<20; i++)); do
+        running "$name" || break
+        sleep 0.1
+      done
+      if running "$name"; then echo "Failed to stop $name" >&2; return 1; fi
+    fi
+    echo "[stop] $name PID $pid"
+  fi
+  rm -f "$PID_DIR/$name.pid" "$PID_DIR/$name.tick"
+}
+
+probe() {
+  local code
+  code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 4 --noproxy '*' "${urls[$1]}" 2>/dev/null) || :
+  echo "${code:-000}"
+}
+
+rotate_logs() {
+  local log size
+  for log in "$LOG_DIR"/*.log; do
+    [[ -f $log && ! -L $log ]] || continue
+    size=$(stat -c %s "$log") || continue
+    (( size > 20971520 )) || continue
+    if [[ -f $log.1 ]]; then mv -f "$log.1" "$log.2" || continue; fi
+    cp -- "$log" "$log.1" && : > "$log"
+  done
+}
+
+backup_if_due() (
+  exec 7>"$PID_DIR/backup.lock"
+  flock -n 7 || exit 0
+  shopt -s nullglob
+  local -a files=("$BACKUP_DIR"/auto-*.tar.gz)
+  local file now archive tmp i
+  now=$(date +%s)
+  for file in "${files[@]}"; do
+    [[ -s "$file" ]] || continue
+    (( now - $(stat -c %Y "$file") >= 86400 )) || exit 0
+  done
+  archive="$BACKUP_DIR/auto-$(date +%Y%m%d-%H%M%S).tar.gz"
+  tmp="$BACKUP_DIR/.pending-${archive##*/}"
+  if EGG_DATA_DIR="$ROOT_DIR/data" bash "$ROOT_DIR/scripts/linux/migrate.sh" export "$tmp" &&
+     [[ -s "$tmp" ]] && chmod 600 "$tmp" && mv "$tmp" "$archive"; then
+    echo "[backup] ${archive##*/}"
+    files=("$BACKUP_DIR"/auto-*.tar.gz)
+    for ((i=0; i<${#files[@]}-7; i++)); do rm -f -- "${files[i]}"; done
+  else
+    echo "[backup] export failed" >&2
+    rm -f -- "$tmp"
+  fi
+)
+
+watchdog() {
+  exec 9>"$PID_DIR/watchdog.lock"
+  flock -n 9 || exit 0
+  local name interval threshold sleeper next_maintenance=0 stopping=0
+  trap 'stopping=1' TERM INT
+  trap 'rm -f "$PID_DIR/watchdog.pid" "$PID_DIR/watchdog.tick"' EXIT
+  record_pid watchdog "$$"
+  for name in "${components[@]}"; do
+    started[$name]=$SECONDS
+    failures[$name]=0
+  done
+  # A failed maintenance operation must not take down supervision.
+  set +e
+  while (( !stopping )); do
+    interval=$((SECONDS+5))
+    if tunnel_standby && running cloudflared; then
+      echo "[standby] parking public cloudflared (primary node active)"
+      stop_one cloudflared || true
+    fi
+    for name in "${components[@]}"; do
+      (( stopping )) && break
+      enabled "$name" || continue
+      if ! running "$name"; then
+        # One attempt per cycle bounds even instant failures to four starts/minute.
+        start_one "$name"
+        continue
+      fi
+      (( SECONDS - started[$name] > grace[$name] )) || continue
+      if [[ $(probe "$name") != 000 ]]; then
+        failures[$name]=0
+        continue
+      fi
+      threshold=3
+      [[ $name == cloudflared || $name == cloudflared_peer ]] && threshold=6
+      failures[$name]=$((failures[$name]+1))
+      echo "[health] $name HTTP 000 (${failures[$name]}/$threshold)"
+      if (( failures[$name] >= threshold && !stopping )); then
+        stop_one "$name" && (( !stopping )) && start_one "$name"
+      fi
+    done
+    (( stopping )) && break
+    publish_quick_url
+    if (( SECONDS >= next_maintenance )); then
+      next_maintenance=$((SECONDS+600))
+      rotate_logs
+      backup_if_due 9>&- </dev/null &
+    fi
+    (( stopping )) && break
+    interval=$((interval-SECONDS))
+    (( interval > 0 )) || interval=1
+    sleep "$interval" 9>&- &
+    sleeper=$!
+    wait "$sleeper" || kill "$sleeper" 2>/dev/null
+  done
+}
+
+start_stack() {
+  local name i
+  mkdir -p "$AISTUDIO_DATA_DIR" "$EGG_DATA_DIR/mihomo"
+  if [[ ! -f "$AISTUDIO_CONFIG_FILE" && -f "$ROOT_DIR/aistudio-api/config.yaml" ]]; then
+    cp "$ROOT_DIR/aistudio-api/config.yaml" "$AISTUDIO_CONFIG_FILE"
+  fi
+  if [[ $MODE == "Named Tunnel" ]]; then
+    rm -f "$URL_FILE" "$PID_DIR/quick.offset"
+  fi
+  if running watchdog; then
+    echo "Watchdog already running. Use restart to reload configuration."
+    return 0
+  fi
+  for name in "${components[@]}"; do start_one "$name"; done
+  echo "Tunnel: $MODE"
+  # Forward an externally supplied token to the supervisor, never on argv.
+  local -x CLOUDFLARE_TUNNEL_TOKEN="${CLOUDFLARE_TUNNEL_TOKEN:-}"
+  local -x CLOUDFLARE_PEER_TUNNEL_TOKEN="${CLOUDFLARE_PEER_TUNNEL_TOKEN:-}"
+  local -x GATEWAY_PEER_SECRET="${GATEWAY_PEER_SECRET:-}"
+  nohup bash "$SCRIPT" watchdog 8>&- </dev/null >> "$LOG_DIR/watchdog.log" 2>&1 &
+  for ((i=0; i<100; i++)); do
+    running watchdog && break
+    sleep 0.1
+  done
+  running watchdog || { echo "Watchdog failed to start; check watchdog.log" >&2; return 1; }
+  echo "[start] watchdog PID $(<"$PID_DIR/watchdog.pid")"
+}
+
+stop_stack() {
+  local name
+  stop_one watchdog
+  # Never stop services while a supervisor can still start replacements.
+  exec 9>"$PID_DIR/watchdog.lock"
+  flock -w 20 9 || { echo "Watchdog still active, shutdown aborted." >&2; return 1; }
+  for name in cloudflared_peer cloudflared gateway aistudio mihomo; do stop_one "$name"; done
+  exec 9>&-
+}
+
+cmd=${1:-status}
+if [[ $cmd != watchdog ]]; then
+  exec 8>"$PID_DIR/stack.lock"
+  flock -w 120 8 || { echo "Stack operation already in progress" >&2; exit 1; }
+fi
+if [[ $cmd != stop ]]; then resolve_tunnel; fi
+case "$cmd" in
+  start) start_stack ;;
+  watchdog) watchdog ;;
+  stop) stop_stack ;;
+  restart) stop_stack; start_stack ;;
+  status)
+    echo "Tunnel: $MODE"
+    for name in "${components[@]}" watchdog; do
+      if running "$name"; then
+        echo "$name RUNNING (PID $(<"$PID_DIR/$name.pid"))"
+      else
+        echo "$name STOPPED"
+      fi
+      if [[ $name != watchdog ]]; then echo "  ${urls[$name]} HTTP $(probe "$name")"; fi
+    done
+    ;;
+  *) echo "Usage: $0 {start|stop|restart|status}" >&2; exit 1 ;;
+esac

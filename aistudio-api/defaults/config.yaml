@@ -30,7 +30,7 @@ paid_model_rules:
     contains: ["veo", "ultra", "omni", "carbon"]
     required_tiers: ["Ultra", "Ultra_20X"]
   pro_required:
-    contains: ["argon", "image", "imagen", "gemini-3.1-pro"]
+    contains: ["neon", "argon", "image", "imagen", "gemini-3.1-pro"]
     required_tiers: ["Pro", "Ultra", "Ultra_20X"]
 model_defaults:
   drop_unsupported_params: false
@@ -76,7 +76,7 @@ tier_quotas:
   Free:
     hydrogen_models:
       match:
-        contains: ["hydrogen"]
+        contains: ["hydrogen", "helium"]
       daily_limit: 50
       daily_token_limit: 10000000
     flash_models:
@@ -92,7 +92,7 @@ tier_quotas:
   Plus:
     hydrogen_models:
       match:
-        contains: ["hydrogen"]
+        contains: ["hydrogen", "helium"]
       daily_limit: 50
       daily_token_limit: 10000000
     flash_models:
@@ -108,9 +108,14 @@ tier_quotas:
   Pro:
     hydrogen_models:
       match:
-        contains: ["hydrogen"]
+        contains: ["hydrogen", "helium"]
       daily_limit: 100
       daily_token_limit: 25000000
+    neon_models:
+      match:
+        contains: ["neon"]
+      daily_limit: 50
+      daily_token_limit: 15000000
     argon_models:
       match:
         contains: ["argon"]
@@ -134,38 +139,49 @@ tier_quotas:
   Ultra:
     hydrogen_models:
       match:
-        contains: ["hydrogen"]
-      daily_limit: 200
-    argon_models:
+        contains: ["hydrogen", "helium"]
+      daily_limit: 150
+      daily_token_limit: 35000000
+    neon_models:
       match:
-        contains: ["argon"]
-      daily_limit: 200
+        contains: ["neon"]
+      daily_limit: 100
+      daily_token_limit: 15000000
     carbon_models:
       match:
         contains: ["carbon"]
-      daily_limit: 200
-    image_models:
+      daily_limit: 150
+      daily_token_limit: 20000000
+    flash_3_preview_models:
       match:
-        contains: ["image", "imagen"]
-      daily_limit: 200
-    video_models:
+        contains: ["3-flash-preview"]
+      daily_limit: 150
+      daily_token_limit: 15000000
+    flash_31_lite_models:
       match:
-        contains: ["veo"]
-      daily_limit: 50
+        contains: ["3.1-flash-lite"]
+      daily_limit: 150
+      daily_token_limit: 15000000
     flash_models:
       match:
         contains: ["flash"]
-      daily_limit: 200
+      daily_limit: 150
+      daily_token_limit: 30000000
     pro_models:
       match:
         contains: ["pro"]
       daily_limit: 100
-    default_limit: 200
+      daily_token_limit: 16000000
+    default_limit: 150
   Ultra_20X:
     hydrogen_models:
       match:
-        contains: ["hydrogen"]
+        contains: ["hydrogen", "helium"]
       daily_limit: 200
+    neon_models:
+      match:
+        contains: ["neon"]
+      daily_limit: 100
     argon_models:
       match:
         contains: ["argon"]

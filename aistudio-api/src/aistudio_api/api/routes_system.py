@@ -219,12 +219,13 @@ async def stats_quotas(
         seen.add(low)
         model_ids.append(raw)
 
-    # 补充默认重点模型（仅当在白名单内且上游暂未返回时）
+    # 补充 GGGateway 10 大标准对话模型（当上游暂未缓存时兜底）
     for fallback_m in (
         "gemini-4-carbon",
         "gemini-4-neon",
-        "gemini-4-hydrogen",
         "gemini-3.1-pro-preview",
+        "gemini-4-hydrogen",
+        "gemini-helium",
         "gemini-3.8-flash",
         "gemini-3.6-flash",
         "gemini-3-flash-preview",
@@ -421,6 +422,35 @@ async def get_rotation_accounts(
         raise HTTPException(503, detail="调度器未初始化")
 
     return rotator.get_all_stats()
+
+
+@protected_router.get("/rotation/matrix")
+async def get_rotation_matrix(
+    runtime_state: RuntimeState = Depends(get_runtime_state),
+) -> dict[str, object]:
+    """获取「账号 × 模型」实时配额均衡矩阵，用于监控各账号多模型消耗是否均衡。"""
+    rotator = runtime_state.rotator
+    if rotator is None:
+        raise HTTPException(503, detail="调度器未初始化")
+    return rotator.get_quota_matrix()
+
+
+@protected_router.post("/rotation/strategy")
+async def set_rotation_strategy(
+    payload: dict[str, object],
+    runtime_state: RuntimeState = Depends(get_runtime_state),
+) -> dict[str, object]:
+    """在线切换账号调度策略（quota_balanced / per_model_round_robin / least_used / sticky）。"""
+    from aistudio_api.infrastructure.gateway.model_defaults import (
+        update_configured_rotator_strategy,
+    )
+
+    strategy = str(payload.get("strategy") or "").strip()
+    try:
+        saved = update_configured_rotator_strategy(strategy)
+    except ValueError as exc:
+        raise HTTPException(400, detail=str(exc)) from exc
+    return {"ok": True, "strategy": saved}
 
 
 @protected_router.post("/rotation/next")

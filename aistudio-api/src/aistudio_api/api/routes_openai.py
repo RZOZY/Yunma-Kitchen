@@ -10,7 +10,9 @@ import asyncio
 import json
 import os
 import time
-from contextlib import aclosing
+from contextlib import AsyncExitStack, aclosing
+
+from anyio import CancelScope
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request
@@ -189,18 +191,14 @@ async def _wrap_segmented_response(
             if hasattr(body_iter, "aclose"):
                 await body_iter.aclose()
 
-    headers = {
-        k: v for k, v in resp.headers.items()
-        if k.lower() not in {"content-length", "content-encoding"}
-    }
-    headers.setdefault("Cache-Control", "no-cache")
-    headers.setdefault("X-Accel-Buffering", "no")
-    return StreamingResponse(
-        _unwrapped_sse(),
-        status_code=resp.status_code,
-        media_type="text/event-stream",
-        headers=headers,
-    )
+    # Preserve the owning response's ASGI cleanup even before the first yield.
+    resp.body_iterator = _unwrapped_sse()
+    for header in ("content-length", "content-encoding"):
+        if header in resp.headers:
+            del resp.headers[header]
+    resp.headers.setdefault("Cache-Control", "no-cache")
+    resp.headers.setdefault("X-Accel-Buffering", "no")
+    return resp
 
 
 def _cached_openai_response(
@@ -310,7 +308,12 @@ async def chat_completions(
         up_body = search_settings.strip_search_tools_openai(body, api_key=req_api_key)
         up_prefix = "抗截断-" if (not is_segmented and mode == "transport_tool") else ""
         resp = await moon_upstream.forward_openai_chat(
-            up_body, real_model, upstream=matched_upstream, upstream_prefix=up_prefix
+            up_body,
+            real_model,
+            upstream=matched_upstream,
+            upstream_prefix=up_prefix,
+            caller_discord_id=request.headers.get("x-egg-discord-id") or "",
+            caller_is_admin=(request.headers.get("x-egg-is-admin") == "1"),
         )
         if is_segmented and segmented_injected:
             return await _wrap_segmented_response(resp, orig_model, stream)
@@ -322,11 +325,29 @@ async def chat_completions(
     except ValueError as exc:
         return _openai_error(400, str(exc))
 
-    # 先剥别名：轮换与上游调用都用真实模型名
+    # 先剥抗截断前缀，再解析 GGGateway pg- 标准前缀与 -minimal/-low/-medium/-high/-xhigh 思考档位后缀
     real_model, mode = split_model_alias(model)
     if real_model != model:
         logger.debug("模型别名: %s → %s（抗截断=%s）", model, real_model, mode)
-    model = real_model
+
+    from aistudio_api.application.gggateway_catalog import (
+        clamp_thinking_level,
+        parse_model_name,
+    )
+    from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
+
+    parsed_gg = parse_model_name(real_model)
+    response_model_name = orig_model or real_model
+    if parsed_gg is not None:
+        model = parsed_gg.upstream_model
+        if parsed_gg.thinking_level is not None:
+            disc_info = model_discovery.get_cached_model_info(model)
+            clamped_lv = clamp_thinking_level(parsed_gg.thinking_level, model, disc_info) or parsed_gg.thinking_level
+            gen_cfg = dict(gemini_payload.get("generationConfig") or {})
+            gen_cfg["thinkingConfig"] = {"thinkingLevel": clamped_lv}
+            gemini_payload["generationConfig"] = gen_cfg
+    else:
+        model = real_model
 
     # 命中「重放缓存」：直接把缓存正文按 OpenAI 形状返回，不打上游
     cached = response_cache.take(model)
@@ -364,7 +385,7 @@ async def chat_completions(
                 "上游返回了空回复（没有正文也没有工具调用）。请重试或更换模型。",
                 "empty_response",
             )
-        result = gemini_to_openai(payload, model)
+        result = gemini_to_openai(payload, response_model_name)
         _content = (result["choices"][0]["message"].get("content") or "")
         _vis, _think, _calls = _split_parts(payload)
         logger.info(
@@ -400,24 +421,44 @@ async def chat_completions(
     if mode == "transport_tool" and transport_name:
         gemini_stream = stream_with_transport_tool(body_iterator, transport_name)
 
-    chunks_gen = openai_stream(gemini_stream, model)
+    chunks_gen = openai_stream(gemini_stream, response_model_name)
     first_chunk: str | None = None
     pending_first: asyncio.Task[str] | None = None
     preflight_sec = _stream_preflight_seconds()
 
+    closed = False
+
     async def _close_streams() -> None:
-        if hasattr(chunks_gen, "aclose"):
-            await chunks_gen.aclose()
-        if hasattr(body_iterator, "aclose"):
-            await body_iterator.aclose()
+        nonlocal closed
+        if closed:
+            return
+        closed = True
+        with CancelScope(shield=True):
+            async with AsyncExitStack() as stack:
+                streams = [body_iterator]
+                if gemini_stream is not body_iterator:
+                    streams.append(gemini_stream)
+                for iterator in (*streams, chunks_gen):
+                    if hasattr(iterator, "aclose"):
+                        stack.push_async_callback(iterator.aclose)
+                if pending_first is not None:
+                    pending_first.cancel()
+                    await asyncio.gather(pending_first, return_exceptions=True)
 
     if preflight_sec > 0:
         pending_first = asyncio.create_task(chunks_gen.__anext__())
-        done, _ = await asyncio.wait({pending_first}, timeout=preflight_sec)
+        try:
+            done, _ = await asyncio.wait({pending_first}, timeout=preflight_sec)
+        except asyncio.CancelledError:
+            await _close_streams()
+            raise
         if pending_first in done:
             try:
                 candidate = pending_first.result()
                 pending_first = None
+            except asyncio.CancelledError:
+                await _close_streams()
+                raise
             except StopAsyncIteration:
                 await _close_streams()
                 return _openai_error(502, "上游返回了空回复，请重试。", "empty_response")
@@ -454,13 +495,16 @@ async def chat_completions(
                 {"error": {"message": msg, "type": err_type, "code": code}}
             )
         finally:
-            if pending_first is not None and not pending_first.done():
-                pending_first.cancel()
-                await asyncio.gather(pending_first, return_exceptions=True)
-            if hasattr(body_iterator, "aclose"):
-                await body_iterator.aclose()
+            await _close_streams()
 
-    resp = _RequestStreamingResponse(
+    class _OpenAIStream(_RequestStreamingResponse):
+        async def __call__(self, scope, receive, send):
+            try:
+                await super().__call__(scope, receive, send)
+            finally:
+                await _close_streams()
+
+    resp = _OpenAIStream(
         event_stream(),
         media_type="text/event-stream",
     )
@@ -502,15 +546,23 @@ async def list_models(
             {
                 "id": model_id,
                 "object": "model",
-                "created": 0,
-                "owned_by": "google",
+                "created": 1700000000,
+                "owned_by": "google-aistudio-playground",
                 "permission": [],
                 "root": base,
                 "parent": base if is_alias else None,
             }
         )
     seen = {item["id"] for item in items}
+    is_admin_caller = request.headers.get("x-egg-is-admin") == "1"
+    caller_did = (request.headers.get("x-egg-discord-id") or "").strip()
     for up, moon_id in await moon_upstream.fetch_all_prefixed_models():
+        if not moon_upstream.is_caller_allowed(
+            up,
+            caller_discord_id=caller_did,
+            caller_is_admin=is_admin_caller,
+        ):
+            continue
         owner = str(up.get("name") or up.get("id") or "upstream")
         anti_id = f"抗截断-{moon_id}"
         if anti_id not in seen:

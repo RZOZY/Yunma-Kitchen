@@ -1,0 +1,121 @@
+"""Tests for per-model quota-balanced account scheduling across Pro & Ultra accounts."""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+_AISTUDIO_SRC = Path(__file__).resolve().parents[3] / "aistudio-api" / "src"
+if str(_AISTUDIO_SRC) not in sys.path:
+    sys.path.insert(0, str(_AISTUDIO_SRC))
+
+from aistudio_api.application.account_rotator import AccountRotator  # noqa: E402
+from aistudio_api.infrastructure.gateway.model_defaults import (  # noqa: E402
+    invalidate_config_cache,
+)
+
+
+@dataclass
+class _FakeAccount:
+    id: str
+    name: str
+    email: str
+    tier: str
+    enabled: bool = True
+    auth_user: str = "0"
+    group: str = "default"
+    notes: str = ""
+
+
+class _FakeAccountStore:
+    def __init__(self, accounts: list[_FakeAccount]) -> None:
+        self._accounts = accounts
+
+    def list_accounts(self) -> list[_FakeAccount]:
+        return list(self._accounts)
+
+    def get_account(self, account_id: str) -> _FakeAccount | None:
+        return next((a for a in self._accounts if a.id == account_id), None)
+
+
+def test_quota_balanced_proportional_pro_and_ultra(monkeypatch, tmp_path: Path) -> None:
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text(
+        """
+rotator:
+  strategy: quota_balanced
+  cooldowns:
+    rate_limited_short: 60
+    rate_limited_drip: 300
+    rate_limited_drip_extended: 600
+tier_quotas:
+  Pro:
+    neon_models:
+      match: {contains: ["neon"]}
+      daily_limit: 50
+    hydrogen_models:
+      match: {contains: ["hydrogen"]}
+      daily_limit: 100
+    default_limit: 50
+  Ultra:
+    neon_models:
+      match: {contains: ["neon"]}
+      daily_limit: 100
+    hydrogen_models:
+      match: {contains: ["hydrogen"]}
+      daily_limit: 150
+    carbon_models:
+      match: {contains: ["carbon"]}
+      daily_limit: 150
+    default_limit: 200
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AISTUDIO_CONFIG_FILE", str(cfg_file))
+    monkeypatch.setenv("AISTUDIO_ROTATOR_STATE_FILE", str(tmp_path / "rotator_state.json"))
+    invalidate_config_cache()
+
+    store = _FakeAccountStore(
+        [
+            _FakeAccount(id="acc_pro", name="Pro-1", email="pro@example.com", tier="Pro"),
+            _FakeAccount(id="acc_ultra", name="Ultra-1", email="ultra@example.com", tier="Ultra"),
+        ]
+    )
+    rotator = AccountRotator(store)  # type: ignore[arg-type]
+
+    # Run 30 Neon requests -> should split 10 Pro (20% of 50) and 20 Ultra (20% of 100)!
+    counts = {"acc_pro": 0, "acc_ultra": 0}
+    for _ in range(30):
+        picked = asyncio.run(rotator.get_next_account(model="gemini-4-neon"))
+        assert picked is not None
+        counts[picked.id] += 1
+        rotator.record_success(picked.id, model="gemini-4-neon")
+
+    assert counts["acc_pro"] == 10
+    assert counts["acc_ultra"] == 20
+
+    # Cool down Neon on acc_pro -> Neon must go exclusively to acc_ultra,
+    # while Hydrogen on acc_pro MUST remain fully available!
+    rotator.record_rate_limited("acc_pro", model="gemini-4-neon")
+    for _ in range(3):
+        picked_neon = asyncio.run(rotator.get_next_account(model="gemini-4-neon"))
+        assert picked_neon is not None and picked_neon.id == "acc_ultra"
+
+    assert rotator.is_account_available("acc_pro", model="gemini-4-hydrogen") is True
+    picked_h = asyncio.run(rotator.get_next_account(model="gemini-4-hydrogen"))
+    assert picked_h is not None and picked_h.id in ("acc_pro", "acc_ultra")
+
+    # Verify Quota Matrix output (including tier gating and token limits)
+    matrix = rotator.get_quota_matrix()
+    assert matrix["strategy"] == "quota_balanced"
+    assert len(matrix["accounts"]) == 2
+    pro_row = next(r for r in matrix["accounts"] if r["account_id"] == "acc_pro")
+    ultra_row = next(r for r in matrix["accounts"] if r["account_id"] == "acc_ultra")
+    assert pro_row["models"]["gemini-4-carbon"]["supported"] is False
+    assert pro_row["models"]["gemini-4-carbon"]["required_tier"] == "Ultra"
+    assert ultra_row["models"]["gemini-4-carbon"]["supported"] is True
+    assert pro_row["models"]["gemini-4-neon"]["used"] == 11  # 10 success + 1 rate_limited
+    assert pro_row["models"]["gemini-4-neon"]["available"] is False
+    assert pro_row["models"]["gemini-4-hydrogen"]["available"] is True

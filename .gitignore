@@ -1,22 +1,35 @@
 # Secrets & local env
 .env
 .env.*
-!.env.example
-.admin_secret
-.admin_password
-.admin_portal_token
-*/.admin_secret
-*/.admin_password
-*/.admin_portal_token
+!**/.env.example
+*.local.bat
+*.local.ps1
+一键*.bat
+**/.admin_*
+**/.portal_secret
+**/.web_password
+*local-login*.bat
+*cookies*.json
+*cookies*.txt
+auth.json
+registry.json
+requests.json
+rotator_state.json
+stats.json
+*.pem
+*.key
+*.tar.gz
+*.tgz
+*.zip
 gateway/current-slug.txt
 
 # Databases & runtime data
 *.db
 *.db-wal
 *.db-shm
-*.sqlite
+*.sqlite*
 new-api-data/
-data/
+**/data/
 cache/
 cloudflared/*.json
 cloudflared/*.log
@@ -27,9 +40,20 @@ __pycache__/
 *.py[cod]
 .venv/
 venv/
+bin/
+.pytest_cache/
 dist/
 build/
 *.spec
 *.log
 *.out
 *.err
+
+# Versioned fixtures and project configuration
+!/aistudio-api/tests/fixtures/*.json
+!/aistudio-api/waa-signer/internal/camoufoxnative/*.json
+!/aistudio-api/web/package*.json
+!/aistudio-api/web/tsconfig*.json
+!/extension/edge-cookie-sync/manifest.json
+!/aistudio-api/tools/edge-cookie-sync/manifest.json
+!/aistudio-api/pyrightconfig.json

@@ -77,33 +77,76 @@ async def list_models(
     runtime_state: RuntimeState = Depends(get_runtime_state),
 ) -> GeminiModelListResponse:
     session = runtime_state.client.session if runtime_state.client else None
+    from aistudio_api.application.gggateway_catalog import (
+        GGGATEWAY_BASE_MODELS,
+        canonical_upstream_model,
+        effective_thinking_levels,
+        is_chat_catalog_entry,
+    )
+    from aistudio_api.application.model_alias import aliases_for
     from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
 
     discovered = await model_discovery.get_models(session=session)
-    models = [_to_gemini_model(item) for item in discovered]
+    catalog_entries: list[tuple[str, Mapping[str, object]]] = []
+    seen_upstreams: set[str] = set()
 
-    # 为每个模型展开三种别名：工具包裹 / 断点续写 / 直连。
-    # 三者指向同一份上游模型，只是抗截断策略不同。
-    from aistudio_api.application.model_alias import aliases_for
+    for item in discovered:
+        if not is_chat_catalog_entry(item):
+            continue
+        raw_id = str(item.get("id") or item.get("name") or "").removeprefix("models/")
+        up = canonical_upstream_model(raw_id)
+        if not up or up in seen_upstreams:
+            continue
+        seen_upstreams.add(up)
+        catalog_entries.append((up, item))
+
+    # Ensure all 10 GGGateway built-in base models are always present
+    for spec in GGGATEWAY_BASE_MODELS:
+        if spec.upstream_model not in seen_upstreams:
+            seen_upstreams.add(spec.upstream_model)
+            catalog_entries.append(
+                (
+                    spec.upstream_model,
+                    {
+                        "id": spec.upstream_model,
+                        "displayName": spec.display_title,
+                        "description": f"Google {spec.upstream_model} model",
+                    },
+                )
+            )
 
     expanded: list[GeminiModelResponse] = []
-    for model in models:
-        base = model.name.removeprefix("models/")
-        for alias, mode in aliases_for(base):
-            if mode == "transport_tool":
-                expanded.append(
-                    model.model_copy(
-                        update={
-                            "name": f"models/{alias}",
-                            "displayName": f"抗截断-{model.displayName}",
-                            "description": f"[工具包裹] {model.description}",
-                        }
-                    )
-                )
-            else:
-                expanded.append(model)
+    for upstream_id, raw_info in catalog_entries:
+        base_resp = _to_gemini_model(raw_info)
+        pg_base = f"pg-{upstream_id}"
+        t_levels = effective_thinking_levels(upstream_id, raw_info)
+        variants: list[tuple[str, str]] = [(pg_base, base_resp.displayName)]
+        for lv in t_levels:
+            variants.append((f"{pg_base}-{lv.lower()}", f"{base_resp.displayName} ({lv})"))
 
-    logger.debug("返回模型列表: count=%d（每模型 2 个变体）", len(expanded))
+        for var_id, var_title in variants:
+            for alias, mode in aliases_for(var_id):
+                if mode == "transport_tool":
+                    expanded.append(
+                        base_resp.model_copy(
+                            update={
+                                "name": f"models/{alias}",
+                                "displayName": f"抗截断-{var_title}",
+                                "description": f"[工具包裹] {base_resp.description}",
+                            }
+                        )
+                    )
+                else:
+                    expanded.append(
+                        base_resp.model_copy(
+                            update={
+                                "name": f"models/{alias}",
+                                "displayName": var_title,
+                            }
+                        )
+                    )
+
+    logger.debug("返回 GGGateway 标准化模型目录: count=%d", len(expanded))
     return GeminiModelListResponse(models=expanded)
 
 
@@ -113,13 +156,17 @@ async def get_model(
     runtime_state: RuntimeState = Depends(get_runtime_state),
 ) -> GeminiModelResponse:
     session = runtime_state.client.session if runtime_state.client else None
+    from aistudio_api.application.gggateway_catalog import canonical_upstream_model
     from aistudio_api.application.model_alias import split_model_alias
     from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
 
     real_id, _ = split_model_alias(model_id)
-    model_info = await model_discovery.get_model_by_id(real_id, session=session)
+    upstream_id = canonical_upstream_model(real_id)
+    model_info = await model_discovery.get_model_by_id(upstream_id, session=session)
     if model_info is not None:
-        logger.debug("返回模型详情: model=%s", model_id)
-        return _to_gemini_model(model_info)
+        logger.debug("返回模型详情: model=%s -> %s", model_id, upstream_id)
+        return _to_gemini_model(model_info).model_copy(
+            update={"name": f"models/{model_id.removeprefix('models/')}"}
+        )
     logger.warning("模型不存在: model=%s", model_id)
     raise HTTPException(status_code=404, detail="Model not found")

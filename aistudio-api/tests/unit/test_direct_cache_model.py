@@ -78,7 +78,8 @@ class TestDirectCacheModel(unittest.TestCase):
             r_direct = client.get("/v1/models", headers={"host": "127.0.0.1:8080"})
             self.assertEqual(r_direct.status_code, 200)
             ids_direct = [m["id"] for m in r_direct.json()["data"]]
-            self.assertIn("gemini-3.8-flash-缓存", ids_direct)
+            self.assertIn("pg-gemini-3.8-flash", ids_direct)
+            self.assertIn("pg-gemini-3.8-flash-缓存", ids_direct)
 
             r_relay = client.get(
                 "/v1/models",
@@ -86,7 +87,8 @@ class TestDirectCacheModel(unittest.TestCase):
             )
             self.assertEqual(r_relay.status_code, 200)
             ids_relay = [m["id"] for m in r_relay.json()["data"]]
-            self.assertNotIn("gemini-3.8-flash-缓存", ids_relay)
+            self.assertIn("pg-gemini-3.8-flash", ids_relay)
+            self.assertFalse(any(mid.endswith("-缓存") for mid in ids_relay))
 
     def test_cache_model_replay_and_only_direct_saves(self) -> None:
         client = TestClient(app)

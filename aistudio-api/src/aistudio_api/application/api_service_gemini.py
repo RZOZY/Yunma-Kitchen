@@ -569,65 +569,53 @@ async def handle_attempt_exception(
             try:
                 from aistudio_api.infrastructure.account.cookie_parser import (
                     load_cookies_from_auth_file,
-                    probe_aistudio_session,
                 )
 
                 auth_path = account_svc.get_account_auth_path(active_acc.id)
                 cdict = load_cookies_from_auth_file(auth_path) if auth_path else {}
                 before_ts = cdict.get("__Secure-1PSIDTS", "")
-                if cdict:
-                    alive, _ = await probe_aistudio_session(cdict)
-                    if not _is_request_generation_current(request_ctx):
+                if cdict and hasattr(account_svc, "rotate_account_cookies"):
+                    session = (
+                        runtime_state.client.session
+                        if runtime_state.client
+                        else None
+                    )
+                    rot_res = await account_svc.rotate_account_cookies(
+                        active_acc.id, session
+                    )
+                    if rot_res.get(
+                        "stale"
+                    ) is True or not _is_request_generation_current(request_ctx):
                         return True
-                    if alive and hasattr(account_svc, "rotate_account_cookies"):
-                        session = (
-                            runtime_state.client.session
-                            if runtime_state.client
-                            else None
+                    new_cookies = rot_res.get("cookies")
+                    after_ts = (
+                        new_cookies.get("__Secure-1PSIDTS", "")
+                        if isinstance(new_cookies, dict)
+                        else ""
+                    )
+                    if rot_res.get("ok") and (
+                        rot_res.get("updated") or (after_ts and after_ts != before_ts)
+                    ):
+                        logger.info(
+                            "账号 %s 触发 401 后完成 Cookie 轮换，原地重试",
+                            active_acc.id,
                         )
-                        rot_res = await account_svc.rotate_account_cookies(
-                            active_acc.id, session
-                        )
-                        if rot_res.get(
-                            "stale"
-                        ) is True or not _is_request_generation_current(request_ctx):
-                            return True
-                        new_cookies = rot_res.get("cookies")
-                        after_ts = (
-                            new_cookies.get("__Secure-1PSIDTS", "")
-                            if isinstance(new_cookies, dict)
-                            else ""
-                        )
-                        if rot_res.get("ok") and after_ts and after_ts != before_ts:
-                            logger.info(
-                                "账号 %s 触发 401 后完成 Cookie 轮换，原地重试",
-                                active_acc.id,
-                            )
-                            return True
+                        return True
             except Exception as rot_err:
                 logger.debug("401 Cookie 轮换探测异常: %s", rot_err)
 
         if not _is_request_generation_current(request_ctx):
             return True
-        logger.warning("账号登录态已失效: account=%s, %s", failed_id, exc)
+        logger.warning("账号登录态已失效（保留账号标记需重登）: account=%s, %s", failed_id, exc)
         expected_cid = request_ctx.cookie_id if request_ctx else None
-        switched = (
-            MAX_RETRIES > 1
-            and not has_yielded_data
-            and await try_switch_account(
-                model=target_model,
-                failed_account_id=failed_id,
-                is_session_expired=True,
-                expected_cookie_id=expected_cid,
-            )
+        can_retry = MAX_RETRIES > 1 and not has_yielded_data
+        switched = await try_switch_account(
+            model=target_model,
+            failed_account_id=failed_id,
+            is_session_expired=True,
+            expected_cookie_id=expected_cid,
         )
-        if failed_id:
-            await purge_unusable_account(
-                failed_id,
-                reason="session_expired",
-                expected_cookie_id=expected_cid,
-            )
-        if switched:
+        if can_retry and switched:
             logger.info("已切换账号重试 (%d/%d)", attempt + 1, MAX_RETRIES)
             return True
         raise HTTPException(

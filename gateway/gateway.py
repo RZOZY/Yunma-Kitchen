@@ -59,8 +59,13 @@ from fastapi.responses import (
 
 _GATEWAY_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _GATEWAY_DIR.parent
-if str(_GATEWAY_DIR) not in sys.path:
-    sys.path.insert(0, str(_GATEWAY_DIR))
+# Ensure _REPO_ROOT precedes _GATEWAY_DIR so `import gateway.zy` resolves the package
+# even when launched directly via `python gateway/gateway.py`.
+_gw_str = str(_GATEWAY_DIR)
+_root_str = str(_REPO_ROOT)
+sys.path[:] = [p for p in sys.path if p not in (_gw_str, _root_str)]
+sys.path.insert(0, _gw_str)
+sys.path.insert(0, _root_str)
 
 try:
     from dotenv import load_dotenv
@@ -75,6 +80,19 @@ import cache_store
 import log_store
 import quota_store
 import token_store
+try:
+    from gateway.zy import db as zy_db, admin_auth, vps_monitor
+    from gateway.zy import discord_auth as zy_discord_auth
+    from gateway.zy.request_origin import same_origin_write
+    from gateway.zy.buckets import is_model_allowed as zy_is_model_allowed, resolve_bucket as zy_resolve_bucket
+    from gateway.zy.ui_theme import LOGIN_ZY_HTML
+except ModuleNotFoundError:
+    from zy import db as zy_db, admin_auth, vps_monitor
+    from zy import discord_auth as zy_discord_auth
+    from zy.request_origin import same_origin_write
+    from zy.buckets import is_model_allowed as zy_is_model_allowed, resolve_bucket as zy_resolve_bucket
+    from zy.ui_theme import LOGIN_ZY_HTML
+from urllib.parse import parse_qsl, urlencode
 SEGMENTED_PREFIX = "流式扛截断-"
 
 UPSTREAM = os.getenv("GATEWAY_UPSTREAM", "http://127.0.0.1:8080").rstrip("/")
@@ -185,6 +203,10 @@ DOMAIN_SUFFIX = _normalize_domain_suffix(
 )
 # 管理后台子域名，不受 slug 限制
 ADMIN_SLUG = os.getenv("GATEWAY_ADMIN_SLUG", "admin").lower()
+GATEWAY_ADMIN_HOST = (os.getenv("GATEWAY_ADMIN_HOST") or "").strip().lower()
+PUBLIC_REQUIRE_PORTAL = os.getenv("GATEWAY_PUBLIC_REQUIRE_PORTAL", "").strip().lower() in {
+    "1", "true", "yes", "on",
+}
 GATEWAY_PORT = int(os.getenv("GATEWAY_PORT", "3001"))
 # 是否允许通过临时隧道（*.trycloudflare.com）进入管理后台（无自有域名时可设为 1）
 QUICK_ALLOW_ADMIN = (
@@ -227,9 +249,61 @@ _stats = {
 }
 
 
+_lottery_ticker_task: asyncio.Task[None] | None = None
+
+
+async def _lottery_background_loop() -> None:
+    """Background ticker ensuring closed lottery windows, midnight PT waste audits, and FlClash profile auto-updates run on schedule."""
+    try:
+        from gateway.zy import mihomo_mgr
+    except ModuleNotFoundError:
+        from zy import mihomo_mgr
+
+    tick_n = 0
+    sampled_minute = int(time.time() // 60)
+    while True:
+        minute = int(time.time() // 60)
+        if tick_n == 0 or minute != sampled_minute:
+            store = zy_db.get_store()
+            if tick_n:
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(vps_monitor.local_telemetry, store, sample=True, force=True)
+                    sampled_minute = minute
+            if _client is not None:
+                with contextlib.suppress(Exception):
+                    store.peer.local_services = await vps_monitor.check_services_health(
+                        _client, upstream_url=UPSTREAM, mihomo_api_url=mihomo_mgr.mihomo_controller_url())
+        await asyncio.sleep(5.0)
+        tick_n += 1
+        try:
+            await zy_db.get_store().peer.tick()
+        except Exception:
+            pass
+        if tick_n % 12 == 0 and _client is not None:
+            try:
+                await mihomo_mgr.maybe_auto_refresh_due_profiles(_client)
+            except Exception:
+                pass
+
+
+async def _peer_files_changed(changed: set[str]) -> None:
+    if _client is None:
+        return
+    if any(name.startswith("aistudio/") for name in changed):
+        with contextlib.suppress(httpx.HTTPError, ValueError):
+            headers = {"Authorization": f"Bearer {_upstream_admin_token()}"}
+            await _client.post(f"{UPSTREAM}/api/accounts/reload", headers=headers, timeout=5)
+    if any(name.startswith("mihomo/") for name in changed):
+        from gateway.zy import mihomo_mgr
+        active = mihomo_mgr.list_profiles().get("active_profile_id")
+        if active and (f"mihomo/profiles/{active}.yaml" in changed or "mihomo/profiles/profiles.json" in changed):
+            with contextlib.suppress(httpx.HTTPError, ValueError, OSError):
+                await mihomo_mgr.activate_profile(_client, active)
+
+
 @app.on_event("startup")
 async def _startup() -> None:
-    global _client
+    global _client, _lottery_ticker_task
     _client = httpx.AsyncClient(
         timeout=httpx.Timeout(connect=15.0, read=None, write=120.0, pool=15.0),
         limits=httpx.Limits(max_connections=300, max_keepalive_connections=80),
@@ -243,6 +317,15 @@ async def _startup() -> None:
     print("[gateway] quota loaded: %d keys" % qloaded, flush=True)
     tloaded = token_store.load()
     print("[gateway] tokens loaded: %d keys" % tloaded, flush=True)
+    store = zy_db.get_store()
+    app.state.peer = store.peer
+    await asyncio.to_thread(vps_monitor.local_telemetry, store, sample=True)
+    if store.peer.enabled:
+        store.peer.on_files = _peer_files_changed
+        store.peer.start()
+    store.tick_lottery_and_audits()
+    _lottery_ticker_task = asyncio.create_task(_lottery_background_loop())
+    print("[gateway] zy SQLite store & 4-window lottery ticker initialized", flush=True)
     topped = _ensure_admin_unlimited_quota()
     if topped:
         print("[gateway] admin quota topped up: %d user(s)" % topped, flush=True)
@@ -253,6 +336,15 @@ async def _startup() -> None:
 
 @app.on_event("shutdown")
 async def _shutdown() -> None:
+    global _lottery_ticker_task
+    if _lottery_ticker_task is not None:
+        _lottery_ticker_task.cancel()
+        if _lottery_ticker_task.get_loop() is asyncio.get_running_loop():
+            await asyncio.gather(_lottery_ticker_task, return_exceptions=True)
+        _lottery_ticker_task = None
+    if getattr(app.state, "peer", None) is not None:
+        await app.state.peer.stop()
+        app.state.peer = None
     # 停机前强制落盘，别把最近 1 秒的日志丢了
     log_store.save(force=True)
     _stop_quick_tunnels()
@@ -264,7 +356,12 @@ async def _shutdown() -> None:
 
 
 def _fwd_headers(request: Request) -> dict[str, str]:
-    return {k: v for k, v in request.headers.items() if k.lower() not in _HOP}
+    return {
+        k: v for k, v in request.headers.items()
+        if k.lower() not in _HOP
+        and k.lower() not in ("cookie", "x-csrf-token")
+        and not k.lower().startswith(("x-egg-", "x-relay-"))
+    }
 
 
 def _back_headers(resp: httpx.Response) -> dict[str, str]:
@@ -274,7 +371,13 @@ def _back_headers(resp: httpx.Response) -> dict[str, str]:
 def _target(path: str, request: Request) -> str:
     url = f"{UPSTREAM}/{path}"
     if request.url.query:
-        url += "?" + request.url.query
+        pairs = [
+            (k, v)
+            for k, v in parse_qsl(request.url.query, keep_blank_values=True)
+            if k.lower() != "key"
+        ]
+        if pairs:
+            url += "?" + urlencode(pairs)
     return url
 
 
@@ -282,7 +385,45 @@ def _api_key(request: Request) -> str:
     auth = request.headers.get("authorization") or ""
     if auth.lower().startswith("bearer "):
         return auth[7:].strip()
+    for hdr in ("x-api-key", "x-goog-api-key"):
+        val = (request.headers.get(hdr) or "").strip()
+        if val:
+            return val
+    qkey = (request.query_params.get("key") or "").strip()
+    if qkey:
+        return qkey
     return ""
+
+
+_GEMINI_GEN_RE = re.compile(
+    r"^v1beta/models/([^/:]+):(generateContent|streamGenerateContent)$",
+    re.IGNORECASE,
+)
+
+
+def _parse_gemini_route(normalized: str) -> tuple[bool, bool, str]:
+    """Return (is_gemini_gen, is_gemini_stream, model_name) for /v1beta/models/{m}:*."""
+    m = _GEMINI_GEN_RE.match(normalized)
+    if not m:
+        return False, False, ""
+    model_name = m.group(1).strip()
+    action = m.group(2).lower()
+    return True, action == "streamgeneratecontent", model_name
+
+
+async def _verify_any_key(api_key: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Return (zy_key_row, legacy_token_row). Prefers ZyStore SQLite keys."""
+    if not api_key:
+        return None, None
+    store = zy_db.get_store()
+    zkey = store.get_key_by_value(api_key)
+    if zkey is not None:
+        return zkey, None
+    ltok = token_store.verify(api_key)
+    if not ltok and store.peer.enabled and api_key.startswith("sk-"):
+        await store.peer.pull(quick=True)
+        return store.get_key_by_value(api_key), None
+    return None, ltok
 
 
 def _model_of(body: bytes) -> str:
@@ -368,8 +509,13 @@ def _quick_guard(
         return None
     if normalized.startswith("portal-"):
         return None
-    if method != "OPTIONS" and not normalized.startswith("v1/") and normalized not in ("my", "__gateway/my-quota"):
-        return _slug_reject("该地址只提供 /v1 API 服务。")
+    _pub_allowed = (
+        normalized in ("", "portal", "my", "__gateway/my-quota", "__zy/admin/accounts/sync-by-token")
+        or normalized.startswith(("v1/", "v1beta/", "auth/discord/", "api/portal/"))
+        or normalized in ("v1", "v1beta")
+    )
+    if method != "OPTIONS" and not _pub_allowed:
+        return _slug_reject("该地址只提供公益门户与 API 服务。")
     return None
 
 
@@ -713,11 +859,29 @@ async def list_models(request: Request) -> Response:
         return _quick
 
     _key = _api_key(request)
-    if not token_store.verify(_key):
+    _zkey, _ltok = await _verify_any_key(_key)
+    _zpolicy: dict[str, Any] | None = None
+    if _zkey is not None:
+        _ok_acc, _acc_code, _acc_type, _acc_msg, _zpolicy = zy_db.get_store().check_non_gen_key_access(
+            _zkey,
+            client_ua=request.headers.get("user-agent", ""),
+        )
+        if not _ok_acc:
+            return _oa_error(_acc_code, _acc_msg, _acc_type)
+        zy_discord_auth.maybe_schedule_background_reverify(
+            client=_client,
+            store=zy_db.get_store(),
+            discord_id=_zkey.get("discord_id"),
+        )
+    elif not _ltok:
         return _oa_error(401, "无效或已禁用的 API 密钥", "authentication_error")
 
     url = _target("v1/models", request)
     headers = _upstream_headers(_fwd_headers(request))
+    if _ltok is not None or (_zkey is not None and _zkey.get("owner_type") == "manual"):
+        headers["X-Egg-Is-Admin"] = "1"
+    if _zkey is not None and _zkey.get("discord_id"):
+        headers["X-Egg-Discord-Id"] = str(_zkey["discord_id"])
     try:
         resp = await _client.request("GET", url, headers=headers)
     except Exception as exc:  # noqa: BLE001
@@ -753,6 +917,37 @@ async def list_models(request: Request) -> Response:
     real_ids = [str(m.get("id")) for m in items if isinstance(m, dict) and m.get("id")]
     _MODELS_CACHE["at"] = time.time()
     _MODELS_CACHE["ids"] = real_ids
+
+    if _zkey is not None and _zkey.get("owner_type") == "discord":
+        # Hide retired Gemma / Image models from community Discord keys while preserving whitelisted external upstreams
+        _zbuckets = (_zpolicy or {}).get("buckets") or zy_db.get_store().list_buckets()
+        items = [
+            m
+            for m in items
+            if isinstance(m, dict)
+            and (
+                zy_resolve_bucket(str(m.get("id") or ""), _zbuckets) != "other"
+                or str(m.get("owned_by") or "") not in ("google", "google-aistudio-playground", "")
+            )
+        ]
+        if _zkey.get("discord_id") and zy_db.get_store().is_lottery_mode_enabled():
+            _lstate = zy_db.get_store().get_portal_lottery_state(str(_zkey["discord_id"]))
+            _ag = ((_lstate.get("my_status") or {}).get("active_grant") or {}).get("bucket_id")
+            if _ag:
+                items.sort(
+                    key=lambda m: 0 if zy_resolve_bucket(str(m.get("id") or ""), _zbuckets) == _ag else 1
+                )
+        data["data"] = items
+
+    if _zpolicy is not None and _zpolicy.get("allowed_models"):
+        _zbuckets = _zpolicy.get("buckets")
+        items = [
+            m
+            for m in items
+            if isinstance(m, dict)
+            and zy_is_model_allowed(str(m.get("id") or ""), _zpolicy["allowed_models"], _zbuckets)
+        ]
+        data["data"] = items
 
     existing = set(real_ids)
     extra = []
@@ -806,88 +1001,7 @@ async def list_models(request: Request) -> Response:
 
 # ------------------------------------------------------------------ 单密码登录页
 
-LOGIN_HTML = """<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>登录设置页面</title>
-<style>
-*{box-sizing:border-box;margin:0;padding:0}
-body{min-height:100vh;display:flex;align-items:center;justify-content:center;background:#f5f6f8;
-font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;color:#1a1a1a}
-.card{width:100%;max-width:400px;padding:44px 36px;background:#fff;border-radius:18px;
-box-shadow:0 8px 32px rgba(0,0,0,.07)}
-h1{font-size:26px;font-weight:600;text-align:center;margin-bottom:6px}
-.sub{font-size:13px;color:#909399;text-align:center;margin-bottom:30px}
-.field{position:relative;margin-bottom:16px}
-input{width:100%;height:48px;padding:0 46px 0 16px;font-size:15px;border:1px solid #dcdfe6;
-border-radius:11px;outline:none;transition:border-color .2s,box-shadow .2s;background:#fff}
-input:focus{border-color:#3b82f6;box-shadow:0 0 0 3px rgba(59,130,246,.12)}
-.toggle{position:absolute;right:14px;top:50%;transform:translateY(-50%);border:none;
-background:none;cursor:pointer;font-size:15px;color:#909399;padding:4px}
-button.submit{width:100%;height:48px;font-size:15px;font-weight:500;color:#fff;background:#3b82f6;
-border:none;border-radius:11px;cursor:pointer;transition:background .2s}
-button.submit:hover{background:#2563eb}
-button.submit:disabled{background:#93c5fd;cursor:not-allowed}
-.msg{margin-top:14px;font-size:13px;text-align:center;min-height:18px}
-.msg.err{color:#ef4444}
-.msg.ok{color:#10b981}
-.foot{margin-top:26px;font-size:12px;color:#b0b3b8;text-align:center}
-@media (prefers-color-scheme:dark){
-body{background:#141414;color:#e5e5e5}
-.card{background:#1e1e1e;box-shadow:0 8px 32px rgba(0,0,0,.45)}
-input{background:#262626;border-color:#3a3a3a;color:#e5e5e5}
-.sub,.toggle,.foot{color:#8b8f96}
-}
-</style>
-</head>
-<body>
-<div class="card">
-  <h1>登录控制台</h1>
-  <p class="sub">请输入管理员密码以进入 Egg Relay</p>
-  <form id="f">
-    <div class="field">
-      <input id="pw" type="password" placeholder="请输入您的管理员密码"
-             autocomplete="current-password" autofocus>
-      <button class="toggle" type="button" id="tg" title="显示/隐藏密码">&#128065;</button>
-    </div>
-    <button class="submit" type="submit" id="sb">立即登录</button>
-    <div class="msg" id="msg"></div>
-  </form>
-  <div class="foot">独立中转网关 · 无需 New API</div>
-</div>
-<script>
-var f=document.getElementById('f'),pw=document.getElementById('pw'),
-    sb=document.getElementById('sb'),msg=document.getElementById('msg'),
-    tg=document.getElementById('tg');
-tg.onclick=function(){pw.type=pw.type==='password'?'text':'password';};
-f.onsubmit=async function(e){
-  e.preventDefault();
-  msg.textContent='';msg.className='msg';
-  if(!pw.value){msg.textContent='请输入密码';msg.className='msg err';return;}
-  sb.disabled=true;sb.textContent='登录中...';
-  try{
-    var pm=location.pathname.match(/^\\/portal-([A-Za-z0-9_-]+)/);
-    var r=await fetch('/__gateway/login',{method:'POST',
-      headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({password:pw.value,portal:pm?pm[1]:''})});
-    var j=await r.json().catch(function(){return {};});
-    if(r.ok&&j.success){
-      msg.textContent='登录成功，正在进入...';msg.className='msg ok';
-      location.replace('/admin');
-    }else{
-      msg.textContent=j.message||'密码错误';msg.className='msg err';
-      sb.disabled=false;sb.textContent='立即登录';
-    }
-  }catch(err){
-    msg.textContent='网络错误，请重试';msg.className='msg err';
-    sb.disabled=false;sb.textContent='立即登录';
-  }
-};
-</script>
-</body>
-</html>"""
+LOGIN_HTML = LOGIN_ZY_HTML
 
 
 def _is_literal_ip(host: str) -> bool:
@@ -901,18 +1015,34 @@ def _is_literal_ip(host: str) -> bool:
         return False
 
 
+def _is_admin_host(request: Request) -> bool:
+    host = _host_of(request)
+    if GATEWAY_ADMIN_HOST:
+        return host == GATEWAY_ADMIN_HOST
+    return DOMAIN_SUFFIX != ".example.com" and _slug_of(host) == ADMIN_SLUG
+
+
+def _local_admin(request: Request) -> bool:
+    return not _is_public(request) and _host_of(request) in {"127.0.0.1", "localhost", "::1"}
+
+
 def _is_admin_entry(request: Request, *, check_cookie: bool = True) -> bool:
     host = _host_of(request)
+    if GATEWAY_ADMIN_HOST:
+        return _is_admin_host(request) or _local_admin(request)
+    slug = _slug_of(host)
+    require_portal = PUBLIC_REQUIRE_PORTAL and not _local_admin(request)
     if host.endswith(".trycloudflare.com"):
         current = _quick_host()
         if current and host != current:
             return False
-        if QUICK_ALLOW_ADMIN:
+        if QUICK_ALLOW_ADMIN and not require_portal:
             return True
         return check_cookie and _admin_cookie_ok(request)
-    slug = _slug_of(host)
     if slug and slug != ADMIN_SLUG:
         return False
+    if require_portal and not (DOMAIN_SUFFIX != ".example.com" and slug == ADMIN_SLUG):
+        return check_cookie and not _is_literal_ip(host) and _admin_cookie_ok(request)
     if not _is_public(request):
         if host in ("127.0.0.1", "localhost", "::1") or _is_literal_ip(host):
             return True
@@ -941,6 +1071,8 @@ def _is_admin_entry(request: Request, *, check_cookie: bool = True) -> bool:
 
 
 def _is_portal_login_allowed(request: Request) -> bool:
+    if GATEWAY_ADMIN_HOST:
+        return _is_admin_host(request) or _local_admin(request)
     host = _host_of(request)
     if host.endswith(".trycloudflare.com"):
         current = _quick_host()
@@ -964,7 +1096,7 @@ async def portal_login_page(request: Request, portal_token: str) -> Response:
     if not _is_portal_login_allowed(request):
         return JSONResponse({"error": "not found"}, status_code=404)
     expected = _admin_portal_token()
-    if not portal_token or not hmac.compare_digest(portal_token.strip(), expected):
+    if not portal_token or not hmac.compare_digest(portal_token.strip().encode(), expected.encode()):
         return JSONResponse({"error": "not found"}, status_code=404)
     if _admin_cookie_ok(request):
         return RedirectResponse(url="/admin", status_code=302)
@@ -978,14 +1110,10 @@ _LOGIN_WINDOW = 300.0
 
 _LOCAL_PROXY_NETS = (
     ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("::1/128"),
     ipaddress.ip_network("10.0.0.0/8"),
     ipaddress.ip_network("172.16.0.0/12"),
     ipaddress.ip_network("192.168.0.0/16"),
-    ipaddress.ip_network("100.64.0.0/10"),
-    ipaddress.ip_network("169.254.0.0/16"),
-    ipaddress.ip_network("::1/128"),
-    ipaddress.ip_network("fc00::/7"),
-    ipaddress.ip_network("fe80::/10"),
 )
 _TRUSTED_PROXY_NETS: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
 for _raw_cidr in (os.getenv("GATEWAY_TRUSTED_PROXIES") or "").split(","):
@@ -1028,17 +1156,16 @@ def _is_trusted_proxy_peer(peer_host: str) -> bool:
 def _client_ip(request: Request) -> str:
     peer = request.client.host if request.client else ""
     if _is_trusted_proxy_peer(peer):
-        cf_ip = (request.headers.get("cf-connecting-ip") or "").strip()
-        if cf_ip:
-            return cf_ip
-        real_ip = (request.headers.get("x-real-ip") or "").strip()
-        if real_ip:
-            return real_ip
-        xff = (request.headers.get("x-forwarded-for") or "").strip()
-        if xff:
-            first = xff.split(",", 1)[0].strip()
-            if first:
-                return first
+        # Walk the chain from the trusted end. Stop at the first untrusted hop.
+        forwarded = request.headers.get("x-forwarded-for", "")
+        chain = forwarded or request.headers.get("cf-connecting-ip") or request.headers.get("x-real-ip", "")
+        for hop in reversed(chain.split(",")):
+            try:
+                peer = str(ipaddress.ip_address(hop.strip()))
+            except ValueError:
+                break
+            if not _is_trusted_proxy_peer(peer):
+                break
     return peer or "unknown"
 
 
@@ -1185,13 +1312,19 @@ def _admin_portal_token() -> str:
 
 @app.post("/__gateway/login")
 async def gateway_login(request: Request) -> Response:
+    if GATEWAY_ADMIN_HOST and not _is_admin_entry(request):
+        return admin_auth.missing()
+    if not same_origin_write(request, _admin_auth.origin(request)):
+        return admin_auth.failure("拒绝跨源请求", 403)
     try:
         body = await request.json()
+        if not isinstance(body, dict):
+            raise ValueError()
     except Exception:
         return JSONResponse({"success": False, "message": "请求格式错误"}, status_code=400)
 
     portal = str((body or {}).get("portal") or "").strip()
-    portal_ok = bool(portal and hmac.compare_digest(portal, _admin_portal_token()))
+    portal_ok = bool(portal and hmac.compare_digest(portal.encode(), _admin_portal_token().encode()))
     if not _is_admin_entry(request):
         if not (portal_ok and _is_portal_login_allowed(request)):
             return JSONResponse({"error": "not found"}, status_code=404)
@@ -1210,8 +1343,10 @@ async def gateway_login(request: Request) -> Response:
     if not pwd:
         return JSONResponse({"success": False, "message": "请输入密码"}, status_code=400)
 
-    expected = _admin_password()
-    if not hmac.compare_digest(pwd, expected):
+    store = zy_db.get_store()
+    state = store.admin_state()
+    encoded = state["admin_password_hash"]
+    if not await asyncio.to_thread(admin_auth.verify_password, pwd, encoded, "" if encoded else _admin_password()):
         _login_fail(rate_key)
         return JSONResponse(
             {"success": False, "message": "密码错误，请重试"},
@@ -1219,9 +1354,10 @@ async def gateway_login(request: Request) -> Response:
         )
 
     _login_success(rate_key)
-    resp = JSONResponse({"success": True, "uid": 1})
-    _issue_admin_cookie(resp, uid=1, secure=_is_https_request(request))
-    return resp
+    if state != store.admin_state():
+        return admin_auth.failure("认证配置已变更，请重试")
+    return _admin_auth.first_factor(request, state, "password", body.get("trust_device") is True,
+                                    legacy_portal=portal_ok and not GATEWAY_ADMIN_HOST)
 
 
 @app.post("/__gateway/logout")
@@ -1239,6 +1375,8 @@ async def gateway_logout(request: Request) -> Response:
                 _ADMIN_SESSIONS.pop(v.strip(), None)
     secure = _is_https_request(request)
     resp = JSONResponse({"success": True})
+    for name in ("gw_stepup", "gw_pre2fa", "gw_wa_chal"):
+        resp.delete_cookie(name, secure=secure, httponly=True)
     resp.delete_cookie(_ADMIN_COOKIE, path="/", secure=secure, httponly=True, samesite="lax")
     resp.delete_cookie(_ADMIN_CSRF_COOKIE, path="/", secure=secure, httponly=False, samesite="lax")
     return resp
@@ -1382,7 +1520,7 @@ load();
 _ADMIN_SESSIONS: dict[str, float] = {}
 _ADMIN_COOKIE = "gw_admin"
 _ADMIN_CSRF_COOKIE = "gw_csrf"
-_ADMIN_TTL = 7 * 86400
+_ADMIN_TTL = 12 * 3600
 _EPHEMERAL_SECRET = secrets.token_bytes(32)
 
 
@@ -1403,12 +1541,6 @@ def _admin_secret() -> bytes:
         return _EPHEMERAL_SECRET
 
 
-def _sign_admin_token(exp: int, uid: int = 1) -> str:
-    payload = f"{uid}.{exp}"
-    sig = hmac.new(_admin_secret(), payload.encode("utf-8"), hashlib.sha256).hexdigest()
-    return f"{payload}.{sig}"
-
-
 def _csrf_token_for(admin_token: str) -> str:
     return hmac.new(
         _admin_secret(),
@@ -1427,41 +1559,36 @@ def _extract_cookie(request: Request, name: str) -> str:
     return ""
 
 
-def _issue_admin_cookie(resp: Response, uid: int = 1, *, secure: bool = False) -> None:
-    exp = int(time.time() + _ADMIN_TTL)
-    token = _sign_admin_token(exp, uid=uid)
-    _ADMIN_SESSIONS[token] = float(exp)
-    resp.set_cookie(
-        _ADMIN_COOKIE,
-        token,
-        max_age=_ADMIN_TTL,
-        httponly=True,
-        samesite="lax",
-        secure=secure,
-        path="/",
-    )
-    resp.set_cookie(
-        _ADMIN_CSRF_COOKIE,
-        _csrf_token_for(token),
-        max_age=_ADMIN_TTL,
-        httponly=False,
-        samesite="lax",
-        secure=secure,
-        path="/",
-    )
+def _issue_admin_cookie(resp: Response, uid: int = 1, *, secure=False, mfa=False,
+                        trust_device=False, ver=None, stepup=True) -> None:
+    ttl = 30 * 86400 if trust_device else _ADMIN_TTL
+    if ver is None:
+        ver = int(zy_db.get_store().get_setting("admin_sessions_ver", "1"))
+    secret = _admin_secret()
+    token = admin_auth.sign(secret, "session", int(time.time()) + ttl, uid=uid, ver=ver,
+                            mfa=int(mfa), trust=trust_device)
+    admin_auth.cookie(resp, _ADMIN_COOKIE, token, ttl, secure)
+    resp.set_cookie(_ADMIN_CSRF_COOKIE, _csrf_token_for(token), max_age=ttl, httponly=False,
+                    samesite="lax", secure=secure, path="/")
+    if stepup:
+        admin_auth.issue_stepup(resp, secret, token, secure)
 
 
 def _parse_admin_cookie(request: Request) -> tuple[bool, int | None]:
-    raw = request.headers.get("cookie") or ""
-    token = ""
-    for part in raw.split(";"):
-        if "=" in part:
-            k, v = part.split("=", 1)
-            if k.strip() == _ADMIN_COOKIE:
-                token = v.strip()
-                break
-    if not token:
+    token = (request.cookies.get(_ADMIN_COOKIE, "") if hasattr(request, "cookies")
+             else _extract_cookie(request, _ADMIN_COOKIE))
+    if not token or (GATEWAY_ADMIN_HOST and not (_is_admin_host(request) or _local_admin(request))):
         return False, None
+    state = zy_db.get_store().admin_state()
+    ver = int(state["admin_sessions_ver"])
+    data = admin_auth.read_token(_admin_secret(), token, "session")
+    if data:
+        if data["ver"] != ver or (admin_auth.methods(state) and data["mfa"] != 1):
+            return False, None
+        return True, data["uid"]
+    if ver != 1 or admin_auth.methods(state) or GATEWAY_ADMIN_HOST or not token.isascii():
+        return False, None
+    # Legacy v1 cookies are accepted only on the original unconfigured gateway.
     exp = _ADMIN_SESSIONS.get(token)
     if exp:
         if time.time() > exp:
@@ -2730,40 +2857,38 @@ async def native_admin_page(request: Request) -> Response:
         return JSONResponse({"error": "not found"}, status_code=404)
     if not _admin_cookie_ok(request):
         return RedirectResponse(url="/login", status_code=302)
+    try:
+        from gateway.zy.admin_zy_ui import ADMIN_ZY_HTML
+    except ModuleNotFoundError:
+        from zy.admin_zy_ui import ADMIN_ZY_HTML
+
+    return HTMLResponse(ADMIN_ZY_HTML, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/admin-legacy")
+async def legacy_admin_page(request: Request) -> Response:
+    if not _is_admin_entry(request):
+        return JSONResponse({"error": "not found"}, status_code=404)
+    if not _admin_cookie_ok(request):
+        return RedirectResponse(url="/login", status_code=302)
     return HTMLResponse(admin_ui.ADMIN_HTML, headers={"Cache-Control": "no-store"})
 
 
 def _check_admin_csrf(request: Request) -> Response | None:
     if request.method.upper() in ("GET", "HEAD", "OPTIONS"):
         return None
-    sec_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
-    if sec_site and sec_site not in ("same-origin", "none"):
-        return JSONResponse({"success": False, "message": "拒绝跨站写操作"}, status_code=403)
-    host_hdr = (request.headers.get("host") or "").strip().lower()
+    host_hdr = (request.headers.get("host") or request.url.netloc).strip()
     expected_scheme = "https" if _is_https_request(request) else (request.url.scheme or "http").lower()
-    origin = (request.headers.get("origin") or "").strip()
-    if origin:
-        if origin.lower() == "null":
-            return JSONResponse({"success": False, "message": "无效请求来源"}, status_code=403)
-        try:
-            po = urlsplit(origin)
-        except Exception:
-            return JSONResponse({"success": False, "message": "无效请求来源"}, status_code=403)
-        if po.netloc.lower() != host_hdr or (po.scheme and po.scheme.lower() != expected_scheme):
-            return JSONResponse({"success": False, "message": "拒绝跨源请求"}, status_code=403)
-    else:
-        referer = (request.headers.get("referer") or "").strip()
-        if referer:
-            try:
-                pr = urlsplit(referer)
-            except Exception:
-                return JSONResponse({"success": False, "message": "无效请求来源"}, status_code=403)
-            if pr.netloc.lower() != host_hdr:
-                return JSONResponse({"success": False, "message": "拒绝跨源请求"}, status_code=403)
+    if not same_origin_write(request, f"{expected_scheme}://{host_hdr}"):
+        return JSONResponse({"success": False, "message": "拒绝跨源请求"}, status_code=403)
     csrf_cookie = _extract_cookie(request, _ADMIN_CSRF_COOKIE)
+    token = request.cookies.get(_ADMIN_COOKIE, "")
+    if token and admin_auth.read_token(_admin_secret(), token, "session"):
+        if not hmac.compare_digest(csrf_cookie.encode(), _csrf_token_for(token).encode()):
+            return admin_auth.failure("CSRF 校验失败，请刷新页面重试", 403)
     if csrf_cookie:
         csrf_hdr = (request.headers.get("x-csrf-token") or "").strip()
-        if not csrf_hdr or not hmac.compare_digest(csrf_hdr, csrf_cookie):
+        if not csrf_hdr or not hmac.compare_digest(csrf_hdr.encode(), csrf_cookie.encode()):
             return JSONResponse({"success": False, "message": "CSRF 校验失败，请刷新页面重试"}, status_code=403)
     return None
 
@@ -2847,7 +2972,7 @@ async def gateway_access_info(request: Request) -> Any:
     bind_host = os.getenv("GATEWAY_HOST", "127.0.0.1").strip() or "127.0.0.1"
     ts_ips, lan_ips = _collect_local_ips()
     req_host = request.headers.get("host") or f"127.0.0.1:{GATEWAY_PORT}"
-    scheme = request.headers.get("x-forwarded-proto") or request.url.scheme or "http"
+    scheme = "https" if _is_https_request(request) else "http"
     current_admin_url = f"{scheme}://{req_host}/admin"
 
     admin_urls = [current_admin_url]
@@ -3547,6 +3672,87 @@ async def upstream_subpath_proxy(request: Request, subpath: str) -> Response:
     return await _handle_upstream_console(request, subpath)
 
 
+@app.api_route("/assets/{subpath:path}", methods=["GET", "HEAD"])
+async def upstream_vite_assets_fallback(request: Request, subpath: str) -> Response:
+    """Fallback proxy for Vite dynamic chunk/CSS imports emitted with root `/assets/*` base."""
+    return await _handle_upstream_console(request, f"assets/{subpath}")
+
+
+# ------------------------------------------------------------------ Egg-Relay-ZY 公益门户与超级管理路由
+
+
+@app.get("/__zy/admin/ssh-sso")
+async def zy_admin_ssh_sso(request: Request, t: str = "") -> Response:
+    """Single-use short-lived SSH-minted ticket -> issues gw_admin cookie & redirects to /admin."""
+    direct_admin = _is_admin_entry(request, check_cookie=False)
+    if not direct_admin and not GATEWAY_ADMIN_HOST and not _is_portal_login_allowed(request):
+        return JSONResponse({"error": "not found"}, status_code=404)
+
+    def _fail() -> Response:
+        if direct_admin:
+            return RedirectResponse(url="/login", status_code=302)
+        return JSONResponse({"error": "not found"}, status_code=404)
+
+    ticket = (t or "").strip()
+    if len(ticket) < 24:
+        return _fail()
+    t_path = zy_db.default_db_path().parent / ".ssh_sso_ticket.json"
+    try:
+        if not t_path.is_file():
+            return _fail()
+        saved = json.loads(t_path.read_text(encoding="utf-8"))
+        if not isinstance(saved, dict):
+            t_path.unlink(missing_ok=True)
+            return _fail()
+        if float(saved.get("exp") or 0) < time.time():
+            t_path.unlink(missing_ok=True)
+            return _fail()
+        if not hmac.compare_digest(ticket.encode(), str(saved.get("ticket") or "").encode()):
+            return _fail()
+        if GATEWAY_ADMIN_HOST and not direct_admin:
+            # Redeem only on the dedicated host so no admin cookie lands on the community domain.
+            return RedirectResponse(f"https://{GATEWAY_ADMIN_HOST}/__zy/admin/ssh-sso?" + urlencode({"t": ticket}),
+                                    302, headers={"Referrer-Policy": "no-referrer", "Cache-Control": "no-store"})
+        try:
+            os.remove(t_path)
+        except FileNotFoundError:
+            return _fail()
+    except Exception:
+        with contextlib.suppress(Exception):
+            t_path.unlink(missing_ok=True)
+        return _fail()
+    resp = RedirectResponse(url="/admin", status_code=302)
+    _issue_admin_cookie(resp, secure=_is_https_request(request), mfa=True)
+    return resp
+
+
+try:
+    from gateway.zy.routes import build_zy_router as _build_zy_router
+except ModuleNotFoundError:
+    from zy.routes import build_zy_router as _build_zy_router
+
+_admin_auth = admin_auth.AdminAuth(sys.modules[__name__])
+require_stepup = _admin_auth.require_stepup
+
+app.include_router(
+    _build_zy_router(
+        is_admin_entry=_is_admin_entry,
+        is_admin_host=_is_admin_host,
+        require_stepup=require_stepup,
+        admin_oauth_callback=_admin_auth.discord_callback,
+        get_http_client=lambda: _client,
+        require_admin_api=_require_admin_api,
+        admin_cookie_ok=_admin_cookie_ok,
+        get_admin_csrf=lambda req: _extract_cookie(req, _ADMIN_CSRF_COOKIE),
+        get_upstream_url=lambda: UPSTREAM,
+        get_upstream_admin_token=_upstream_admin_token,
+        is_https_request=_is_https_request,
+        get_client_ip=_client_ip,
+        get_quick_url=_read_quick_url,
+    )
+)
+
+
 # ------------------------------------------------------------------ 主代理
 
 
@@ -3555,6 +3761,8 @@ async def upstream_subpath_proxy(request: Request, subpath: str) -> Response:
     methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"],
 )
 async def proxy(request: Request, path: str) -> Response:
+    if path.startswith(("__zy/admin/", "admin/", "upstream/")) and not _is_admin_entry(request):
+        return admin_auth.missing()
     assert _client is not None
     _stats["requests"] += 1
 
@@ -3565,32 +3773,43 @@ async def proxy(request: Request, path: str) -> Response:
 
     normalized = path.rstrip("/")
     is_chat = normalized.endswith("v1/chat/completions")
+    is_gemini_gen, is_gemini_stream, gemini_model = _parse_gemini_route(normalized)
+    is_gen_call = is_chat or is_gemini_gen
 
-    # ---------- 朋友子域名：校验当天 slug + 只放行 /v1 ----------
+    # ---------- 朋友子域名：校验当天 slug + 放行 /v1, /v1beta 与公益门户 ----------
     host = _host_of(request)
     slug = _slug_of(host)
     if slug and slug != ADMIN_SLUG:
         allowed = _allowed_slug()
         if allowed and slug != allowed:
             return _slug_reject("该地址已失效，请向管理员获取最新地址。")
-        if method != "OPTIONS" and not normalized.startswith("v1/") and normalized not in ("my", "__gateway/my-quota"):
-            return _slug_reject("该地址只提供 /v1 API 服务。")
+        _slug_ok = (
+            normalized in ("", "portal", "my", "__gateway/my-quota")
+            or normalized.startswith(("v1/", "v1beta/", "auth/discord/", "api/portal/"))
+            or normalized in ("v1", "v1beta")
+        )
+        if method != "OPTIONS" and not _slug_ok:
+            return _slug_reject("该地址只提供公益门户与 API 服务。")
 
-    # ---------- 临时域名（*.trycloudflare.com）：只认当前那一个，且只放行 /v1 ----------
+    # ---------- 临时域名（*.trycloudflare.com）：只认当前那一个 ----------
     reject = _quick_guard(host, method, normalized, request)
     if reject is not None:
         return reject
 
     # ---------- 严格屏蔽未授权 /api/*、/config、/api-keys 等内部路径 ----------
-    is_v1_route = normalized == "v1" or normalized.startswith("v1/") or is_chat
-    if not is_v1_route:
+    is_api_route = (
+        normalized in ("v1", "v1beta")
+        or normalized.startswith(("v1/", "v1beta/"))
+        or is_gen_call
+    )
+    if not is_api_route:
         if _is_admin_entry(request) and method in ("GET", "HEAD") and normalized == "":
             if _admin_cookie_ok(request):
                 return RedirectResponse(url="/admin", status_code=302)
             return RedirectResponse(url="/login", status_code=302)
         return JSONResponse({"error": "not found"}, status_code=404)
 
-    wants_stream = False
+    wants_stream = is_gemini_stream
     if is_chat and body:
         try:
             parsed = json.loads(body)
@@ -3608,25 +3827,46 @@ async def proxy(request: Request, path: str) -> Response:
         body = _ensure_stream_usage(body)
 
     api_key = _api_key(request)
+    _zkey: dict[str, Any] | None = None
     _verified_tok: dict[str, Any] | None = None
-    if method != "OPTIONS" and (normalized.startswith("v1/") or is_chat):
-        _verified_tok = token_store.verify(api_key)
-        if not _verified_tok:
+    if method != "OPTIONS" and is_api_route:
+        _zkey, _verified_tok = await _verify_any_key(api_key)
+        if _zkey is None and _verified_tok is None:
             return _oa_error(401, "无效或已禁用的 API 密钥", "authentication_error")
 
-    if is_chat and body and _verified_tok is not None and not _verified_tok.get("allow_web_search", True):
+    _allow_search = (
+        bool(_zkey.get("allow_web_search", True))
+        if _zkey is not None
+        else (bool(_verified_tok.get("allow_web_search", True)) if _verified_tok is not None else True)
+    )
+    if is_gen_call and body and not _allow_search:
         body = _strip_search_tools_from_body(body)
 
     headers = _upstream_headers(headers)
-    model = _model_of(body) if is_chat else ""
+    model = (_model_of(body) if is_chat else gemini_model) if is_gen_call else ""
+    protocol_name = "gemini" if is_gemini_gen else "openai"
 
-    # ---------- 非 chat 路径：纯透传 ----------
-    if not is_chat:
+    # ---------- 非对话生成路径（如 GET /v1beta/models 等）：纯透传 ----------
+    _req_client_ua = request.headers.get("user-agent", "")
+    _req_client_ip = _client_ip(request)
+    if not is_gen_call:
+        if _zkey is not None:
+            _ok_acc, _acc_code, _acc_type, _acc_msg, _zp = zy_db.get_store().check_non_gen_key_access(
+                _zkey,
+                client_ua=_req_client_ua,
+            )
+            if not _ok_acc:
+                return _oa_error(_acc_code, _acc_msg, _acc_type)
+            zy_discord_auth.maybe_schedule_background_reverify(
+                client=_client,
+                store=zy_db.get_store(),
+                discord_id=_zkey.get("discord_id"),
+            )
         _stats["passthrough"] += 1
         try:
             resp = await _client.request(method, url, headers=headers, content=body)
         except Exception as exc:  # noqa: BLE001
-            return _oa_error(502, f"网关连接上游失败，请稍后重试（{str(exc)[:100]}）", "api_error")
+            return _oa_error(502, "网关连接上游失败，请稍后重试", "api_error")
 
         return Response(
             content=resp.content,
@@ -3635,11 +3875,14 @@ async def proxy(request: Request, path: str) -> Response:
         )
 
     _t0 = time.time()
-    _kid, _kname = _key_label(api_key) if api_key else ("anonymous", "")
+    if _zkey is not None:
+        _kid, _kname = str(_zkey["key_id"]), str(_zkey["name"])
+    else:
+        _kid, _kname = _key_label(api_key) if api_key else ("anonymous", "")
 
     # ---------- 虚拟模型：查询额度（不消耗配额，不打上游） ----------
     if is_chat and model == "查询额度":
-        q_resp = await _serve_quota_query_model(api_key, _verified_tok, wants_stream)
+        q_resp = await _serve_quota_query_model(api_key, _verified_tok or _zkey, wants_stream)
         log_store.record(
             key_id=_kid, key_name=_kname, model=model,
             status=200, duration_ms=(time.time() - _t0) * 1000,
@@ -3662,7 +3905,7 @@ async def proxy(request: Request, path: str) -> Response:
             return cached_resp
 
     # ---------- 缓存重放（显式 arm，一次性；不占配额，必须在配额检查之前） ----------
-    if not wants_stream:
+    if is_chat and not wants_stream:
         replay = cache_store.take(api_key, model)
         if replay:
             _stats["cache_replay"] += 1
@@ -3674,7 +3917,7 @@ async def proxy(request: Request, path: str) -> Response:
             return _cache_replay_response(model, replay)
 
     # ---------- 模型连续报错熔断冷却检查 ----------
-    if is_chat and model:
+    if is_gen_call and model:
         rem_cd = _model_cooldown_remaining(model)
         if rem_cd > 0:
             cd_msg = (
@@ -3694,8 +3937,60 @@ async def proxy(request: Request, path: str) -> Response:
                 extra_headers={"Retry-After": str(rem_cd)},
             )
 
-    # ---------- 模型次数配额（缓存回放不占配额） ----------
-    if is_chat and model:
+    # ---------- Egg-Relay-ZY 分 Key 权限 / 饭票续期 / UA 安全 / RPM / 模型桶配额并发预占 ----------
+    if _verified_tok is not None or (_zkey is not None and _zkey.get("owner_type") == "manual"):
+        headers["X-Egg-Is-Admin"] = "1"
+    if _zkey is not None and _zkey.get("discord_id"):
+        headers["X-Egg-Discord-Id"] = str(_zkey["discord_id"])
+    zy_res: zy_db.QuotaReservation | None = None
+    if _zkey is not None and is_gen_call and model:
+        dec = zy_db.get_store().acquire_quota_slot(
+            api_key,
+            model,
+            client_ua=_req_client_ua,
+            client_ip=_req_client_ip,
+            request_body=body,
+            protocol=protocol_name,
+        )
+        if not dec.allowed:
+            extra_hdrs: dict[str, str] = {}
+            if dec.retry_after > 0:
+                extra_hdrs["Retry-After"] = str(dec.retry_after)
+            if dec.limit != zy_db.UNLIMITED:
+                extra_hdrs["X-Gateway-Quota-Used"] = str(dec.used)
+                extra_hdrs["X-Gateway-Quota-Limit"] = str(dec.limit)
+            zy_db.get_store().record_log(
+                key_id=_kid,
+                key_name=_kname,
+                discord_id=_zkey.get("discord_id"),
+                protocol=protocol_name,
+                model=model,
+                bucket_id=dec.bucket_id,
+                status_code=dec.status_code,
+                duration_ms=(time.time() - _t0) * 1000,
+                is_stream=wants_stream,
+                error_type=dec.error_type,
+                error_message=dec.message,
+                save_payload=False,
+                client_ua=zy_db.normalize_ua(_req_client_ua),
+                client_ip=_req_client_ip,
+                ua_flagged=dec.ua_flagged,
+            )
+            return _oa_error(
+                dec.status_code,
+                dec.message,
+                dec.error_type or "rate_limit_error",
+                extra_headers=extra_hdrs or None,
+            )
+        zy_res = dec.reservation
+        with contextlib.suppress(Exception):
+            zy_discord_auth.maybe_schedule_background_reverify(
+                client=_client,
+                store=zy_db.get_store(),
+                discord_id=_zkey.get("discord_id"),
+            )
+    elif is_gen_call and model:
+        # 兼容旧版 token_store 配额检查
         allowed, used, quota = quota_store.check(api_key, model)
         if not allowed:
             log_store.record(
@@ -3713,71 +4008,137 @@ async def proxy(request: Request, path: str) -> Response:
             )
 
     # ---------- 流式：透传 + SSE 注释心跳 + 收集正文 ----------
-    if wants_stream:
-        _stats["keepalive_stream"] += 1
-        return StreamingResponse(
-            _sse_with_ping(
-                method, url, headers, body, api_key, model, _kid, _kname, _t0,
-            ),
-            media_type="text/event-stream",
-            headers={
-                "Cache-Control": "no-cache",
-                "X-Accel-Buffering": "no",
-                "X-Gateway-Mode": "sse-ping",
-            },
-        )
-
-    # ---------- 非流式：先直等 GRACE，超时转 "\\n" 保活 ----------
-    task = asyncio.create_task(_client.request(method, url, headers=headers, content=body))
+    handed_off = False
+    task = None
     try:
-        resp = await asyncio.wait_for(asyncio.shield(task), GRACE)
-    except asyncio.TimeoutError:
-        _stats["keepalive_nonstream"] += 1
-        return StreamingResponse(
-            _newline_keepalive(
-                task, api_key, model, body, _kid, _kname, _t0,
-            ),
-            media_type="application/json",
-            headers={
-                "Cache-Control": "no-cache",
-                "X-Accel-Buffering": "no",
-                "X-Gateway-Mode": "newline-keepalive",
-            },
-        )
-    except Exception:
-        if not task.done():
-            task.cancel()
-        raise
+        if wants_stream:
+            _stats["keepalive_stream"] += 1
+            response = _QuotaStream(
+                _sse_with_ping(
+                    method, url, headers, body, api_key, model, _kid, _kname, _t0,
+                    zy_res=zy_res, protocol_name=protocol_name,
+                ),
+                reservation=zy_res,
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "X-Accel-Buffering": "no",
+                    "X-Gateway-Mode": "sse-ping",
+                },
+            )
+            handed_off = True
+            return response
 
-    out_body = resp.content
-    usage = _save_from_response(api_key, model, resp, body, is_stream=False, content=out_body)
-    if is_chat and resp.status_code >= 400:
-        localized = _localize_error(out_body, resp.status_code)
-        if localized is not None:
-            out_body = localized
-    if is_chat and model:
-        err_type, err_msg = _error_fields(resp.status_code, resp.content)
-        if resp.status_code >= 400:
-            _record_model_error(model, resp.status_code)
-        else:
-            _record_model_success(model)
-        log_store.record(
-            key_id=_kid, key_name=_kname, model=model,
-            status=resp.status_code,
-            duration_ms=(time.time() - _t0) * 1000,
-            is_cache=False, is_stream=False,
-            error_type=err_type,
-            error_message=err_msg,
-            usage=usage,
+        # ---------- 非流式：先直等 GRACE，超时转 "\\n" 保活 ----------
+        task = asyncio.create_task(_client.request(method, url, headers=headers, content=body))
+        try:
+            resp = await asyncio.wait_for(asyncio.shield(task), GRACE)
+        except asyncio.TimeoutError:
+            _stats["keepalive_nonstream"] += 1
+            response = _QuotaStream(
+                _newline_keepalive(
+                    task, api_key, model, body, _kid, _kname, _t0,
+                    zy_res=zy_res, protocol_name=protocol_name,
+                ),
+                reservation=zy_res, task=task,
+                media_type="application/json",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "X-Accel-Buffering": "no",
+                    "X-Gateway-Mode": "newline-keepalive",
+                },
+            )
+            handed_off = True
+            return response
+        except Exception as exc:
+            if not task.done():
+                task.cancel()
+            if zy_res is not None:
+                zy_db.get_store().release_quota_slot(zy_res, record_error=True)
+                zy_db.get_store().record_log(
+                    key_id=_kid, key_name=_kname, discord_id=zy_res.discord_id,
+                    protocol=protocol_name, model=model, bucket_id=zy_res.bucket_id,
+                    status_code=502, duration_ms=(time.time() - _t0) * 1000,
+                    error_type="upstream_error", error_message=str(exc)[:200],
+                    save_payload=False,
+                    client_ua=zy_res.client_ua, client_ip=zy_res.client_ip, ua_flagged=zy_res.ua_flagged,
+                )
+            return _oa_error(502, "网关连接上游失败，请稍后重试", "api_error")
+
+        out_body = resp.content
+        usage = _save_from_response(
+            api_key, model, resp, body, is_stream=False, content=out_body, zy_res=zy_res,
         )
-    out_headers = _back_headers(resp)
-    if out_body is not resp.content:
-        out_headers["content-length"] = str(len(out_body))
-    return Response(
-        content=out_body,
-        status_code=resp.status_code,
-        headers=out_headers,
-    )
+        if is_gen_call and resp.status_code >= 400:
+            localized = _localize_error(out_body, resp.status_code)
+            if localized is not None:
+                out_body = localized
+        if is_gen_call and model:
+            err_type, err_msg = _error_fields(resp.status_code, resp.content)
+            if resp.status_code >= 400:
+                _record_model_error(model, resp.status_code)
+                if zy_res is not None:
+                    zy_db.get_store().release_quota_slot(zy_res, record_error=True)
+            else:
+                _record_model_success(model)
+                if zy_res is not None:
+                    zy_db.get_store().commit_quota_slot(zy_res)
+            if zy_res is not None:
+                zy_db.get_store().record_log(
+                    key_id=_kid, key_name=_kname, discord_id=zy_res.discord_id,
+                    protocol=protocol_name, model=model, bucket_id=zy_res.bucket_id,
+                    status_code=resp.status_code, duration_ms=(time.time() - _t0) * 1000,
+                    is_stream=False, usage=usage,
+                    error_type=err_type, error_message=err_msg,
+                    save_payload=zy_res.save_payload,
+                    request_payload=body.decode("utf-8", "ignore") if zy_res.save_payload else None,
+                    response_payload=out_body.decode("utf-8", "ignore") if zy_res.save_payload else None,
+                    client_ua=zy_res.client_ua, client_ip=zy_res.client_ip, ua_flagged=zy_res.ua_flagged,
+                )
+            log_store.record(
+                key_id=_kid, key_name=_kname, model=model,
+                status=resp.status_code,
+                duration_ms=(time.time() - _t0) * 1000,
+                is_cache=False, is_stream=False,
+                error_type=err_type,
+                error_message=err_msg,
+                usage=usage,
+            )
+        out_headers = _back_headers(resp)
+        if out_body is not resp.content:
+            out_headers["content-length"] = str(len(out_body))
+        return Response(
+            content=out_body,
+            status_code=resp.status_code,
+            headers=out_headers,
+        )
+    finally:
+        if not handed_off:
+            if task is not None and not task.done():
+                task.cancel()
+            if zy_res is not None:
+                zy_db.get_store().release_quota_slot(zy_res)
+
+
+class _QuotaStream(StreamingResponse):
+    """Own the reservation even when sending response headers fails."""
+
+    def __init__(self, content, *, reservation, task=None, **kwargs):
+        super().__init__(content, **kwargs)
+        self.reservation = reservation
+        self.task = task
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            try:
+                await self.body_iterator.aclose()
+            finally:
+                if self.task is not None and not self.task.done():
+                    self.task.cancel()
+                if self.reservation is not None:
+                    zy_db.get_store().release_quota_slot(self.reservation)
 
 
 # ------------------------------------------------------------------ 缓存落库
@@ -3786,22 +4147,22 @@ async def proxy(request: Request, path: str) -> Response:
 def _save_from_response(
     api_key: str, model: str, resp: httpx.Response, body: bytes, *,
     is_stream: bool, content: bytes | None = None,
+    zy_res: zy_db.QuotaReservation | None = None,
 ) -> dict[str, int] | None:
-    """成功打到上游时记一次用量并存缓存，返回规范化 usage（拿不到返回 None）。
-
-    正文为空（纯 tool_calls、空回复）不写缓存，但 usage 仍然要返回给调用日志。
-    `content` 允许传入解包后的正文（分段模型），缓存与解析都以它为准。
-    """
+    """成功打到上游时记一次用量并按隐私开关存缓存，返回规范化 usage（拿不到返回 None）。"""
     if resp.status_code != 200 or not model:
         return None
-    # 成功打到上游：记一次模型用量
-    quota_store.consume(api_key, model)
+    if zy_res is None:
+        # 旧版 token_store 配额扣次（ZyStore 键在主流程 commit_quota_slot 扣次）
+        quota_store.consume(api_key, model)
     payload = resp.content if content is None else content
     try:
         text, finish, usage = cache_store.extract_reply(payload)
     except Exception:
         return None
-    if text:
+    # 按 Key 隐私隔离：未开启 save_payload 的 ZyStore Key 绝不将用户对话内容落盘缓存
+    allow_cache = True if zy_res is None else bool(zy_res.save_payload)
+    if text and allow_cache:
         try:
             cache_store.save(
                 api_key,
@@ -3824,6 +4185,7 @@ def _save_from_response(
 async def _newline_keepalive(
     task: "asyncio.Task[httpx.Response]", api_key: str, model: str, body: bytes,
     kid: str = "", kname: str = "", t0: float = 0.0, *, segmented: bool = False,
+    zy_res: zy_db.QuotaReservation | None = None, protocol_name: str = "openai",
 ):
     """上游慢时用换行撑住连接，最后一次性补上完整 JSON，并顺手存缓存与日志。"""
     resp: httpx.Response | None = None
@@ -3841,20 +4203,21 @@ async def _newline_keepalive(
                 _stats["ping_sent"] += 1
                 yield b"\n"
         out = resp.content
-        usage = _save_from_response(api_key, model, resp, body, is_stream=False, content=out)
+        usage = _save_from_response(
+            api_key, model, resp, body, is_stream=False, content=out, zy_res=zy_res,
+        )
         if resp.status_code >= 400:
-            # 慢路径同样把上游错误对齐 aistudio-api 口径后再回给下游
             localized = _localize_error(out, resp.status_code)
             if localized is not None:
                 out = localized
         yield out
-    except asyncio.CancelledError:
+    except (asyncio.CancelledError, GeneratorExit):
         cancelled = True
         task.cancel()
         raise
     except Exception as exc:  # noqa: BLE001
         fail = 502
-        fail_msg = f"网关连接上游失败，请稍后重试（{str(exc)[:100]}）"
+        fail_msg = "网关连接上游失败，请稍后重试"
         payload = json.dumps(
             {
                 "error": {
@@ -3884,6 +4247,21 @@ async def _newline_keepalive(
             else:
                 status = resp.status_code
                 err_type, err_msg = _error_fields(status, resp.content)
+            if zy_res is not None:
+                if status == 200 and not cancelled and not fail:
+                    zy_db.get_store().commit_quota_slot(zy_res)
+                else:
+                    zy_db.get_store().release_quota_slot(zy_res, record_error=(status >= 400 and status != 499))
+                zy_db.get_store().record_log(
+                    key_id=kid, key_name=kname, discord_id=zy_res.discord_id,
+                    protocol=protocol_name, model=model, bucket_id=zy_res.bucket_id,
+                    status_code=status, duration_ms=elapsed, is_stream=False, usage=usage,
+                    error_type=err_type, error_message=err_msg,
+                    save_payload=zy_res.save_payload,
+                    request_payload=body.decode("utf-8", "ignore") if zy_res.save_payload else None,
+                    response_payload=(resp.content.decode("utf-8", "ignore") if (resp is not None and zy_res.save_payload) else None),
+                    client_ua=zy_res.client_ua, client_ip=zy_res.client_ip, ua_flagged=zy_res.ua_flagged,
+                )
             log_store.record(
                 key_id=kid, key_name=kname, model=model,
                 status=status,
@@ -3900,6 +4278,8 @@ async def _sse_with_ping(
     api_key: str, model: str,
     kid: str = "", kname: str = "", t0: float = 0.0,
     unwrapper: Any | None = None,
+    zy_res: zy_db.QuotaReservation | None = None,
+    protocol_name: str = "openai",
 ):
     """透传上游 SSE，等待期间插心跳；结束后把累计正文存进缓存。
 
@@ -3959,7 +4339,7 @@ async def _sse_with_ping(
                 else:
                     code, err_type = 502, "api_error"
                     msg = gateway_error = (
-                        f"网关连接上游失败，请稍后重试（{payload.decode('utf-8', 'ignore')[:200]}）"
+                        "网关连接上游失败，请稍后重试"
                     )
                 frame = json.dumps(
                     {"error": {"message": msg, "type": err_type, "code": code}},
@@ -4037,11 +4417,39 @@ async def _sse_with_ping(
             # 只有确实拿到正文或工具调用才算成功计次；报错/空流/中途断开都不扣配额
             if outcome["kind"] == "ok":
                 _record_model_success(model)
-                quota_store.consume(api_key, model)
             elif outcome["kind"] in ("error", "empty"):
                 _record_model_error(model, int(outcome.get("status") or 502))
+            if zy_res is not None:
+                stream_ok = outcome["kind"] == "ok" or (
+                    protocol_name == "gemini"
+                    and not cancelled
+                    and http_error is None
+                    and not gateway_error
+                    and len(collected) > 0
+                )
+                if stream_ok:
+                    zy_db.get_store().commit_quota_slot(zy_res)
+                else:
+                    zy_db.get_store().release_quota_slot(
+                        zy_res, record_error=(outcome["kind"] in ("error", "empty"))
+                    )
+                zy_db.get_store().record_log(
+                    key_id=kid, key_name=kname, discord_id=zy_res.discord_id,
+                    protocol=protocol_name, model=model, bucket_id=zy_res.bucket_id,
+                    status_code=200 if stream_ok else int(outcome["status"]),
+                    duration_ms=elapsed, is_stream=True, usage=outcome.get("usage"),
+                    error_type="" if stream_ok else outcome["type"],
+                    error_message="" if stream_ok else outcome["msg"],
+                    save_payload=zy_res.save_payload,
+                    request_payload=body.decode("utf-8", "ignore") if zy_res.save_payload else None,
+                    response_payload=bytes(collected).decode("utf-8", "ignore") if zy_res.save_payload else None,
+                    client_ua=zy_res.client_ua, client_ip=zy_res.client_ip, ua_flagged=zy_res.ua_flagged,
+                )
+            elif outcome["kind"] == "ok":
+                quota_store.consume(api_key, model)
             if outcome["kind"] == "ok":
-                if outcome["text"]:
+                allow_cache = True if zy_res is None else bool(zy_res.save_payload)
+                if outcome["text"] and allow_cache:
                     try:
                         cache_store.save(
                             api_key, _cache_model_name(model), outcome["text"],

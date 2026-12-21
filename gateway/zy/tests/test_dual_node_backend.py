@@ -1,0 +1,730 @@
+"""Offline gateway contract checks for two signed peers, service probes and user actions."""
+import asyncio
+import json
+from contextlib import closing
+import time
+from urllib.parse import parse_qs, urlsplit
+
+import httpx
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from gateway import gateway as gw
+from gateway.zy import db, discord_auth, mihomo_mgr, peer_sync, vps_monitor
+
+ROOT = "/__zy/admin/"
+HOST = "admin.charity.example.org"
+
+
+@pytest.fixture
+def pair(tmp_path, monkeypatch):
+    monkeypatch.setenv("EGG_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("GATEWAY_ADMIN_SECRET", "test-only-shared-admin-secret")
+    monkeypatch.setenv("GATEWAY_PORTAL_SECRET", "test-only-shared-portal-secret")
+    monkeypatch.setenv("GATEWAY_ADMIN_PASSWORD", "test-password")
+    monkeypatch.setattr(gw, "_LOGIN_FAILS", {})
+    monkeypatch.setattr(gw, "GATEWAY_ADMIN_HOST", HOST)
+    monkeypatch.setattr(gw, "_client", None)
+    monkeypatch.setattr(discord_auth, "LOGIN_IP_LIMITER", db.SlidingWindowRateLimiter(window_seconds=60))
+    monkeypatch.setenv("GATEWAY_DEFAULT_PRIMARY", "node-hk")
+    nodes = []
+    for name, role in [("node-sg", "primary"), ("node-hk", "secondary")]:
+        root = tmp_path / name
+        config = peer_sync.PeerConfig(name, role, "https://peer.example.org", "test-only-peer-secret")
+        nodes.append(db.ZyStore(root/"gateway/egg_relay.db", data_dir=root, peer_config=config))
+    a, b = nodes
+    for local, remote in ((a, b), (b, a)):
+        app = FastAPI()
+        peer_sync.register_peer_routes(app, lambda other=remote: other)
+        local.peer.client = httpx.AsyncClient(base_url=local.peer.config.url, transport=httpx.ASGITransport(app=app))
+    monkeypatch.setattr(db, "_GLOBAL_STORE", a)
+    yield a, b
+    for store in nodes:
+        asyncio.run(store.peer.client.aclose())
+
+
+def admin():
+    client = TestClient(gw.app, base_url="https://"+HOST, follow_redirects=False)
+    assert client.post("/__gateway/login", json={"password": "test-password"}).status_code == 200
+    client.headers["X-CSRF-Token"] = client.cookies["gw_csrf"]
+    return client
+
+
+def test_history_buckets_counts_and_retention(pair):
+    a, _ = pair
+    base = 7200 * 240000
+    for dt, status in [(-1, 200), (0, 200), (10, 399), (15, 102), (27, 429), (59, 0), (60, 200)]:
+        a.record_log(key_id="k", key_name="key", model="m", status_code=status, duration_ms=10, now=base+dt)
+    for dt, cpu in [(0, 10), (30, 20), (65, 40), (900, 70)]:
+        a.record_vps_metrics_sample("node-sg", dict(cpu_percent=cpu, mem_used_mb=200, net_rx_kbps=60),
+                                    now=base+dt)
+    def points(key):
+        return a.query_vps_metrics_history(key, now=base+910)["series"]["node-sg"]
+    short = points("1h")
+    assert [p["ts"] for p in short] == [base, base+60, base+900]
+    assert (short[0]["req_ok"], short[0]["req_err"], short[1]["req_ok"]) == (2, 2, 1)
+    mid = points("24h")
+    assert len(mid) == 2 and mid[0]["cpu_percent"] == 30 and mid[0]["cpu_peak"] == 40
+    assert (mid[0]["req_ok"], mid[0]["req_err"]) == (3, 2)
+    long = points("7d")
+    assert len(long) == 1 and long[0]["mem_used_mb"] == 200 and long[0]["net_rx_kbps"] == 60
+    a.record_vps_metrics_sample("node-sg", {}, now=base+8*86400)
+    with closing(a._connect()) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM vps_metrics_history").fetchone()[0] == 1
+
+
+def test_dual_history_overview_and_signed_logs(pair, monkeypatch):
+    a, b = pair
+    now = time.time()
+    for node in pair:
+        node.record_vps_metrics_sample(node.peer.config.node_id, {"cpu_percent": 25}, ts=now-60, now=now)
+    old = b.peer.snapshot()
+    assert not b.peer.snapshot(since=now)["vps_metrics_history"]
+    b.record_vps_metrics_sample("node-hk", {"cpu_percent": 51}, ts=now-60, now=now+1)
+    b.peer.local_services = {"gateway": {"online": True}}
+    assert asyncio.run(a.peer.pull())
+    assert a.peer.remote_telemetry["services"] == b.peer.local_services
+    a.peer.merge(old)
+    assert asyncio.run(b.peer.pull())
+    for store in pair:
+        series = store.query_vps_metrics_history("1h")["series"]
+        assert set(series) == {"node-sg", "node-hk"}
+        assert series["node-hk"][0]["cpu_percent"] == 51
+
+    c = admin()
+    assert TestClient(gw.app, base_url="https://"+HOST).get(ROOT+"vps/history").status_code == 401
+    history = c.get(ROOT+"vps/history?range=1h").json()
+    assert history["retention_days"] == 7 and history["current_node"] == "node-sg"
+    assert len(history["series"]["node-sg"]) == 2
+    a.peer.remote_telemetry = {}
+    overview = c.get(ROOT+"overview").json()
+    assert {"vps", "services", "summary", "matrix", "peer_sync"} <= overview.keys()
+    assert [n["node_id"] for n in overview["nodes"]] == ["node-hk", "node-sg"]
+    assert all(n["online"] for n in overview["nodes"])
+    assert overview["nodes"][0]["services"]["gateway"]["online"]
+    a.peer.remote_telemetry["captured_at"] -= 500
+    assert not c.get(ROOT+"overview").json()["nodes"][0]["online"]
+
+    for store in pair:
+        path = store.peer.root / "logs"
+        path.mkdir()
+        for comp in vps_monitor.LOG_COMPONENTS:
+            (path / (comp+".log")).write_text("old\n"+store.peer.config.node_id, encoding="utf8")
+    assert asyncio.run(a.peer.client.get("/__zy/peer/ops-logs?component=gateway")).status_code == 404
+    for comp in vps_monitor.LOG_COMPONENTS:
+        for node in ("", "node-hk"):
+            response = c.get(ROOT+"ops/logs", params={"component": comp, "node": node, "lines": 1})
+            assert response.json() == {"component": comp, "node": node or "node-sg", "content": node or "node-sg"}
+    assert c.get(ROOT+"ops/logs?component=../x").status_code == 400
+    assert c.get(ROOT+"ops/logs?node=other").status_code == 404
+    monkeypatch.setattr(db, "_GLOBAL_STORE", b)
+    assert c.get(ROOT+"overview").json()["nodes"][0]["is_current"]
+
+
+def test_standalone_first_load(pair, monkeypatch, tmp_path):
+    s = db.ZyStore(tmp_path/"solo.db", peer_config=peer_sync.PeerConfig("solo", "primary", "", ""))
+    monkeypatch.setattr(db, "_GLOBAL_STORE", s)
+    c = admin()
+    assert c.get(ROOT+"overview").json()["nodes"][0]["node_id"] == "solo"
+    assert len(c.get(ROOT+"vps/history").json()["series"]["solo"]) == 1
+    s.record_vps_metrics_sample("other", {"cpu_percent": 20})
+    fallback = c.get(ROOT+"overview").json()["nodes"][1]
+    assert fallback["node_id"] == "other" and fallback["vps"]["cpu_percent"] == 20 and not fallback["online"]
+
+
+def test_oauth_handoff_replay_and_restart(pair, monkeypatch):
+    a, b = pair
+    a.set_settings({"discord_client_id": "test-id", "discord_client_secret": "test-secret",
+                    "admin_discord_id": "42", "admin_sessions_ver": "3"})
+    assert asyncio.run(b.peer.pull())
+    async def complete(**kwargs):
+        assert kwargs["store"] is b
+        return discord_auth.OAuthOutcome(True, "", "", user={"discord_id": "42"})
+
+    def discord(req):
+        return httpx.Response(200, json={"id": "42"} if req.method == "GET" else {"access_token": "mock"})
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(discord))
+    monkeypatch.setattr(gw, "_client", http)
+    monkeypatch.setattr(discord_auth, "complete_discord_oauth_detailed", complete)
+    for prefix in ("", "admin-"):
+        monkeypatch.setattr(db, "_GLOBAL_STORE", a)
+        base = "https://" + (HOST if prefix else "charity.example.org")
+        c = TestClient(gw.app, base_url=base, follow_redirects=False)
+        start = c.get("/auth/discord/"+prefix+"login")
+        assert "Path=/;" in start.headers["set-cookie"]
+        original = start.headers["set-cookie"].split(";")[0]
+        query = parse_qs(urlsplit(start.headers["location"]).query)
+        callback = "/auth/discord/"+prefix+"callback"
+        params = {"state": query["state"][0]}
+        monkeypatch.setattr(db, "_GLOBAL_STORE", b)
+        c.get(callback, params=params)
+        c.get(callback, params={**params, "error": "access_denied"})
+        params["code"] = "real"
+        assert c.get(callback, params=params, headers={"Sec-Purpose": "prefetch"}).status_code == 204
+        done = c.get(callback, params=params)
+        assert done.status_code == 302
+        assert "Path=/;" in done.headers["set-cookie"]
+        assert done.headers["location"] == ("/admin" if prefix else "/portal?login=success")
+        monkeypatch.setattr(db, "_GLOBAL_STORE", a)
+        again = c.get(callback, params=params, headers={"cookie": original})
+        assert ("error=" if prefix else "invalid_oauth_state") in again.headers["location"]
+
+    # Mobile WebView App-Link simulation: 200 OK page load pre-seeds ctx cookie, 302 Set-Cookie is dropped
+    for prefix, pre_url in (("", "/api/portal/gate"), ("admin-", "/__zy/admin/auth/public-options")):
+        monkeypatch.setattr(db, "_GLOBAL_STORE", a)
+        base = "https://" + (HOST if prefix else "charity.example.org")
+        mob = TestClient(gw.app, base_url=base, follow_redirects=False)
+        assert mob.get(pre_url).status_code == 200
+        ctx_name = "zy_admin_oauth_ctx" if prefix else "zy_oauth_ctx"
+        ctx_val = mob.cookies.get(ctx_name)
+        assert ctx_val
+        start = mob.get("/auth/discord/" + prefix + "login")
+        st = parse_qs(urlsplit(start.headers["location"]).query)["state"][0]
+        # Simulate Android WebView dropping the 302 zy_oauth_<hash> cookie while keeping pre-seeded 200-OK ctx cookie
+        mob.cookies.clear()
+        mob.cookies.set(ctx_name, ctx_val)
+        monkeypatch.setattr(db, "_GLOBAL_STORE", b)
+        # Attacker browser without ctx cookie is still strictly blocked (Login-CSRF prevented, nonce not burned)
+        attacker = TestClient(gw.app, base_url=base, follow_redirects=False)
+        csrf_try = attacker.get("/auth/discord/" + prefix + "callback", params={"code": "real", "state": st})
+        assert ("error=" if prefix else "invalid_oauth_state") in csrf_try.headers["location"]
+        # Legitimate mobile browser succeeds on the very first attempt!
+        ok_cb = mob.get("/auth/discord/" + prefix + "callback", params={"code": "real", "state": st})
+        assert ok_cb.headers["location"] == ("/admin" if prefix else "/portal?login=success")
+    asyncio.run(http.aclose())
+    assert b.consume_once_nonce("portal_oauth", "persist", time.time()+30)
+    restarted = db.ZyStore(b.db_path, peer_config=b.peer.config, data_dir=b.peer.root)
+    assert not restarted.consume_once_nonce("portal_oauth", "persist", time.time()+30)
+    assert not restarted.consume_once_nonce("portal_oauth", "expired", time.time()-5)
+
+
+def test_batch_controls_and_partial_failure(pair, monkeypatch):
+    a, b = pair
+    _, key = a.issue_or_get_discord_key(discord_id="42", username="member")
+    assert asyncio.run(b.peer.pull())
+    c = admin()
+    path = ROOT+"discord-users/batch"
+    assert c.post(path, json={"action": "ban", "discord_ids": ["42"]},
+                  headers={"X-CSRF-Token": "bad"}).status_code == 403
+    for ids in (None, [], [2], [" "], "42", [str(i) for i in range(201)]):
+        assert c.post(path, json={"action": "ban", "discord_ids": ids}).status_code == 400
+    for action in ("bogus", "set_tier"):
+        assert c.post(path, json={"action": action, "discord_ids": ["42"]}).status_code == 400
+
+    for action in ("ban", "unban", "extend", "set_tier", "clear_ua_flags", "reset_key"):
+        data = c.post(path, json={"action": action, "tier_id": "default", "discord_ids": ["42", "42", "43"]}).json()
+        assert (data["processed"], data["succeeded"], data["failed"]) == (2, 1, 1)
+        assert data["results"][0]["discord_id"] == "42" and "sk-egg-" not in str(data)
+        user = a.get_discord_user("42")
+        assert user["is_banned"] == (action == "ban")
+        assert user["ban_reason"] == ("管理员批量封禁" if action == "ban" else "")
+    assert asyncio.run(b.peer.pull())
+    assert not b.get_key_by_value(key["key_value"])
+    active = peak = 0
+    async def reverify(*, client, store, discord_id, force):
+        nonlocal active, peak
+        assert force and store is a
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0.005)
+        active -= 1
+        if discord_id == "7":
+            raise RuntimeError("private diagnostic")
+        return discord_auth.ReverifyOutcome(True, True)
+    monkeypatch.setattr(gw, "_client", object())
+    monkeypatch.setattr(discord_auth, "reverify_discord_user", reverify)
+    result = c.post(path, json={"action": "reverify", "discord_ids": [str(i) for i in range(15)]}).json()
+    assert result["succeeded"] == 14 and peak == 6 and "private diagnostic" not in str(result)
+
+
+def test_rule_mode_version_and_bounded_leaf_delays(pair, monkeypatch):
+    cfg, _ = mihomo_mgr.build_safe_mihomo_config(
+        "mode: global\nproxies: [{name: leaf, type: http, server: example.org, port: 443}]\n")
+    assert cfg["mode"] == "rule"
+    monkeypatch.setattr(mihomo_mgr, "ensure_log_collector_started", lambda: None)
+    active = peak = 0
+    calls = []
+    async def controller(request):
+        nonlocal active, peak
+        path = request.url.path
+        if path == "/version":
+            return httpx.Response(200, json={"version": "vv1.19.35"})
+        if path == "/proxies":
+            return httpx.Response(200, json={"proxies": {
+                "group": {"type": "Selector", "all": ["leaf", "DIRECT", "inner", "leaf"]},
+                "inner": {"type": "URLTest", "all": ["leaf"]+[f"leaf{i}" for i in range(305)]},
+            }})
+        if path.endswith("/delay"):
+            calls.append(path.split("/")[-2])
+            active += 1
+            peak = max(peak, active)
+            await asyncio.sleep(0.001)
+            active -= 1
+            return httpx.Response(200, json={"delay": 42})
+        return httpx.Response(200, json={})
+    client = httpx.AsyncClient(transport=httpx.MockTransport(controller))
+    monkeypatch.setattr(gw, "_client", client)
+    assert asyncio.run(mihomo_mgr.get_mihomo_status(client))["version"] == "v1.19.35"
+    data = admin().post(ROOT+"mihomo/test-delay", json={}).json()
+    assert data["tested_count"] == len(data["delays"]) == len(calls) == 300
+    assert data["delays"]["leaf"] == 42 and not {"DIRECT", "inner"}.intersection(calls)
+    assert 16 < peak <= 32
+    asyncio.run(client.aclose())
+
+
+def test_beijing_clock_and_blacklist(pair):
+    from datetime import datetime, timezone
+    from gateway.zy import time_utils
+
+    a, _ = pair
+    for month, expected in ((1, "16:00"), (7, "15:00")):
+        ts = datetime(2026, month, 9, 18, tzinfo=timezone.utc).timestamp()
+        assert time_utils.bjt_date_key(ts) == f"2026-{month:02}-10"
+        assert time_utils.bjt_now(ts).hour == 2
+        assert time_utils.next_reset_bjt_hm(ts) == expected
+        summary = a.get_dashboard_summary(now=ts)
+        assert summary["reset_bjt_hm"] == expected
+        assert summary["pt_date"] == f"2026-{month:02}-09"
+    for day, expected in ((8, "15:00"), (1, "16:00")):
+        ts = datetime(2026, 3 if day == 8 else 11, day, 9, tzinfo=timezone.utc).timestamp()
+        assert time_utils.next_reset_bjt_hm(ts) == expected
+    for did in ("101", "102", "103", "104"):
+        a.issue_or_get_discord_key(discord_id=did, username=did)
+        if did != "101":
+            a.update_discord_user(did, {"is_banned": True, "ban_reason": "spam" if did != "104" else "other"})
+    c = admin()
+    for endpoint in ("model-security", "keys-overview"):
+        data = c.get(ROOT+endpoint).json()
+        assert data["ban_reason_counts"] == {"spam": 2, "other": 1}
+        assert {u["discord_id"] for u in data["banned_users"]} == {"102", "103", "104"}
+        assert "sk-egg-" not in str(data["banned_users"])
+    a.update_discord_user("103", {"is_banned": False})
+    assert a.get_model_security_overview()["ban_reason_counts"] == {"spam": 1, "other": 1}
+    portal = TestClient(gw.app, base_url="https://charity.example.org")
+    portal.cookies.set(discord_auth.PORTAL_COOKIE_NAME, discord_auth.issue_portal_session("101"))
+    for path in ("gate", "status", "lottery"):
+        response = portal.get("/api/portal/"+path)
+        assert response.status_code == 200
+        clock = response.json()
+        assert clock["reset_bjt_hm"] == time_utils.next_reset_bjt_hm()
+        assert clock["bjt_date"] == time_utils.bjt_date_key()
+        assert clock["seconds_until_reset"] == clock["reset_in_seconds"]
+        assert clock["pt_date"] == time_utils.pt_date_key()
+
+
+def test_mihomo_discovery_order_cache_and_nested_delay(pair, monkeypatch):
+    import os
+    m = mihomo_mgr
+    monkeypatch.setattr(m, "ensure_log_collector_started", lambda: None)
+    monkeypatch.setattr(m, "_DELAY_CACHE", {})
+    path = m.mihomo_config_path()
+    path.write_text("proxy-groups:\n- name: inner\n- name: main\n", encoding="utf-8")
+    loads = []
+    load = m.yaml.safe_load
+    def counted(raw):
+        loads.append(1)
+        return load(raw)
+    monkeypatch.setattr(m.yaml, "safe_load", counted)
+    calls = []
+    proxies = {
+        "main": {"type": "Selector", "all": ["inner", "DIRECT", "REJECT"], "now": "inner"},
+        "inner": {"type": "URLTest", "all": ["main", "a", "b", "a"], "now": "a"},
+        "outside": {"type": "Shadowsocks"},
+        "a": {"type": "Socks5", "history": [{"delay": 0}]},
+    }
+    def controller(req):
+        name = req.url.path
+        calls.append(name)
+        if name == "/proxies":
+            return httpx.Response(200, json={"proxies": proxies})
+        if name.endswith("/delay"):
+            assert req.url.params["timeout"] == "2200"
+            return httpx.Response(500) if name == "/proxies/b/delay" else httpx.Response(200, json={"delay": 48})
+        return httpx.Response(200, json={})
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(controller)) as client:
+            groups = {}
+            timings = await m.test_nodes_delay(client, group_delays=groups)
+            assert timings == {"outside": 48, "a": 48, "b": -1}
+            assert groups == {"main": 48, "inner": 48}
+            assert calls == ["/proxies", "/proxies/outside/delay", "/proxies/a/delay", "/proxies/b/delay"]
+            assert await m.test_nodes_delay(client, group_name="main") == {"a": 48, "b": -1}
+            for _ in range(2):
+                status = await m.get_mihomo_status(client)
+                assert [g["name"] for g in status["groups"]] == ["inner", "main"]
+                assert status["groups"][1]["resolved_delay_ms"] == 48
+                assert status["groups"][1]["candidates"][0]["delay_ms"] == 48
+                assert status["groups"][0]["candidates"][2]["delay_ms"] == -1
+            assert len(loads) == 1
+            old = path.stat()
+            path.write_text("proxy-groups:\n- name: main\n- name: inner\n", encoding="utf-8")
+            os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns+1_000_000_000))
+            proxies["a"]["history"] = [{"delay": 33}]
+            status = await m.get_mihomo_status(client)
+            assert status["groups"][0]["name"] == "main" and len(loads) == 2
+            assert status["groups"][0]["resolved_delay_ms"] == 33
+            proxies["a"]["history"] = []
+            m._DELAY_CACHE["a"] = (time.time()-601, 48)
+            assert (await m.get_mihomo_status(client))["groups"][0]["resolved_delay_ms"] == 0
+            await m._write_and_reload_config(client, {"mode": "rule"}, [])
+            assert not m._DELAY_CACHE
+    asyncio.run(run())
+
+
+def test_signed_mihomo_actions_and_nonblocking_admin_routes(pair, monkeypatch):
+    a, b = pair
+    calls = []
+    monkeypatch.setattr(mihomo_mgr, "_DELAY_CACHE", {})
+    async def select(client, name, *, group_name):
+        calls.append((name, group_name))
+        return True, "selected"
+    async def flush(client):
+        calls.append("flush")
+        return True, "closed"
+    monkeypatch.setattr(mihomo_mgr, "select_mihomo_node", select)
+    monkeypatch.setattr(mihomo_mgr, "close_all_connections", flush)
+    path = "/__zy/peer/mihomo-action"
+    action = {"op": "select", "group": "main", "name": "云", "flush": True}
+    async def run():
+        client = a.peer.client
+        assert (await client.post(path, json=action)).status_code == 404
+        headers = peer_sync.signed_headers(a.peer.config, path, method="POST", body=b"{}")
+        assert (await client.post(path, headers=headers, json=action)).status_code == 404
+        assert not calls
+        assert await a.peer.push_mihomo_action(action)
+        assert calls == [("云", "main"), "flush"]
+        assert b.get_setting("mihomo_selected_node") == "云"
+        assert await b.peer.push_mihomo_action({"op": "delays", "delays": {"云": 28, "bad": -1}})
+        assert mihomo_mgr._cached_delays() == {"云": 28, "bad": -1}
+        assert not await a.peer.push_mihomo_action({"op": "delays", "delays": {"云": "bad"}})
+        assert mihomo_mgr._cached_delays()["云"] == 28
+    asyncio.run(run())
+
+    posted = []
+    async def capture(payload):
+        posted.append(payload)
+        await asyncio.sleep(10)
+    monkeypatch.setattr(a.peer, "push_mihomo_action", capture)
+    def controller(req):
+        if req.url.path == "/proxies":
+            return httpx.Response(200, json={"proxies": {"main": {"type": "Selector", "all": ["云"], "now": "云"}}})
+        return httpx.Response(200, json={"delay": 15})
+    client = httpx.AsyncClient(transport=httpx.MockTransport(controller))
+    monkeypatch.setattr(gw, "_client", client)
+    c = admin()
+    assert c.post(ROOT+"mihomo/select", json={"group": "main", "name": "云", "flush_connections": True}).json()["ok"]
+    result = c.post(ROOT+"mihomo/test-delay", json={}).json()
+    assert result == {"ok": True, "delays": {"云": 15}, "group_delays": {"main": 15}, "tested_count": 1}
+    assert posted == [action, {"op": "delays", "delays": {"云": 15}}]
+    asyncio.run(client.aclose())
+
+
+def test_cross_node_stateless_sync_token_and_retry_resilience(pair, monkeypatch):
+    from gateway.zy import local_login_script
+
+    a, b = pair
+    monkeypatch.setattr(local_login_script, "_BURNED_NONCES", {})
+
+    # 1. Issued on Node A, pushed to Node B across Cloudflare load balancer -> succeeds (no false 401!)
+    monkeypatch.setattr(db, "_GLOBAL_STORE", a)
+    tok = local_login_script.issue_sync_token(name_prefix="ProPool")["token"]
+    ps1 = local_login_script.render_windows_ps1(gateway_url="https://admin.charity.example.org", sync_token=tok)
+    assert "Network.getCookies" in ps1 and "Storage.getCookies" in ps1 and "next_sync_token" in ps1
+
+    # Switch active store to sister Node B (simulating cross-node POST)
+    monkeypatch.setattr(db, "_GLOBAL_STORE", b)
+    monkeypatch.setattr(local_login_script, "_BURNED_NONCES", {})
+
+    attempt = 0
+
+    def upstream_handler(req):
+        nonlocal attempt
+        attempt += 1
+        if attempt == 1:
+            # First push fails upstream (e.g. cookies not ready / 400) -> MUST NOT burn token!
+            return httpx.Response(400, json={"detail": "cookies incomplete", "imported_count": 0})
+        return httpx.Response(200, json={"imported_count": 1, "accounts": [{"name": "ProPool-1", "email": "u@g.co", "tier": "pro"}]})
+
+    uclient = httpx.AsyncClient(transport=httpx.MockTransport(upstream_handler))
+    monkeypatch.setattr(gw, "_client", uclient)
+    c = TestClient(gw.app, base_url="https://" + HOST)
+
+    r_fail = c.post(ROOT + "accounts/sync-by-token", json={"sync_token": tok, "cookies": "[{}]"})
+    assert r_fail.status_code == 400
+
+    # Retry with the EXACT SAME token succeeds because failed import didn't burn it!
+    r_ok = c.post(ROOT + "accounts/sync-by-token", json={"sync_token": tok, "cookies": "[{\"name\":\"SID\"}]"})
+    assert r_ok.status_code == 200
+    body_ok = r_ok.json()
+    assert body_ok["imported_count"] == 1
+    assert body_ok["next_sync_token"].startswith("zysync_")
+
+    # Multi-account reuse: replaying the SAME 2h sync_token for a 2nd account succeeds without 401!
+    r_second = c.post(
+        ROOT + "accounts/sync-by-token",
+        json={"sync_token": tok, "cookies": "[{\"name\":\"SID\"}]", "email": "u2@g.co", "auth_user": "0"},
+    )
+    assert r_second.status_code == 200
+    assert local_login_script.consume_sync_token(body_ok["next_sync_token"], burn=False, store=b) is not None
+
+    # Revoking admin_sync_ver immediately invalidates previously downloaded .bat tokens
+    local_login_script.revoke_all_sync_tokens(b)
+    r_revoked = c.post(ROOT + "accounts/sync-by-token", json={"sync_token": tok, "cookies": "[{\"name\":\"SID\"}]"})
+    assert r_revoked.status_code == 401
+    asyncio.run(uclient.aclose())
+
+
+def test_arena_draw_shortcuts_and_repeatability():
+    from gateway.zy.lottery_engine import estimate_bucket_win_probabilities, simulate_single_candidate_prob
+
+    apps = [{"discord_id": str(i), "requested_quota": q, "weight": 1} for i, q in enumerate([0, 2, 3, 7])]
+    assert estimate_bucket_win_probabilities(0, apps) == dict.fromkeys("0123", 0.0)
+    assert estimate_bucket_win_probabilities(5, apps) == {"0": 0, "1": 100, "2": 100, "3": 0}
+    result = estimate_bucket_win_probabilities(4, apps)
+    assert estimate_bucket_win_probabilities(4, apps) == result
+    assert result["1"] + result["2"] == 100 and 35 < result["2"] < 65
+    assert simulate_single_candidate_prob(4, apps, viewer_did="2", sim_quota=2, sim_weight=1) == 100
+    assert apps[2]["requested_quota"] == 3
+
+
+def test_arena_roster_simulation_feed_and_titles(pair, monkeypatch):
+    a, b = pair
+    first, other = "112345678901234567", "212345678901234568"
+    _, key = a.issue_or_get_discord_key(discord_id=first, username="Alice", avatar="a"*32)
+    a.issue_or_get_discord_key(discord_id=other, username="Bob", global_name="群友乙")
+    bid, second = [r["id"] for r in a.list_buckets() if r["enabled"]][:2]
+    for name in (bid, second):
+        a.upsert_bucket(name, min_claim=1, max_claim=20, daily_pool_override=40)
+    now = time.time()
+    a.tick_lottery_and_audits(now=now)
+    with closing(a._connect()) as conn, conn:
+        conn.execute("""UPDATE lottery_windows SET manual_override=1,status='pending',start_ts=?,end_ts=?
+            WHERE pt_date=? AND window_idx=1""", (now-60, now+600, db.pt_date_key(now)))
+        for idx in range(1, 4):
+            conn.execute("""INSERT INTO lottery_windows
+                (pt_date,window_idx,status,start_ts,end_ts,settled_at,server_seed,seed_hash,summary_json)
+                VALUES('2020-01-01',?,'settled',1,2,?,'secret','hash',?)""",
+                (idx, idx+2, json.dumps({bid: {"pool_available": 10}})))
+            for did, outcome, weight, grant in ((first, "won", 0.0001, 10), (other, "lost", 1, 0)):
+                conn.execute("""INSERT INTO lottery_applications
+                    (pt_date,window_idx,discord_id,bucket_id,requested_quota,status,final_weight,granted_quota)
+                    VALUES('2020-01-01',?,?,?,10,?,?,?)""", (idx, did, bid, outcome, weight, grant))
+    portal = TestClient(gw.app, base_url="https://charity.example.org")
+    endpoint = "/api/portal/lottery/arena"
+    assert portal.get(endpoint).status_code == 401
+    portal.cookies.set(discord_auth.PORTAL_COOKIE_NAME, discord_auth.issue_portal_session(first))
+    a.submit_or_update_lottery_application(first, bid, 8)
+    data = portal.get(endpoint).json()
+    assert data["window_open"] and data["my_state"]["win_prob_pct"] == 100
+    a.submit_or_update_lottery_application(other, bid, 8)
+    resp = portal.get(endpoint, params={"sim_bucket": bid, "sim_quota": 2})
+    data = resp.json()
+    assert 35 < data["my_state"]["win_prob_pct"] < 65
+    assert data["simulation"]["win_prob_pct"] == 100
+    pool = next(p for p in data["pools"] if p["id"] == bid)
+    assert pool["applicants_count"] == 2 and pool["requested_sum"] == 16
+    assert pool["applicants"][0]["is_me"] and pool["applicants"][1]["display_name"] == "群友乙"
+    assert data["leaderboards"]["lucky"][0]["title_badge"]["label"] == "欧皇 · 3连中"
+    assert data["leaderboards"]["unlucky"][0]["title_badge"]["label"] == "非酋 · 3连黑"
+    assert [u["highlight_tag"] for u in data["latest_settlement"]["participants"]] == ["神抽", "翻车"]
+    assert all(value not in resp.text for value in (first, other, "discord_id", key["key_value"], "sk-egg-"))
+    image = pool["applicants"][0]["avatar_url"]
+    assert image.startswith(endpoint+"/avatar/")
+    async def serve_image(request):
+        assert request.url.host == "cdn.discordapp.com" and first in request.url.path
+        return httpx.Response(200, content=b"image", headers={"Content-Type": "image/png"})
+    client = httpx.AsyncClient(transport=httpx.MockTransport(serve_image))
+    monkeypatch.setattr(gw, "_client", client)
+    assert portal.get(image).content == b"image"
+    asyncio.run(client.aclose())
+    a.submit_or_update_lottery_application(other, bid, 7)
+    a.submit_or_update_lottery_application(other, second, 7)
+    a.submit_or_update_lottery_application(other, bid, 7)
+    a.cancel_lottery_application(other)
+    data = portal.get(endpoint).json()
+    assert data["my_state"]["win_prob_pct"] == 100
+    assert {e["kind"] for e in data["live_feed"]} == {"apply", "update", "switch", "cancel"}
+    assert len(data["live_feed"]) == 6
+    assert next(e for e in data["live_feed"] if e["kind"] == "update")["prev_quota"] == 8
+    snap = a.peer.snapshot()
+    assert not a.peer.snapshot(since=snap["ts"])["lottery_arena_events"]
+    b.peer.merge(snap)
+    b.peer.merge(snap)
+    assert b.get_lottery_arena(first)["live_feed"] == data["live_feed"]
+
+
+def test_cluster_health_and_manual_handoff(pair, monkeypatch):
+    a, b = pair
+    sg, hk = a.peer, b.peer
+
+    def desired(peer):
+        return (peer.root / "pids/tunnel.desired").read_text()
+
+    now = time.time()
+    asyncio.run(hk.check_primary(now=now))
+    asyncio.run(sg.check_primary(now=now))
+    assert sg.designated_primary() == hk.designated_primary() == "node-hk"
+    assert desired(hk) == "active" and desired(sg) == "standby"
+    assert hk.status()["is_primary"] and sg.status()["mode"] == "primary_standby"
+    assert asyncio.run(sg.client.post("/__zy/peer/cluster-changed")).status_code == 404
+    async def unavailable():
+        raise httpx.ConnectTimeout("offline")
+    with monkeypatch.context() as ctx:
+        ctx.setattr(sg, "fetch_remote_telemetry", unavailable)
+        for seconds, count in ((10, 1), (12, 1), (20, 2), (30, 3)):
+            asyncio.run(sg.check_primary(now=now+seconds))
+            assert sg.primary_failures == count
+            assert desired(sg) == ("failover" if count == 3 else "standby")
+    assert sg.status()["failover_active"]
+    restarted = peer_sync.PeerSync(a, sg.root, sg.config)
+    restarted.evaluate_tunnel()
+    assert restarted.status()["failover_active"] and desired(restarted) == "failover"
+    asyncio.run(sg.check_primary(now=now+40))
+    assert desired(sg) == "standby" and sg.primary_failures == 0
+
+    endpoint = ROOT+"cluster/primary"
+    assert TestClient(gw.app, base_url="https://"+HOST).post(endpoint, json={"node_id": "node-sg"}).status_code == 401
+    c = admin()
+    assert c.post(endpoint, json={"node_id": "unknown"}).status_code == 400
+    switched = c.post(endpoint, json={"node_id": "node-sg"}).json()
+    assert switched["ok"] and switched["peer_sync"]["is_primary"]
+    assert hk.designated_primary() == sg.designated_primary() == "node-sg"
+    assert desired(sg) == desired(hk) == "active"
+    assert hk._standby_grace_until > time.time()
+    hk.evaluate_tunnel(now=hk._standby_grace_until+0.01)
+    assert desired(hk) == "standby"
+    status = c.get(ROOT+"overview").json()["nodes"]
+    assert status[0]["is_primary"] and status[0]["node_id"] == "node-sg"
+    assert c.post(endpoint, json={"node_id": "node-hk"}).json()["ok"]
+    assert desired(hk) == desired(sg) == "active"
+    sg.evaluate_tunnel(now=sg._standby_grace_until+0.01)
+    assert desired(sg) == "standby"
+    assert hk.status()["is_primary"]
+
+
+def test_cluster_change_notification_and_standby_health(pair, monkeypatch):
+    a, b = pair
+    a.set_settings({"test_notice": "first"})
+    assert asyncio.run(a.peer.notify_peer_changed())
+    a.set_settings({"test_notice": "second"})
+    assert asyncio.run(a.peer.notify_peer_changed())
+    assert b.get_setting("test_notice") == "second"
+    a.peer.evaluate_tunnel(True)
+    monkeypatch.setattr(vps_monitor, "get_data_dir", lambda: a.peer.root)
+    monkeypatch.setattr(vps_monitor, "_proc_running", lambda _: False)
+
+    async def health():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(200, json={}))) as client:
+            return await vps_monitor.check_services_health(client, upstream_url="https://example.org",
+                                                           mihomo_api_url="https://example.org")
+    assert asyncio.run(health())["cloudflared"] == {
+        "online": True, "standby": True, "detail": "热备待命（主站失联自动接管）"}
+    a.peer._write_tunnel_desired("failover")
+    assert not asyncio.run(health())["cloudflared"]["online"]
+
+
+def test_rolling_telemetry_cache_live_minute_and_quota(pair, monkeypatch):
+    a, b = pair
+    now = time.time()
+    minute = int(now//60)*60 - 60
+    for offset, cpu in [(0, 2.5), (5, 38.5)]:
+        a.record_vps_metrics_sample("node-sg", {"cpu_percent": cpu, "cpu_quota_percent": 125,
+            "mem_used_mb": 200+offset, "mem_percent": 15+offset, "net_rx_kbps": 100+offset,
+            "net_tx_kbps": 300+offset}, now=minute+offset)
+    b.record_vps_metrics_sample("node-hk", {"cpu_percent": 40}, now=minute)
+    b.peer.merge(a.peer.snapshot())
+    history = b.query_vps_metrics_history("1h", now=minute+10)
+    assert history["quota_map"] == {"node-sg": 125, "node-hk": 100}
+    row, = history["series"]["node-sg"]
+    assert (row["cpu_percent"], row["mem_used_mb"], row["mem_percent"]) == (38.5, 205, 20)
+    assert (row["net_rx_kbps"], row["net_tx_kbps"]) == (105, 305)
+    calls = []
+    def collect():
+        calls.append(1)
+        return {"cpu_percent": len(calls)*10, "cpu_quota_percent": 125, "load_avg": [1.0]}
+    monkeypatch.setattr(vps_monitor, "ensure_sampler_started", lambda: None)
+    monkeypatch.setattr(vps_monitor, "_collect_vps_metrics", collect)
+    monkeypatch.setattr(vps_monitor, "_LATEST_SNAPSHOT", None)
+    first = vps_monitor.get_vps_metrics()
+    first["load_avg"].clear()
+    first["cpu_percent"] = -1
+    assert vps_monitor.get_vps_metrics()["load_avg"] == [1.0]
+    assert vps_monitor.get_vps_metrics()["cpu_percent"] == 10
+    assert len(calls) == 1
+    monkeypatch.setattr(vps_monitor, "_LATEST_SNAPSHOT", (now-10, first))
+    assert vps_monitor.get_vps_metrics()["cpu_percent"] == 20
+    assert len(calls) == 2
+    c = admin()
+    assert c.get(ROOT+"overview").json()["vps"]["cpu_percent"] == 20
+    current = c.get(ROOT+"vps/history?range=1h").json()
+    assert current["quota_map"]["node-sg"] == 125
+    assert current["series"]["node-sg"][-1]["cpu_percent"] == 20
+    monkeypatch.setattr(vps_monitor, "_LATEST_SNAPSHOT", (time.time(), {
+        "cpu_percent": 35, "cpu_quota_percent": 125}))
+    updated = c.get(ROOT+"vps/history?range=1h").json()
+    assert updated["series"]["node-sg"][-1]["cpu_percent"] == 35
+    assert c.get(ROOT+"overview").json()["vps"]["cpu_percent"] == 35
+
+
+def test_round4_admin_accounts_matrix_tier_reference_and_retired_endpoints(pair, monkeypatch):
+    def upstream_handler(req):
+        p = req.url.path
+        if p == "/api/accounts":
+            return httpx.Response(200, json=[
+                {"id": "acc_1", "name": "Pro1", "email": "p1@g.co", "tier": "Pro", "enabled": True},
+                {"id": "acc_2", "name": "Ultra1", "email": "u1@g.co", "tier": "Ultra", "enabled": True},
+                {"id": "acc_3", "name": "Exp1", "email": "e1@g.co", "tier": "Pro", "enabled": True},
+            ])
+        if p == "/rotation":
+            return httpx.Response(200, json={"accounts": {
+                "acc_1": {"session_expired": False, "today_total_requests": 3, "today_total_tokens": 1200, "cooldown_remaining": 0},
+                "acc_2": {"session_expired": False, "today_total_requests": 1, "today_total_tokens": 500, "cooldown_remaining": 45},
+                "acc_3": {"session_expired": True, "today_total_requests": 0, "today_total_tokens": 0, "cooldown_remaining": 0},
+            }})
+        if p == "/rotation/matrix":
+            return httpx.Response(200, json={
+                "strategy": "quota_balanced",
+                "models": ["gemini-4-neon"],
+                "model_labels": {"gemini-4-neon": "pg-gemini-4-neon"},
+                "pool_totals": {"gemini-4-neon": {"used": 4, "limit": 200, "remaining": 196, "tokens_used": 1700, "token_limit": 45000000}},
+                "accounts": [
+                    {"account_id": "acc_1", "tier": "Pro", "enabled": True},
+                    {"account_id": "acc_2", "tier": "Ultra_20X", "enabled": True},
+                    {"account_id": "acc_3", "tier": "Pro", "enabled": False},
+                ],
+            })
+        if p == "/v1beta/models":
+            return httpx.Response(200, json={"models": [
+                {"name": "models/gemini-4-neon"},
+                {"name": "models/gemma-4-31b-it"},
+            ]})
+        return httpx.Response(200, json={"ok": True})
+
+    uclient = httpx.AsyncClient(transport=httpx.MockTransport(upstream_handler))
+    monkeypatch.setattr(gw, "_client", uclient)
+    c = admin()
+    try:
+        r_acc = c.get(ROOT + "accounts")
+        assert r_acc.status_code == 200
+        d_acc = r_acc.json()
+        assert d_acc["matrix"]["strategy"] == "quota_balanced"
+        states = {a["id"]: a["health_state"] for a in d_acc["accounts"]}
+        assert states == {"acc_1": "healthy", "acc_2": "cooldown", "acc_3": "login_required"}
+
+        r_tr = c.get(ROOT + "tier-reference")
+        assert r_tr.status_code == 200
+        d_tr = r_tr.json()
+        assert d_tr["account_tier_counts"] == {"Ultra": 1, "Pro": 1, "Free": 0}
+        by_id = {r["model_id"]: r for r in d_tr["reference_rows"]}
+        assert by_id["pg-gemini-4-neon"]["tiers"]["Free"]["available"] is False
+        assert by_id["pg-gemini-4-neon"]["tiers"]["Pro"]["available"] is True
+        assert by_id["pg-gemma-4-31b-it"]["unknown"] is True
+
+        assert c.get(ROOT + "extension/download").status_code == 410
+        assert c.get(ROOT + "weblogin/status").status_code == 410
+        assert c.post(ROOT + "weblogin/start").status_code == 410
+    finally:
+        asyncio.run(uclient.aclose())

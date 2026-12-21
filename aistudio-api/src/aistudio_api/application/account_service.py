@@ -29,6 +29,10 @@ class AccountService:
     ) -> None:
         self._store = account_store
 
+    def reload_from_disk(self) -> dict[str, object]:
+        """刷新账号注册表和预设。"""
+        return self._store.reload_from_disk()
+
     def list_accounts(self) -> list[AccountMeta]:
         """列出所有账号。"""
         return self._store.list_accounts()

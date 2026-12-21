@@ -1,97 +1,104 @@
-# Egg Relay（开箱即用 AI 中转网关 + 本地 AI Studio 反代）
+# Yunma-Kitchen · 雲妈小锅饭
 
-一套将 **Google AI Studio 本地反代 (`aistudio-api`)** 与 **独立中转网关 (`gateway`)** 结合的开源解决方案：支持 **Docker Compose 一键全栈开箱即用**、**Windows / Linux / macOS / Termux 原生直接运行**，以及 **混合部署（本地住宅上游 + 云端/VPS/InstaBox 网关 + Tailscale + Cloudflare Tunnel）**。
+> **面向社区的开源非商业 Google AI Studio 公益网关与 Agent 自动化建站底座**  
+> *Open-Source Non-Commercial Community AI Studio Charity Gateway — Built for AI Coding Agents & Zero-Trust Operations*
 
 ---
 
-## 快速开始
+## 项目简介
 
-### 方式一：Docker Compose 一键全栈部署（推荐）
+**Yunma-Kitchen（雲妈小锅饭）** 是一套专为技术与创作社区（如 SillyTavern / 酒馆角色扮演与开源 AI 社区）打造的**纯公益、非商业 AI Studio 共享网关系统**。
 
-同时拉起 `aistudio-api`（`:8080`）与 `gateway`（`:3001`）：
+它不仅解决了传统反代公益站常见的**「二道贩子白嫖转售、单账号某模型被瞬间吃空、机房 IP 无法远程网页登录 Google、单台低配 VPS 宕机全站瘫痪」**四大痛点，更从架构层面专为 **AI Coding Agent（Antigravity / Codex / Claude Code）** 协同运维而设计——任何愿意为社区做公益的贡献者，都可以将本仓库直接交给自己的 Agent，在半小时内拉起一座安全、公平、高颜值液态玻璃 UI 的双机高可用公益站。
 
-```bash
-git clone https://github.com/sumoyunran/egg-relay.git
-cd egg-relay
-cp .env.example .env
-# 如需代理访问 Google（国内环境）：在 .env 设置 AISTUDIO_PROXY=http://host.docker.internal:7890
-# 如需局域网/公网 IP 直接访问后台，将 AISTUDIO_BIND_HOST / GATEWAY_BIND_HOST 改为 0.0.0.0
-docker compose up -d --build
+---
+
+## 核心架构特性
+
+### 1. 零 Bot 强门禁与反二道贩子风控
+- **Discord OAuth2 社区在群核验（免拉 Bot）**：基于 `identify` + `guilds.members.read`，无需向目标社区服务器添加机器人，即可核验用户是否在群、是否通过入群筛查、是否持有必选身份组或处于禁言处罚期。
+- **加密令牌周期复核与「饭票」机制**：OAuth 刷新凭据经服务端密钥加密存储，支持每 7 天一键续期饭票与后台静默在群复核；退群或违规自动吊销调用资格，续期或重置个人 `sk-egg-...` 密钥均不清空当日账本（一号一账本）。
+- **`/v1` 客户端 UA 审计与风险黑名单**：内置针对 `One-API` / `New-API` / `VoAPI` / `Go-http-client` 等聚合转售程序的识别策略（观测 / 黑名单拦截 / 白名单模式），封禁名单按违规理由自动归档同步。
+
+### 2. 四锅公平摇号与公开实时「博弈」竞技场
+- **北京时间（BJT `Asia/Shanghai`）四锅分时投放**：默认每日 `16:00` 重置周期，按设定开窗时刻分锅投放号池安全余量，也可随时切换为「固定日额直扣」或「临时加锅」。
+- **反贪婪加权抽签算法**：基于 Efraimidis-Spirakis 无放回加权抽样——申请额度越克制，中签权重越高（$(\text{minClaim}/q)^\alpha$）；内置**连黑保底倍率**与**空回/滥用惩罚衰减 + 申诉工单系统**。
+- **实时公开「博弈」大厅**：报名窗口期内 2.5 秒实时推送各模型池竞争热度、400 轮蒙特卡洛中签率心电波形图、犹豫调额滑块试算，以及社区公开的**中签公告栏、欧皇榜与非酋榜**。
+
+### 3. 本地洁净沙盒抓号器（`.bat`）与非破坏性号池调度
+- **一次下载、2 小时无限连抓、零串号**：针对 1GB 低配 VPS 无法运行无头浏览器及机房 IP 易触发 Google 登录风控的问题，管理台一键生成零依赖 Windows `.bat` 抓号器——每轮在本机唤起全新临时空白 Chrome/Edge 沙盒（原生支持本机 Passkey / YubiKey），登录完成自动提取全套凭据与真实邮箱加密直传网关并回收临时目录，按回车即可继续连抓下一号。
+- **非破坏性生命周期铁律（对齐 GGGateway）**：任何网络抖动、被动重定向或凭据过期**绝不自动硬删账号**；仅在权威 `SAPISIDHASH` MakerSuite RPC 与 `RotateCookies` 双重确认失效时标记 `需重新登录`，重登同邮箱即可原地无损复活。
+- **按模型剩余比例均衡调度（`quota_balanced`）**：混放 `Free` / `Pro` / `Ultra` 多账号时，按各账号在 `pg-gemini-*` 各模型上的实时剩余次数与 Token 比例动态均衡分流，单模型 429 仅隔离该账号对应模型并毫秒级无感切号重试。
+
+### 4. 内置本机 FlClash（Mihomo）分流与双 VPS 30 秒热备容灾
+- **纯本机回环代理（`127.0.0.1:7890`）**：内置单文件 Mihomo 内核与可视化 FlClash 面板（实时网速波形、5 项核心 AI/Discord 服务连通性探测、全节点 2 秒并发测速、规则覆写），严格锁定 `allow-lan: false`，绝不向公网暴露代理端口。
+- **Cloudflare Zero Trust 子域隔离**：主域名（如 `charity.example.org`）仅开放社区门户 `/portal` 与 `/v1`、`/v1beta` 推理接口，访问 `/login`、`/admin` 严格返回 `404`；管理后台独立绑定专用子域名（如 `admin.charity.example.org`），支持密码或已绑定 Discord 首步登录，配置后须通过 **WebAuthn 通行密钥（手机指纹 / FaceID / YubiKey）或 TOTP** 完成二步验证，已注册的 Passkey 也可直接一步登录。
+- **主站固定承接 + 热备自动接管**：支持两台跨地域低配 VPS 通过独立私有隧道（`peer-a` / `peer-b`）双向增量同步 SQLite 账本、摇号状态与上游账号目录。日常公网流量锁定指定主站（零跨机抖动），热备节点静默驻车公网隧道并每 10 秒探活主站；连续 3 次失联后约 30 秒触发自动接管（实际公网恢复耗时取决于隧道建连；仅同步链路中断时需按运维手册先隔离再对账），主站恢复后 Make-Before-Break 平滑交回。
+
+---
+
+## 目录结构速览
+
+```text
+Yunma-Kitchen/
+├── gateway/                  # 公益门户、管理控制台、四锅摇号博弈、Discord 门禁、主备同步与 /v1 网关
+│   ├── gateway.py            # FastAPI 网关主入口（含 100s 防 Cloudflare 524 流式心跳保活）
+│   └── zy/                   # 雲妈小锅饭核心业务层（SQLite 账本、液态玻璃双端 UI、FlClash、2FA、PeerSync）
+├── aistudio-api/             # Google AI Studio 本地协议反代引擎（WAA 签名守护、多号配额均衡矩阵）
+├── scripts/linux/            # 免 Docker 原生 Linux 一键安装、5 秒级进程守护 watchdog 与热备份迁移脚本
+├── docs/
+│   ├── AGENT_BUILD_AND_OPS_GUIDE.md  # 【核心推荐】交给 AI Coding Agent 的全自动公益建站与双机运维指南
+│   ├── DEPLOYMENT_GUIDE_ZY.md        # 人工命令行/网页配置与跨机无损迁移实操手册
+│   └── PORTAL_AUTH_CONTRACT.md       # 门户门禁、身份核验与防贩子安全审计接口契约
+├── docker-compose.yml        # Docker Compose 一键编排模板（含可选 tunnel / peer profile）
+└── .env.example              # 零敏感占位环境变量配置模板
 ```
 
-启动完成后：
-1. **进入统一管理控制台（一站式管理中转站 + 本地反代）**：浏览器打开 **`http://127.0.0.1:3001/login`**。
-   - **登录密码**：使用 `.env` 中设置的 `GATEWAY_ADMIN_PASSWORD`；若留空，首次启动会自动生成随机初始密码并写入 `gateway/cache/.admin_password`（同时打印在 `docker compose logs gateway` 中）。
-   - 登录后在 `/admin` 即可**同时完成两边的全部管理**：
-     - 左侧 **「中转管理」**：创建分发给朋友的 `sk-...` 密钥、配置每模型调用配额、查看 7 周期日志、生成 `*.trycloudflare.com` 临时公网地址或切换固定前缀；
-     - 左侧 **「本地反代 (`aistudio-api`)」**：直接内嵌操作账号池与 Cookie、模型额度总量、系统与模型配置、独立上游与请求明细（配置了 `AISTUDIO_WEB_PASSWORD` 时自动免密联通；若首次使用 Docker Compose 留空了 `.env`，可先查看 `aistudio-api/data/.web_password` 并建议在「系统与模型配置 → API 密钥管理」新建一条仅用于推理的 Key 填入 `.env` 的 `GATEWAY_UPSTREAM_API_KEY` 实现权限隔离；`start.sh` 启动原生一体包时会自动隔离生成两套随机凭据）。也支持单独打开 `http://127.0.0.1:8080`，侧栏底部带有一键跳转回 Egg Relay 的入口。
-2. **导入 Google AI Studio 账号 Cookie**：
-   - 在本地浏览器安装仓库自带 Edge 扩展 **`extension/edge-cookie-sync/`**（开启 Edge 开发者模式 →「加载解压缩的扩展」），即可全自动获取并同步 Google AI Studio 登录 Cookie（含 `HttpOnly` 凭据）；也可在统一控制台「本地反代 → 账号池与 Cookie」中手动粘贴 Cookie JSON。
+---
 
-### 放进 InstaBox / 不用 Cloudflare 域名，怎么打开管理面板？
+## 两种快速建站方式
 
-不用买域名、也不用配置 `cloudflared/config.yml`，部署进 InstaBox（或任意云主机/Docker）后有三种零域名方式打开统一管理面板：
-1. **私密临时公网入口（最省事，无需额外工具）**：在沙盒内执行 `bash scripts/linux/start.sh` 后，若未检测到 `cloudflared/config.yml`，脚本会自动以 `0.0.0.0:3001` 启动网关并拉起 Cloudflare Quick Tunnel，终端会直接打印管理员私密地址与初始密码文件路径：
-   - 管理员私密入口：`https://xxx.trycloudflare.com/portal-<随机令牌>`（登录后自动写入管理 Cookie，即可直接进入完整 `/admin` 与内嵌 `aistudio-api` 面板）
-   - 朋友 API 地址：`https://xxx.trycloudflare.com/v1`（未登录的朋友访问 `/login`、`/admin`、`/upstream` 一律返回 `404`，管理台不会暴露给朋友）
-2. **Tailscale 内网直连（长期固定推荐）**：开启 Tailscale 后，`start.sh` 会同步输出 `http://<Tailscale IP>:3001/admin`，任意设备连接同一个 Tailscale 网络即可直接打开（**无需额外暴露 `8080` 端口**）。
-3. **InstaBox 端口预览域名 / 本机直连**：
-   - 若 InstaBox 提供了 `3001` 端口预览地址（如 `https://3001-xxx.instabox.sh`），在未设置自定义 `RELAY_DOMAIN` 时可直接访问预览地址的 `/login` 登录；
-   - 本机或 Docker 部署如需通过局域网/公网 IP 访问，在 `.env` 中设置 `GATEWAY_BIND_HOST=0.0.0.0`（原生运行设 `GATEWAY_HOST=0.0.0.0`）即可通过 `http://<服务器IP>:3001/admin` 登录。
+### 方式 A：交给 AI Coding Agent 全自动建站（强烈推荐）
 
-> **混合模式提示**：如果你希望把 `aistudio-api` 直接跑在本地电脑（住宅 IP 抗风控），只在 Docker 里运行网关，可在 `.env` 中配置 `GATEWAY_UPSTREAM=http://host.docker.internal:8080`（或 Tailscale IP），然后只启动网关：
-> ```bash
-> docker compose up -d --build gateway
-> ```
+直接将本仓库克隆到本地，在 **Antigravity / Claude Code / Codex** 中打开项目目录，让 Agent 阅读 **[docs/AGENT_BUILD_AND_OPS_GUIDE.md](docs/AGENT_BUILD_AND_OPS_GUIDE.md)**。注意**仅向 Agent 提供受限授权与密钥注入方式，严禁将真实密码、Cookie、订阅链接或隧道令牌直接粘贴进提示词**；Agent 即可按标准安全基线为你完成从单机部署、子域隔离、2FA 加固到双机热备联调的全流程。
+
+### 方式 B：Linux VPS 原生一键部署（免 Docker，1GB 内存即可流畅运行）
+
+```bash
+git clone https://github.com/RZOZY/Yunma-Kitchen.git /opt/Yunma-Kitchen
+cd /opt/Yunma-Kitchen
+umask 077
+
+# 1. 构建 Python 虚拟环境、下载本机 Mihomo & cloudflared、初始化上游环境与随机安全密钥
+bash scripts/linux/install_native.sh
+chmod 600 .env
+test -x bin/mihomo && test -x bin/cloudflared && test -x aistudio-api/.venv/bin/python
+
+# 2. 生产环境编辑 .env：设置 AUTO_QUICK_TUNNEL=0、GATEWAY_PUBLIC_REQUIRE_PORTAL=1、
+#    专用 GATEWAY_ADMIN_HOST，以及三把独立的 32 字节随机密钥（ADMIN / PORTAL / PEER）
+nano .env
+
+# 3. 启动全栈服务与后台健康守护进程（含每日自动滚动热备份）
+bash scripts/linux/run_stack.sh start
+bash scripts/linux/run_stack.sh status
+```
+
+详细分步配置（FlClash 订阅导入、本地 `.bat` 多号连抓、Cloudflare Zero Trust 主/管子域隔离、双节点主备同步）请查阅：
+- **[Agent 自动化公益建站与双机容灾指南](docs/AGENT_BUILD_AND_OPS_GUIDE.md)**
+- **[人工部署与无痛迁机实操手册](docs/DEPLOYMENT_GUIDE_ZY.md)**
 
 ---
 
-### 方式二：原生运行（无 Docker / 本地直跑）
+## 本地运行测试
 
-1. **准备配置**：
-   ```bash
-   git clone https://github.com/sumoyunran/egg-relay.git
-   cd egg-relay
-   cp .env.example .env
-   ```
-   国内环境请在 `.env`（或 `aistudio-api/.env`）中填写 `AISTUDIO_PROXY=http://127.0.0.1:7890`（按实际代理端口修改）。
-
-2. **一键初始化并启动上游 `aistudio-api`（`:8080`）**：
-   - **Windows**：直接运行 `.\aistudio-api\start.bat`（或双击 `aistudio-api\start-gui.bat` 自动打开控制台）。
-   - **Linux / macOS / Android Termux**：
-     ```bash
-     cd aistudio-api && bash start.sh
-     ```
-   脚本会自动检查并配置 Python 3.11+、`uv`、Go、Zig 与 SpiderMonkey，编译本地 `waa-signer` 签名器后启动服务。
-
-3. **启动 Egg Relay 网关（`:3001`）**：
-   ```bash
-   pip install -r requirements.txt
-   python gateway/gateway.py
-   ```
-   Linux / InstaBox 环境也可使用后台一键脚本 `bash scripts/linux/start.sh`。
+```bash
+python -m pytest gateway/zy/tests gateway/test_token_logs.py -q
+```
 
 ---
 
-## 核心特性
+## 公益声明与开源致谢
 
-1. **独立中转网关与统一控制台 (`gateway/`)**：
-   - `/login` 与 `/admin` 单密码管理入口，支持本地回环、`admin.<域名>`、局域网 / Tailscale / VPS IP 以及 `/portal-<令牌>` 私密临时隧道 / 预览域名访问，并在右侧无缝内嵌 `/upstream/*` 反向代理，**在一个页面内同时管理中转站与本地反代 `aistudio-api`**；
-   - 包含「概览（含上游账号池聚合监控）/ 密钥与配额 / 调用日志 / 入口与朋友地址 / 响应缓存 / 本地反代」模块，完全独立于 New API（`token_store.py` / `quota_store.py` / `cache_store.py` / `log_store.py`）；
-   - Cloudflare 100s 防 524 心跳保活、按 `(API Key, 模型)` 隔离缓存与 `<模型>-缓存` 提取、按模型配额与 `查询额度` 模型 / `/my` 自助查询页、短时连续报错自动冷却熔断。
-2. **本地反代上游 (`aistudio-api/`)**：
-   - 兼容 Gemini 原生（`/v1beta`）与 OpenAI 协议（`/v1/chat/completions`、`/v1/models`），支持 `流式扛截断-` 与 `抗截断-` 防截断、多账号分模型独立轮换、思考深度与联网搜索控制、独立 OpenAI 兼容上游（`/upstreams`）。
-3. **Edge Cookie 全自动同步扩展 (`extension/edge-cookie-sync/`)**：
-   - 读取 `HttpOnly` 关键 Cookie，支持多账号探测导入、静默刷新与 90 分钟无冷却预保活。
-4. **混合组网与 InstaBox 定时重启 (`keeper/` & `scripts/`)**：
-   - `keeper/ts_forward.py`：用户态异步端口转发（默认 `TS_FORWARD_HOST=auto` 自动识别 Tailscale IPv4，无需管理员权限）；
-   - `keeper/instabox_scheduler.py`：**固定时间重启与拉起沙箱**（替代持续 Ping / 高频轮询保活），支持每日固定时刻表（`INSTABOX_RESTART_TIMES`）、固定间隔（`INSTABOX_RESTART_INTERVAL`）或 `--once` 单次触发；非触发时段零轮询、零 Ping，允许免费沙盒自然空闲休眠以符合 InstaBox 服务条款。
-
----
-
-## 相关文档
-
-- **管理员搭建与运维手册**（混合架构 / Tailscale / Cloudflare Tunnel / InstaBox）：[docs/DEPLOY_AND_ADMIN_GUIDE.md](docs/DEPLOY_AND_ADMIN_GUIDE.md)
-- **朋友 API 使用手册模板**：[docs/USER_GUIDE.md](docs/USER_GUIDE.md)
-- **AI 自动复现规格蓝图**：[docs/AI_DEPLOY_SPEC.md](docs/AI_DEPLOY_SPEC.md)
-- **Edge Cookie 自动同步扩展说明**：[extension/edge-cookie-sync/README.md](extension/edge-cookie-sync/README.md)
+1. **严格非商业公益用途**：本项目旨在帮助社区志愿者以公平、透明、防滥用的方式共享算力，**严禁将本项目用于任何商业售卖、按量计费、代充转售或黑灰产用途**。
+2. **安全运维底线**：切勿将你自己的 `.env`、`data/`、`egg_relay.db`、`.portal_secret`、Google 账号 Cookie 或代理订阅链接提交至任何公开代码仓库（仓库 `.gitignore` 已默认忽略常见凭据与数据目录，但每次提交前仍须执行 `git status` 与 `git diff` 复核，严禁将敏感凭据写入受跟踪文件）。
+3. **致谢**：上游协议签名与配额目录设计参考并致敬了优秀的开源项目 [GoldenglowMeow/GGGateway](https://github.com/GoldenglowMeow/GGGateway) 与社区前辈的探索成果。

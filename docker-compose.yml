@@ -1,16 +1,28 @@
 services:
+  # 1. 纯内部出站 Clash/Mihomo 客户端（零宿主机端口暴露，仅给内部 aistudio-api 访问 Google）
+  mihomo:
+    image: metacubex/mihomo:latest
+    container_name: egg-mihomo
+    restart: unless-stopped
+    volumes:
+      - ./data/mihomo:/root/.config/mihomo
+    command: ["-d", "/root/.config/mihomo"]
+
+  # 2. 上游 Google AI Studio 无头反代（含 Linux 原生 waa-signer 与按模型比例均衡调度）
   aistudio-api:
     build:
       context: ./aistudio-api
       dockerfile: Dockerfile
     container_name: egg-aistudio-api
     restart: unless-stopped
+    depends_on:
+      - mihomo
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
       - "${AISTUDIO_BIND_HOST:-127.0.0.1}:${AISTUDIO_PORT:-8080}:8080"
     volumes:
-      - ./aistudio-api/data:/app/data
+      - ./data/aistudio:/app/data
     environment:
       - TZ=${TZ:-Asia/Shanghai}
       - AISTUDIO_PORT=8080
@@ -21,42 +33,80 @@ services:
       - AISTUDIO_ROTATOR_STATE_FILE=/app/data/rotator_state.json
       - AISTUDIO_CONFIG_FILE=/app/data/config.yaml
       - AISTUDIO_WEB_PASSWORD=${AISTUDIO_WEB_PASSWORD:-}
-      - AISTUDIO_PROXY=${AISTUDIO_PROXY:-}
-      - AISTUDIO_TIMEZONE=${AISTUDIO_TIMEZONE:-}
+      - AISTUDIO_PROXY=${AISTUDIO_PROXY:-http://mihomo:7890}
       - AISTUDIO_QUOTA_RESET_HOUR=${AISTUDIO_QUOTA_RESET_HOUR:-16}
-      - AISTUDIO_MAX_RETRIES=${AISTUDIO_MAX_RETRIES:-1}
+      - AISTUDIO_MAX_RETRIES=${AISTUDIO_MAX_RETRIES:-3}
       - AISTUDIO_REQUEST_LOG_PERSIST=${AISTUDIO_REQUEST_LOG_PERSIST:-1}
       - GATEWAY_PORT=${GATEWAY_PORT:-3001}
-      - EGG_RELAY_URL=${EGG_RELAY_URL:-}
 
+  # 3. Egg-Relay-ZY 核心网关（OpenAI /v1 + Gemini /v1beta + Discord 公益门户 + 统一管理后台）
   gateway:
     build:
       context: .
       dockerfile: gateway/Dockerfile
     container_name: egg-gateway
     restart: unless-stopped
+    depends_on:
+      - aistudio-api
+      - mihomo
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
       - "${GATEWAY_BIND_HOST:-127.0.0.1}:${GATEWAY_PORT:-3001}:3001"
     volumes:
+      - ./data:/app/data
       - ./gateway/cache:/app/gateway/cache
       - ./cloudflared:/app/cloudflared
     environment:
       - TZ=${TZ:-Asia/Shanghai}
+      - EGG_DATA_DIR=/app/data
       - GATEWAY_HOST=0.0.0.0
       - GATEWAY_PORT=3001
       - GATEWAY_UPSTREAM=${GATEWAY_UPSTREAM:-http://aistudio-api:8080}
       - GATEWAY_UPSTREAM_API_KEY=${GATEWAY_UPSTREAM_API_KEY:-}
       - GATEWAY_UPSTREAM_ADMIN_PASSWORD=${GATEWAY_UPSTREAM_ADMIN_PASSWORD:-${AISTUDIO_WEB_PASSWORD:-}}
       - GATEWAY_ADMIN_PASSWORD=${GATEWAY_ADMIN_PASSWORD:-}
+      - GATEWAY_ADMIN_HOST=${GATEWAY_ADMIN_HOST:-}
+      - GATEWAY_ADMIN_SECRET=${GATEWAY_ADMIN_SECRET:-}
       - GATEWAY_ADMIN_PORTAL_TOKEN=${GATEWAY_ADMIN_PORTAL_TOKEN:-}
       - GATEWAY_QUICK_ALLOW_ADMIN=${GATEWAY_QUICK_ALLOW_ADMIN:-0}
+      - GATEWAY_PUBLIC_REQUIRE_PORTAL=${GATEWAY_PUBLIC_REQUIRE_PORTAL:-0}
+      - GATEWAY_PORTAL_SECRET=${GATEWAY_PORTAL_SECRET:-}
+      - GATEWAY_NODE_ID=${GATEWAY_NODE_ID:-}
+      - GATEWAY_PEER_ROLE=${GATEWAY_PEER_ROLE:-primary}
+      - GATEWAY_PEER_URL=${GATEWAY_PEER_URL:-}
+      - GATEWAY_PEER_SECRET=${GATEWAY_PEER_SECRET:-}
+      - GATEWAY_PEER_SYNC_INTERVAL=${GATEWAY_PEER_SYNC_INTERVAL:-15}
       - GATEWAY_TRUSTED_PROXIES=${GATEWAY_TRUSTED_PROXIES:-}
-      - GATEWAY_SLUG_FILE=/app/gateway/cache/current-slug.txt
-      - GATEWAY_QUICK_URL_FILE=/app/cloudflared/current-url.txt
-      - GATEWAY_QUICK_LOG_FILE=/app/cloudflared/quick-gw.log
-      - GATEWAY_DOMAIN_SUFFIX=${GATEWAY_DOMAIN_SUFFIX:-${RELAY_DOMAIN:-.example.com}}
-      - GATEWAY_ADMIN_SLUG=${GATEWAY_ADMIN_SLUG:-admin}
+      - MIHOMO_API_URL=${MIHOMO_API_URL:-http://mihomo:9090}
+      - MIHOMO_MIXED_PORT=${MIHOMO_MIXED_PORT:-7890}
+      - DISCORD_CLIENT_ID=${DISCORD_CLIENT_ID:-}
+      - DISCORD_CLIENT_SECRET=${DISCORD_CLIENT_SECRET:-}
+      - DISCORD_REDIRECT_URI=${DISCORD_REDIRECT_URI:-}
+      - DISCORD_ALLOWED_GUILD_IDS=${DISCORD_ALLOWED_GUILD_IDS:-}
+      - DISCORD_GUILD_NAME=${DISCORD_GUILD_NAME:-类脑服务器}
+      - PUBLIC_BASE_URL=${PUBLIC_BASE_URL:-}
       - GATEWAY_GRACE=${GATEWAY_GRACE:-10}
       - GATEWAY_INTERVAL=${GATEWAY_INTERVAL:-10}
+
+  # 4. 可选：固定域名 Cloudflare Named Tunnel（启动命令: docker compose --profile tunnel up -d）
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: egg-cloudflared
+    profiles: ["tunnel"]
+    restart: unless-stopped
+    depends_on:
+      - gateway
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    command: ["tunnel", "--no-autoupdate", "--protocol", "http2", "--edge-ip-version", "4", "run"]
+
+  cloudflared_peer:
+    image: cloudflare/cloudflared:latest
+    profiles: ["peer"]
+    restart: unless-stopped
+    depends_on:
+      - gateway
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_PEER_TUNNEL_TOKEN:-}
+    command: ["tunnel", "--no-autoupdate", "--protocol", "http2", "--edge-ip-version", "4", "--metrics", "127.0.0.1:20242", "run"]

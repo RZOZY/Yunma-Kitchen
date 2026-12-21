@@ -115,19 +115,6 @@ async def lifespan(_app: FastAPI):
     rotator = init_rotator(account_store)
     runtime_state.rotator = rotator
 
-    # 启动时清理已标记失效、凭据缺失或同邮箱重复的旧账号
-    from aistudio_api.application.account_orchestrator import (
-        purge_existing_unusable_accounts,
-        purge_unusable_account,
-    )
-
-    try:
-        purged_ids = await purge_existing_unusable_accounts(probe_sessions=False)
-        if purged_ids:
-            logger.info("启动清理不可用账号完成: 数量=%d, ids=%s", len(purged_ids), purged_ids)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("启动清理不可用账号失败: %s", exc)
-
     active_auth_path = account_store.get_active_auth_path()
     if active_auth_path is not None:
         await client.switch_auth(str(active_auth_path))
@@ -246,7 +233,7 @@ async def lifespan(_app: FastAPI):
         from aistudio_api.infrastructure.account.cookie_parser import (
             compute_session_anchor,
             load_cookies_from_auth_file,
-            probe_aistudio_session,
+            verify_makersuite_auth,
         )
 
         await asyncio.sleep(5.0)
@@ -262,30 +249,19 @@ async def lifespan(_app: FastAPI):
                     follow_redirects=False,
                 ) as rot_client:
                     for acc in accounts:
-                        cookie_id = acc.cookie_id or ""
-                        st = rotator.get_account_stats(acc.id)
-                        if st and getattr(st, "session_expired", False) is True:
-                            await purge_unusable_account(
-                                acc.id,
-                                reason="session_expired",
-                                expected_cookie_id=cookie_id,
-                            )
-                            continue
                         if not acc.enabled:
                             continue
+                        st = rotator.get_account_stats(acc.id)
+                        if st and st.session_expired:
+                            continue
+                        cookie_id = acc.cookie_id or ""
                         last_rot = acc.last_rotated_at or 0.0
                         if last_rot and (now_ts - last_rot < 420.0):
                             continue
                         apath = account_store.get_auth_path(acc.id)
-                        if not apath:
-                            continue
-                        cdict = load_cookies_from_auth_file(apath)
+                        cdict = load_cookies_from_auth_file(apath) if apath else {}
                         if not cdict:
-                            await purge_unusable_account(
-                                acc.id,
-                                reason="empty_cookies",
-                                expected_cookie_id=cookie_id,
-                            )
+                            logger.warning("账号 %s 缺少 Cookie，跳过本次轮换", acc.id)
                             continue
                         # 同源 Cookie 不同导入代际分别轮换，且在异步操作前保存代际。
                         anchor = compute_session_anchor(cdict)
@@ -294,7 +270,6 @@ async def lifespan(_app: FastAPI):
                             if session_key in seen_anchors:
                                 continue
                             seen_anchors.add(session_key)
-                        before_ts = cdict.get("__Secure-1PSIDTS", "")
                         rot_res = await account_service.rotate_account_cookies(
                             acc.id, client.session, client=rot_client
                         )
@@ -306,35 +281,9 @@ async def lifespan(_app: FastAPI):
                             continue
                         status_code = rot_res.get("status", 0)
                         if status_code == 401 or rot_res.get("skipped") == "missing_seed":
-                            alive, reason = await probe_aistudio_session(
-                                cdict, client=rot_client
-                            )
-                            if not account_service.is_cookie_generation_current(
-                                acc.id, cookie_id
-                            ):
-                                continue
-                            if not alive:
-                                rotator.record_session_expired(acc.id)
-                                await purge_unusable_account(
-                                    acc.id,
-                                    reason=f"probe_{reason}",
-                                    expected_cookie_id=cookie_id,
-                                )
-                            continue
-                        new_cdict = rot_res.get("cookies")
-                        after_ts = (
-                            new_cdict.get("__Secure-1PSIDTS", "")
-                            if isinstance(new_cdict, dict)
-                            else ""
-                        )
-                        if (
-                            status_code == 200
-                            and before_ts
-                            and after_ts
-                            and before_ts == after_ts
-                        ):
-                            alive, reason = await probe_aistudio_session(
-                                new_cdict if isinstance(new_cdict, dict) else cdict,
+                            alive, rpc_code, rpc_reason = await verify_makersuite_auth(
+                                cdict,
+                                auth_user=acc.auth_user or "0",
                                 client=rot_client,
                             )
                             if not account_service.is_cookie_generation_current(
@@ -343,10 +292,12 @@ async def lifespan(_app: FastAPI):
                                 continue
                             if not alive:
                                 rotator.record_session_expired(acc.id)
-                                await purge_unusable_account(
+                                logger.warning(
+                                    "账号 %s 认证已过期 (rotate=%s, rpc=%s/%s)，标记需重新登录（保留账号不删除）",
                                     acc.id,
-                                    reason=f"probe_{reason}",
-                                    expected_cookie_id=cookie_id,
+                                    status_code,
+                                    rpc_code,
+                                    rpc_reason,
                                 )
             except asyncio.CancelledError:
                 break

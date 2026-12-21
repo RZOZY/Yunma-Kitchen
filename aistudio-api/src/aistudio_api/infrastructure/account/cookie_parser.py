@@ -84,7 +84,7 @@ def get_tier_header_value(tier: str | None) -> str | None:
     return BENEFIT_TIER_TO_HEADER.get(clean)
 
 
-# 外部导入时过滤的遥测与设备绑定 Cookie。
+# 外部导入时过滤的遥测与子域专属 Cookie（避免跨子域污染 clients6.google.com RPC 请求头）。
 DISCARDABLE_IMPORT_COOKIE_NAMES: frozenset[str] = frozenset(
     {
         "_ga",
@@ -266,6 +266,12 @@ def parse_raw_cookies(raw: object) -> dict[str, str]:
                         if k and v is not None:
                             parsed[str(k).strip()] = str(v).strip()
                     return parsed
+                else:
+                    for k, v in obj.items():
+                        if isinstance(v, str) and k and v.strip():
+                            parsed[str(k).strip()] = v.strip()
+                    if parsed:
+                        return parsed
         except Exception:
             pass
 
@@ -284,6 +290,8 @@ def parse_raw_cookies(raw: object) -> dict[str, str]:
 
     for line in lines:
         trimmed = line.strip()
+        if trimmed.startswith("#HttpOnly_"):
+            trimmed = trimmed[len("#HttpOnly_"):].strip()
         if not trimmed or trimmed.startswith("#"):
             continue
 
@@ -667,6 +675,63 @@ async def probe_aistudio_session(
             return await _do_probe(new_client)
     except Exception as e:
         return True, f"probe_error:{e}"
+
+
+async def verify_makersuite_auth(
+    raw_or_dict: object,
+    auth_user: str = "0",
+    *,
+    client: httpx.AsyncClient | None = None,
+) -> tuple[bool, int, str]:
+    """通过带 SAPISIDHASH 的 MakerSuiteService RPC 权威验证账号鉴权是否仍然有效。
+
+    仅当 Google 明确返回 HTTP 401（或 403 且包含 UNAUTHENTICATED / LOGIN_REQUIRED）时才判定失效；
+    被动网页 302、429 限流、5xx 或网络抖动均视为存活/不确定，绝不误判账号失效。
+    """
+    cookie_dict = (
+        raw_or_dict
+        if isinstance(raw_or_dict, dict)
+        and all(isinstance(v, str) for v in raw_or_dict.values())
+        else parse_raw_cookies(raw_or_dict)
+    )
+    min_cookies = filter_minimal_cookies(cookie_dict)
+    if not min_cookies or not calculate_sapisid_hash(min_cookies):
+        return False, 0, "missing_sapisid"
+
+    import httpx
+
+    from aistudio_api.config import settings
+
+    u_index = str(auth_user or "0")
+    headers = build_makersuite_headers(
+        min_cookies,
+        auth_user=u_index,
+        include_visit_id=True,
+    )
+    tier_url = "https://alkalimakersuite-pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/GetAiStudioBenefitTier"
+
+    async def _check(http_client: httpx.AsyncClient) -> tuple[bool, int, str]:
+        resp = await http_client.post(tier_url, headers=headers, content="[]")
+        code = resp.status_code
+        if code == 401:
+            return False, 401, "unauthenticated"
+        if code == 403:
+            body_up = (resp.text or "").upper()
+            if "UNAUTHENTICATED" in body_up or "LOGIN_REQUIRED" in body_up:
+                return False, 403, "unauthenticated"
+        return True, code, "ok"
+
+    try:
+        if client is not None:
+            return await _check(client)
+        async with httpx.AsyncClient(
+            timeout=10.0,
+            proxy=settings.proxy_url,
+            trust_env=not bool(settings.proxy_url),
+        ) as new_cli:
+            return await _check(new_cli)
+    except Exception as e:
+        return True, 0, f"network_inconclusive:{e}"
 
 
 async def rotate_google_cookies(

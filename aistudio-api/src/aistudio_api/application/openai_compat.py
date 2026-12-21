@@ -542,7 +542,14 @@ def openai_to_gemini_request(
         if eff in {"none", "off", "disable", "disabled"}:
             gen_config["thinkingConfig"] = {"thinkingBudget": 0}
         else:
-            level = {"minimal": "low", "low": "low", "medium": "medium", "high": "high"}
+            level = {
+                "minimal": "MINIMAL",
+                "low": "LOW",
+                "medium": "MEDIUM",
+                "high": "HIGH",
+                "xhigh": "XHIGH",
+                "extra_high": "XHIGH",
+            }
             mapped = level.get(eff)
             if mapped:
                 gen_config["thinkingConfig"] = {"thinkingLevel": mapped}

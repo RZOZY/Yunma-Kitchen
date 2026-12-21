@@ -81,101 +81,82 @@ def _extract_model_aliases(raw: object) -> list[str]:
     return aliases
 
 
-# 本地保底默认模型列表（当网络未就绪或未配置账号时使用）
+# 本地保底默认模型列表（100% 对齐最新 GGGateway 10 大标准对话基座）
 _FALLBACK_MODELS = [
     {
-        "id": "gemini-3.8-flash",
-        "displayName": "Gemini 3.8 Flash",
-        "description": "Latest Gemini 3.8 Flash model",
+        "id": "gemini-4-carbon",
+        "displayName": "Gemini 4 Carbon",
+        "description": "Google Gemini 4 Carbon flagship reasoning model (Ultra)",
+        "accessModes": [4],
+        "paid": True,
+        "capabilityCodes": [1, 10, 12, 25, 52, 91],
+        "thinkingLevels": [1, 2, 3],
     },
     {
-        "id": "gemini-3.7-flash",
-        "displayName": "Gemini 3.7 Flash",
-        "description": "Gemini 3.7 Flash default text model",
-    },
-    {
-        "id": "gemini-3.5-flash-lite",
-        "displayName": "Gemini 3.5 Flash Lite",
-        "description": "Ultra fast and lightweight model",
+        "id": "gemini-4-neon",
+        "displayName": "Gemini 4 Neon",
+        "description": "Google Gemini 4 Neon advanced reasoning model (Pro+)",
+        "accessModes": [3],
+        "paid": True,
+        "capabilityCodes": [1, 10, 12, 25, 52, 91],
+        "thinkingLevels": [1, 2, 3, 5],
     },
     {
         "id": "gemini-3.1-pro-preview",
         "displayName": "Gemini 3.1 Pro Preview",
         "description": "Pro capabilities with complex reasoning",
+        "accessModes": [3],
+        "capabilityCodes": [1, 10, 12, 25, 52],
+        "thinkingLevels": [1, 2, 3],
+    },
+    {
+        "id": "gemini-4-hydrogen",
+        "displayName": "Gemini 4 Hydrogen",
+        "description": "Google Gemini 4 Hydrogen balanced model",
+        "capabilityCodes": [1, 10, 12, 25, 52, 91],
+        "thinkingLevels": [1, 2, 3, 5],
+    },
+    {
+        "id": "gemini-helium",
+        "displayName": "Gemini Helium",
+        "description": "Google Gemini Helium high-efficiency model",
+        "capabilityCodes": [1, 10, 12, 25, 52, 91],
+        "thinkingLevels": [4, 1, 2, 3, 5],
+    },
+    {
+        "id": "gemini-3.8-flash",
+        "displayName": "Gemini 3.8 Flash",
+        "description": "Latest Gemini 3.8 Flash model",
+        "capabilityCodes": [1, 10, 12, 25, 52],
+        "thinkingLevels": [1, 2, 3],
     },
     {
         "id": "gemini-3.6-flash",
         "displayName": "Gemini 3.6 Flash",
-        "description": "High throughput flash model",
+        "description": "High throughput Gemini 3.6 Flash model",
+        "capabilityCodes": [1, 10, 12, 25, 52],
+        "thinkingLevels": [4, 1, 2, 3],
     },
     {
-        "id": "gemini-3.5-flash",
-        "displayName": "Gemini 3.5 Flash",
-        "description": "Balanced high-performance flash model",
+        "id": "gemini-3-flash-preview",
+        "displayName": "Gemini 3 Flash Preview",
+        "description": "Gemini 3 Flash Preview text model",
+        "capabilityCodes": [1, 10, 12, 25, 52],
+        "thinkingLevels": [4, 1, 2, 3],
     },
     {
-        "id": "gemini-3.1-flash-image",
-        "displayName": "Nano Banana 2",
-        "description": "Image generation and multimodal editing",
+        "id": "gemini-3.5-flash-lite",
+        "displayName": "Gemini 3.5 Flash Lite",
+        "description": "Ultra fast and lightweight Gemini 3.5 Flash Lite model",
+        "capabilityCodes": [1, 10, 12, 25, 52],
+        "thinkingLevels": [4, 1, 2, 3],
     },
     {
-        "id": "gemini-3-pro-image",
-        "displayName": "Nano Banana Pro",
-        "description": "High-fidelity multimodal generation",
-    },
-    {
-        "id": "gemma-4-31b-it",
-        "displayName": "Gemma 4 31B IT",
-        "description": "Open weights flagship text model",
-    },
-    {
-        "id": "gemma-4-26b-a4b-it",
-        "displayName": "Gemma 4 26B A4B IT",
-        "description": "Open weights instruction tuned model",
-    },
-    {
-        "id": "veo-3.1-generate-preview",
-        "displayName": "Veo 3.1",
-        "description": "Video generation preview model",
-    },
-    {
-        "id": "gemini-pro-latest",
-        "displayName": "Gemini Pro Latest",
-        "description": "Latest stable Gemini Pro alias",
-    },
-    {
-        "id": "gemini-flash-latest",
-        "displayName": "Gemini Flash Latest",
-        "description": "Latest stable Gemini Flash alias",
-    },
-    {
-        "id": "gemini-flash-lite-latest",
-        "displayName": "Gemini Flash-Lite Latest",
-        "description": "Latest stable Gemini Flash Lite alias",
-    },
-    {
-        "id": "gemini-3.8-flash-tts",
-        "displayName": "Gemini 3.8 Flash TTS",
-        "description": "Text to speech audio generation model",
-    },
-    {
-        "id": "gemini-2.5-flash-preview-tts",
-        "displayName": "Gemini 2.5 Flash Preview TTS",
-        "description": "Gemini 2.5 TTS voice synthesis model",
-    },
-    {
-        "id": "gemini-omni-1.1-flash",
-        "displayName": "Gemini Omni 1.1 Flash",
-        "description": "Omni multimodal text and video generation model",
-    },
-    {
-        "id": "gemini-decision-1",
-        "displayName": "Gemini Decision 1",
-        "description": "Calibrated multimodal decision model for yes/no, choice, and score questions",
-        "category": "decision",
-        "inputTokenLimit": 262144,
-        "outputTokenLimit": 1,
-        "supportedGenerationMethods": ["createDecision"],
+        "id": "gemini-3.1-flash-lite",
+        "displayName": "Gemini 3.1 Flash Lite",
+        "description": "Fast lightweight Gemini 3.1 Flash Lite model",
+        "capabilityCodes": [1, 10, 12, 25, 52],
+        "thinkingLevels": [4, 1, 2, 3],
     },
 ]
 
@@ -644,8 +625,30 @@ class ModelDiscoveryService:
                     default_thinking_level = t_cfg[5]
                 if len(t_cfg) > 6:
                     thinking_levels = _extract_int_list(t_cfg[6])
-            paid = bool(len(item) > 77 and item[77] == 2)
+            paid = bool(
+                (len(item) > 77 and item[77] == 2)
+                or (len(item) > 95 and item[95] in (True, 1))
+            )
             access_modes = _extract_int_list(item[82]) if len(item) > 82 else []
+            is_interactions_only = bool(
+                len(item) > 78
+                and isinstance(item[78], list)
+                and len(item[78]) > 3
+                and item[78][3] == 1
+            )
+            has_non_chat_payload = any(
+                len(item) > idx and isinstance(item[idx], list) and len(item[idx]) > 0
+                for idx in (66, 68, 70, 75, 76, 89)
+            )
+            from aistudio_api.application.gggateway_catalog import (
+                decode_list_models_thinking_levels,
+            )
+
+            thinking_level_names = decode_list_models_thinking_levels(
+                thinking_levels,
+                has_thinking_capability=(52 in capability_codes),
+                upstream_model=model_id,
+            )
 
             # 过滤支持内容生成或决策评估的模型
             if not any(
@@ -727,8 +730,11 @@ class ModelDiscoveryService:
                     "capabilityCodes": capability_codes,
                     "defaultThinkingLevel": default_thinking_level,
                     "thinkingLevels": thinking_levels,
+                    "thinkingLevelNames": thinking_level_names,
                     "paid": paid,
                     "accessModes": access_modes,
+                    "is_interactions_only": is_interactions_only,
+                    "has_non_chat_payload": has_non_chat_payload,
                     "is_image_model": is_image,
                     "is_video_model": is_video,
                     "is_audio_model": is_audio,
