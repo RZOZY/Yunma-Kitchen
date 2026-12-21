@@ -1241,7 +1241,7 @@ __THEME_SHARED_CSS__
             <span class="muted" style="font-size:0.78rem;">申请越少，中签权重越高</span>
           </div>
           <div class="notice notice-info" style="margin-bottom:10px; font-size:0.8rem;">
-            <span>中签后刷新 <code class="inline">/v1/models</code>，即可选用该模型全部思考档位（<code class="inline">-minimal ~ -xhigh</code>）与抗截断变体，共用中签次数。</span>
+            <span>中签后刷新 <code class="inline">/v1/models</code> 选用对应 <code class="inline">pg-*</code> 模型；思考强度在客户端切换（仍兼容手填 <code class="inline">-minimal ~ -xhigh</code> 后缀，共用中签次数）。</span>
           </div>
           <div class="lot-pool-grid" id="lotPoolsGrid"></div>
         </div>
@@ -2425,7 +2425,7 @@ function renderLotteryHall(lot) {
       <div class="bowl-num">剩余 ${escHtml(gRem)} / ${escHtml(gTotal)} 次</div>
       <div class="muted tnum" style="font-size:0.79rem;">有效调用 ${escHtml(gUsed)} 次 · 有效至北京时间 ${escHtml(STATE.resetHm || '16:00')}${grant.junk_strikes > 0 ? ` · <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/></svg>水字告警 ${grant.junk_strikes} 次` : ''}</div>
       <div class="bar-track" style="max-width:360px;"><div class="bar-fill" style="width:${pct}%"></div></div>
-      <div class="bowl-warn">刷新 <code class="inline">/v1/models</code> 即可选用全部思考档位与抗截断变体。日结浪费度 &gt; ${wastePct}% 或 0 使用将叠加 DEBUFF。</div>
+      <div class="bowl-warn">刷新 <code class="inline">/v1/models</code> 即可选用中签 <code class="inline">pg-*</code> 模型。日结浪费度 &gt; ${wastePct}% 或 0 使用将叠加 DEBUFF。</div>
       <div class="bowl-actions">
         <button class="btn btn-primary btn-sm" type="button" onclick="switchPortalPage('connect');copyText(document.getElementById('oaiBaseUrl').textContent, '已复制酒馆接入地址')">复制酒馆地址并接入</button>
         <button class="btn btn-tonal btn-sm" type="button" onclick="releaseLotteryGrant()">退回剩余额度</button>

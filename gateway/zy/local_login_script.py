@@ -431,7 +431,8 @@ while ($true) {{
         "--user-data-dir=`"$TempProfile`"",
         "--no-first-run",
         "--no-default-browser-check",
-        "https://aistudio.google.com/prompts/new_chat?temporary=true"
+        "--disable-features=DeviceBoundSessionCredentials,BoundSessionCredentials,EnableBoundSessionCredentials",
+        "https://aistudio.google.com/prompts/new_chat?temporary=true&model=gemini-3.8-flash"
     )
     $browserProc = Start-Process -PassThru -FilePath $browser -ArgumentList $browserArgs
 

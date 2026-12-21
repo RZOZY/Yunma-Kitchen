@@ -564,20 +564,6 @@ async def list_models(
         ):
             continue
         owner = str(up.get("name") or up.get("id") or "upstream")
-        anti_id = f"抗截断-{moon_id}"
-        if anti_id not in seen:
-            seen.add(anti_id)
-            items.append(
-                {
-                    "id": anti_id,
-                    "object": "model",
-                    "created": 0,
-                    "owned_by": owner,
-                    "permission": [],
-                    "root": moon_id,
-                    "parent": moon_id,
-                }
-            )
         if moon_id not in seen:
             seen.add(moon_id)
             items.append(
@@ -591,27 +577,6 @@ async def list_models(
                     "parent": None,
                 }
             )
-    seg_extra: list[dict[str, Any]] = []
-    for item in items:
-        mid = str(item.get("id") or "")
-        if not mid or mid.startswith("抗截断-") or mid.startswith(reply_tool.SEGMENTED_PREFIX):
-            continue
-        seg_id = f"{reply_tool.SEGMENTED_PREFIX}{mid}"
-        if seg_id in seen:
-            continue
-        seen.add(seg_id)
-        seg_extra.append(
-            {
-                "id": seg_id,
-                "object": "model",
-                "created": 0,
-                "owned_by": item.get("owned_by") or "google",
-                "permission": [],
-                "root": mid,
-                "parent": mid,
-            }
-        )
-    items.extend(seg_extra)
     if request_log.detect_request_source(request.headers) == "本地直连":
         cache_extra: list[dict[str, Any]] = []
         for item in items:

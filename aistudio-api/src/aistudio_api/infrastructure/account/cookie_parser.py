@@ -84,7 +84,7 @@ def get_tier_header_value(tier: str | None) -> str | None:
     return BENEFIT_TIER_TO_HEADER.get(clean)
 
 
-# 外部导入时过滤的遥测与子域专属 Cookie（避免跨子域污染 clients6.google.com RPC 请求头）。
+# 外部导入时过滤的遥测与广告追踪 Cookie（保留 OSID / __Secure-OSID 供 aistudio.google.com 页面与 WAA 签名使用，RPC 请求通过 filter_minimal_cookies 严格按域隔离）。
 DISCARDABLE_IMPORT_COOKIE_NAMES: frozenset[str] = frozenset(
     {
         "_ga",
@@ -95,6 +95,11 @@ DISCARDABLE_IMPORT_COOKIE_NAMES: frozenset[str] = frozenset(
         "DV",
         "AEC",
         "NID",
+    }
+)
+
+AISTUDIO_HOST_ONLY_COOKIES: frozenset[str] = frozenset(
+    {
         "OSID",
         "__Secure-OSID",
     }
@@ -378,22 +383,200 @@ def build_makersuite_headers(
     return headers
 
 
+def canonical_cookie_domain(name: str, raw_domain: str | None = None) -> str:
+    """Resolve safe Google domain scope for a cookie (preventing OSID / LSID cross-subdomain leakage)."""
+    dom = (raw_domain or "").strip().lower()
+    if name in AISTUDIO_HOST_ONLY_COOKIES:
+        if dom and (dom == "aistudio.google.com" or dom.endswith(".aistudio.google.com")):
+            return dom.lstrip(".")
+        return "aistudio.google.com"
+    if name in ACCOUNT_HOST_ONLY_COOKIES or name.startswith("__Host-"):
+        if dom and (dom == "accounts.google.com" or dom.endswith(".accounts.google.com")):
+            return dom.lstrip(".")
+        return "accounts.google.com"
+    if dom and (dom == "google.com" or dom == ".google.com" or dom.endswith(".google.com")):
+        return ".google.com" if dom == "google.com" else dom
+    return ".google.com"
+
+
+def _is_discarded_cookie_name(name: str, *, discard_transient: bool = True) -> bool:
+    if not name:
+        return True
+    if name.startswith("__Host-") and name not in _ALLOWED_HOST_COOKIES:
+        return True
+    if discard_transient and (
+        name in DISCARDABLE_IMPORT_COOKIE_NAMES
+        or name.startswith(("_ga_", "_gcl_"))
+    ):
+        return True
+    return False
+
+
 def parse_cookie_string(
     raw: object, *, discard_transient: bool = True
 ) -> dict[str, object]:
-    """将任意格式 Cookie 解析为紧凑的持久化字典结构 `{"cookies": [{"name": ..., "value": ...}]}`。"""
+    """将任意格式 Cookie 解析为持久化结构 `{"cookies": [...]}`，保留 OSID / LSID 域名隔离元数据。"""
+    if not raw:
+        return {"cookies": []}
+
+    text = raw.strip() if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False)
+    if re.match(r"^cookie:\s*", text, re.IGNORECASE):
+        text = re.sub(r"^cookie:\s*", "", text, flags=re.IGNORECASE)
+
+    structured_items: list[dict[str, object]] | None = None
+    if text.startswith(("{", "[")):
+        try:
+            obj = json.loads(text)
+            cand_list = obj if isinstance(obj, list) else (obj.get("cookies") if isinstance(obj, dict) and isinstance(obj.get("cookies"), list) else None)
+            if isinstance(cand_list, list):
+                structured_items = [x for x in cand_list if isinstance(x, dict)]
+        except Exception:
+            structured_items = None
+
+    if structured_items is not None:
+        dedup: dict[tuple[str, str, str], dict[str, object]] = {}
+        for item in structured_items:
+            name = str(item.get("name") or "").strip()
+            val_raw = item.get("value")
+            value = str(val_raw).strip() if val_raw is not None else ""
+            if not name or not value or _is_discarded_cookie_name(name, discard_transient=discard_transient):
+                continue
+            raw_dom = str(item.get("domain") or "").strip()
+            dom = canonical_cookie_domain(name, raw_dom)
+            path = str(item.get("path") or "/").strip() or "/"
+            rec: dict[str, object] = {"name": name, "value": value}
+            has_rich = any(k in item for k in ("domain", "path", "httpOnly", "secure", "expirationDate", "expires", "sameSite"))
+            if has_rich or dom != ".google.com":
+                rec["domain"] = dom
+                rec["path"] = path
+                exp_v = item.get("expirationDate", item.get("expires"))
+                if isinstance(exp_v, (int, float)) and not isinstance(exp_v, bool) and exp_v > 0:
+                    rec["expirationDate"] = float(exp_v)
+                if isinstance(item.get("httpOnly"), bool):
+                    rec["httpOnly"] = item["httpOnly"]
+                if isinstance(item.get("secure"), bool):
+                    rec["secure"] = item["secure"]
+                if isinstance(item.get("sameSite"), str) and item["sameSite"].strip():
+                    rec["sameSite"] = item["sameSite"].strip()
+                if isinstance(item.get("session"), bool):
+                    rec["session"] = item["session"]
+            dedup[(dom, path, name)] = rec
+        if dedup:
+            return {"cookies": list(dedup.values())}
+
     cookie_dict = parse_raw_cookies(raw)
-    cookies: list[dict[str, str]] = []
+    cookies: list[dict[str, object]] = []
     for name, value in cookie_dict.items():
-        if name.startswith("__Host-") and name not in _ALLOWED_HOST_COOKIES:
+        if _is_discarded_cookie_name(name, discard_transient=discard_transient):
             continue
-        if discard_transient and (
-            name in DISCARDABLE_IMPORT_COOKIE_NAMES
-            or name.startswith(("_ga_", "_gcl_"))
-        ):
-            continue
-        cookies.append({"name": name, "value": value})
+        dom = canonical_cookie_domain(name)
+        rec_kv: dict[str, object] = {"name": name, "value": value}
+        if dom != ".google.com":
+            rec_kv["domain"] = dom
+            rec_kv["path"] = "/"
+        cookies.append(rec_kv)
     return {"cookies": cookies}
+
+
+def merge_cookie_records(
+    auth_file: str | Path | None,
+    updated_cookies: dict[str, str],
+) -> dict[str, object]:
+    """合并更新 Cookie 值，同时完整保留原有 auth.json 中的 OSID 与 domain/httpOnly/expirationDate 元数据。"""
+    existing_list: list[dict[str, object]] = []
+    if auth_file:
+        p = Path(auth_file)
+        if p.is_file():
+            try:
+                raw_data = json.loads(p.read_text(encoding="utf-8"))
+                raw_c = raw_data.get("cookies") if isinstance(raw_data, dict) else None
+                if isinstance(raw_c, list):
+                    existing_list = [dict(c) for c in raw_c if isinstance(c, dict) and c.get("name")]
+            except Exception:
+                existing_list = []
+
+    seen_names: set[str] = set()
+    out_records: list[dict[str, object]] = []
+    for rec in existing_list:
+        name = str(rec.get("name") or "").strip()
+        if not name or _is_discarded_cookie_name(name, discard_transient=True):
+            continue
+        new_val = updated_cookies.get(name)
+        val = str(new_val).strip() if new_val else str(rec.get("value") or "").strip()
+        if not val:
+            continue
+        updated_rec = dict(rec)
+        updated_rec["name"] = name
+        updated_rec["value"] = val
+        dom = canonical_cookie_domain(name, str(rec.get("domain") or ""))
+        if "domain" in updated_rec or dom != ".google.com":
+            updated_rec["domain"] = dom
+            updated_rec.setdefault("path", "/")
+        out_records.append(updated_rec)
+        seen_names.add(name)
+
+    for name, val_raw in updated_cookies.items():
+        val = str(val_raw or "").strip()
+        if not name or not val or name in seen_names or _is_discarded_cookie_name(name, discard_transient=True):
+            continue
+        dom = canonical_cookie_domain(name)
+        new_rec: dict[str, object] = {"name": name, "value": val}
+        if dom != ".google.com":
+            new_rec["domain"] = dom
+            new_rec["path"] = "/"
+        out_records.append(new_rec)
+        seen_names.add(name)
+
+    return {"cookies": out_records}
+
+
+def build_signer_cookie_payload(
+    cookies: dict[str, str],
+    auth_file: str | Path | None = None,
+) -> str:
+    """构建传给 Go waa-signer 的凭据载荷：存在域名元数据或 OSID/LSID 时传递完整按域 JSON，纯最小集时保持简洁头部兼容。"""
+    allowed_signer_names = MINIMAL_COOKIE_WHITELIST | AISTUDIO_HOST_ONLY_COOKIES | _ALLOWED_HOST_COOKIES | {"LSID"}
+    has_rich_file = False
+    records: list[dict[str, object]] = []
+    if auth_file:
+        p = Path(auth_file)
+        if p.is_file():
+            merged_state = merge_cookie_records(p, cookies or {})
+            raw_recs = merged_state.get("cookies")
+            if isinstance(raw_recs, list) and raw_recs:
+                for r in raw_recs:
+                    if not isinstance(r, dict):
+                        continue
+                    nm = str(r.get("name") or "").strip()
+                    vl = str(r.get("value") or "").strip()
+                    if nm in allowed_signer_names and vl:
+                        rec_copy = dict(r)
+                        rec_copy["domain"] = canonical_cookie_domain(nm, str(r.get("domain") or ""))
+                        rec_copy.setdefault("path", "/")
+                        records.append(rec_copy)
+                        has_rich_file = True
+
+    if not records and cookies:
+        has_host_scoped = any(k in (AISTUDIO_HOST_ONLY_COOKIES | _ALLOWED_HOST_COOKIES | {"LSID"}) and v for k, v in cookies.items())
+        if not has_host_scoped:
+            min_c = filter_minimal_cookies(cookies)
+            return "; ".join(f"{k}={v}" for k, v in min_c.items())
+        for nm, vl in cookies.items():
+            if nm in allowed_signer_names and vl:
+                records.append(
+                    {
+                        "name": nm,
+                        "value": str(vl),
+                        "domain": canonical_cookie_domain(nm),
+                        "path": "/",
+                    }
+                )
+                has_rich_file = True
+
+    if has_rich_file and records:
+        return json.dumps({"cookies": records}, ensure_ascii=False)
+    min_c = filter_minimal_cookies(cookies or {})
+    return "; ".join(f"{k}={v}" for k, v in min_c.items())
 
 
 def get_auth_user_from_meta(auth_file: str | Path | None) -> str:

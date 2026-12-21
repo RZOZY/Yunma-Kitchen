@@ -747,6 +747,8 @@ class PeerSync:
                     with suppress(OSError):
                         path.parent.rmdir()
         registry = "aistudio/accounts/registry.json"
+        entries_by_path = {e["path"]: e for e in entries}
+        is_primary = self.is_draw_primary()
         for entry in sorted(entries, key=lambda e: (e["path"] == registry, e["path"])):
             name = entry["path"]
             safe_file(self.root, name)
@@ -754,6 +756,14 @@ class PeerSync:
             if (entry["mtime"] <= gone.get(name, -1) or entry["size"] > _MAX_FILE
                     or old and (entry["mtime"] <= old["mtime"] or entry["sha256"] == old["sha256"])):
                 continue
+            # Active primary owns live rolling cookie state; never let standby overwrite an existing auth.json
+            # unless standby imported a brand-new account generation (accompanied by a newer meta.json).
+            if is_primary and old and name.startswith("aistudio/accounts/") and name.endswith("/auth.json"):
+                meta_rel = name[:-len("auth.json")] + "meta.json"
+                rem_meta = entries_by_path.get(meta_rel)
+                loc_meta = local.get(meta_rel)
+                if not rem_meta or (loc_meta and (rem_meta["mtime"] <= loc_meta["mtime"] or rem_meta["sha256"] == loc_meta["sha256"])):
+                    continue
             resp = await self._get(client, "/__zy/peer/file?" + urlencode({"path": name}))
             if await asyncio.to_thread(_write_file, self.root, entry, resp.content):
                 changed.add(name)

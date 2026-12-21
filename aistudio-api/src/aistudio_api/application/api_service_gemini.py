@@ -564,16 +564,18 @@ async def handle_attempt_exception(
         ) from exc
 
     if isinstance(exc, SessionExpiredError):
-        if not has_yielded_data and account_svc is not None and active_acc is not None:
-            # 遇到 401 时先探活会话并尝试轮换滚动 Cookie，若拿到新 PSIDTS 则原地重试
+        if attempt == 0 and not has_yielded_data and account_svc is not None and active_acc is not None:
+            # 遇到 401 时仅首轮尝试一次滚动 Cookie 续期；必须真正拿到新 PSIDTS 且通过 MakerSuite RPC 校验才原地重试（避免被死会话返回的 SIDCC 欺骗循环空转）
             try:
                 from aistudio_api.infrastructure.account.cookie_parser import (
                     load_cookies_from_auth_file,
+                    verify_makersuite_auth,
                 )
 
                 auth_path = account_svc.get_account_auth_path(active_acc.id)
                 cdict = load_cookies_from_auth_file(auth_path) if auth_path else {}
                 before_ts = cdict.get("__Secure-1PSIDTS", "")
+                before_3ts = cdict.get("__Secure-3PSIDTS", "")
                 if cdict and hasattr(account_svc, "rotate_account_cookies"):
                     session = (
                         runtime_state.client.session
@@ -593,14 +595,29 @@ async def handle_attempt_exception(
                         if isinstance(new_cookies, dict)
                         else ""
                     )
-                    if rot_res.get("ok") and (
-                        rot_res.get("updated") or (after_ts and after_ts != before_ts)
-                    ):
-                        logger.info(
-                            "账号 %s 触发 401 后完成 Cookie 轮换，原地重试",
-                            active_acc.id,
+                    after_3ts = (
+                        new_cookies.get("__Secure-3PSIDTS", "")
+                        if isinstance(new_cookies, dict)
+                        else ""
+                    )
+                    updated_set = set(rot_res.get("updated") or [])
+                    psidts_rotated = bool(
+                        (after_ts and after_ts != before_ts)
+                        or (after_3ts and after_3ts != before_3ts)
+                        or ({"__Secure-1PSIDTS", "__Secure-3PSIDTS"} & updated_set)
+                    )
+                    if rot_res.get("ok") and psidts_rotated:
+                        check_cookies = new_cookies if isinstance(new_cookies, dict) else cdict
+                        alive, rpc_code, _ = await verify_makersuite_auth(
+                            check_cookies,
+                            auth_user=active_acc.auth_user or "0",
                         )
-                        return True
+                        if alive or rpc_code not in (401, 403):
+                            logger.info(
+                                "账号 %s 触发 401 后完成 PSIDTS 轮换并通过校验，原地重试",
+                                active_acc.id,
+                            )
+                            return True
             except Exception as rot_err:
                 logger.debug("401 Cookie 轮换探测异常: %s", rot_err)
 

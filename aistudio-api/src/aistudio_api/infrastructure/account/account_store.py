@@ -658,11 +658,9 @@ class AccountStore:
                         merged[k] = v
                         updated = True
                 if updated:
-                    payload = {
-                        "cookies": [
-                            {"name": k, "value": v} for k, v in merged.items() if v
-                        ]
-                    }
+                    from aistudio_api.infrastructure.account.cookie_parser import merge_cookie_records
+
+                    payload = merge_cookie_records(auth_path, merged)
                     _atomic_write_json(auth_path, payload)
                 if max_rotated > 0 and acc.last_rotated_at != max_rotated:
                     acc.last_rotated_at = max_rotated
@@ -709,16 +707,9 @@ class AccountStore:
                     cur = load_cookies_from_auth_file(p)
                     merged = {**cur, **{k: v for k, v in new_cookies.items() if v}}
                     if merged != cur:
-                        _atomic_write_json(
-                            p,
-                            {
-                                "cookies": [
-                                    {"name": k, "value": v}
-                                    for k, v in merged.items()
-                                    if v
-                                ]
-                            },
-                        )
+                        from aistudio_api.infrastructure.account.cookie_parser import merge_cookie_records
+
+                        _atomic_write_json(p, merge_cookie_records(p, merged))
                     return []
             except Exception:
                 pass
@@ -768,14 +759,9 @@ class AccountStore:
                     cookie_changed = True
 
             if cookie_changed:
-                _atomic_write_json(
-                    apath,
-                    {
-                        "cookies": [
-                            {"name": k, "value": v} for k, v in merged.items() if v
-                        ]
-                    },
-                )
+                from aistudio_api.infrastructure.account.cookie_parser import merge_cookie_records
+
+                _atomic_write_json(apath, merge_cookie_records(apath, merged))
                 updated_ids.append(acc_id)
 
             if rotated_at is not None and acc.last_rotated_at != rotated_at:

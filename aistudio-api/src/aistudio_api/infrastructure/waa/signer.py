@@ -17,6 +17,7 @@ from aistudio_api.domain.errors import (
     is_login_redirect_payload,
 )
 from aistudio_api.infrastructure.account.cookie_parser import (
+    build_signer_cookie_payload,
     filter_minimal_cookies,
     get_tier_header_value,
 )
@@ -109,25 +110,26 @@ class LocalIpcProofSigner:
         cookies: dict[str, str],
         auth_user: str = "0",
         tier: str | None = None,
-        model: str = "models/gemini-3.7-flash",
+        model: str = "models/gemini-3.8-flash",
         prompt: str = "",
         wire_contents: list[Any] | None = None,
         force_recreate: bool = False,
+        auth_file: str | None = None,
     ) -> str:
         """Request WAA proof from local waa-signer over stdio IPC."""
-        min_cookies = filter_minimal_cookies(cookies)
-        cookie_header = "; ".join(f"{k}={v}" for k, v in min_cookies.items())
-        if not cookie_header:
+        cookie_payload = build_signer_cookie_payload(cookies, auth_file=auth_file)
+        if not cookie_payload:
             raise ValueError("Cannot mint proof: cookies are empty")
 
         g1_tier = get_tier_header_value(tier) or "TIER0"
-        normalized_model = model if model.startswith("models/") else f"models/{model}"
+        # Align with GGGateway / Playground Executor: bootstrap WAA on universal gemini-3.8-flash
+        bootstrap_model = "models/gemini-3.8-flash"
 
         payload: dict[str, object] = {
-            "cookies": cookie_header,
+            "cookies": cookie_payload,
             "authUser": int(auth_user) if auth_user.isdigit() else 0,
             "g1Tier": g1_tier,
-            "model": normalized_model,
+            "model": bootstrap_model,
             "prompt": prompt,
         }
         if settings.proxy_url:
@@ -245,8 +247,9 @@ class WaaSigner:
         cookies: dict[str, str],
         auth_user: str = "0",
         tier: str = "Free",
-        model: str = "models/gemini-3.7-flash",
+        model: str = "models/gemini-3.8-flash",
         force_recreate: bool = False,
+        auth_file: str | None = None,
     ) -> tuple[str, dict[str, str]]:
         """Generate fresh WAA proof token along with dynamic session headers."""
         proof = await self.generate_snapshot(
@@ -256,6 +259,7 @@ class WaaSigner:
             tier=tier,
             model=model,
             force_recreate=force_recreate,
+            auth_file=auth_file,
         )
         return proof, dict(self._ipc_signer.last_headers)
 
@@ -265,8 +269,9 @@ class WaaSigner:
         cookies: dict[str, str],
         auth_user: str = "0",
         tier: str = "Free",
-        model: str = "models/gemini-3.7-flash",
+        model: str = "models/gemini-3.8-flash",
         force_recreate: bool = False,
+        auth_file: str | None = None,
     ) -> str:
         """Compute content hash and generate fresh WAA proof token."""
         prompt, content_hash = extract_content_digest(contents)
@@ -286,4 +291,5 @@ class WaaSigner:
             prompt=prompt,
             wire_contents=wire_contents,
             force_recreate=force_recreate,
+            auth_file=auth_file,
         )

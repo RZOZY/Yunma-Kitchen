@@ -918,19 +918,35 @@ async def list_models(request: Request) -> Response:
     _MODELS_CACHE["at"] = time.time()
     _MODELS_CACHE["ids"] = real_ids
 
-    if _zkey is not None and _zkey.get("owner_type") == "discord":
-        # Hide retired Gemma / Image models from community Discord keys while preserving whitelisted external upstreams
+    if _zkey is not None:
+        # 1:1 GGGateway clean catalog: expose only clean base pg-* models (and allowed external upstreams),
+        # stripping legacy -缓存 / 抗截断- / 流式扛截断- / 思考后缀 / 查询额度 clutter from /v1/models dropdowns.
+        _THINKING_SUFFIXES = ("-minimal", "-low", "-medium", "-high", "-xhigh")
         _zbuckets = (_zpolicy or {}).get("buckets") or zy_db.get_store().list_buckets()
-        items = [
-            m
-            for m in items
-            if isinstance(m, dict)
-            and (
-                zy_resolve_bucket(str(m.get("id") or ""), _zbuckets) != "other"
-                or str(m.get("owned_by") or "") not in ("google", "google-aistudio-playground", "")
-            )
-        ]
-        if _zkey.get("discord_id") and zy_db.get_store().is_lottery_mode_enabled():
+        clean_items: list[dict[str, Any]] = []
+        seen_clean: set[str] = set()
+        for m in items:
+            if not isinstance(m, dict):
+                continue
+            mid = str(m.get("id") or "").strip()
+            if (
+                not mid
+                or mid == "查询额度"
+                or mid.startswith(("抗截断-", SEGMENTED_PREFIX, "续写-", "anti-truncation-", "antitrunc-"))
+                or mid.endswith((*CACHE_SUFFIXES, *_THINKING_SUFFIXES))
+            ):
+                continue
+            if (
+                zy_resolve_bucket(mid, _zbuckets) == "other"
+                and str(m.get("owned_by") or "") in ("google", "google-aistudio-playground", "")
+            ):
+                continue
+            if mid in seen_clean:
+                continue
+            seen_clean.add(mid)
+            clean_items.append(m)
+        items = clean_items
+        if _zkey.get("owner_type") == "discord" and _zkey.get("discord_id") and zy_db.get_store().is_lottery_mode_enabled():
             _lstate = zy_db.get_store().get_portal_lottery_state(str(_zkey["discord_id"]))
             _ag = ((_lstate.get("my_status") or {}).get("active_grant") or {}).get("bucket_id")
             if _ag:
@@ -949,46 +965,46 @@ async def list_models(request: Request) -> Response:
         ]
         data["data"] = items
 
-    existing = set(real_ids)
     extra = []
-    for m in items:
-        if not isinstance(m, dict):
-            continue
-        mid = m.get("id")
-        if not mid or str(mid).endswith(CACHE_SUFFIXES):
-            continue
-        # 抗截断- / 流式扛截断- 只是同一真实模型的另一种传输方式，缓存统一走基础模型
-        if str(mid).startswith(("抗截断-", SEGMENTED_PREFIX)):
-            continue
-        alias = f"{mid}-缓存"
-        if alias in existing:
-            continue
-        existing.add(alias)
-        extra.append(
-            {
-                "id": alias,
-                "object": "model",
-                "created": m.get("created") or 0,
-                "owned_by": m.get("owned_by") or "gateway-cache",
-                "permission": [],
-                "root": mid,
-                "parent": mid,
-            }
-        )
+    if _zkey is None:
+        existing = set(real_ids)
+        for m in items:
+            if not isinstance(m, dict):
+                continue
+            mid = m.get("id")
+            if not mid or str(mid).endswith(CACHE_SUFFIXES):
+                continue
+            if str(mid).startswith(("抗截断-", SEGMENTED_PREFIX)):
+                continue
+            alias = f"{mid}-缓存"
+            if alias in existing:
+                continue
+            existing.add(alias)
+            extra.append(
+                {
+                    "id": alias,
+                    "object": "model",
+                    "created": m.get("created") or 0,
+                    "owned_by": m.get("owned_by") or "gateway-cache",
+                    "permission": [],
+                    "root": mid,
+                    "parent": mid,
+                }
+            )
 
-    if "查询额度" not in existing:
-        existing.add("查询额度")
-        extra.append(
-            {
-                "id": "查询额度",
-                "object": "model",
-                "created": 0,
-                "owned_by": "egg-relay",
-                "permission": [],
-                "root": "查询额度",
-                "parent": None,
-            }
-        )
+        if "查询额度" not in existing:
+            existing.add("查询额度")
+            extra.append(
+                {
+                    "id": "查询额度",
+                    "object": "model",
+                    "created": 0,
+                    "owned_by": "egg-relay",
+                    "permission": [],
+                    "root": "查询额度",
+                    "parent": None,
+                }
+            )
 
     data["data"] = items + extra
     body = json.dumps(data, ensure_ascii=False).encode("utf-8")

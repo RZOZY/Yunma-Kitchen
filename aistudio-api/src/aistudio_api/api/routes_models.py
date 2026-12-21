@@ -119,34 +119,16 @@ async def list_models(
     for upstream_id, raw_info in catalog_entries:
         base_resp = _to_gemini_model(raw_info)
         pg_base = f"pg-{upstream_id}"
-        t_levels = effective_thinking_levels(upstream_id, raw_info)
-        variants: list[tuple[str, str]] = [(pg_base, base_resp.displayName)]
-        for lv in t_levels:
-            variants.append((f"{pg_base}-{lv.lower()}", f"{base_resp.displayName} ({lv})"))
+        expanded.append(
+            base_resp.model_copy(
+                update={
+                    "name": f"models/{pg_base}",
+                    "displayName": base_resp.displayName,
+                }
+            )
+        )
 
-        for var_id, var_title in variants:
-            for alias, mode in aliases_for(var_id):
-                if mode == "transport_tool":
-                    expanded.append(
-                        base_resp.model_copy(
-                            update={
-                                "name": f"models/{alias}",
-                                "displayName": f"抗截断-{var_title}",
-                                "description": f"[工具包裹] {base_resp.description}",
-                            }
-                        )
-                    )
-                else:
-                    expanded.append(
-                        base_resp.model_copy(
-                            update={
-                                "name": f"models/{alias}",
-                                "displayName": var_title,
-                            }
-                        )
-                    )
-
-    logger.debug("返回 GGGateway 标准化模型目录: count=%d", len(expanded))
+    logger.debug("返回 GGGateway 1:1 纯净模型目录: count=%d", len(expanded))
     return GeminiModelListResponse(models=expanded)
 
 

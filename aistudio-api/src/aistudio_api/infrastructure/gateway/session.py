@@ -224,6 +224,7 @@ class GatewaySession:
                 tier=tier,
                 model=model,
                 force_recreate=True,
+                auth_file=active_ctx.auth_file,
             )
         else:
             proof = await self._signer.generate_snapshot(
@@ -232,6 +233,7 @@ class GatewaySession:
                 auth_user=auth_user,
                 tier=tier,
                 model=model,
+                auth_file=active_ctx.auth_file,
             )
         dyn_headers = getattr(self._signer, "last_headers", None)
         pool_state = getattr(self._signer, "last_pool_state", None)

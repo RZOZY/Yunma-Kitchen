@@ -630,4 +630,96 @@ def test_round5_manual_key_deduction_rollover_bonus_pot_and_easter_egg(tmp_path:
     assert store.get_discord_user("900001")["penalty_stacks"] == 0
 
 
+def test_round6_dbsc_disable_osid_domain_passthrough_and_clean_v1_models(tmp_path: Path, monkeypatch) -> None:
+    import sys
+    from fastapi.testclient import TestClient
+    from gateway import gateway as gw
+    from gateway.zy import local_login_script
+
+    # 1. .bat PowerShell script disables Windows Chrome DBSC & opens universal gemini-3.8-flash temporary chat
+    ps1 = local_login_script.render_windows_ps1(
+        gateway_url="https://relay.example.org",
+        sync_token="zysync_test",
+        name_prefix="Pool",
+    )
+    assert "DeviceBoundSessionCredentials,BoundSessionCredentials,EnableBoundSessionCredentials" in ps1
+    assert "https://aistudio.google.com/prompts/new_chat?temporary=true&model=gemini-3.8-flash" in ps1
+
+    # 2. Domain-scoped OSID / LSID preservation into auth.json and waa-signer JSON payload
+    aistudio_src = str((Path(__file__).resolve().parents[3] / "aistudio-api" / "src").resolve())
+    if aistudio_src not in sys.path:
+        sys.path.insert(0, aistudio_src)
+    from aistudio_api.infrastructure.account.cookie_parser import (
+        build_signer_cookie_payload,
+        filter_minimal_cookies,
+        load_cookies_from_auth_file,
+        merge_cookie_records,
+        parse_cookie_string,
+    )
+
+    cdp_raw = json.dumps(
+        [
+            {"name": "SID", "value": "sid_1", "domain": ".google.com", "path": "/", "httpOnly": False, "secure": True},
+            {"name": "SAPISID", "value": "sap_1", "domain": ".google.com", "path": "/", "httpOnly": False, "secure": True},
+            {"name": "__Secure-1PSID", "value": "psid_1", "domain": ".google.com", "path": "/", "httpOnly": True, "secure": True},
+            {"name": "__Secure-1PSIDTS", "value": "ts_1", "domain": ".google.com", "path": "/", "httpOnly": True, "secure": True},
+            {"name": "OSID", "value": "osid_ai_1", "domain": "aistudio.google.com", "path": "/", "httpOnly": True, "secure": True},
+            {"name": "__Secure-OSID", "value": "sosid_ai_1", "domain": "aistudio.google.com", "path": "/", "httpOnly": True, "secure": True},
+            {"name": "LSID", "value": "lsid_acc_1", "domain": "accounts.google.com", "path": "/", "httpOnly": True, "secure": True},
+        ]
+    )
+    state = parse_cookie_string(cdp_raw)
+    auth_path = tmp_path / "auth.json"
+    auth_path.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+
+    # Rolling SIDCC / PSIDTS update MUST preserve OSID & domain metadata
+    merged_state = merge_cookie_records(auth_path, {**load_cookies_from_auth_file(auth_path), "SIDCC": "sidcc_new"})
+    auth_path.write_text(json.dumps(merged_state, ensure_ascii=False), encoding="utf-8")
+    signer_json = json.loads(build_signer_cookie_payload(load_cookies_from_auth_file(auth_path), auth_file=auth_path))
+    by_name = {c["name"]: c for c in signer_json["cookies"]}
+    assert by_name["OSID"]["domain"] == "aistudio.google.com" and by_name["OSID"]["value"] == "osid_ai_1"
+    assert by_name["__Secure-OSID"]["domain"] == "aistudio.google.com"
+    assert by_name["LSID"]["domain"] == "accounts.google.com"
+    assert by_name["SIDCC"]["value"] == "sidcc_new"
+
+    # clients6.google.com RPC cookies remain strictly isolated from OSID / LSID
+    rpc_cookies = filter_minimal_cookies(load_cookies_from_auth_file(auth_path))
+    assert "OSID" not in rpc_cookies and "__Secure-OSID" not in rpc_cookies and "LSID" not in rpc_cookies
+    assert rpc_cookies["SAPISID"] == "sap_1" and rpc_cookies["SIDCC"] == "sidcc_new"
+
+    # 3. Clean 1:1 /v1/models for BOTH manual keys and Discord keys (Option 1A)
+    store = zy_db.reset_store_for_test(tmp_path / "clean_models.db")
+    manual_k = store.create_manual_key(name="自用")
+
+    class _NoisyUpstream:
+        async def aclose(self):
+            return None
+
+        async def request(self, method: str, url: str, headers=None, content=None):
+            import httpx
+
+            payload = {
+                "object": "list",
+                "data": [
+                    {"id": "pg-gemini-4-carbon", "object": "model", "owned_by": "google-aistudio-playground"},
+                    {"id": "pg-gemini-4-carbon-high", "object": "model", "owned_by": "google-aistudio-playground"},
+                    {"id": "抗截断-pg-gemini-4-carbon", "object": "model", "owned_by": "google-aistudio-playground"},
+                    {"id": "流式扛截断-pg-gemini-4-carbon", "object": "model", "owned_by": "google-aistudio-playground"},
+                    {"id": "pg-gemini-4-carbon-缓存", "object": "model", "owned_by": "gateway-cache"},
+                    {"id": "pg-gemini-4-hydrogen", "object": "model", "owned_by": "google-aistudio-playground"},
+                    {"id": "pg-gemini-3.8-flash", "object": "model", "owned_by": "google-aistudio-playground"},
+                    {"id": "查询额度", "object": "model", "owned_by": "egg-relay"},
+                ],
+            }
+            return httpx.Response(200, json=payload)
+
+    with TestClient(gw.app) as client:
+        monkeypatch.setattr(gw, "_client", _NoisyUpstream())
+        resp = client.get("/v1/models", headers={"Authorization": f"Bearer {manual_k['key_value']}"})
+        assert resp.status_code == 200
+        ids = [m["id"] for m in resp.json()["data"]]
+        assert ids == ["pg-gemini-4-carbon", "pg-gemini-4-hydrogen", "pg-gemini-3.8-flash"]
+
+
+
 

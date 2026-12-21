@@ -102,12 +102,19 @@ def test_parse_cookie_string_discards_transient_and_telemetry_cookies():
     assert "LSID" in names
     assert "__Host-1PLSID" in names
 
-    # Stale/transient/tracking cookies must be discarded
+    # Stale/transient/tracking cookies must be discarded, while OSID is scoped strictly to aistudio.google.com
     assert "_ga" not in names
     assert "NID" not in names
     assert "__Host-GAPS" not in names
-    assert "OSID" not in names
-    assert "__Secure-OSID" not in names
+    assert "OSID" in names
+    assert "__Secure-OSID" in names
+    by_name = {c["name"]: c for c in raw_cookies if isinstance(c, dict)}
+    assert by_name["OSID"]["domain"] == "aistudio.google.com"
+    assert by_name["__Secure-OSID"]["domain"] == "aistudio.google.com"
+    assert by_name["LSID"]["domain"] == "accounts.google.com"
+    # RPC header filter MUST still strip OSID & LSID from clients6.google.com
+    rpc_only = filter_minimal_cookies({k: str(v["value"]) for k, v in by_name.items()})
+    assert "OSID" not in rpc_only and "__Secure-OSID" not in rpc_only and "LSID" not in rpc_only
 
 
 @pytest.mark.asyncio

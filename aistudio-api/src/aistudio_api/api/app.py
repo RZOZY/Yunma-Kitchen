@@ -138,9 +138,49 @@ async def lifespan(_app: FastAPI):
             load_cookies_from_auth_file,
             probe_account_benefit_tier,
             probe_account_email,
+            verify_makersuite_auth,
         )
 
         now_ts = time.time()
+        all_accounts = [a for a in account_store.list_accounts() if getattr(a, "enabled", True)]
+        if all_accounts:
+            sem_health = asyncio.Semaphore(4)
+            async with httpx.AsyncClient(
+                timeout=8.0,
+                proxy=settings.proxy_url,
+                trust_env=not bool(settings.proxy_url),
+            ) as health_client:
+
+                async def _probe_health(acc_item):
+                    apath_h = account_store.get_auth_path(acc_item.id)
+                    if not apath_h:
+                        return
+                    async with sem_health:
+                        try:
+                            cdict_h = load_cookies_from_auth_file(apath_h)
+                            if not cdict_h:
+                                return
+                            cid_h = getattr(acc_item, "cookie_id", None) or ""
+                            alive_h, code_h, reason_h = await verify_makersuite_auth(
+                                cdict_h,
+                                auth_user=getattr(acc_item, "auth_user", "0") or "0",
+                                client=health_client,
+                            )
+                            if not account_service.is_cookie_generation_current(acc_item.id, cid_h):
+                                return
+                            if not alive_h and code_h in (401, 403):
+                                rotator.record_session_expired(acc_item.id)
+                                logger.warning(
+                                    "启动探活发现账号 %s 登录态已失效 (HTTP %s/%s)，已标记需重登",
+                                    acc_item.id,
+                                    code_h,
+                                    reason_h,
+                                )
+                        except Exception:
+                            pass
+
+                await asyncio.gather(*(_probe_health(a) for a in all_accounts))
+
         accounts_to_check = [
             a
             for a in account_store.list_accounts()
@@ -226,8 +266,34 @@ async def lifespan(_app: FastAPI):
             upgraded_count,
         )
 
+    def _is_standby_peer_node() -> bool:
+        """热备副机严禁在后台主动刷 RotateCookies，防止双机异地并发重放同一 PSIDTS 链条导致全池掉线。"""
+        if os.getenv("AISTUDIO_STANDBY_NO_ROTATE", "").strip() in ("1", "true", "True"):
+            return True
+        node_id = os.getenv("GATEWAY_NODE_ID", "").strip()
+        peer_role = os.getenv("GATEWAY_PEER_ROLE", "").strip().lower()
+        peer_url = os.getenv("GATEWAY_PEER_URL", "").strip()
+        if not peer_url and peer_role != "secondary":
+            return False
+        try:
+            import sqlite3
+            from aistudio_api.config import resolve_data_dir
+
+            gw_db = resolve_data_dir().resolve().parent / "gateway" / "egg_relay.db"
+            if gw_db.is_file():
+                with sqlite3.connect(f"file:{gw_db}?mode=ro", uri=True, timeout=1.5) as conn:
+                    row = conn.execute(
+                        "SELECT value FROM system_settings WHERE key='cluster_primary_node' LIMIT 1"
+                    ).fetchone()
+                    primary = str(row[0] or "").strip() if row else ""
+                    if primary and node_id:
+                        return primary != node_id
+        except Exception:
+            pass
+        return peer_role == "secondary"
+
     async def _cookie_rotation_loop() -> None:
-        """后台定时轮换账号滚动 Cookie (__Secure-1PSIDTS / SIDCC)，间隔 7 分钟。"""
+        """单主节点低频巡检与滚动凭据维护（热备节点自动跳过，防双机并发重放冲突）。"""
         import httpx
 
         from aistudio_api.infrastructure.account.cookie_parser import (
@@ -239,6 +305,9 @@ async def lifespan(_app: FastAPI):
         await asyncio.sleep(5.0)
         while True:
             try:
+                if _is_standby_peer_node():
+                    await asyncio.sleep(60.0)
+                    continue
                 now_ts = time.time()
                 seen_anchors: set[tuple[str, str]] = set()
                 accounts = account_store.list_accounts()
@@ -256,7 +325,7 @@ async def lifespan(_app: FastAPI):
                             continue
                         cookie_id = acc.cookie_id or ""
                         last_rot = acc.last_rotated_at or 0.0
-                        if last_rot and (now_ts - last_rot < 420.0):
+                        if last_rot and (now_ts - last_rot < 1800.0):
                             continue
                         apath = account_store.get_auth_path(acc.id)
                         cdict = load_cookies_from_auth_file(apath) if apath else {}
@@ -280,9 +349,24 @@ async def lifespan(_app: FastAPI):
                         ):
                             continue
                         status_code = rot_res.get("status", 0)
-                        if status_code == 401 or rot_res.get("skipped") == "missing_seed":
+                        has_explicit_updated = "updated" in rot_res
+                        psidts_updated = bool(
+                            {"__Secure-1PSIDTS", "__Secure-3PSIDTS"}
+                            & set(rot_res.get("updated") or [])
+                        )
+                        need_verify = (
+                            status_code == 401
+                            or rot_res.get("skipped") == "missing_seed"
+                            or (has_explicit_updated and not psidts_updated)
+                        )
+                        if need_verify:
+                            latest_cookies = (
+                                rot_res["cookies"]
+                                if isinstance(rot_res.get("cookies"), dict)
+                                else cdict
+                            )
                             alive, rpc_code, rpc_reason = await verify_makersuite_auth(
-                                cdict,
+                                latest_cookies,
                                 auth_user=acc.auth_user or "0",
                                 client=rot_client,
                             )
@@ -290,7 +374,7 @@ async def lifespan(_app: FastAPI):
                                 acc.id, cookie_id
                             ):
                                 continue
-                            if not alive:
+                            if not alive and (status_code == 401 or rot_res.get("skipped") == "missing_seed" or rpc_code in (401, 403)):
                                 rotator.record_session_expired(acc.id)
                                 logger.warning(
                                     "账号 %s 认证已过期 (rotate=%s, rpc=%s/%s)，标记需重新登录（保留账号不删除）",

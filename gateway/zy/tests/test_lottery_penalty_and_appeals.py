@@ -275,11 +275,14 @@ def test_stateless_anti_junk_detector_freeze_and_portal_appeal_flow(tmp_path: Pa
     with TestClient(gw.app) as client:
         monkeypatch.setattr(gw, "_client", mock_up)
 
-        # Verify /v1/models hides retired Gemma 4 & Nano Banana and surfaces pg-gemini-helium & pg-gemini-4-carbon (with claimed pg-gemini-4-carbon floated first!)
+        # Verify /v1/models returns ONLY 1:1 clean GGGateway pg-* base models (no -缓存, no 抗截断-, no -xhigh clutter, no 查询额度), floating claimed pg-gemini-4-carbon first!
         r_models = client.get("/v1/models", headers={"Authorization": f"Bearer {k_spam['key_value']}"})
         assert r_models.status_code == 200
-        m_ids = [m["id"] for m in r_models.json()["data"] if not m["id"].endswith("-缓存") and m["id"] != "查询额度"]
-        assert "pg-gemini-helium" in m_ids and "pg-gemini-helium-xhigh" in m_ids and "pg-gemini-4-carbon" in m_ids
+        m_ids = [m["id"] for m in r_models.json()["data"]]
+        assert "pg-gemini-helium" in m_ids and "pg-gemini-4-carbon" in m_ids
+        assert not any(mid.endswith(("-缓存", "-xhigh", "-high", "-low", "-medium", "-minimal")) for mid in m_ids)
+        assert not any(mid.startswith(("抗截断-", "流式扛截断-")) for mid in m_ids)
+        assert "查询额度" not in m_ids
         assert "gemma-4-31b-it" not in m_ids and "gemini-nano-banana-3" not in m_ids
         assert m_ids[0] == "pg-gemini-4-carbon"
 
