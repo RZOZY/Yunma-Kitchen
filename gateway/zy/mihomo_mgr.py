@@ -1737,7 +1737,7 @@ def get_flclash_services_status() -> list[dict[str, Any]]:
 
 async def probe_flclash_services(
     controller_client: httpx.AsyncClient, targets: list[str] | None = None,
-    proxy_client: httpx.AsyncClient | None = None,
+    proxy_client: httpx.AsyncClient | None = None, *, measure_warm_rtt: bool = False,
 ) -> list[dict[str, Any]]:
     known = {entry[0] for entry in FLCLASH_SERVICE_TARGETS}
     if targets is not None and (not isinstance(targets, list)
@@ -1747,13 +1747,16 @@ async def probe_flclash_services(
         async with httpx.AsyncClient(
             proxy=f"http://127.0.0.1:{mihomo_proxy_port()}", trust_env=False,
             timeout=6.0, follow_redirects=False,
+            limits=httpx.Limits(max_keepalive_connections=16, max_connections=16),
         ) as client:
-            return await probe_flclash_services(controller_client, targets, client)
+            return await probe_flclash_services(
+                controller_client, targets, client, measure_warm_rtt=True
+            )
 
     selected = [entry for entry in FLCLASH_SERVICE_TARGETS if not targets or entry[0] in targets]
-    sem = asyncio.Semaphore(4)
+    sem = asyncio.Semaphore(8)
 
-    async def check(url: str, trace: bool, timeout: float) -> dict[str, Any]:
+    async def check(url: str, trace: bool, timeout: float, *, warm: bool = False) -> dict[str, Any]:
         async with sem:
             start = time.monotonic()
             result: dict[str, Any] = {"ip": "", "region": "", "status": "failed"}
@@ -1773,13 +1776,27 @@ async def probe_flclash_services(
             except Exception:
                 # A failed service or fallback trace must not discard the rest of the batch.
                 result["status"] = "failed"
-            result["delay_ms"] = round((time.monotonic() - start) * 1000)
+            cold_ms = round((time.monotonic() - start) * 1000)
+            delay_ms = cold_ms
+            if warm and result["status"] in ("available", "restricted"):
+                w_timeout = min(2.5, timeout)
+                w_start = time.monotonic()
+                try:
+                    await asyncio.wait_for(
+                        proxy_client.get(url, timeout=w_timeout, headers=_SERVICE_HEADERS),
+                        w_timeout,
+                    )
+                    warm_ms = round((time.monotonic() - w_start) * 1000)
+                    delay_ms = min(cold_ms, warm_ms)
+                except Exception:
+                    pass
+            result["delay_ms"] = delay_ms
             result["checked_at"] = time.time()
             return result
 
     fallback, *results = await asyncio.gather(
-        check("https://www.cloudflare.com/cdn-cgi/trace", True, 4.0),
-        *(check(url, trace, 6.0) for _, _, url, trace in selected),
+        check("https://www.cloudflare.com/cdn-cgi/trace", True, 4.0, warm=False),
+        *(check(url, trace, 6.0, warm=measure_warm_rtt) for _, _, url, trace in selected),
     )
     connections = await get_active_connections(controller_client)
     active = connections.get("connections") or connections.get("items") or []

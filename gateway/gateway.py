@@ -865,6 +865,7 @@ async def list_models(request: Request) -> Response:
         _ok_acc, _acc_code, _acc_type, _acc_msg, _zpolicy = zy_db.get_store().check_non_gen_key_access(
             _zkey,
             client_ua=request.headers.get("user-agent", ""),
+            client_ip=_client_ip(request),
         )
         if not _ok_acc:
             return _oa_error(_acc_code, _acc_msg, _acc_type)
@@ -3870,6 +3871,7 @@ async def proxy(request: Request, path: str) -> Response:
             _ok_acc, _acc_code, _acc_type, _acc_msg, _zp = zy_db.get_store().check_non_gen_key_access(
                 _zkey,
                 client_ua=_req_client_ua,
+                client_ip=_req_client_ip,
             )
             if not _ok_acc:
                 return _oa_error(_acc_code, _acc_msg, _acc_type)

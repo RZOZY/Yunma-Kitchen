@@ -514,6 +514,8 @@ class PeerSync:
                          (SELECT entity_key FROM peer_tombstones WHERE entity_type='admin_passkey')""")
             conn.execute("""DELETE FROM api_keys WHERE EXISTS (SELECT 1 FROM peer_tombstones
                 WHERE entity_type='api_key' AND entity_key=api_keys.key_id AND deleted_at>=api_keys.updated_at)""")
+            conn.execute("""DELETE FROM observed_user_agents WHERE EXISTS (SELECT 1 FROM peer_tombstones
+                WHERE entity_type='observed_ua' AND entity_key=observed_user_agents.user_agent AND deleted_at>=observed_user_agents.last_seen)""")
             for table, keys in _TABLES.items():
                 # Peers may run different schema versions. Keep local surrogate IDs local.
                 table_cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
@@ -565,6 +567,8 @@ class PeerSync:
                         if current and current["resolved_at"] >= row["resolved_at"]:
                             continue
                     elif table == "observed_user_agents":
+                        if gone.get(("observed_ua", str(values[0])), -1) >= row["last_seen"]:
+                            continue
                         if current:
                             for col in ("request_count", "flagged_count", "last_seen"):
                                 row[col] = max(row[col], current[col])

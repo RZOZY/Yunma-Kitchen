@@ -1117,6 +1117,18 @@ def build_zy_router(
         except ValueError as exc:
             return JSONResponse({"detail": str(exc)}, status_code=400)
 
+    @router.delete("/__zy/admin/model-security/observed-ua")
+    async def admin_delete_observed_ua(request: Request) -> Any:
+        deny = require_admin_api(request)
+        if deny is not None:
+            return deny
+        body = await request.json() if (await request.body()) else {}
+        ua = str((body or {}).get("user_agent") or request.query_params.get("user_agent") or "").strip()
+        if not ua:
+            return JSONResponse({"detail": "缺少 user_agent"}, status_code=400)
+        deleted = get_store().delete_observed_ua(ua)
+        return {"ok": True, "deleted": deleted, "overview": get_store().get_model_security_overview()}
+
     @router.post("/__zy/admin/model-security/users/{discord_id}/action")
     async def admin_model_security_user_action(request: Request, discord_id: str) -> Any:
         deny = require_admin_api(request)

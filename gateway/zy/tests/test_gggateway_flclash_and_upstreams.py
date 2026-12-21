@@ -721,5 +721,61 @@ def test_round6_dbsc_disable_osid_domain_passthrough_and_clean_v1_models(tmp_pat
         assert ids == ["pg-gemini-4-carbon", "pg-gemini-4-hydrogen", "pg-gemini-3.8-flash"]
 
 
+def test_round7_warm_service_probe_rtt_and_manual_loopback_ua_exemption(tmp_path: Path) -> None:
+    import httpx
+    from gateway.zy import mihomo_mgr
+
+    # 1. Warm keep-alive RTT probe eliminates cold handshake inflation (e.g. cold 620ms -> warm 15ms)
+    call_counts: dict[str, int] = {}
+
+    class _FakeController:
+        async def get(self, url: str, **_kw):
+            return httpx.Response(200, json={"connections": []})
+
+    class _ColdThenWarmProxy:
+        async def get(self, url: str, **_kw):
+            cnt = call_counts.get(url, 0) + 1
+            call_counts[url] = cnt
+            if cnt == 1 and "aistudio.google.com" in url:
+                await asyncio.sleep(0.12)
+            return httpx.Response(204, request=httpx.Request("GET", url))
+
+    mihomo_mgr.clear_service_probe_cache()
+    probed = asyncio.run(
+        mihomo_mgr.probe_flclash_services(
+            _FakeController(),  # type: ignore[arg-type]
+            targets=["gemini"],
+            proxy_client=_ColdThenWarmProxy(),  # type: ignore[arg-type]
+            measure_warm_rtt=True,
+        )
+    )
+    gem = next(s for s in probed if s["id"] == "gemini")
+    assert gem["status"] == "available"
+    assert call_counts["https://aistudio.google.com/generate_204"] == 2
+    assert gem["delay_ms"] < 60
+    mihomo_mgr.clear_service_probe_cache()
+
+    # 2. Manual keys & local loopback ops checks do NOT pollute community observed_user_agents,
+    #    while external Discord community keys are still audited and delete_observed_ua tombstones cleanly.
+    store = zy_db.ZyStore(tmp_path / "ua_exempt.db")
+    mkey = store.create_manual_key(name="自用")
+    _, dkey = store.issue_or_get_discord_key(discord_id="777001", username="member1")
+
+    v_manual = store.check_and_record_client_ua(mkey, "Python-urllib/3.12", client_ip="203.0.113.5")
+    assert v_manual.allowed is True and v_manual.flagged is False
+    v_loopback = store.check_and_record_client_ua(dkey, "Python-urllib/3.12", client_ip="127.0.0.1")
+    assert v_loopback.allowed is True and v_loopback.flagged is False
+    assert store.get_model_security_overview()["observed_uas"] == []
+    assert store.get_discord_user("777001")["ua_flag_count"] == 0
+
+    # External community request with Python-urllib IS flagged & recorded
+    v_ext = store.check_and_record_client_ua(dkey, "Python-urllib/3.12", client_ip="198.51.100.88")
+    assert v_ext.flagged is True
+    assert [x["user_agent"] for x in store.get_model_security_overview()["observed_uas"]] == ["Python-urllib/3.12"]
+    assert store.delete_observed_ua("Python-urllib/3.12") is True
+    assert store.get_model_security_overview()["observed_uas"] == []
+
+
+
 
 

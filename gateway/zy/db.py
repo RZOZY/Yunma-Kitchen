@@ -2311,23 +2311,43 @@ class ZyStore:
             raise ValueError(f"未知操作: {action}")
         return self.set_ua_security_policy(denylist_patterns=deny, allowlist_patterns=allow)
 
+    @staticmethod
+    def _is_loopback_client_ip(client_ip: str | None) -> bool:
+        ip = (client_ip or "").strip().lower()
+        return ip in ("127.0.0.1", "::1", "localhost", "::ffff:127.0.0.1")
+
     def check_and_record_client_ua(
         self,
         key_row: dict[str, Any],
         client_ua: str | None,
         *,
+        client_ip: str = "",
         now: float | None = None,
     ) -> UAVerdict:
-        """Evaluate client User-Agent, record telemetry, and enforce policy for Discord community keys."""
+        """Evaluate client User-Agent, record telemetry, and enforce policy for Discord community keys.
+
+        Admin manual keys (`owner_type != 'discord'`) and local loopback ops probes (`127.0.0.1` / `::1`)
+        are exempt from both UA blocking and community `observed_user_agents` risk-board pollution.
+        """
         ts = time.time() if now is None else float(now)
         pol = self.get_ua_security_policy()
+        norm_ua = normalize_ua(client_ua)
+        is_discord_key = key_row.get("owner_type") == "discord" and bool(str(key_row.get("discord_id") or "").strip())
+        if not is_discord_key or self._is_loopback_client_ip(client_ip):
+            return UAVerdict(
+                allowed=True,
+                flagged=False,
+                matched_rule="",
+                normalized_ua=norm_ua,
+                mode=pol["mode"],
+            )
+
         verdict = evaluate_user_agent(
             client_ua,
             mode=pol["mode"],
             denylist=pol["denylist_patterns"],
             allowlist=pol["allowlist_patterns"],
         )
-        norm_ua = verdict.normalized_ua
         did = str(key_row.get("discord_id") or "").strip()
 
         with self._lock:
@@ -2382,16 +2402,29 @@ class ZyStore:
             finally:
                 conn.close()
 
-        # Admin manual keys record telemetry for visibility but are exempt from UA blocking
-        if key_row.get("owner_type") != "discord":
-            return UAVerdict(
-                allowed=True,
-                flagged=verdict.flagged,
-                matched_rule=verdict.matched_rule,
-                normalized_ua=norm_ua,
-                mode=verdict.mode,
-            )
         return verdict
+
+    def delete_observed_ua(self, user_agent: str, *, now: float | None = None) -> bool:
+        """Delete an observed UA entry and record a peer tombstone so standby nodes purge it too."""
+        ua = (user_agent or "").strip()
+        if not ua:
+            return False
+        ts = time.time() if now is None else float(now)
+        with self._lock:
+            conn = self._connect()
+            try:
+                cur = conn.execute(
+                    "DELETE FROM observed_user_agents WHERE user_agent = ?",
+                    (ua,),
+                )
+                self.peer.tombstone(conn, "observed_ua", ua, ts)
+                conn.commit()
+                deleted = cur.rowcount > 0
+            finally:
+                conn.close()
+        if deleted:
+            self.peer.schedule_notify()
+        return deleted
 
     @staticmethod
     def ban_summary(users: list[dict[str, Any]]) -> dict[str, Any]:
@@ -4360,6 +4393,7 @@ class ZyStore:
         key_row: dict[str, Any],
         *,
         client_ua: str | None = None,
+        client_ip: str = "",
         now: float | None = None,
     ) -> tuple[bool, int, str, str, dict[str, Any]]:
         """Validate key status, ban, guild membership, activation lease, and UA for non-generation endpoints (e.g. /v1/models)."""
@@ -4390,7 +4424,7 @@ class ZyStore:
                 policy,
             )
         if client_ua is not None:
-            ua_v = self.check_and_record_client_ua(key_row, client_ua, now=ts)
+            ua_v = self.check_and_record_client_ua(key_row, client_ua, client_ip=client_ip, now=ts)
             if not ua_v.allowed:
                 return (
                     False,
@@ -4475,7 +4509,7 @@ class ZyStore:
 
         ua_flagged = False
         if client_ua is not None:
-            ua_v = self.check_and_record_client_ua(key_row, client_ua, now=ts)
+            ua_v = self.check_and_record_client_ua(key_row, client_ua, client_ip=client_ip, now=ts)
             ua_flagged = ua_v.flagged
             norm_ua_for_log = ua_v.normalized_ua
             if not ua_v.allowed:
