@@ -432,7 +432,7 @@ class LogsVpsMixin:
                     "SELECT COUNT(*) FROM discord_users WHERE guild_status='revoked'"
                 ).fetchone()[0]
                 flagged_ua_users = conn.execute(
-                    "SELECT COUNT(*) FROM discord_users WHERE ua_flag_count > 0 AND is_banned = 0"
+                    "SELECT COUNT(*) FROM discord_users WHERE (ua_flag_count > 0 OR code_strike_count > 0) AND is_banned = 0"
                 ).fetchone()[0]
                 frozen_users = conn.execute(
                     "SELECT COUNT(*) FROM discord_users WHERE (application_frozen = 1 OR penalty_stacks >= ?) AND is_banned = 0",

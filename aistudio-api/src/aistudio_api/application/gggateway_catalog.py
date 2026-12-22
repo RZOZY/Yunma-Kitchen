@@ -110,33 +110,6 @@ GGGATEWAY_BASE_MODELS: tuple[BaseModelSpec, ...] = (
         default_max_claim=30,
         sort_order=30,
     ),
-    BaseModelSpec(
-        upstream_model="gemini-4-hydrogen",
-        display_title="pg-gemini-4-hydrogen",
-        min_tier="Free",
-        requires_paid_plan=False,
-        default_min_claim=30,
-        default_max_claim=50,
-        sort_order=40,
-    ),
-    BaseModelSpec(
-        upstream_model="gemini-helium",
-        display_title="pg-gemini-helium",
-        min_tier="Free",
-        requires_paid_plan=False,
-        default_min_claim=30,
-        default_max_claim=50,
-        sort_order=45,
-    ),
-    BaseModelSpec(
-        upstream_model="gemini-3.8-flash",
-        display_title="pg-gemini-3.8-flash",
-        min_tier="Free",
-        requires_paid_plan=False,
-        default_min_claim=30,
-        default_max_claim=50,
-        sort_order=50,
-    ),
 )
 
 APPROVED_UPSTREAM_MODELS = frozenset(spec.upstream_model for spec in GGGATEWAY_BASE_MODELS)
@@ -157,9 +130,7 @@ class ParsedGGModel:
 def fallback_thinking_levels(upstream_model: str) -> list[str]:
     """Exact port of GGGateway ``PlaygroundModelCatalog.fallbackThinkingLevels(for:)``."""
     lower = canonical_upstream_model(upstream_model)
-    if lower == "gemini-helium":
-        return ["MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"]
-    if lower in ("gemini-4-hydrogen", "gemini-4-neon"):
+    if lower == "gemini-4-neon":
         return ["LOW", "MEDIUM", "HIGH", "XHIGH"]
     if lower.startswith("gemini-3") or lower.startswith("gemini-4"):
         return ["LOW", "MEDIUM", "HIGH"]
@@ -341,25 +312,10 @@ def built_in_quota_cap(upstream_model: str, tier: str | None) -> tuple[int, int]
             "pro": (50, 15_000_000),
             "ultra": (100, 15_000_000),
         },
-        "gemini-4-hydrogen": {
-            "free": (50, 10_000_000),
-            "pro": (100, 25_000_000),
-            "ultra": (150, 35_000_000),
-        },
-        "gemini-helium": {
-            "free": (50, 10_000_000),
-            "pro": (100, 25_000_000),
-            "ultra": (150, 35_000_000),
-        },
         "gemini-3.1-pro-preview": {
             "free": (0, 0),
             "pro": (50, 13_000_000),
             "ultra": (100, 16_000_000),
-        },
-        "gemini-3.8-flash": {
-            "free": (50, 5_000_000),
-            "pro": (100, 25_000_000),
-            "ultra": (150, 30_000_000),
         },
     }
     return table[m][eff] if m in table else (0, 0)

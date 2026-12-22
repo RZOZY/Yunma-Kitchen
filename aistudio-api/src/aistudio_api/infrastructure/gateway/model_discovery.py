@@ -83,7 +83,7 @@ def _extract_model_aliases(raw: object) -> list[str]:
     return aliases
 
 
-# 本地保底默认模型列表（100% 对齐最新 GGGateway 10 大标准对话基座）
+# 本地保底默认模型列表（100% 对齐最新 GGGateway 三款旗舰基座）
 _FALLBACK_MODELS = [
     {
         "id": "gemini-4-carbon",
@@ -108,27 +108,6 @@ _FALLBACK_MODELS = [
         "displayName": "Gemini 3.1 Pro Preview",
         "description": "Pro capabilities with complex reasoning",
         "accessModes": [3],
-        "capabilityCodes": [1, 10, 12, 25, 52],
-        "thinkingLevels": [1, 2, 3],
-    },
-    {
-        "id": "gemini-4-hydrogen",
-        "displayName": "Gemini 4 Hydrogen",
-        "description": "Google Gemini 4 Hydrogen balanced model",
-        "capabilityCodes": [1, 10, 12, 25, 52, 91],
-        "thinkingLevels": [1, 2, 3, 5],
-    },
-    {
-        "id": "gemini-helium",
-        "displayName": "Gemini Helium",
-        "description": "Google Gemini Helium high-efficiency model",
-        "capabilityCodes": [1, 10, 12, 25, 52, 91],
-        "thinkingLevels": [4, 1, 2, 3, 5],
-    },
-    {
-        "id": "gemini-3.8-flash",
-        "displayName": "Gemini 3.8 Flash",
-        "description": "Latest Gemini 3.8 Flash model",
         "capabilityCodes": [1, 10, 12, 25, 52],
         "thinkingLevels": [1, 2, 3],
     },

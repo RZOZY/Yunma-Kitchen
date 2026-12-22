@@ -122,3 +122,96 @@
     font-size: 0.78rem; color: var(--muted); text-align: center;
   }
 
+  /* ---------- 封禁申诉期视图 ---------- */
+  #bannedView .ban-card { gap: 0; }
+  .ban-reason-box {
+    display: flex; align-items: flex-start; gap: 10px; margin: 14px 0 12px; padding: 12px 14px;
+    border-radius: 14px; text-align: left; color: var(--text);
+    background: var(--liquid-sheen), color-mix(in srgb, var(--danger, #e5484d) 10%, var(--liquid-bg, var(--surface)));
+    -webkit-backdrop-filter: blur(var(--liquid-blur, 28px)) saturate(205%) contrast(104%);
+    backdrop-filter: blur(var(--liquid-blur, 28px)) saturate(205%) contrast(104%);
+    border: 1px solid color-mix(in srgb, var(--danger, #e5484d) 40%, var(--glass-border));
+    box-shadow: inset 0 1.5px 0.5px var(--glass-rim), var(--shadow-glass);
+  }
+  .ban-reason-box svg {
+    width: 18px; height: 18px; stroke: var(--danger, #e5484d); fill: none; stroke-width: 1.9;
+    stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; margin-top: 2px;
+  }
+  .ban-reason-body { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 3px; }
+  .ban-reason-title { font-size: 0.86rem; font-weight: 700; }
+  .ban-reason-text { font-size: 0.8rem; color: var(--muted); line-height: 1.55; word-break: break-word; }
+  .ban-cd-box {
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px;
+    margin: 0 auto 12px; padding: 14px 18px; border-radius: 16px; width: 100%;
+    background: var(--liquid-sheen), var(--liquid-bg, var(--surface));
+    -webkit-backdrop-filter: blur(var(--liquid-blur, 28px)) saturate(205%);
+    backdrop-filter: blur(var(--liquid-blur, 28px)) saturate(205%);
+    border: 1px solid var(--glass-border);
+    box-shadow: inset 0 1.5px 0.5px var(--glass-rim), var(--shadow-glass);
+  }
+  .ban-cd-label { font-size: 0.76rem; color: var(--muted); letter-spacing: 0.04em; }
+  .ban-cd-value {
+    font-size: 1.6rem; font-weight: 800; color: var(--text); letter-spacing: 0.02em;
+    font-variant-numeric: tabular-nums; line-height: 1.2;
+  }
+  .ban-count-pill {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    margin: 0 auto 14px; padding: 6px 14px; border-radius: 999px;
+    font-size: 0.78rem; font-weight: 600; color: var(--text); text-align: center;
+    background: color-mix(in srgb, var(--warn) 14%, var(--liquid-bg, var(--surface)));
+    border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--glass-border));
+    box-shadow: inset 0 1px 0.5px var(--glass-rim);
+  }
+  .ban-appeal { display: flex; flex-direction: column; gap: 8px; text-align: left; margin-bottom: 4px; }
+  .ban-appeal-head { font-size: 0.84rem; font-weight: 700; color: var(--text); }
+  .ban-appeal-status {
+    padding: 10px 12px; border-radius: 12px; font-size: 0.8rem; line-height: 1.55; color: var(--muted);
+    background: color-mix(in srgb, var(--primary) 8%, var(--liquid-bg, var(--surface)));
+    border: 1px solid color-mix(in srgb, var(--primary) 30%, var(--glass-border));
+    word-break: break-word;
+  }
+  .ban-appeal-form { display: flex; flex-direction: column; gap: 8px; }
+  .ban-appeal-form textarea {
+    width: 100%; min-height: 76px; resize: vertical; padding: 10px 12px; border-radius: 12px;
+    font: inherit; font-size: 0.84rem; color: var(--text);
+    background: var(--liquid-bg, var(--surface)); border: 1px solid var(--glass-border);
+    box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.06); outline: none;
+  }
+  .ban-appeal-form textarea:focus {
+    border-color: var(--primary);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 22%, transparent);
+  }
+  .ban-appeal-form .btn { align-self: flex-end; }
+
+  /* ---------- 私密中奖喜报卡片 ---------- */
+  .win-notice-card {
+    position: relative; overflow: hidden; display: flex; align-items: center; gap: 12px;
+    margin-bottom: 14px; padding: 14px 16px; border-radius: 18px; color: var(--text);
+    background: var(--liquid-sheen), color-mix(in srgb, var(--primary) 12%, var(--liquid-bg, var(--surface)));
+    -webkit-backdrop-filter: blur(var(--liquid-blur, 28px)) saturate(205%) contrast(104%);
+    backdrop-filter: blur(var(--liquid-blur, 28px)) saturate(205%) contrast(104%);
+    border: 1px solid color-mix(in srgb, var(--primary) 40%, var(--glass-border));
+    box-shadow: inset 0 1.5px 0.5px var(--glass-rim), var(--shadow-glass);
+    animation: winNoticeIn 0.42s cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+  .win-notice-card.hidden { display: none; }
+  .win-notice-card svg {
+    width: 22px; height: 22px; stroke: var(--primary); fill: none; stroke-width: 1.9;
+    stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0;
+  }
+  .win-notice-card b, .win-notice-card strong { color: var(--primary); }
+  @keyframes winNoticeIn {
+    from { opacity: 0; transform: translateY(-6px) scale(0.985); }
+    to { opacity: 1; transform: none; }
+  }
+  @media (prefers-reduced-motion: reduce) { .win-notice-card { animation: none; } }
+
+  /* ---------- 管理员直通徽章 ---------- */
+  .admin-badge {
+    display: inline-flex; align-items: center; gap: 4px; padding: 2px 9px; border-radius: 999px;
+    font-size: 0.72rem; font-weight: 700; letter-spacing: 0.03em; line-height: 1.5; color: var(--primary);
+    background: color-mix(in srgb, var(--primary) 14%, var(--liquid-bg, var(--surface)));
+    border: 1px solid color-mix(in srgb, var(--primary) 42%, var(--glass-border));
+    box-shadow: inset 0 1px 0.5px var(--glass-rim);
+    -webkit-backdrop-filter: blur(12px) saturate(180%); backdrop-filter: blur(12px) saturate(180%);
+  }

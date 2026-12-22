@@ -1,11 +1,4 @@
-"""Model API User-Agent security engine (anti-scalper OneAPI/NewAPI relay & anti-script filter).
-
-Inspired by casino.soliumbra.com's model-security User-Agent policy:
-- `off`: record observed User-Agents without flagging or blocking
-- `audit`: allow requests through, but flag accounts hitting denylist rules
-- `denylist`: block requests matching denylist rules (OneAPI/NewAPI Go-http-client, curl, batch scripts)
-- `allowlist`: block denylist rules AND require matching at least one allowlist rule (SillyTavern/Node/Browser)
-"""
+"""In-memory coding risk inspection and legacy UA policy helpers."""
 
 from __future__ import annotations
 
@@ -184,3 +177,89 @@ def evaluate_user_agent(
         normalized_ua=norm_ua,
         mode="allowlist",
     )
+
+
+CODING_CLIENT_UA_PATTERNS = [
+    "Claude-Code", "Codex", "Cline", "Roo-Code", "Aider", "Cursor/", "Windsurf",
+    *DEFAULT_UA_DENYLIST,
+]
+CODING_TOOL_NAMES = frozenset("""
+    bash write_to_file apply_diff replace_in_file str_replace_editor str_replace_based_edit_tool
+    execute_command run_command edit_file read_file write_file list_dir grep_search find_by_name
+    multi_replace_file_content replace_file_content create_file
+""".split())
+
+
+@dataclass(frozen=True)
+class RiskInspectionResult:
+    blocked: bool
+    reason_code: str
+    risk_reason: str
+    normalized_ua: str
+    signal_type: str = ""
+
+
+def _instruction_text(content):
+    if isinstance(content, dict):
+        content = content.get("parts", [content])
+    if isinstance(content, str):
+        return content
+    parts = []
+    for part in content if isinstance(content, list) else ():
+        value = part.get("text") if isinstance(part, dict) else part
+        if isinstance(value, str):
+            parts.append(value)
+    return "\n".join(parts)
+
+
+def inspect_coding_and_client_risk(
+    user_agent: str | None, request_body: bytes | dict | None = b"", protocol: str = "openai",
+) -> RiskInspectionResult:
+    ua = normalize_ua(user_agent)
+    clean = RiskInspectionResult(False, "", "", ua)
+
+    def block(reason, signal):
+        return RiskInspectionResult(True, "coding_client_blocked", reason, ua, signal)
+
+    if user_agent is not None:
+        matched = find_matching_rule(ua, CODING_CLIENT_UA_PATTERNS)
+        if matched:
+            return block(f"UA命中:{matched}", "ua")
+    if not request_body:
+        return clean
+    try:
+        body = request_body if isinstance(request_body, dict) else json.loads(request_body)
+    except (ValueError, TypeError, RecursionError):
+        return clean
+    if not isinstance(body, dict):
+        return clean
+    hits = set()
+    tools = body.get("tools")
+    for tool in tools if isinstance(tools, list) else ():
+        if not isinstance(tool, dict):
+            continue
+        declarations = tool.get("functionDeclarations")
+        items = [tool, tool.get("function")]
+        if isinstance(declarations, list):
+            items.extend(declarations)
+        for item in items:
+            name = item.get("name") if isinstance(item, dict) else None
+            if isinstance(name, str) and name.lower() in CODING_TOOL_NAMES:
+                hits.add(name.lower())
+    if hits:
+        return block(f"携带编程工具:{','.join(sorted(hits)[:4])}", "tools")
+
+    instructions = [body.get("systemInstruction")]
+    messages = body.get("messages")
+    if isinstance(messages, list):
+        instructions.extend(m.get("content") for m in messages
+                            if isinstance(m, dict) and m.get("role") in ("system", "developer"))
+    for content in instructions:
+        text = _instruction_text(content)
+        if (("<environment_details>" in text and any(marker in text for marker in
+                ("# VSCode", "# Current Workspace", "Act Mode", "Plan Mode")))
+                or "You are Claude Code, Anthropic's official CLI" in text
+                or (("You are Cline," in text or "You are Roo," in text) and "TOOL USE" in text)
+                or "<write_to_file>" in text or "<apply_diff>" in text):
+            return block("命中IDE编程Agent结构特征", "harness")
+    return clean

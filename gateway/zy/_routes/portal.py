@@ -113,8 +113,13 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             return deny
         store = routes.get_store()
         did = user["discord_id"]
-        keys = [k for k in store.list_keys() if k.get("owner_type") == "discord" and k.get("discord_id") == did]
-        if not keys:
+        identity = {k: user[k] for k in ("discord_id", "username", "global_name", "avatar", "is_admin",
+                                          "user_state", "is_banned", "penalty_stacks")}
+        identity["avatar_url"] = routes.discord_auth.build_discord_avatar_url(did, user["avatar"])
+        if user["is_banned"]:
+            return {"logged_in": True, "user_state": "banned", "user": identity, "ban_info": user["ban_info"]}
+        key_row = store.get_discord_key(did)
+        if not key_row:
             user, key_row = store.issue_or_get_discord_key(
                 discord_id=did,
                 username=user["username"],
@@ -123,27 +128,21 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
                 guild_id=user["guild_id"],
                 activate_lease=False,
             )
-        else:
-            key_row = keys[0]
         tier = store.get_tier(user["tier_id"])
         if not store.has_complete_upstream_caps():
             await deps.fetch_upstream_matrix()
         return {
             "logged_in": True,
+            "user_state": user["user_state"],
+            "ban_info": store.ban_info(user),
             "user": {
-                "discord_id": user["discord_id"],
-                "username": user["username"],
-                "global_name": user["global_name"],
-                "avatar": user["avatar"],
-                "avatar_url": routes.discord_auth.build_discord_avatar_url(user["discord_id"], user["avatar"]),
+                **identity,
                 "guild_id": user["guild_id"],
                 "guild_verified_at": user["guild_verified_at"],
                 "guild_status": user["guild_status"],
                 "roles": user["roles"],
                 "tier_id": user["tier_id"],
                 "tier_name": tier.get("name", user["tier_id"]),
-                "is_banned": user["is_banned"],
-                "penalty_stacks": user.get("penalty_stacks", 0),
                 "application_frozen": user.get("application_frozen", False),
                 "freeze_reason": user.get("freeze_reason", ""),
                 "daily_loss_streak": user.get("daily_loss_streak", 0),
@@ -227,7 +226,7 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         except (TypeError, ValueError):
             return routes.JSONResponse({"ok": False, "message": "申请份额必须是有效整数"}, status_code=400)
         store = routes.get_store()
-        if store.is_maintenance_closed():
+        if store.is_maintenance_closed() and not user["is_admin"]:
             return routes.JSONResponse({"ok": False, "error": "site_maintenance", "message": store.get_maintenance_message()}, status_code=503)
         try:
             res = store.submit_or_update_lottery_application(user["discord_id"], bucket_id, req_q)
@@ -271,55 +270,16 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         store = routes.get_store()
         try:
             res = store.submit_penalty_appeal(user["discord_id"], reason)
+            store.peer.schedule_notify()
+            if user["is_banned"]:
+                return {**res, "ban_info": store.ban_info(user)}
             return {**res, "lottery": store.get_portal_lottery_state(user["discord_id"])}
         except ValueError as exc:
             return routes.JSONResponse({"ok": False, "message": str(exc)}, status_code=400)
 
     @router.post("/api/portal/activate")
     async def portal_activate_lease(request: Request) -> Any:
-        user, deny = await deps.require_portal_user(request)
-        if deny is not None or user is None:
-            return deny
-        store = routes.get_store()
-        did = user["discord_id"]
-        client = deps.get_http_client()
-        if client is not None:
-            rev = await routes.discord_auth.reverify_discord_user(
-                client=client,
-                store=store,
-                discord_id=did,
-                force=True,
-            )
-            if not rev.active and not rev.transient_error and rev.reason_code != "no_oauth_token":
-                resp = routes.JSONResponse(
-                    {
-                        "ok": False,
-                        "error": "guild_revoked",
-                        "reason": rev.reason_code or "guild_revoked",
-                        "message": rev.message or "社区成员或身份组核验未通过，无法续期。",
-                    },
-                    status_code=403,
-                )
-                resp.delete_cookie(routes.discord_auth.PORTAL_COOKIE_NAME)
-                return resp
-
-        updated = store.activate_discord_lease(did)
-        if updated is None:
-            return routes.JSONResponse({"ok": False, "message": "用户不存在"}, status_code=404)
-        act = store.build_activation_snapshot(updated)
-        tier = store.get_tier(updated["tier_id"])
-        msg = (
-            f"饭票续期成功！有效期已刷新为 {act['cycle_days']} 天。"
-            if act["required"]
-            else "当前站点未开启周期限制，饭票长期有效。"
-        )
-        return {
-            "ok": True,
-            "message": msg,
-            "activation": act,
-            "tier_id": updated["tier_id"],
-            "tier_name": tier.get("name", updated["tier_id"]),
-        }
+        return routes.JSONResponse({"ok": False, "error": "endpoint_retired"}, status_code=410)
 
     @router.post("/api/portal/rotate-key")
     async def portal_rotate_key(request: Request) -> Any:
@@ -362,9 +322,6 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             return routes.RedirectResponse(url=f"/portal?reason=rate_limited&error={msg}", status_code=302)
 
         store = routes.get_store()
-        if store.is_maintenance_closed():
-            msg = routes.quote(store.get_maintenance_message())
-            return routes.RedirectResponse(url=f"/portal?reason=site_maintenance&error={msg}", status_code=302)
         client_id = store.get_setting("discord_client_id", "").strip()
         client_secret = store.get_setting("discord_client_secret", "").strip()
         if not client_id or not client_secret:
@@ -398,9 +355,6 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
     async def discord_callback(request: Request, code: str = "", state: str = "", error: str = "") -> Response:
         if state.startswith("admin.") and deps.admin_oauth_callback:
             return await deps.admin_oauth_callback(request, code, state, error)
-        if routes.get_store().is_maintenance_closed():
-            msg = routes.quote(routes.get_store().get_maintenance_message())
-            return routes.RedirectResponse(url=f"/portal?reason=site_maintenance&error={msg}", status_code=302)
         if error:
             msg = routes.quote(f"Discord 授权已取消（{error}）")
             return routes.RedirectResponse(url=f"/portal?reason=oauth_cancelled&error={msg}", status_code=302)
@@ -440,6 +394,7 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             resp = routes.RedirectResponse(url=f"/portal?reason={rc}&error={routes.quote(outcome.message)}", status_code=302)
             resp.delete_cookie(cookie_name, path="/")
             return resp
+        store.peer.schedule_notify()
         session_val = routes.discord_auth.issue_portal_session(
             outcome.user["discord_id"],
             session_ver=int(outcome.user.get("session_ver", 1)),
@@ -457,6 +412,7 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         )
         return resp
 
+    @router.get("/auth/discord/logout")
     @router.post("/auth/discord/logout")
     async def discord_logout(request: Request) -> Response:
         if not deps.same_origin_write(request):

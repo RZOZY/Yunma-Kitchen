@@ -157,18 +157,17 @@ def _parse_gemini_route(normalized: str) -> tuple[bool, bool, str]:
 
 
 async def _verify_any_key(api_key: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    """Return (zy_key_row, legacy_token_row). Prefers ZyStore SQLite keys."""
+    """Preserve the return shape while accepting Discord-bound keys only."""
     if not api_key:
         return None, None
     store = gw().zy_db.get_store()
     zkey = store.get_key_by_value(api_key)
     if zkey is not None:
         return zkey, None
-    ltok = gw().token_store.verify(api_key)
-    if not ltok and store.peer.enabled and api_key.startswith("sk-"):
+    if store.peer.enabled and api_key.startswith("sk-"):
         await store.peer.pull(quick=True)
         return store.get_key_by_value(api_key), None
-    return None, ltok
+    return None, None
 
 
 def _model_of(body: bytes) -> str:

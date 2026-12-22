@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from fastapi import APIRouter, Request
@@ -124,19 +125,34 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             return routes.JSONResponse({"detail": f"无法连接上游: {exc}"}, status_code=502)
 
     @router.get("/__zy/admin/keys-overview")
-    async def admin_keys_overview(request: Request) -> Any:
-        deny = deps.require_admin_api(request)
-        if deny is not None:
+    async def admin_keys_overview(request: Request, state: str = "all", role_id: str = "", q: str = "") -> Any:
+        if deny := deps.require_admin_api(request):
+            return deny
+        if state not in ("all", "normal", "risk", "banned"):
+            return routes.JSONResponse({"detail": "未知的用户状态"}, status_code=400)
+        return routes.get_store().keys_overview(state, role_id, q)
+
+    @router.get("/__zy/admin/primary-roles")
+    async def admin_get_roles(request: Request):
+        if deny := deps.require_admin_api(request):
+            return deny
+        return {"roles": routes.get_store().primary_roles()}
+
+    @router.put("/__zy/admin/primary-roles")
+    async def admin_put_roles(request: Request):
+        if deny := deps.require_admin_api(request):
             return deny
         store = routes.get_store()
-        users = store.list_discord_users()
-        return {
-            "buckets": store.list_buckets(),
-            "tiers": store.list_tiers(),
-            "discord_users": users,
-            **store.ban_summary(users),
-            "keys": store.list_keys(),
-        }
+        try:
+            body = await request.json()
+            if not isinstance(body, dict) or set(body) != {"roles"}:
+                raise ValueError("请提供 roles 数组")
+            roles = store.normalize_primary_roles(body["roles"])
+        except ValueError as exc:
+            return routes.JSONResponse({"detail": str(exc)}, status_code=400)
+        store.set_settings({"discord_primary_roles_json": json.dumps(roles, ensure_ascii=False)})
+        store.peer.schedule_notify()
+        return {"ok": True, "roles": roles}
 
     @router.post("/__zy/admin/buckets")
     async def admin_upsert_bucket(request: Request) -> Any:
@@ -144,16 +160,19 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         if deny is not None:
             return deny
         body = await request.json()
-        b = routes.get_store().upsert_bucket(
-            str(body.get("id") or "").strip(),
-            display_name=body.get("display_name"),
-            match_patterns=body.get("match_patterns"),
-            default_daily_limit=body.get("default_daily_limit"),
-            min_claim=body.get("min_claim"),
-            max_claim=body.get("max_claim"),
-            daily_pool_override=body.get("daily_pool_override"),
-            enabled=body.get("enabled", True),
-        )
+        try:
+            b = routes.get_store().upsert_bucket(
+                str(body.get("id") or "").strip(),
+                display_name=body.get("display_name"),
+                match_patterns=body.get("match_patterns"),
+                default_daily_limit=body.get("default_daily_limit"),
+                min_claim=body.get("min_claim"),
+                max_claim=body.get("max_claim"),
+                daily_pool_override=body.get("daily_pool_override"),
+                enabled=body.get("enabled", True),
+            )
+        except ValueError as exc:
+            return routes.JSONResponse({"detail": str(exc)}, status_code=400)
         return {"ok": True, "bucket": b}
 
     # ------------------------------------------------------------------ Admin 4-Window Weighted Lottery & Appeals APIs
@@ -251,10 +270,14 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         body = await request.json()
         did = str((body or {}).get("discord_id") or "").strip()
         bid = str((body or {}).get("bucket_id") or "").strip()
-        quota = int((body or {}).get("quota") or 10)
         if not did or not bid:
             return routes.JSONResponse({"detail": "缺少 discord_id 或 bucket_id"}, status_code=400)
-        res = routes.get_store().grant_direct_ticket(did, bid, quota)
+        try:
+            quota = int(body.get("quota") or 10)
+            res = routes.get_store().grant_direct_ticket(did, bid, quota)
+        except (TypeError, ValueError) as exc:
+            return routes.JSONResponse({"detail": str(exc)}, status_code=400)
+        routes.get_store().peer.schedule_notify()
         return {"ok": True, "grant": res}
 
     @router.get("/__zy/admin/appeals")
@@ -285,21 +308,7 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         deny = deps.require_admin_api(request)
         if deny is not None:
             return deny
-        body = await request.json()
-        exp_hours = body.get("expires_in_hours")
-        expires_at = (routes.time.time() + float(exp_hours) * 3600.0) if exp_hours else None
-        k = routes.get_store().create_manual_key(
-            name=str(body.get("name") or "friend"),
-            expires_at=expires_at,
-            total_limit=int(body.get("total_limit", routes.UNLIMITED)),
-            daily_total_override=body.get("daily_total_override"),
-            bucket_limits_override=body.get("bucket_limits_override"),
-            rpm_override=body.get("rpm_override"),
-            allowed_models=body.get("allowed_models") or [],
-            allowed_account_tiers=body.get("allowed_account_tiers") or [],
-            save_payload=bool(body.get("save_payload", False)),
-        )
-        return {"ok": True, "key": k}
+        return routes.JSONResponse({"ok": False, "error": "endpoint_retired"}, status_code=410)
 
     @router.patch("/__zy/admin/keys/{key_row_id}")
     async def admin_patch_key(request: Request, key_row_id: int) -> Any:
@@ -317,10 +326,7 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         deny = deps.require_admin_api(request)
         if deny is not None:
             return deny
-        ok = routes.get_store().delete_key(key_row_id)
-        if not ok:
-            return routes.JSONResponse({"detail": "Key 不存在"}, status_code=404)
-        return {"ok": True}
+        return routes.JSONResponse({"ok": False, "error": "endpoint_retired"}, status_code=410)
 
     @router.post("/__zy/admin/discord-users/batch")
     async def admin_batch_users(request: Request) -> Any:
@@ -340,18 +346,15 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             return routes.JSONResponse({"detail": "每次最多操作 200 名成员"}, status_code=400)
         store = routes.get_store()
         action = body.get("action")
-        tier = str(body.get("tier_id") or "").strip()
         patches = {
-            "extend": {"extend_activation": True},
-            "set_tier": {"tier_id": tier},
+            "clear_risk": {"clear_risk": True},
+            "clear_penalties": {"clear_penalties": True},
             "ban": {"is_banned": True, "ban_reason": str(body.get("ban_reason") or "").strip() or "管理员批量封禁"},
             "unban": {"is_banned": False, "ban_reason": ""},
             "clear_ua_flags": {"clear_ua_flags": True},
         }
-        if action not in (*patches, "reset_key", "reverify"):
+        if action not in (*patches, "reset_key", "reverify", "kick_delete"):
             return routes.JSONResponse({"detail": "未知的批量操作"}, status_code=400)
-        if action == "set_tier" and tier not in {t["id"] for t in store.list_tiers()}:
-            return routes.JSONResponse({"detail": "未知的额度等级"}, status_code=400)
         client = deps.get_http_client()
         if action == "reverify" and client is None:
             return routes.JSONResponse({"detail": "HTTP 客户端尚未就绪"}, status_code=503)
@@ -366,7 +369,9 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
                             client=client, store=store, discord_id=did, force=True)
                         return {"discord_id": did, "ok": bool(rev.ok), "active": rev.active,
                                 "reason_code": rev.reason_code, "message": rev.message}
-                    if action == "reset_key":
+                    if action == "kick_delete":
+                        changed = await routes.asyncio.to_thread(store.kick_delete, did)
+                    elif action == "reset_key":
                         changed = await routes.asyncio.to_thread(store.rotate_discord_key, did)
                     else:
                         changed = await routes.asyncio.to_thread(store.update_discord_user, did, patches[action])
@@ -603,6 +608,8 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         body = await request.json()
         if not isinstance(body, dict) or any(k.startswith("admin_") for k in body):
             return routes.JSONResponse({"error": "use admin auth endpoints"}, status_code=400)
+        if "discord_primary_roles_json" in body:
+            return routes.JSONResponse({"error": "use primary-roles"}, status_code=400)
         if "cluster_primary_node" in body and body.pop("cluster_primary_node") != routes.get_store().peer.designated_primary():
             return routes.JSONResponse({"error": "use cluster/primary"}, status_code=400)
         routes.get_store().set_settings(body)

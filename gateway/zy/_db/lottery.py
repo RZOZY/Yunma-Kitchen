@@ -38,54 +38,11 @@ class LotteryMixin:
             "waste_threshold_pct": int(db.WASTE_THRESHOLD_RATIO * 100),
         }
 
-    def _compute_manual_key_deductions_locked(
-        self, conn: sqlite3.Connection, *, pt_day: str, buckets: list[dict[str, Any]], ts: float
-    ) -> dict[str, int]:
-        usage = {(r["subject_id"], r["bucket_id"]): int(r["success_count"]) for r in conn.execute("""
-            SELECT subject_id, bucket_id, success_count FROM daily_usage
-            WHERE pt_date=? AND subject_id LIKE 'key:%'
-        """, (pt_day,))}
-        deductions = {b["id"]: 0 for b in buckets}
-        for key in conn.execute("""
-            SELECT id, key_id, enabled, expires_at, total_limit, total_used,
-                   allowed_models_json, bucket_limits_override_json
-            FROM api_keys WHERE owner_type='manual' OR discord_id IS NULL
-        """):
-            total, spent = int(key["total_limit"]), int(key["total_used"])
-            active = (bool(key["enabled"]) and (key["expires_at"] is None or ts < float(key["expires_at"]))
-                      and (total == db.UNLIMITED or spent < total))
-            allowed = (db._json_loads(key["allowed_models_json"], []) or []) if active else []
-            allowed_ids = {db.canonicalize_bucket_id(str(m)) for m in allowed}
-            overrides = (db._json_loads(key["bucket_limits_override_json"], {}) or {}) if active else {}
-            limits = {db.canonicalize_bucket_id(str(k)): int(v) for k, v in overrides.items()}
-            for b in buckets:
-                bid = b["id"]
-                # Standalone stores use the numeric row ID, peers use the stable key ID.
-                used = usage.get((f"key:{key['key_id']}", bid), 0)
-                if not self.peer.enabled:
-                    used += usage.get((f"key:{key['id']}", bid), 0)
-                reserve = limits.get(bid, 0)
-                if reserve > 0 and allowed and bid not in allowed_ids:
-                    if not any(db.resolve_bucket(m, [b]) == bid or db.fnmatchcase(bid, m)
-                               or any(db.fnmatchcase(pattern, m) for pattern in b.get("match_patterns", []))
-                               for m in allowed):
-                        reserve = 0
-                if total != db.UNLIMITED:
-                    reserve = min(reserve, max(0, total - spent) + used)
-                deductions[bid] += max(used, reserve)
-        return deductions
-
     def resolve_bucket_daily_pool(
         self, bucket: dict[str, Any], *, caps_map: dict[str, int] | None = None,
-        safety_ratio: float | None = None, manual_deductions: dict[str, int] | None = None,
+        safety_ratio: float | None = None,
     ) -> int:
-        if manual_deductions is None:
-            ts = db.time.time()
-            with db.closing(self._connect()) as conn:
-                manual_deductions = self._compute_manual_key_deductions_locked(
-                    conn, pt_day=db.pt_date_key(ts), buckets=[bucket], ts=ts)
-        raw = self._raw_bucket_daily_pool(bucket, caps_map=caps_map, safety_ratio=safety_ratio)
-        return max(0, raw - manual_deductions.get(bucket["id"], 0))
+        return self._raw_bucket_daily_pool(bucket, caps_map=caps_map, safety_ratio=safety_ratio)
 
     def _raw_bucket_daily_pool(
         self,
@@ -153,6 +110,7 @@ class LotteryMixin:
             """,
             (db.uuid.uuid4().hex, discord_id, pt_date, reason_code, int(delta_stacks), new_stacks, snapshot[:500], ts),
         )
+        self._sync_standing_locked(conn, discord_id, ts)
         return new_stacks
 
     def _ensure_day_windows_locked(
@@ -410,15 +368,13 @@ class LotteryMixin:
                    SELECT window_idx, bucket_id, COALESCE(SUM(granted_quota - returned_eligible), 0) AS net_alloc
                    FROM quota_grants WHERE pt_date=? GROUP BY window_idx, bucket_id
                """, (pt_day,))}
-        deductions = self._compute_manual_key_deductions_locked(
-            conn, pt_day=pt_day, buckets=buckets, ts=db.time.time() if ts is None else ts)
         out = {}
         for b in buckets:
             if not b.get("enabled", True):
                 continue
             bid = b["id"]
             raw = self._raw_bucket_daily_pool(b, caps_map=caps_map, safety_ratio=safety_ratio)
-            total = max(0, raw - deductions[bid])
+            total = raw
             floor_q = int(b.get("max_claim", 30)) if int(b.get("daily_pool_override", -1)) < 0 else 0
             step = min(total, floor_q) if 0 < total < floor_q * num_reg else total // num_reg
             allocations = [net.get((w["window_idx"], bid), 0) for w in ordered]
@@ -434,7 +390,7 @@ class LotteryMixin:
             available = max(0, unlocked - prior)
             out[bid] = {
                 "raw_daily": raw,
-                "manual_reserved": deductions[bid],
+                "manual_reserved": 0,
                 "daily_total": total,
                 "daily_remaining": max(0, total - sum(allocations)),
                 "base_share": share,
@@ -709,8 +665,8 @@ class LotteryMixin:
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 if self._last_audited_pt_date != pt_today:
-                    conn.execute("DELETE FROM lottery_arena_events WHERE created_at<?", (ts-7*86400,))
                     audited = self._audit_past_grants_locked(conn, pt_today, ts)
+                swept = self._sweep_members_locked(conn, ts)
                 self._ensure_day_windows_locked(conn, pt_today, cfg, ts)
                 due_rows = conn.execute(
                     "SELECT * FROM lottery_windows WHERE status='pending' AND end_ts <= ? ORDER BY pt_date ASC, start_ts ASC, window_idx ASC",
@@ -739,6 +695,8 @@ class LotteryMixin:
                 self._last_audited_pt_date = pt_today
             finally:
                 conn.close()
+        if swept:
+            self.peer.schedule_notify()
         return {"pt_date": pt_today, "audited_grants": audited, "settled_windows": settled_windows}
 
     def admin_open_bonus_window(self, *, duration_minutes: int = 30, label: str = "加开锅", now: float | None = None) -> dict[str, Any]:
@@ -846,10 +804,20 @@ class LotteryMixin:
         pt_today = db.pt_date_key(ts)
         did = str(discord_id).strip()
         bid = db.canonicalize_bucket_id(bucket_id)
+        if db.is_retired_ai_studio_model(bid):
+            raise ValueError(db.MODEL_RETIRED_MESSAGE)
         q = max(1, int(quota))
         with self._lock:
             conn = self._connect()
             try:
+                conn.execute("BEGIN IMMEDIATE")
+                user = conn.execute("SELECT * FROM discord_users WHERE discord_id=?", (did,)).fetchone()
+                if not user or not bid:
+                    raise ValueError("用户不存在或模型为空。")
+                if user["is_banned"] or (not self.is_admin_discord(did) and (
+                    user["guild_status"] != "active" or user["activated_until"] <= ts
+                )):
+                    raise ValueError("成员当前已封禁或租约失效。")
                 conn.execute(
                     "UPDATE quota_grants SET status='returned', returned_quota=(granted_quota - used_valid), returned_eligible=(granted_quota - used_valid), updated_at=? WHERE discord_id=? AND pt_date=? AND status='active'",
                     (ts, did, pt_today),
@@ -869,31 +837,6 @@ class LotteryMixin:
             finally:
                 conn.close()
 
-    @staticmethod
-    def _record_arena_event(conn, day, idx, did, ts, *, bucket=None, quota=0):
-        old = conn.execute("""SELECT bucket_id, requested_quota FROM lottery_applications
-            WHERE pt_date=? AND window_idx=? AND discord_id=? AND status='pending'""",
-            (day, idx, did)).fetchone()
-        previous, prior = old if old else ("", 0)
-        if bucket is None:
-            if not old:
-                return
-            kind, bucket, quota = "cancel", previous, prior
-        elif not old:
-            kind = "apply"
-        elif previous != bucket:
-            kind = "switch"
-        elif quota != prior:
-            kind = "update"
-        else:
-            return
-        conn.execute("""INSERT INTO lottery_arena_events
-            (event_id, pt_date, window_idx, discord_id, kind, bucket_id, from_bucket_id,
-             requested_quota, prev_quota, created_at) VALUES(?,?,?,?,?,?,?,?,?,?)""",
-            (db.uuid.uuid4().hex, day, idx, did, kind, bucket, previous if kind == "switch" else "",
-             quota, prior, ts))
-        conn.execute("DELETE FROM lottery_arena_events WHERE created_at<?", (ts-7*86400,))
-
     def submit_or_update_lottery_application(
         self,
         discord_id: str,
@@ -906,7 +849,7 @@ class LotteryMixin:
         self.tick_lottery_and_audits(now=ts)
         if not self.is_lottery_mode_enabled():
             raise ValueError("当前站点未开启分时抽签模式。")
-        if self.is_maintenance_closed():
+        if self.is_maintenance_closed() and not self.is_admin_discord(discord_id):
             raise ValueError(self.get_maintenance_message())
 
         did = str(discord_id).strip()
@@ -936,7 +879,7 @@ class LotteryMixin:
                 if user["is_banned"] or user["guild_status"] != "active":
                     raise ValueError("你的账号当前处于受限状态，无法参与申领。")
                 if not user["activation_active"]:
-                    raise ValueError("你的门户饭票周期已到期，请先点击「一键续期」后再报名。")
+                    raise ValueError("你的门户饭票周期已到期，请重新登录后再报名。")
                 if user["application_frozen"]:
                     reason = user["freeze_reason"] or f"累计违规惩罚已达 {user['penalty_stacks']} 层"
                     raise ValueError(f"你的申请窗口权限已被冻结（{reason}），请通过门户下方申诉渠道提交申诉。")
@@ -1009,7 +952,6 @@ class LotteryMixin:
                     penalty_stacks=user["penalty_stacks"],
                     penalty_factor=cfg["penalty_factor"],
                 )
-                self._record_arena_event(conn, pt_today, w_idx, did, ts, bucket=bid, quota=q_req)
                 conn.execute(
                     """
                     INSERT INTO lottery_applications
@@ -1056,7 +998,6 @@ class LotteryMixin:
                 ).fetchone()
                 if w_row is None:
                     raise ValueError("当前申请窗口已关闭，无法撤回。")
-                self._record_arena_event(conn, pt_today, w_row["window_idx"], did, ts)
                 cur = conn.execute(
                     """
                     UPDATE lottery_applications
@@ -1145,12 +1086,15 @@ class LotteryMixin:
                     raise ValueError("用户不存在。")
                 stacks = int(urow["penalty_stacks"] or 0)
                 frozen = bool(urow["application_frozen"] or stacks >= db.FREEZE_PENALTY_STACKS)
-                if stacks <= 0 and not frozen:
+                kind = "ban" if urow["is_banned"] else "penalty"
+                if kind == "ban" and ts >= urow["ban_expires_at"]:
+                    raise ValueError("封禁申诉期已结束。")
+                if kind == "penalty" and stacks <= 0 and not frozen:
                     raise ValueError("你的账号当前没有任何惩罚 DEBUFF 或限制，无需提交申诉。")
 
                 pending = conn.execute(
-                    "SELECT id FROM penalty_appeals WHERE discord_id=? AND status='pending' LIMIT 1",
-                    (did,),
+                    "SELECT id FROM penalty_appeals WHERE discord_id=? AND status='pending' AND appeal_type=? LIMIT 1",
+                    (did, kind),
                 ).fetchone()
                 if pending is not None:
                     raise ValueError("你已有 1 条正在等待管理员审核的申诉工单，请耐心等待处理结果。")
@@ -1172,15 +1116,17 @@ class LotteryMixin:
                 cur = conn.execute(
                     """
                     INSERT INTO penalty_appeals
-                    (uid, discord_id, stacks_at_submit, frozen_at_submit, user_reason, events_snapshot_json, status, admin_reply, resolved_at, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, 'pending', '', 0, ?)
+                    (uid, discord_id, stacks_at_submit, frozen_at_submit, user_reason, events_snapshot_json, status, admin_reply, resolved_at, created_at, appeal_type, ban_reason_snapshot)
+                    VALUES (?, ?, ?, ?, ?, ?, 'pending', '', 0, ?, ?, ?)
                     """,
-                    (db.uuid.uuid4().hex, did, stacks, 1 if frozen else 0, reason, db._json_dumps(snap), ts),
+                    (db.uuid.uuid4().hex, did, stacks, 1 if frozen else 0, reason, db._json_dumps(snap), ts,
+                     kind, urow["ban_reason"] if kind == "ban" else ""),
                 )
                 conn.commit()
                 return {
                     "ok": True,
                     "appeal_id": int(cur.lastrowid or 0),
+                    "appeal_type": kind,
                     "message": "申诉已提交，管理员审核后结果将直接显示在门户页。",
                 }
             finally:
@@ -1223,6 +1169,8 @@ class LotteryMixin:
                         "discord_id": r["discord_id"],
                         "username": r["username"] or "",
                         "global_name": r["global_name"] or r["discord_id"],
+                        "appeal_type": r["appeal_type"],
+                        "ban_reason_snapshot": r["ban_reason_snapshot"],
                         "stacks_at_submit": int(r["stacks_at_submit"]),
                         "frozen_at_submit": bool(r["frozen_at_submit"]),
                         "current_stacks": int(r["current_stacks"] or 0),
@@ -1251,21 +1199,35 @@ class LotteryMixin:
         ts = db.time.time() if now is None else float(now)
         pt_today = db.pt_date_key(ts)
         dec = (decision or "").strip().lower()
-        if dec not in ("clear", "reduce", "reject"):
-            raise ValueError("decision 必须为 clear / reduce / reject")
         reply = (admin_reply or "").strip()[:500]
 
         with self._lock:
             conn = self._connect()
             try:
+                conn.execute("BEGIN IMMEDIATE")
                 arow = conn.execute("SELECT * FROM penalty_appeals WHERE id=?", (int(appeal_id),)).fetchone()
                 if arow is None:
                     raise ValueError("申诉工单不存在")
+                if arow["status"] != "pending":
+                    raise ValueError("该工单已处理。")
                 did = str(arow["discord_id"])
-                urow = conn.execute("SELECT penalty_stacks FROM discord_users WHERE discord_id=?", (did,)).fetchone()
+                urow = conn.execute("SELECT * FROM discord_users WHERE discord_id=?", (did,)).fetchone()
                 cur_stacks = int(urow["penalty_stacks"] or 0) if urow else 0
 
-                if dec == "clear":
+                if arow["appeal_type"] == "ban":
+                    if not urow or not urow["is_banned"]:
+                        raise ValueError("该账号已不处于封禁状态。")
+                    if dec in ("clear", "unban"):
+                        self._unban_locked(conn, did, ts)
+                        new_status = "approved"
+                    elif dec == "reject":
+                        self._delete_member_locked(conn, did, ts, count_ban=True)
+                        new_status = "rejected"
+                    else:
+                        raise ValueError("封禁申诉仅支持 unban / clear / reject")
+                elif dec not in ("clear", "reduce", "reject"):
+                    raise ValueError("decision 必须为 clear / reduce / reject")
+                elif dec == "clear":
                     new_status = "approved"
                     if urow is not None:
                         conn.execute(
@@ -1292,6 +1254,18 @@ class LotteryMixin:
                 else:
                     new_status = "rejected"
 
+                if arow["appeal_type"] == "penalty" and dec != "reject":
+                    if urow:
+                        self._sync_standing_locked(conn, did, ts)
+                    else:
+                        # A normal lease may expire while a penalty appeal is pending.
+                        ledger = conn.execute("SELECT penalty_stacks FROM user_standing_ledger WHERE discord_id=?",
+                                              (did,)).fetchone()
+                        stacks = max(0, ledger[0] - max(1, int(reduce_by))) if ledger and dec == "reduce" else 0
+                        frozen = int(stacks >= db.FREEZE_PENALTY_STACKS)
+                        conn.execute("""UPDATE user_standing_ledger SET penalty_stacks=?,application_frozen=?,
+                            freeze_reason=CASE WHEN ? THEN freeze_reason ELSE '' END,updated_at=? WHERE discord_id=?""",
+                            (stacks, frozen, frozen, ts, did))
                 conn.execute(
                     "UPDATE penalty_appeals SET status=?, admin_reply=?, resolved_at=? WHERE id=?",
                     (new_status, reply, ts, int(appeal_id)),
@@ -1299,6 +1273,7 @@ class LotteryMixin:
                 conn.commit()
             finally:
                 conn.close()
+        self.peer.schedule_notify()
         items = self.list_penalty_appeals(discord_id=did, limit=5)
         matched = next((x for x in items if x["id"] == int(appeal_id)), None)
         return {"ok": True, "appeal": matched, "user": self.get_discord_user(did)}
@@ -1456,6 +1431,26 @@ class LotteryMixin:
                                     "junk_strikes": int(g_row["junk_strikes"] or 0),
                                     "early_return_exempt": has_later_window_today,
                                 }
+                        win = conn.execute("""
+                            SELECT g.window_idx, g.bucket_id, g.granted_quota, g.easter_egg_quota,
+                                   g.created_at, w.label_bjt, w.settled_at
+                            FROM quota_grants g LEFT JOIN lottery_windows w
+                              ON w.pt_date=g.pt_date AND w.window_idx=g.window_idx
+                            WHERE g.discord_id=? AND g.pt_date=?
+                              AND g.status IN ('active','exhausted','returned')
+                              AND g.audit_status != 'exempt_retired'
+                            ORDER BY g.id DESC LIMIT 1
+                        """, (did, pt_today)).fetchone()
+                        latest_win_notice = None
+                        if win:
+                            bid = win["bucket_id"]
+                            latest_win_notice = dict(
+                                window_idx=win["window_idx"],
+                                label_bjt=win["label_bjt"] or ("管理员直发" if win["window_idx"] == 0 else ""),
+                                bucket_id=bid, display_name=b_name_map.get(bid, bid),
+                                granted_quota=win["granted_quota"], easter_egg_quota=win["easter_egg_quota"] or 0,
+                                settled_at=win["settled_at"] or win["created_at"],
+                            )
                         cur_app = None
                         if current_open is not None:
                             arow = conn.execute(
@@ -1494,6 +1489,7 @@ class LotteryMixin:
                             "freeze_reason": u["freeze_reason"],
                             "daily_loss_streak": u["daily_loss_streak"],
                             "user_weight_multiplier": round(mult, 4),
+                            "latest_win_notice": latest_win_notice,
                             "active_grant": active_grant,
                             "current_application": cur_app,
                             "today_history": [
@@ -1568,26 +1564,6 @@ class LotteryMixin:
             pending = conn.execute("""SELECT discord_id,bucket_id,requested_quota,updated_at
                 FROM lottery_applications WHERE pt_date=? AND window_idx=? AND status='pending'
                 ORDER BY discord_id""", (day, idx)).fetchall()
-            feed = conn.execute("""SELECT * FROM lottery_arena_events WHERE created_at BETWEEN ? AND ?
-                ORDER BY created_at DESC, event_id DESC LIMIT 15""", (ts-7*86400, ts)).fetchall()
-            latest = conn.execute("""SELECT pt_date,window_idx,label_bjt,settled_at,summary_json
-                FROM lottery_windows w WHERE status='settled' AND EXISTS (
-                    SELECT 1 FROM lottery_applications a WHERE a.pt_date=w.pt_date
-                    AND a.window_idx=w.window_idx AND a.status IN ('won','lost'))
-                ORDER BY settled_at DESC,pt_date DESC,window_idx DESC LIMIT 1""").fetchone()
-            results = conn.execute("""SELECT discord_id,bucket_id,requested_quota,granted_quota,
-                status,final_weight,weight_preview,note FROM lottery_applications WHERE pt_date=?
-                AND window_idx=? AND status IN ('won','lost') ORDER BY bucket_id,discord_id""",
-                (latest["pt_date"], latest["window_idx"])).fetchall() if latest else []
-            history = conn.execute("""WITH ranked AS (
-                SELECT discord_id,status,ROW_NUMBER() OVER (PARTITION BY discord_id
-                ORDER BY pt_date DESC,window_idx DESC,id DESC) AS pos
-                FROM lottery_applications WHERE status IN ('won','lost'))
-                SELECT discord_id, SUM(status='won'), SUM(status='lost'),
-                    COALESCE(MIN(pos) FILTER (WHERE status='lost')-1, COUNT(*)),
-                    COALESCE(MIN(pos) FILTER (WHERE status='won')-1, COUNT(*))
-                FROM ranked GROUP BY discord_id""").fetchall()
-
         def losses(did):
             u = users.get(did)
             return min(10, max(0, u["daily_loss_streak"])) if u and u["loss_streak_date"] == day else 0
@@ -1601,13 +1577,6 @@ class LotteryMixin:
                 loss_streak=losses(did), pity_multiplier=cfg["pity_multiplier"],
                 penalty_stacks=users[did]["penalty_stacks"], penalty_factor=cfg["penalty_factor"])
 
-        stats = {}
-        for did, won, lost, wins, losses_tail in history:
-            rate = round(100 * won / (won + lost), 1)
-            stats[did] = dict(won_count=won, lost_count=lost, total_settled=won+lost,
-                              win_streak=wins, loss_streak=losses_tail, win_rate_pct=rate,
-                              title_badge=db.title_badge(won, lost, wins, losses_tail, rate))
-
         def public(did):
             u = users.get(did)
             display = (u["global_name"] or u["username"]) if u else ""
@@ -1615,28 +1584,14 @@ class LotteryMixin:
             # Custom CDN paths embed the Discord ID. Only the image hash leaves the server.
             url = (f"/api/portal/lottery/arena/avatar/{avatar}" if db.re.fullmatch(r"(?:a_)?[0-9a-f]{32}", avatar or "")
                    else build_discord_avatar_url(did, None))
-            badge = stats.get(did, {}).get("title_badge")
-            return dict(is_me=did == viewer, display_name=display if display and display != did else "神秘成员",
-                        avatar_url=url, title_badge=badge, title_label=(badge or {}).get("label", ""))
+            return dict(display_name=display if display and did not in display else "神秘成员",
+                        avatar_url=url)
 
-        def board(lucky):
-            count = "won_count" if lucky else "lost_count"
-            streak = "win_streak" if lucky else "loss_streak"
-            def rank(did):
-                x = stats[did]
-                return (x[streak] >= 3, x[count], x[streak], x["win_rate_pct"] if lucky else -x["win_rate_pct"])
-            ids = [did for did, info in stats.items() if info[count] and did in users and not users[did]["is_banned"]]
-            return [{**public(did), **stats[did], "wins": stats[did]["won_count"], "losses": stats[did]["lost_count"],
-                     "pity_boost": pity(did), "pity_mult": pity(did)}
-                    for did in sorted(ids, key=rank, reverse=True)[:8]]
-
-        viewer_pub = public(viewer)
         mine = dict(applied=False, bucket_id="", bucket_name="", requested_quota=0, weight=0.0,
-                    win_prob_pct=0.0, pity_multiplier_effective=pity(viewer), pity_mult=pity(viewer),
-                    user_weight_multiplier=round(pity(viewer) * (cfg["penalty_factor"] ** me.get("penalty_stacks", 0)), 4),
-                    loss_streak=stats.get(viewer, {}).get("loss_streak", 0), daily_loss_streak=losses(viewer),
-                    penalty_stacks=me.get("penalty_stacks", 0), title_badge=viewer_pub["title_badge"],
-                    title_label=viewer_pub["title_label"])
+                    win_prob_pct=0.0, pity_multiplier_effective=pity(viewer),
+                    daily_loss_streak=losses(viewer), penalty_stacks=me.get("penalty_stacks", 0))
+        peer_band = dict(active=False, bucket_id="", my_win_probability=0.0,
+                         total_in_band=0, hidden_by_crowd=False, rivals=[])
         by_bucket = {}
         for row in pending:
             did = row["discord_id"]
@@ -1652,16 +1607,23 @@ class LotteryMixin:
             apps = by_bucket.get(bid, [])
             for app in apps:
                 app["weight"] = weight(app["discord_id"], app["requested_quota"], minimum)
-            odds = db.estimate_bucket_win_probabilities(avail, apps)
-            roster = []
-            for app in apps:
-                did = app["discord_id"]
-                details = dict(requested_quota=app["requested_quota"], weight=round(app["weight"], 6),
-                               win_prob_pct=odds[did])
-                roster.append({**public(did), **details, "updated_at": app["updated_at"], "pity_boost": pity(did)})
-                if did == viewer:
-                    mine.update(applied=True, bucket_id=bid, bucket_name=names[bid], **details)
-
+            own = next((a for a in apps if a["discord_id"] == viewer), None)
+            if opened is not None and own:
+                odds = db.estimate_bucket_win_probabilities(avail, apps)
+                my_prob = odds[viewer]
+                mine.update(applied=True, bucket_id=bid, bucket_name=names[bid],
+                            requested_quota=own["requested_quota"], weight=round(own["weight"], 6),
+                            win_prob_pct=my_prob)
+                band = [a for a in apps if a["discord_id"] != viewer
+                        and abs(odds[a["discord_id"]] - my_prob) <= 10.0 + 1e-9]
+                peer_band.update(active=True, bucket_id=bid, my_win_probability=my_prob,
+                                 total_in_band=len(band), hidden_by_crowd=len(band) > 25)
+                if len(band) <= 25:
+                    band.sort(key=lambda a: abs(odds[a["discord_id"]] - my_prob))
+                    for app in band:
+                        did = app["discord_id"]
+                        peer_band["rivals"].append(dict(**public(did), requested_quota=app["requested_quota"],
+                                                        win_probability=odds[did]))
             def preview(quota):
                 if viewer not in users or not minimum <= quota <= maximum:
                     return 0.0
@@ -1670,7 +1632,10 @@ class LotteryMixin:
 
             demand = sum(a["requested_quota"] for a in apps)
             d_ratio = round(demand / avail, 2) if avail else (99.0 if demand else 0.0)
-            pools.append({**pool, "pool_available": avail, "applicants": roster,
+            pools.append({"id": bid, "display_name": names[bid], "min_claim": minimum,
+                          "max_claim": pool["max_claim"], "effective_max_claim": maximum,
+                          "pool_available": avail, "window_pool_available": avail,
+                          "block_reason": pool["block_reason"],
                           "applicants_count": len(apps), "requested_sum": demand, "total_requested": demand,
                           "demand_ratio": d_ratio, "crowding_ratio": d_ratio,
                           "entry_prob_at_min_pct": preview(minimum),
@@ -1683,72 +1648,10 @@ class LotteryMixin:
                                   weight=round(weight(viewer, sim_quota, minimum), 6) if valid else 0.0,
                                   win_prob_pct=preview(sim_quota), valid=valid)
 
-        bulletin = None
-        if latest:
-            summary = db._json_loads(latest["summary_json"], {})
-            draws = {}
-            for row in results:
-                draws.setdefault(row["bucket_id"], []).append({
-                    "discord_id": row["discord_id"], "requested_quota": row["requested_quota"],
-                    "weight": row["final_weight"] or row["weight_preview"]})
-            chances = {}
-            for bid, draw in draws.items():
-                available = summary.get(bid, {}).get("pool_available")
-                if available is None:
-                    available = sum(r["granted_quota"] for r in results if r["bucket_id"] == bid)
-                chances[bid] = db.estimate_bucket_win_probabilities(int(available), draw)
-            participants = []
-            for row in results:
-                did, bid, status = row["discord_id"], row["bucket_id"], row["status"]
-                chance = chances.get(bid, {}).get(did, 0.0)
-                note = row["note"] or ""
-                is_easter_egg = note.startswith("彩蛋")
-                if is_easter_egg:
-                    tag = "彩蛋加餐" if "加餐" in note else "彩蛋"
-                else:
-                    tag = "神抽" if status == "won" and chance < 30 else "翻车" if status == "lost" and chance > 70 else ""
-                participants.append(dict(**public(did), bucket_id=bid, bucket_name=names.get(bid, bid),
-                    requested_quota=row["requested_quota"], granted_quota=row["granted_quota"],
-                    status=status, won=(status == "won"), pre_win_prob_pct=chance, win_prob_pct=chance,
-                    highlight_tag=tag, tag=tag, is_easter_egg=is_easter_egg))
-            bulletin = {k: latest[k] for k in ("pt_date", "window_idx", "label_bjt", "settled_at")}
-            bulletin["window_label"] = f"第 {latest['window_idx']} 锅 ({latest['label_bjt']})" if latest["label_bjt"] else f"第 {latest['window_idx']} 锅"
-            bulletin["participants"] = participants
-
-        live_feed = []
-        for row in feed:
-            item = {k: row[k] for k in ("kind", "window_idx", "bucket_id", "from_bucket_id",
-                                         "requested_quota", "prev_quota", "created_at")}
-            item.update(public(row["discord_id"]))
-            item["ts"] = row["created_at"]
-            item["time_bjt"] = db.bjt_now(row["created_at"]).strftime("%H:%M:%S")
-            b_lbl = names.get(row["bucket_id"], row["bucket_id"])
-            fb_lbl = names.get(row["from_bucket_id"], row["from_bucket_id"])
-            item["bucket_name"] = b_lbl
-            item["from_bucket_name"] = fb_lbl
-            knd = row["kind"]
-            if knd == "switch" and fb_lbl:
-                act_txt = f"从 {fb_lbl} 转投 {b_lbl}（申 {row['requested_quota']} 次）"
-            elif knd == "update" and row["prev_quota"]:
-                act_txt = f"将 {b_lbl} 申领从 {row['prev_quota']} 次改为 {row['requested_quota']} 次"
-            elif knd == "cancel":
-                act_txt = f"撤回了 {b_lbl} 的申请"
-            else:
-                act_txt = f"入锅 {b_lbl}（申 {row['requested_quota']} 次）"
-            item["text"] = act_txt
-            item["message"] = f"{item['display_name']} {act_txt}"
-            live_feed.append(item)
-        rem_sec = int(opened.get("remaining_seconds") or 0) if opened else 0
-        mine["seconds_until_close"] = rem_sec
-        return dict(ok=True, **db.quota_clock(ts), window_open=bool(opened), open_window=opened,
-                    seconds_until_close=rem_sec, alpha=cfg["weight_alpha"],
-                    next_window=state["next_window"], config={k: cfg[k] for k in
-                    ("weight_alpha", "pity_multiplier", "penalty_factor")}, my_state=mine,
-                    simulation=simulation, sim=simulation,
-                    sim_win_prob_pct=(simulation["win_prob_pct"] if simulation else None),
-                    pools=pools, live_feed=live_feed, latest_settlement=bulletin,
-                    leaderboards={"lucky": board(True), "unlucky": board(False)})
-
+        return dict(ok=True, **db.quota_clock(ts), window_open=bool(opened), window=opened,
+                    pools=pools, my_application=mine if mine["applied"] else None, my_state=mine,
+                    simulation=simulation, sim_win_prob_pct=simulation["win_prob_pct"] if simulation else None,
+                    peer_band=peer_band)
     def get_admin_lottery_activity(self, *, now: float | None = None) -> dict[str, Any]:
         """Return today's lottery state plus recent applications and active grants for Admin inspection."""
         ts = db.time.time() if now is None else float(now)

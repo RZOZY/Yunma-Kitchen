@@ -14,11 +14,11 @@ Replicates desktop FlClash (``chen08209/FlClash``) capabilities on the VPS backe
      static residential group/node for Claude Code OAuth anti-ban protection).
    - Hardens listener settings (`bind-address: 127.0.0.1`, `allow-lan: false`, `external-controller: 127.0.0.1:9090`,
      strips `tun` / LAN ports) so the VPS never exposes an open proxy and never hijacks SSH.
-3. **Dashboard, Connections & Logs Telemetry**:
+3. **Dashboard, Connections & Sticky Failover**:
    - Outbound mode hot-switching (`rule` / `global` / `direct`).
    - 60-point ring buffer of live upload/download speed (`bps`) & core memory (`bytes`) for waveform sparklines.
    - Real-time active connections table (`rule -> proxy-group -> landing node` chains, search, single/all close).
-   - Asynchronous streaming `/logs` collector with 300-entry ring buffer (`info` / `warning` / `error`).
+   - Region-filtered sticky node selection with AI Studio latency probes.
    - End-to-end AI target latency & exit IP/location probe (Google AI Studio, Anthropic/Claude, Discord, Cloudflare Trace).
 """
 
@@ -31,6 +31,7 @@ import socket
 from collections import deque
 import json
 import os
+import re
 import secrets
 import threading
 import time
@@ -48,6 +49,9 @@ LEGACY_PROXY_GROUP = "AI-PROXY"
 DEFAULT_AUTO_GROUP = "AUTO"
 DEFAULT_FALLBACK_GROUP = "FALLBACK"
 DEFAULT_TEST_URL = "https://aistudio.google.com/generate_204"
+DEFAULT_REGION_KEYWORDS = "TW|台湾"
+STICKY_DELAY_MAX_MS = 1800
+STICKY_FAIL_STREAK_THRESHOLD = 2
 TEST_URL_PRESETS: dict[str, str] = {
     "aistudio": "https://aistudio.google.com/generate_204",
     "google": "https://www.gstatic.com/generate_204",
@@ -69,10 +73,6 @@ _LAST_TRAFFIC_SAMPLE: dict[str, float | int] = {
     "memory_bytes": 0,
 }
 _SPEED_HISTORY: deque[dict[str, int | float]] = deque(maxlen=60)
-
-_LOG_BUFFER: deque[dict[str, Any]] = deque(maxlen=350)
-_LOG_SEQ = 0
-_LOG_TASK: asyncio.Task[None] | None = None
 
 
 def mihomo_dir() -> Path:
@@ -1213,6 +1213,95 @@ async def import_yaml_text(
 
 _GROUP_TYPES = {"Selector", "URLTest", "Fallback", "LoadBalance", "Relay"}
 _BUILTIN_NON_LEAF = {"DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL"}
+_INFO_NODE = re.compile(
+    r"剩余流量|剩餘流量|流量剩余|到期|套餐|官网|官網|重置|过期|過期|expire|expiry|traffic|reset|quota",
+    re.IGNORECASE,
+)
+
+
+def match_region_keywords(node_name: str, keywords_expr: str) -> bool:
+    name, expr = node_name.strip(), keywords_expr.strip()
+    if not name or not expr or name.upper() in _BUILTIN_NON_LEAF or _INFO_NODE.search(name):
+        return False
+    try:
+        return re.search(expr, name, re.IGNORECASE) is not None
+    except (re.error, OverflowError, RecursionError):
+        return any(part.strip().casefold() in name.casefold() for part in expr.split("|") if part.strip())
+
+
+async def _ordered_group_names(proxies: dict[str, Any], *, global_mode: bool = False) -> list[str]:
+    config_names, *_ = await asyncio.to_thread(_config_summary, mihomo_config_path())
+    names = [name for name in config_names if name in proxies]
+    for name, info in proxies.items():
+        if (isinstance(info, dict) and info.get("type") in _GROUP_TYPES
+                and name != "GLOBAL" and name not in names):
+            names.append(name)
+    if global_mode and "GLOBAL" in proxies:
+        names.insert(0, "GLOBAL")
+    return names
+
+
+def _primary_group_name(proxies: dict[str, Any], names: list[str]) -> str:
+    for name in names:
+        info = proxies[name]
+        if info.get("type", "Selector") == "Selector" and not info.get("hidden"):
+            return name
+    return names[0] if names else ""
+
+
+async def _live_primary_group(client: httpx.AsyncClient, proxies: dict[str, Any]) -> str:
+    # Match the dashboard's GLOBAL selector only when global routing is active.
+    global_mode = False
+    if "GLOBAL" in proxies:
+        try:
+            cfg = await client.get(f"{mihomo_controller_url()}/configs", headers=_mihomo_headers(), timeout=2.0)
+            global_mode = cfg.status_code == 200 and str(cfg.json().get("mode")).lower() == "global"
+        except (httpx.HTTPError, TimeoutError, ValueError, AttributeError):
+            pass
+    names = await _ordered_group_names(proxies, global_mode=global_mode)
+    return _primary_group_name(proxies, names)
+
+
+def _candidate_names(nodes: list[dict[str, Any]], keywords: str) -> list[str]:
+    return list(dict.fromkeys(
+        node["name"] for node in nodes
+        if not node.get("is_group") and node.get("type") not in _GROUP_TYPES
+        and match_region_keywords(node["name"], keywords)
+    ))
+
+
+def _region_keywords(store: Any) -> str:
+    return store.get_setting("mihomo_region_allow_keywords", DEFAULT_REGION_KEYWORDS).strip() or DEFAULT_REGION_KEYWORDS
+
+
+def build_sticky_policy_snapshot(status_dict: dict[str, Any], store: Any) -> dict[str, Any]:
+    nodes = status_dict.get("nodes") or []
+    active = status_dict.get("active_node") or ""
+    if not nodes and status_dict.get("groups"):
+        groups = {group["name"]: group for group in status_dict["groups"]}
+        primary = status_dict.get("primary_group") or _primary_group_name(groups, list(groups))
+        group = groups.get(primary, {})
+        nodes = group.get("candidates") or []
+        active = group.get("now") or active
+    keywords = _region_keywords(store) if store is not None else DEFAULT_REGION_KEYWORDS
+    candidates = _candidate_names(nodes, keywords)
+    saved = store.get_setting("mihomo_selected_node", "").strip() if store is not None else ""
+    sticky = saved if saved and any(n["name"] == saved for n in nodes) else active or saved
+    delay = next((n.get("delay_ms") for n in nodes if n["name"] == sticky), 0)
+    try:
+        last_at = float(store.get_setting("mihomo_last_failover_at", "0")) if store is not None else 0.0
+    except ValueError:
+        last_at = 0.0
+    return {
+        "sticky_node": sticky,
+        "sticky_delay_ms": int(delay or 0),
+        "region_keywords": keywords,
+        "auto_failover": store is None or store.get_setting("mihomo_auto_failover", "1") == "1",
+        "candidate_count": len(candidates),
+        "candidate_nodes": candidates,
+        "last_failover_at": last_at,
+        "last_failover_reason": store.get_setting("mihomo_last_failover_reason", "") if store is not None else "",
+    }
 
 
 _DELAY_CACHE: dict[str, tuple[float, int]] = {}
@@ -1267,9 +1356,16 @@ def _resolve_leaf(proxies, name, delays, *, history=True):
     return name, delay
 
 
-async def get_mihomo_status(client: httpx.AsyncClient, *, legacy_url_hint: str = "") -> dict[str, Any]:
+async def get_mihomo_status(
+    client: httpx.AsyncClient, *, legacy_url_hint: str = "", store: Any = None,
+) -> dict[str, Any]:
+    result = await _read_mihomo_status(client, legacy_url_hint=legacy_url_hint)
+    result["sticky_policy"] = build_sticky_policy_snapshot(result, store)
+    return result
+
+
+async def _read_mihomo_status(client: httpx.AsyncClient, *, legacy_url_hint: str) -> dict[str, Any]:
     """Query live FlClash/Mihomo controller for mode, all proxy-groups, delays, profiles, and waveform telemetry."""
-    ensure_log_collector_started()
     base = mihomo_controller_url()
     hdrs = _mihomo_headers()
     profs = await asyncio.to_thread(list_profiles, legacy_url_hint=legacy_url_hint)
@@ -1386,17 +1482,8 @@ async def get_mihomo_status(client: httpx.AsyncClient, *, legacy_url_hint: str =
 
         proxies: dict[str, Any] = (r_prox.json() or {}).get("proxies") or {}
 
-        config_names, *_ = await asyncio.to_thread(_config_summary, mihomo_config_path())
-        ordered_group_names = [name for name in config_names if name in proxies]
+        ordered_group_names = await _ordered_group_names(proxies, global_mode=result["mode"] == "global")
         cached = _cached_delays()
-        for pname, pinfo in proxies.items():
-            if not isinstance(pinfo, dict):
-                continue
-            ptype = str(pinfo.get("type") or "")
-            if ptype in _GROUP_TYPES and pname != "GLOBAL" and pname not in ordered_group_names:
-                ordered_group_names.append(pname)
-        if result["mode"] == "global" and "GLOBAL" in proxies:
-            ordered_group_names.insert(0, "GLOBAL")
 
         groups_out: list[dict[str, Any]] = []
         for gname in ordered_group_names:
@@ -1442,9 +1529,8 @@ async def get_mihomo_status(client: httpx.AsyncClient, *, legacy_url_hint: str =
         result["groups"] = groups_out
 
         # Populate primary group & backwards-compatible flat fields
-        primary = next((g for g in groups_out if g["selectable"] and not g["hidden"]), None)
-        if primary is None and groups_out:
-            primary = groups_out[0]
+        primary_name = _primary_group_name(proxies, ordered_group_names)
+        primary = next((g for g in groups_out if g["name"] == primary_name), None)
         if primary is not None:
             result["primary_group"] = primary["name"]
             result["active_node"] = primary["now"]
@@ -1476,15 +1562,7 @@ async def select_mihomo_node(
             r_p = await client.get(f"{base}/proxies", headers=hdrs, timeout=2.5)
             if r_p.status_code == 200:
                 proxies = (r_p.json() or {}).get("proxies") or {}
-                for candidate_g in (DEFAULT_PROXY_GROUP, LEGACY_PROXY_GROUP):
-                    if candidate_g in proxies and proxies[candidate_g].get("type") == "Selector":
-                        target_group = candidate_g
-                        break
-                if not target_group:
-                    for k, v in proxies.items():
-                        if k != "GLOBAL" and isinstance(v, dict) and v.get("type") == "Selector":
-                            target_group = k
-                            break
+                target_group = await _live_primary_group(client, proxies)
         except Exception:
             pass
     if not target_group:
@@ -1711,6 +1789,135 @@ async def test_nodes_delay(
     return delays
 
 
+class _StickyState:
+    """Only a consecutive run against the same profile, group and node counts."""
+
+    def __init__(self) -> None:
+        self.lock = asyncio.Lock()
+        self.last_check = float("-inf")
+        self.target = None
+        self.streak = 0
+
+
+def sticky_state(store: Any) -> _StickyState:
+    state = getattr(store, "_mihomo_sticky_state", None)
+    if not isinstance(state, _StickyState):
+        state = store._mihomo_sticky_state = _StickyState()
+    return state
+
+
+async def evaluate_sticky_failover(
+    client: httpx.AsyncClient,
+    store: Any,
+    *,
+    force_failover: bool = False,
+    reason: str = "",
+    fail_threshold: int = STICKY_FAIL_STREAK_THRESHOLD,
+) -> dict[str, Any]:
+    state = sticky_state(store)
+    async with state.lock:
+        unchanged = {"ok": True, "switched": False}
+        if (store.get_setting("mihomo_proxy_enabled", "1") != "1"
+                or (not force_failover and store.get_setting("mihomo_auto_failover", "1") != "1")):
+            state.streak = 0
+            return unchanged
+
+        region_keywords = _region_keywords(store)
+        sticky_node = store.get_setting("mihomo_selected_node", "").strip()
+        generation = _DELAY_GENERATION
+        try:
+            response = await client.get(f"{mihomo_controller_url()}/proxies", headers=_mihomo_headers(), timeout=2.5)
+            if response.status_code != 200:
+                return {"ok": False, "switched": False, "message": f"FlClash HTTP {response.status_code}"}
+            proxies = {k: v for k, v in response.json()["proxies"].items() if isinstance(v, dict)}
+        except (httpx.HTTPError, TimeoutError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            return {"ok": False, "switched": False, "message": str(exc)[:120]}
+
+        primary_group = await _live_primary_group(client, proxies)
+        group = proxies.get(primary_group, {})
+        group_all = [name for name in group.get("all") or [] if isinstance(name, str)]
+        group_now = group.get("now") or ""
+        # Provider leaves may exist only in 'all'. Nested groups cannot be selected as leaves.
+        nodes = [{"name": name, "type": proxies.get(name, {}).get("type")} for name in group_all]
+        candidate_nodes = _candidate_names(nodes, region_keywords)
+        if not candidate_nodes:
+            state.streak = 0
+            return unchanged
+
+        current_node = sticky_node if sticky_node in group_all else group_now
+        in_whitelist = bool(current_node and current_node in candidate_nodes)
+        target = (generation, primary_group, current_node)
+        if state.target != target:
+            state.target, state.streak = target, 0
+
+        if force_failover:
+            failover_reason = reason or "手动触发容灾择优"
+        elif not in_whitelist:
+            failover_reason = reason or ("当前节点不在地区白名单" if current_node else "未设置主节点")
+        else:
+            probe = await test_nodes_delay(
+                client, node_names=[current_node], test_url=DEFAULT_TEST_URL, timeout_ms=2000,
+            )
+            if generation != _DELAY_GENERATION:
+                return unchanged
+            delay_ms = probe.get(current_node, -1)
+            if delay_ms > 0:
+                state.streak = 0
+                if delay_ms <= STICKY_DELAY_MAX_MS:
+                    return unchanged
+                failover_reason = f"高延迟劣化 ({delay_ms}ms > {STICKY_DELAY_MAX_MS}ms)"
+            else:
+                state.streak += 1
+                if state.streak < fail_threshold:
+                    return unchanged
+                failover_reason = f"节点连续 {state.streak} 次探测超时"
+
+        delays = await test_nodes_delay(
+            client, node_names=candidate_nodes, test_url=DEFAULT_TEST_URL, timeout_ms=2000,
+        )
+        reachable = [name for name in candidate_nodes if delays.get(name, -1) > 0]
+        if not reachable or generation != _DELAY_GENERATION:
+            return unchanged
+        # An existing /select request or peer update can supersede in-flight probes.
+        if (store.get_setting("mihomo_selected_node", "").strip() != sticky_node
+                or _region_keywords(store) != region_keywords
+                or store.get_setting("mihomo_proxy_enabled", "1") != "1"
+                or (not force_failover and store.get_setting("mihomo_auto_failover", "1") != "1")):
+            state.streak = 0
+            return unchanged
+        # A faster healthy node always precedes every node over the threshold.
+        best_node = min(reachable, key=delays.__getitem__)
+        switched = best_node != current_node or best_node != group_now
+        if switched:
+            ok, message = await select_mihomo_node(client, best_node, group_name=primary_group)
+            if not ok:
+                return {"ok": False, "switched": False, "message": message}
+            await close_all_connections(client)
+        store.set_settings({
+            "mihomo_selected_node": best_node,
+            "mihomo_last_failover_at": str(int(time.time())),
+            "mihomo_last_failover_reason": failover_reason,
+        })
+        state.streak = 0
+        store.peer.schedule_mihomo_action({
+            "op": "select", "name": best_node, "group": primary_group, "flush": switched,
+        })
+        return {"ok": True, "switched": switched, "best_node": best_node, "reason": failover_reason}
+
+
+async def maybe_run_sticky_failover(client: httpx.AsyncClient, store: Any) -> None:
+    state = sticky_state(store)
+    now = time.monotonic()
+    if state.lock.locked() or now - state.last_check < 30:
+        return
+    state.last_check = now
+    try:
+        await evaluate_sticky_failover(client, store)
+    except Exception:
+        # A controller outage must not interrupt the gateway ticker.
+        return
+
+
 FLCLASH_SERVICE_TARGETS = (
     ("gemini", "Gemini", "https://aistudio.google.com/generate_204", False),
     ("claude", "Claude", "https://claude.ai/cdn-cgi/trace", True),
@@ -1874,81 +2081,15 @@ async def probe_ai_targets() -> dict[str, Any]:
 
 
 # ==============================================================================
-# Streaming Core Logs Collector & Auto-Refresh Loop
+# Empty responses for clients using the retired log collector.
 # ==============================================================================
 
 
-def _append_log_entry(log_type: str, payload: str) -> None:
-    global _LOG_SEQ
-    _LOG_SEQ += 1
-    _LOG_BUFFER.append(
-        {
-            "id": _LOG_SEQ,
-            "ts": time.time(),
-            "type": (log_type or "info").lower(),
-            "payload": payload,
-        }
-    )
-
-
-async def _mihomo_log_stream_loop() -> None:
-    while True:
-        try:
-            url = f"{mihomo_controller_url()}/logs?level=info"
-            timeout = httpx.Timeout(connect=5.0, read=None, write=5.0, pool=5.0)
-            async with httpx.AsyncClient(timeout=timeout, trust_env=False) as lclient:
-                async with lclient.stream("GET", url, headers=_mihomo_headers()) as resp:
-                    if resp.status_code == 200:
-                        async for line in resp.aiter_lines():
-                            txt = (line or "").strip()
-                            if not txt:
-                                continue
-                            try:
-                                item = json.loads(txt)
-                                if isinstance(item, dict) and item.get("payload"):
-                                    _append_log_entry(str(item.get("type") or "info"), str(item["payload"]))
-                            except ValueError:
-                                _append_log_entry("info", txt)
-        except asyncio.CancelledError:
-            return
-        except Exception:
-            pass
-        await asyncio.sleep(4.0)
-
-
-def ensure_log_collector_started() -> None:
-    """Start background `/logs` stream listener once inside the active asyncio loop."""
-    global _LOG_TASK
-    if _LOG_TASK is not None and not _LOG_TASK.done():
-        return
-    try:
-        loop = asyncio.get_running_loop()
-        _LOG_TASK = loop.create_task(_mihomo_log_stream_loop())
-    except RuntimeError:
-        pass
-
-
 def get_mihomo_logs(*, level: str = "all", search: str = "", limit: int = 150) -> dict[str, Any]:
-    ensure_log_collector_started()
-    lv = (level or "all").strip().lower()
-    q = (search or "").strip().lower()
-    lim = max(1, min(int(limit), 350))
-    items = list(_LOG_BUFFER)
-    if lv and lv != "all":
-        items = [x for x in items if x["type"] == lv]
-    if q:
-        items = [x for x in items if q in x["payload"].lower() or q in x["type"]]
-    sliced = list(reversed(items[-lim:]))
-    return {
-        "ok": True,
-        "total_buffered": len(_LOG_BUFFER),
-        "count": len(sliced),
-        "logs": sliced,
-    }
+    return {"ok": True, "total_buffered": 0, "count": 0, "logs": []}
 
 
 def clear_mihomo_logs() -> dict[str, Any]:
-    _LOG_BUFFER.clear()
     return {"ok": True, "count": 0}
 
 

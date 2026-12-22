@@ -79,10 +79,30 @@ async function loadPortal() {
   }
 
   // 2) HTTP 401 or not logged_in -> render full-screen Gate View in-place (never call /api/portal/status).
-  if (meStatus === 401 || !meRes.logged_in || !meRes.user || !meRes.key) {
-    const reason = urlReason || meRes.reason || 'unauthenticated';
-    const msg = urlError || (urlReason ? REASON_MESSAGES[urlReason] : (meRes.reason && meRes.reason !== 'unauthenticated' ? meRes.message : ''));
-    showGateView(meRes.gate, reason, msg);
+  const gateReason = urlReason || meRes.reason || 'unauthenticated';
+  const gateMsg = urlError || (urlReason ? REASON_MESSAGES[urlReason] : (meRes.reason && meRes.reason !== 'unauthenticated' ? meRes.message : ''));
+  if (meStatus === 401 || !meRes.logged_in || !meRes.user) {
+    showGateView(meRes.gate, gateReason, gateMsg);
+    return;
+  }
+
+  // 2b) Banned within 7-day appeal window -> dedicated banned view (no key, never call /api/portal/status).
+  if (meRes.user_state === 'banned') {
+    stopLotteryPoll();
+    STATE.lastUser = meRes.user;
+    STATE.rawKey = '';
+    STATE.maskedKey = '';
+    if (loginOk || urlReason || urlError) window.history.replaceState({}, '', window.location.pathname);
+    renderBannedView(meRes);
+    switchView('banned');
+    return;
+  }
+  STATE.banInfo = null;
+  STATE.banRemSec = 0;
+
+  // 2c) Logged in but no key issued -> gate view.
+  if (!meRes.key) {
+    showGateView(meRes.gate, gateReason, gateMsg);
     return;
   }
 
@@ -106,14 +126,16 @@ async function loadPortal() {
   const uname = meRes.user.global_name || meRes.user.username || '社区成员';
   const tierName = (meRes.quota && meRes.quota.tier_name) || meRes.user.tier_name || '默认档';
   const rpm = (meRes.quota && meRes.quota.rpm_limit) ?? '--';
-  document.getElementById('userMeta').textContent = `${uname} · 档位 ${tierName} · 限速 ${rpm} 次/分`;
+  const isAdmin = meRes.user.is_admin === true;
+  const adminBadgeHtml = isAdmin ? '<span class="badge b-ultra admin-badge" title="免闭站与摇号直通特权">管理员直通</span>' : '';
+  document.getElementById('userMeta').innerHTML = `${escHtml(`${uname} · 档位 ${tierName} · 限速 ${rpm} 次/分`)}${adminBadgeHtml ? ` ${adminBadgeHtml}` : ''}`;
   renderProfileCard(uname, tierName, meRes.user.avatar_url);
 
   const avatarEl = meRes.user.avatar_url
     ? `<img class="user-avatar" src="${escHtml(meRes.user.avatar_url)}" alt="" />`
     : `<span class="user-avatar">${escHtml(String(uname).slice(0, 1).toUpperCase())}</span>`;
   document.getElementById('headerActions').innerHTML = `
-    <span class="user-chip" title="${escHtml(uname)}">${avatarEl}<span class="user-chip-name">${escHtml(uname)}</span></span>
+    <span class="user-chip" title="${escHtml(uname)}">${avatarEl}<span class="user-chip-name">${escHtml(uname)}</span></span>${adminBadgeHtml}
     <button class="btn btn-ghost btn-sm" type="button" onclick="logoutPortal()">退出</button>`;
 
   const dailyUsed = (meRes.quota && meRes.quota.daily_total_used) ?? 0;
@@ -154,6 +176,102 @@ async function loadPortal() {
   }
 }
 
+function syncBanCountdown() {
+  const el = document.getElementById('banCountdown');
+  if (!el) return;
+  const bi = STATE.banInfo || {};
+  const untilStr = bi.ban_expires_at ? fmtBjtDateTime(bi.ban_expires_at) : '';
+  const startEl = document.getElementById('banStartText');
+  if (startEl) startEl.textContent = `封禁开始：${bi.banned_at ? `北京时间 ${fmtBjtDateTime(bi.banned_at)}` : '--'}`;
+  if (STATE.banRemSec > 0) {
+    el.textContent = `申诉期剩余 ${fmtDurationDHM(STATE.banRemSec)}${untilStr ? ` · 北京时间 ${untilStr} 截止` : ''}`;
+  } else {
+    el.textContent = untilStr ? `申诉期已截止（北京时间 ${untilStr}），等待系统处理` : '--';
+  }
+}
+
+function renderBanAppealBlock() {
+  const bi = STATE.banInfo || {};
+  const ap = bi.active_appeal || null;
+  const statusEl = document.getElementById('banAppealStatus');
+  const formEl = document.getElementById('banAppealForm');
+  if (ap && (!ap.status || ap.status === 'pending')) {
+    const ts = ap.created_at || ap.submitted_at || ap.ts || '';
+    const tsStr = ts ? fmtBjtDateTime(ts) : '';
+    if (statusEl) {
+      statusEl.innerHTML = `<div><span class="badge b-info">审核中</span> 申诉已提交，管理员将在封禁期内处理。</div>
+        <div class="muted" style="margin-top:6px;">申诉理由：${escHtml(ap.user_reason || ap.reason || '--')}</div>
+        ${tsStr ? `<div class="muted tnum" style="margin-top:4px;">提交时间：北京时间 ${escHtml(tsStr)}</div>` : ''}`;
+      statusEl.classList.remove('hidden');
+    }
+    if (formEl) formEl.classList.add('hidden');
+  } else {
+    if (statusEl) { statusEl.classList.add('hidden'); statusEl.innerHTML = ''; }
+    if (formEl) formEl.classList.remove('hidden');
+  }
+}
+
+function renderBannedView(meRes) {
+  const bi = (meRes && meRes.ban_info) || {};
+  STATE.banInfo = bi;
+  STATE.banRemSec = Math.max(0, Math.floor(Number(bi.remaining_seconds || 0)));
+  const reasonEl = document.getElementById('banReasonText');
+  if (reasonEl) reasonEl.textContent = String(bi.ban_reason || '').trim() || '管理员未填写具体原因';
+  const banCount = Number(bi.ban_count || 0);
+  const countEl = document.getElementById('banCountText');
+  if (countEl) countEl.textContent = `累计封禁前科 ${banCount} / 3 次（满 3 次永久禁入；7 天内未申诉或驳回自动计入 +1）`;
+  syncBanCountdown();
+  renderBanAppealBlock();
+}
+
+async function submitBanAppeal() {
+  const input = document.getElementById('banAppealInput');
+  const btn = document.getElementById('banAppealSubmitBtn');
+  const reason = String((input && input.value) || '').trim();
+  if (reason.length < 6) {
+    showToast('申诉理由请至少输入 6 个字');
+    if (input) input.focus();
+    return;
+  }
+  if (reason.length > 800) {
+    showToast('申诉理由不能超过 800 字');
+    if (input) input.focus();
+    return;
+  }
+  if (btn && btn.disabled) return;
+  if (btn) { btn.disabled = true; btn.textContent = '提交中…'; }
+  try {
+    const r = await fetch('/api/portal/appeals', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+      body: JSON.stringify({ reason }),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (r.status === 401) {
+      showGateView(STATE.lastGate, j.reason || 'unauthenticated', j.message || '登录态已失效，请重新登录。');
+      return;
+    }
+    if (!r.ok || j.ok === false) {
+      showToast(j.message || '申诉提交失败，请稍后重试');
+      return;
+    }
+    if (input) input.value = '';
+    if (j && j.ban_info) {
+      renderBannedView({ ban_info: (j && j.ban_info) || STATE.banInfo });
+    } else if (typeof loadPortal === 'function') {
+      await loadPortal();
+    } else {
+      renderBannedView({ ban_info: STATE.banInfo });
+    }
+    showToast(j.message || '申诉已提交，请耐心等待管理员审核');
+  } catch {
+    showToast('网络错误，请稍后重试');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '提交申诉'; }
+  }
+}
+window.submitBanAppeal = submitBanAppeal;
+
 setInterval(() => {
   if (STATE.resetSec > 0) STATE.resetSec -= 1;
   syncCountdownText();
@@ -167,14 +285,10 @@ setInterval(() => {
     }
     renderLotteryClockOnly();
   }
-  if (STATE.activation && STATE.activation.required && STATE.activation.active && STATE.activation.remaining_seconds > 0) {
-    STATE.activation.remaining_seconds -= 1;
-    if (STATE.activation.remaining_seconds === 0) {
-      STATE.activation.active = false;
-      renderActivationCard();
-    } else if (STATE.activation.remaining_seconds % 30 === 0) {
-      renderActivationCard();
-    }
+  if (STATE.banInfo && STATE.banRemSec > 0) {
+    STATE.banRemSec -= 1;
+    syncBanCountdown();
+    if (STATE.banRemSec === 0) loadPortal();
   }
 }, 1000);
 

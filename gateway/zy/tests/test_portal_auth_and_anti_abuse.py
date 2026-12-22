@@ -257,85 +257,43 @@ def test_oauth_guilds_members_read_roles_single_use_state_and_tier_mapping(tmp_p
 def test_periodic_lease_expiry_renewal_and_manual_key_exemption(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("EGG_DATA_DIR", str(tmp_path / "data"))
     store = zy_db.reset_store_for_test(tmp_path / "data" / "gateway" / "egg_relay.db")
-    store.set_settings(
-        {
-            "discord_client_id": "cid_1",
-            "discord_client_secret": "csec_1",
-            "discord_allowed_guild_ids": "900100",
-            "discord_required_role_ids": "role_verified",
-            "portal_activation_days": "7",
-        }
-    )
-
-    mock_http = _MockDiscordAndUpstreamClient()
-    mock_http.guild_members["900100"] = {"roles": ["role_verified"], "pending": False}
-
-    user, d_key = store.issue_or_get_discord_key(
-        discord_id="888000111222",
-        username="leinai_player",
-        guild_id="900100",
-        roles=["role_verified"],
-        access_token="acc_1",
-        refresh_token="ref_1",
-        token_expires_at=time.time() + 3600,
-    )
-    store.grant_direct_ticket("888000111222", "4C", 20)
-    manual_key = store.create_manual_key(name="vip-friend")
-
+    store.set_settings({"admin_discord_id": "888001"})
+    models = ["pg-gemini-4-carbon", "pg-gemini-4-neon", "pg-gemini-3.1-pro-preview"]
     with TestClient(gw.app) as client:
-        monkeypatch.setattr(gw, "_client", mock_http)
-
-        # Active lease works on /v1/chat/completions
-        r1 = client.post(
-            "/v1/chat/completions",
-            headers={"Authorization": f"Bearer {d_key['key_value']}"},
-            json={"model": "gemini-4-carbon", "messages": [{"role": "user", "content": "这是一段正常的酒馆角色扮演开场对话测试内容。"}]},
-        )
-        assert r1.status_code == 200
-
-        # Expire the Discord user's 7-day lease
-        store.update_discord_user("888000111222", {"revoke_lease": True})
-
-        # Discord key is now blocked on both /v1/chat/completions and /v1/models with `activation_expired`
-        r_exp = client.post(
-            "/v1/chat/completions",
-            headers={"Authorization": f"Bearer {d_key['key_value']}"},
-            json={"model": "gemini-4-carbon", "messages": [{"role": "user", "content": "hi"}]},
-        )
-        assert r_exp.status_code == 403
-        assert r_exp.json()["error"]["type"] == "activation_expired"
-
-        r_mod_exp = client.get("/v1/models", headers={"Authorization": f"Bearer {d_key['key_value']}"})
-        assert r_mod_exp.status_code == 403
-        assert r_mod_exp.json()["error"]["type"] == "activation_expired"
-
-        # Manual key is completely exempt from periodic activation!
-        r_man = client.post(
-            "/v1/chat/completions",
-            headers={"Authorization": f"Bearer {manual_key['key_value']}"},
-            json={"model": "gemini-4-carbon", "messages": [{"role": "user", "content": "hi"}]},
-        )
-        assert r_man.status_code == 200
-
-        # User logs into portal and clicks `POST /api/portal/activate` -> live re-verifies & restores 7-day lease!
-        fresh_u = store.get_discord_user("888000111222")
-        assert fresh_u is not None
-        sess = discord_auth.issue_portal_session("888000111222", session_ver=fresh_u["session_ver"])
-        client.cookies.set(discord_auth.PORTAL_COOKIE_NAME, sess)
-
-        r_act = client.post("/api/portal/activate")
-        assert r_act.status_code == 200
-        assert r_act.json()["ok"] is True
-        assert r_act.json()["activation"]["active"] is True
-
-        # Exact same `sk-egg-...` key works immediately again without reconfiguring SillyTavern!
-        r_restored = client.post(
-            "/v1/chat/completions",
-            headers={"Authorization": f"Bearer {d_key['key_value']}"},
-            json={"model": "gemini-4-carbon", "messages": [{"role": "user", "content": "角色扮演继续推进下一幕剧情对话内容！"}]},
-        )
-        assert r_restored.status_code == 200
-
+        monkeypatch.setattr(gw, "_client", _MockDiscordAndUpstreamClient())
+        for did, path in (("70001", "/v1/chat/completions"), ("70002", "/v1/models"), ("70003", "/api/portal/me")):
+            user, key = store.issue_or_get_discord_key(discord_id=did, username="member")
+            assert user["activated_until"] == user["activated_at"] + 7 * 86400
+            store.grant_direct_ticket(did, models[0], 10)
+            store.update_discord_user(did, {"penalty_stacks": 2, "revoke_lease": True})
+            headers = {"Authorization": f"Bearer {key['key_value']}"}
+            if path == "/api/portal/me":
+                session_ver = store.get_discord_user(did)["session_ver"]
+                client.cookies.set(discord_auth.PORTAL_COOKIE_NAME,
+                                   discord_auth.issue_portal_session(did, session_ver=session_ver))
+                response = client.get(path)
+                assert response.json()["reason"] == "lease_expired"
+            else:
+                if path == "/v1/models":
+                    response = client.get(path, headers=headers)
+                else:
+                    response = client.post(path, headers=headers, json={
+                        "model": models[0], "messages": [{"role": "user", "content": "hello"}]})
+                assert response.json()["error"]["type"] == "lease_expired"
+            assert response.status_code == 401
+            assert store.get_discord_user(did) is None and store.get_discord_key(did) is None
+            assert store.get_standing(did)["penalty_stacks"] == 2
+            restored, fresh = store.issue_or_get_discord_key(discord_id=did, username="member")
+            assert restored["penalty_stacks"] == 2 and fresh["key_value"] != key["key_value"]
+        assert client.post("/api/portal/activate").status_code == 410
+        _, key = store.issue_or_get_discord_key(discord_id="888001", username="admin")
+        store.update_discord_user("888001", {"revoke_lease": True})
+        store.set_settings({"site_maintenance_closed": "1"})
+        for model in models:
+            result = client.post("/v1/chat/completions", headers={"Authorization": f"Bearer {key['key_value']}"},
+                                 json={"model": model, "messages": [{"role": "user", "content": "hello"}]})
+            assert result.status_code == 200
+        assert store.get_discord_user("888001") is not None
 
 def test_silent_refresh_token_reverification_revocation_and_fail_open(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("EGG_DATA_DIR", str(tmp_path / "data"))
@@ -401,8 +359,8 @@ def test_silent_refresh_token_reverification_revocation_and_fail_open(tmp_path: 
         discord_auth.reverify_discord_user(client=mock_http, store=store, discord_id="888000111222", force=True)  # type: ignore[arg-type]
     )
     assert out_left.ok is True and out_left.active is False
-    u_revoked = store.get_discord_user("888000111222")
-    assert u_revoked is not None and u_revoked["guild_status"] == "revoked"
+    assert store.get_discord_user("888000111222") is None
+    assert store.get_key_by_value(d_key["key_value"]) is None
 
     with TestClient(gw.app) as client:
         monkeypatch.setattr(gw, "_client", mock_http)
@@ -411,123 +369,51 @@ def test_silent_refresh_token_reverification_revocation_and_fail_open(tmp_path: 
         client.cookies.set(discord_auth.PORTAL_COOKIE_NAME, sess_before)
         assert client.get("/api/portal/me").status_code == 401
 
-        # API key immediately gets 403 `guild_revoked`
+        # API key immediately gets 401 `guild_revoked`
         r_api = client.post(
             "/v1/chat/completions",
             headers={"Authorization": f"Bearer {d_key['key_value']}"},
             json={"model": "gemini-4-carbon", "messages": [{"role": "user", "content": "still here?"}]},
         )
-        assert r_api.status_code == 403
+        assert r_api.status_code == 401
         assert r_api.json()["error"]["type"] == "guild_revoked"
 
 
 def test_v1_user_agent_audit_denylist_allowlist_and_admin_security_console(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setenv("EGG_DATA_DIR", str(tmp_path / "data"))
-    store = zy_db.reset_store_for_test(tmp_path / "data" / "gateway" / "egg_relay.db")
-    _, scalper_key = store.issue_or_get_discord_key(
-        discord_id="6660001",
-        username="scalper_oneapi",
-        global_name="二道贩子",
-        guild_id="900100",
-    )
-    _, normal_key = store.issue_or_get_discord_key(
-        discord_id="6660002",
-        username="st_normal",
-        global_name="正常酒馆群友",
-        guild_id="900100",
-    )
-    store.grant_direct_ticket("6660001", "4C", 20)
-    store.grant_direct_ticket("6660002", "4C", 20)
-
-    import secrets as _secrets
-
-    mock_http = _MockDiscordAndUpstreamClient()
-    sso_tok = _secrets.token_urlsafe(32)
-    t_path = zy_db.default_db_path().parent / ".ssh_sso_ticket.json"
-    t_path.parent.mkdir(parents=True, exist_ok=True)
-    t_path.write_text(json.dumps({"ticket": sso_tok, "exp": time.time() + 60}), encoding="utf-8")
-
-    with TestClient(gw.app) as client:
-        monkeypatch.setattr(gw, "_client", mock_http)
-
-        # Grab admin session + CSRF via SSO ticket
-        r_sso = client.get(f"/__zy/admin/ssh-sso?t={sso_tok}", follow_redirects=False)
-        for k, v in r_sso.cookies.items():
-            client.cookies.set(k, v)
-        csrf = client.get("/__zy/admin/csrf").json()["csrf"]
-        adm_headers = {"X-CSRF-Token": csrf}
-
-        # 1. Default mode is `audit`: OneAPI's `Go-http-client/1.1` succeeds (200) but flags the scalper!
-        r_audit = client.post(
-            "/v1/chat/completions",
-            headers={"Authorization": f"Bearer {scalper_key['key_value']}", "User-Agent": "Go-http-client/1.1"},
-            json={"model": "gemini-4-carbon", "messages": [{"role": "user", "content": "resell"}]},
-        )
-        assert r_audit.status_code == 200
-
-        sec = client.get("/__zy/admin/model-security").json()
-        assert sec["mode"] == "audit"
-        assert any(u["discord_id"] == "6660001" and u["ua_flag_count"] == 1 for u in sec["flagged_users"])
-        assert any(o["user_agent"] == "Go-http-client/1.1" and o["verdict"] == "flagged" for o in sec["observed_uas"])
-
-        # 2. Switch to `denylist` mode -> OneAPI `Go-http-client/1.1` is blocked (403), SillyTavern `undici` passes (200)!
-        r_pol = client.post(
-            "/__zy/admin/model-security/policy",
-            headers=adm_headers,
-            json={"mode": "denylist"},
-        )
-        assert r_pol.status_code == 200 and r_pol.json()["mode"] == "denylist"
-
-        r_blocked = client.post(
-            "/v1/chat/completions",
-            headers={"Authorization": f"Bearer {scalper_key['key_value']}", "User-Agent": "Go-http-client/1.1"},
-            json={"model": "gemini-4-carbon", "messages": [{"role": "user", "content": "resell"}]},
-        )
-        assert r_blocked.status_code == 403
-        assert r_blocked.json()["error"]["type"] == "client_ua_blocked"
-
-        r_st_ok = client.post(
-            "/v1/chat/completions",
-            headers={"Authorization": f"Bearer {normal_key['key_value']}", "User-Agent": "undici"},
-            json={"model": "gemini-4-carbon", "messages": [{"role": "user", "content": "rp chat"}]},
-        )
-        assert r_st_ok.status_code == 200
-
-        # 3. Switch to `allowlist` mode -> unknown custom client blocked until one-click whitelisted via `quick-rule`
-        client.post("/__zy/admin/model-security/policy", headers=adm_headers, json={"mode": "allowlist"})
-        r_custom_deny = client.post(
-            "/v1/chat/completions",
-            headers={"Authorization": f"Bearer {normal_key['key_value']}", "User-Agent": "UnknownCustomClient/1.0"},
-            json={"model": "gemini-4-carbon", "messages": [{"role": "user", "content": "这是一条符合酒馆正常对话长度的角色扮演提示词文本。"}]},
-        )
-        assert r_custom_deny.status_code == 403
-
-        r_qr = client.post(
-            "/__zy/admin/model-security/quick-rule",
-            headers=adm_headers,
-            json={"action": "allow", "pattern": "UnknownCustomClient"},
-        )
-        assert r_qr.status_code == 200 and "UnknownCustomClient" in r_qr.json()["allowlist_patterns"]
-
-        r_custom_ok = client.post(
-            "/v1/chat/completions",
-            headers={"Authorization": f"Bearer {normal_key['key_value']}", "User-Agent": "UnknownCustomClient/1.0"},
-            json={"model": "gemini-4-carbon", "messages": [{"role": "user", "content": "这是一条符合酒馆正常对话长度的角色扮演提示词文本。"}]},
-        )
-        assert r_custom_ok.status_code == 200
-
-        # 4. Admin bans the flagged scalper from the Model Security panel -> immediately blocks key & revokes session
-        r_ban = client.post(
-            "/__zy/admin/model-security/users/6660001/action",
-            headers=adm_headers,
-            json={"action": "ban", "reason": "抓获接入 OneAPI 倒卖"},
-        )
-        assert r_ban.status_code == 200 and r_ban.json()["user"]["is_banned"] is True
-
-        r_after_ban = client.post(
-            "/v1/chat/completions",
-            headers={"Authorization": f"Bearer {scalper_key['key_value']}", "User-Agent": "Mozilla/5.0"},
-            json={"model": "gemini-4-carbon", "messages": [{"role": "user", "content": "try bypass"}]},
-        )
-        assert r_after_ban.status_code == 403
-        assert r_after_ban.json()["error"]["type"] == "account_banned"
+    monkeypatch.setenv("EGG_DATA_DIR", str(tmp_path))
+    store = zy_db.reset_store_for_test(tmp_path / "gateway" / "egg_relay.db")
+    did = "801001"
+    _, key = store.issue_or_get_discord_key(discord_id=did, username="member")
+    model = "pg-gemini-4-carbon"
+    store.grant_direct_ticket(did, model, 10)
+    base = time.time()
+    headers = {"Authorization": f"Bearer {key['key_value']}"}
+    tools = [{"type": "function", "function": {"name": "write_to_file"}}]
+    harness = "<environment_details>\n# Current Workspace\nprivate-example"
+    client = TestClient(gw.app)
+    monkeypatch.setattr(gw, "_client", _MockDiscordAndUpstreamClient())
+    assert not zy_db.inspect_coding_and_client_risk("SillyTavern", {
+        "messages": [{"role": "user", "content": harness}]}).blocked
+    for offset, ua, extra, count, signal in (
+        (0, "Claude-Code/1", {}, 1, "ua"),
+        (59, "Claude-Code/1", {}, 1, "ua"),
+        (60, "SillyTavern/1.12", {"tools": tools}, 2, "tools"),
+        (120, "SillyTavern/1.12", {"messages": [{"role": "developer", "content": harness}]}, 3, "harness"),
+    ):
+        with monkeypatch.context() as clock:
+            clock.setattr(time, "time", lambda: base + offset)
+            body = {"model": model, "messages": [{"role": "user", "content": "hello"}], **extra}
+            result = zy_db.inspect_coding_and_client_risk(ua, body)
+            assert result.blocked and result.signal_type == signal
+            response = client.post("/v1/chat/completions", headers={**headers, "User-Agent": ua}, json=body)
+        assert response.status_code == 403 and response.json()["error"]["type"] == "coding_client_blocked"
+        user = store.get_discord_user(did)
+        assert user["code_strike_count"] == count
+        assert user["last_code_strike_at"] == base + (count - 1) * 60
+        assert user["user_state"] == ("banned" if count == 3 else "risk")
+        assert user["last_risk_reason"] == result.risk_reason and "private-example" not in result.risk_reason
+        assert user["ua_flag_count"] == 0
+    assert user["ban_expires_at"] == user["banned_at"] + 7 * 86400
+    assert not store.get_discord_key(did)["enabled"]
+    with store._connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM observed_user_agents").fetchone()[0] == 0

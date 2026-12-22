@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock
+from dataclasses import replace
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
 
 from aistudio_api.api.app import app
 from aistudio_api.api.state import runtime_state
-from aistudio_api.application.account_rotator import AccountRotator
+from aistudio_api.application.account_rotator import AccountRotator, AccountStats
+from aistudio_api.config import settings
 from aistudio_api.application.account_service import AccountService
+from aistudio_api.domain.errors import RequestError, SessionExpiredError, UsageLimitExceeded
 from aistudio_api.infrastructure.account.account_store import AccountMeta, AccountStore
 from aistudio_api.infrastructure.gateway.session import GatewaySession
 
@@ -88,9 +91,59 @@ async def test_api_accounts_endpoint_headers():
             assert payload["region_emergency_stop"] is False
             data = payload["accounts"]
             assert data[0]["health_state"] == "healthy"
+            assert data[0]["last_auth_verified_at"] == 0.0
             assert isinstance(data, list)
             assert len(data) == 1
             assert data[0]["id"] == "acc_1"
+
+
+def test_auth_history_survives_errors_and_old_state():
+    stats = AccountStats.from_dict({"account_id": "acc_1", "last_used": 12})
+    assert stats.last_auth_verified_at == stats.last_success_ts == 0.0
+    stats.record_success("m")
+    verified = stats.last_auth_verified_at
+    assert verified == stats.last_success_ts > 0
+    stats.record_error("m")
+    stats.record_session_expired("m", reason="登录态已失效")
+    restored = AccountStats.from_dict(stats.to_dict())
+    assert restored.last_auth_verified_at == restored.last_success_ts == verified
+    assert restored.session_expired_reason == "登录态已失效"
+    restored.clear_cooldown(clear_auth_flags=True)
+    assert not restored.session_expired and not restored.session_expired_reason
+
+
+def test_standby_does_not_update_auth_history(monkeypatch, setup_mock_account_service):
+    monkeypatch.setenv("EGG_PEER_ROLE", "standby")
+    write = MagicMock()
+    monkeypatch.setattr("aistudio_api.application.account_rotator.atomic_write_json", write)
+    rotator = AccountRotator(setup_mock_account_service)
+    rotator.mark_auth_verified("acc_1", ts=123.5)
+    rotator.record_session_expired("acc_1")
+    rotator.record_success("acc_1")
+    rotator.save_state()
+    stats = rotator.get_account_stats("acc_1")
+    assert stats.last_auth_verified_at == 0.0 and not stats.session_expired
+    write.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_auth_history_persisted_and_exposed(monkeypatch, setup_mock_account_service):
+    monkeypatch.setenv("EGG_PEER_ROLE", "primary")
+    monkeypatch.setattr(settings, "persist_rotator", True)
+    rotator = AccountRotator(setup_mock_account_service)
+    rotator.mark_auth_verified("acc_1", ts=123.5)
+    rotator.mark_auth_verified("acc_1", ts=122.0)
+    assert rotator.get_account_stats("acc_1").total_requests == 0
+    rotator.record_session_expired("acc_1", reason="登录态已失效")
+    monkeypatch.setattr(runtime_state, "rotator", AccountRotator(setup_mock_account_service))
+    async with _client() as client:
+        rotation = (await client.get("/rotation")).json()["accounts"]["acc_1"]
+        account = (await client.get("/api/accounts")).json()["accounts"][0]
+    for row in (rotation, account):
+        assert row["last_auth_verified_at"] == 123.5
+        assert row["last_success_ts"] == 0.0
+        assert row["health_state"] == "session_expired"
+        assert row["session_expired_reason"] == "登录态已失效"
 
 
 @pytest.mark.asyncio
@@ -243,3 +296,96 @@ async def test_disabling_inactive_account_preserves_active_context(
     current = service.get_active_account()
     assert current is not None and current.id == active.id
     assert session.active_context is original_context
+
+
+@pytest.fixture
+def pong_client(monkeypatch, setup_mock_account_service):
+    monkeypatch.setenv("EGG_PEER_ROLE", "primary")
+    monkeypatch.setattr(settings, "persist_rotator", False)
+    service = setup_mock_account_service
+    first = service.list_accounts.return_value[0]
+    accounts = [first, replace(first, id="acc_2"), replace(first, id="off", enabled=False)]
+    service.list_accounts.return_value = accounts
+    service.get_account.side_effect = {a.id: a for a in accounts}.get
+    service.get_account_auth_path.return_value = "dummy.json"
+    service.is_cookie_generation_current.return_value = True
+    monkeypatch.setattr(
+        "aistudio_api.api.routes_accounts.load_cookies_from_auth_file",
+        lambda path: {"SID": "test"},
+    )
+    client = AsyncMock()
+    client.generate_content.return_value = MagicMock(text="PONG")
+    monkeypatch.setattr(runtime_state, "client", client)
+    monkeypatch.setattr(runtime_state, "rotator", AccountRotator(service))
+    return client
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["healthy", "session_expired", "verification_required", "cooldown"])
+async def test_probe_pong_success(pong_client, state):
+    rotator = runtime_state.rotator
+    model = "gemini-3.1-pro-preview"
+    rotator.record_success("acc_1", model, usage={"total_tokens": 10})
+    stats = rotator.get_account_stats("acc_1")
+    stats.last_auth_verified_at = 123.0
+    if state == "session_expired":
+        rotator.record_session_expired("acc_1", model, reason="expired")
+    elif state == "verification_required":
+        rotator.record_verification_required("acc_1", "verify")
+    elif state == "cooldown":
+        rotator.record_rate_limited("acc_1", model, reset_seconds=600)
+    before = rotator.get_account_rows()["acc_1"]
+    assert before["health_state"] == state
+    if state != "healthy":
+        pong_client.generate_content.return_value.text = ' "PoNg!"\n'
+    async with _client() as client:
+        response = await client.post("/api/accounts/acc_1/probe-pong")
+    assert response.status_code == 200
+    result = response.json()
+    assert result["ok"] is True and result["status_code"] == 200
+    assert result["health_state"] == "healthy"
+    assert stats.last_auth_verified_at > 123.0
+    assert not stats.session_expired_reason
+    after = rotator.get_account_rows()["acc_1"]
+    assert after["today_total_requests"] == before["today_total_requests"] > 0
+    assert after["today_total_tokens"] == before["today_total_tokens"]
+    pong_client.generate_content.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [RequestError(401), SessionExpiredError("expired")])
+async def test_probe_pong_session_expired(pong_client, error):
+    pong_client.generate_content.side_effect = error
+    async with _client() as client:
+        result = (await client.post("/api/accounts/acc_1/probe-pong")).json()
+    assert result["ok"] is False and result["status_code"] == 401
+    assert result["health_state"] == "session_expired"
+    stats = runtime_state.rotator.get_account_stats("acc_1")
+    assert stats.session_expired
+    assert stats.session_expired_reason == "一键真推理测活发现登录态已失效"
+    assert stats.last_auth_verified_at == 0
+    pong_client.generate_content.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_probe_pong_rate_limited(pong_client):
+    pong_client.generate_content.side_effect = UsageLimitExceeded("Quota resets in 10 minutes")
+    async with _client() as client:
+        result = (await client.post("/api/accounts/acc_1/probe-pong")).json()
+    assert result["ok"] is False and result["status_code"] == 429
+    assert result["health_state"] == "cooldown"
+    assert runtime_state.rotator.get_account_stats("acc_1").total_rate_limited == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ids", [["acc_2"], None])
+async def test_probe_pong_batch(pong_client, ids):
+    kwargs = {"json": {"account_ids": ids}} if ids is not None else {}
+    async with _client() as client:
+        response = await client.post("/api/accounts/probe-pong", **kwargs)
+    assert response.status_code == 200
+    data = response.json()
+    assert data["ok"] is True
+    expected = ids if ids is not None else ["acc_1", "acc_2"]
+    assert [row["account_id"] for row in data["results"]] == expected
+    assert pong_client.generate_content.await_count == len(expected)

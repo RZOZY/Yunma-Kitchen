@@ -30,6 +30,7 @@ from urllib.parse import urlencode
 import httpx
 
 from .db import ZyStore, get_store
+from ._db.standing import PermanentBanError
 from .rate_limit import SlidingWindowRateLimiter
 from .token_crypto import get_portal_secret
 
@@ -55,6 +56,7 @@ class GuildAuthResult:
     reason_code: str = ""
     reason: str = ""
     transient_error: bool = False
+    primary_role: dict[str, str] | None = None
 
 
 @dataclass
@@ -146,6 +148,8 @@ def _evaluate_member_object(
     role_set = set(roles)
 
     blocked_roles = set(parse_id_list(store.get_setting("discord_blocked_role_ids", "")))
+    definitions = store.primary_roles()
+    blocked_roles.update(r["role_id"] for r in definitions if r["access"] == "blocked")
     if blocked_roles and (role_set & blocked_roles):
         return GuildAuthResult(
             allowed=False,
@@ -156,6 +160,7 @@ def _evaluate_member_object(
         )
 
     required_roles = set(parse_id_list(store.get_setting("discord_required_role_ids", "")))
+    required_roles.update(r["role_id"] for r in definitions if r["access"] == "required")
     if required_roles and not (role_set & required_roles):
         return GuildAuthResult(
             allowed=False,
@@ -180,6 +185,7 @@ def _evaluate_member_object(
         guild_id=guild_id,
         roles=roles,
         tier_id=chosen_tier,
+        primary_role=store.resolve_primary_role(roles, definitions),
     )
 
 
@@ -206,7 +212,6 @@ class OAuthGuildMemberReadProvider:
         headers = {"Authorization": f"Bearer {access_token}"}
         last_rejection: GuildAuthResult | None = None
         saw_transient = False
-        saw_not_found = False
 
         for gid in allowed_guild_ids:
             try:
@@ -226,9 +231,13 @@ class OAuthGuildMemberReadProvider:
                 continue
 
             if resp.status_code == 200:
-                member = resp.json() if resp.content else {}
-                if not isinstance(member, dict):
-                    member = {}
+                try:
+                    member = resp.json()
+                except ValueError:
+                    member = None
+                if not isinstance(member, dict) or not isinstance(member.get("roles"), list):
+                    saw_transient = True
+                    continue
                 eval_res = _evaluate_member_object(member, guild_id=gid, store=store)
                 if eval_res.allowed:
                     return eval_res
@@ -246,11 +255,12 @@ class OAuthGuildMemberReadProvider:
                     # Probe legacy /users/@me/guilds fallback when no role rules are enforced
                     req_roles = parse_id_list(store.get_setting("discord_required_role_ids", ""))
                     blk_roles = parse_id_list(store.get_setting("discord_blocked_role_ids", ""))
-                    if not req_roles and not blk_roles:
+                    if not req_roles and not blk_roles and not any(
+                        r["access"] != "normal" for r in store.primary_roles()
+                    ):
                         legacy = await _try_legacy_guilds_list(client, headers, allowed_guild_ids)
                         if legacy is not None:
                             return legacy
-                saw_not_found = True
                 continue
 
             if resp.status_code in (401, 403):
@@ -269,16 +279,10 @@ class OAuthGuildMemberReadProvider:
                 transient_error=True,
             )
 
-        if last_rejection is not None and not saw_transient:
-            return last_rejection
-        if saw_transient and not saw_not_found and last_rejection is not None:
-            return last_rejection
-        if last_rejection is not None and last_rejection.reason_code in (
-            "guild_pending",
-            "guild_muted",
-            "role_blocked",
-            "role_required",
-        ):
+        if saw_transient:
+            return GuildAuthResult(False, reason_code="discord_api_error",
+                                   reason="Discord 暂时无法完成成员核验。", transient_error=True)
+        if last_rejection is not None:
             return last_rejection
         return GuildAuthResult(
             allowed=False,
@@ -352,9 +356,15 @@ class BotRoleTierProvider:
                     transient_error=True,
                 )
             if resp.status_code == 200:
-                member = resp.json() if resp.content else {}
+                try:
+                    member = resp.json()
+                except ValueError:
+                    member = None
+                if not isinstance(member, dict) or not isinstance(member.get("roles"), list):
+                    return GuildAuthResult(False, reason_code="discord_api_error",
+                                           reason="Discord 成员信息缺失，请稍后重试。", transient_error=True)
                 eval_res = _evaluate_member_object(
-                    member if isinstance(member, dict) else {},
+                    member,
                     guild_id=gid,
                     store=store,
                 )
@@ -366,7 +376,7 @@ class BotRoleTierProvider:
                     allowed=False,
                     reason_code="discord_api_error",
                     reason=f"Bot 查询群成员失败（HTTP {resp.status_code}）",
-                    transient_error=resp.status_code >= 500 or resp.status_code == 429,
+                    transient_error=True,
                 )
         if last_rejection is not None:
             return last_rejection
@@ -635,16 +645,21 @@ async def complete_discord_oauth_detailed(
             message="无法识别 Discord 用户 ID。",
         )
 
-    # Pre-check ban status before issuing/activating anything
+    standing = store.get_standing(discord_id)
+    if standing.get("permanent_banned") or standing.get("ban_count", 0) >= 3:
+        return OAuthOutcome(False, "permanent_banned", str(PermanentBanError()))
+    if store.is_maintenance_closed() and not store.is_admin_discord(discord_id):
+        return OAuthOutcome(False, "site_maintenance", store.get_maintenance_message())
     existing_u = store.get_discord_user(discord_id)
-    if existing_u and existing_u.get("is_banned"):
-        reason = f"（{existing_u['ban_reason']}）" if existing_u.get("ban_reason") else ""
-        return OAuthOutcome(
-            ok=False,
-            reason_code="account_banned",
-            message=f"你的账号已被管理员限制使用公益站{reason}。",
-            user=existing_u,
-        )
+    if existing_u and existing_u["is_banned"]:
+        info = store.ban_info(existing_u)
+        if time.time() < info["ban_expires_at"] or info["active_appeal"]:
+            # Authenticate for the appeal-only portal without renewing the lease or issuing a key.
+            return OAuthOutcome(True, "account_banned", "账号封禁中，可查看或提交申诉。", user=existing_u)
+        store.tick_lottery_and_audits()
+        if store.get_standing(discord_id).get("permanent_banned"):
+            return OAuthOutcome(False, "permanent_banned", str(PermanentBanError()))
+        return OAuthOutcome(False, "account_banned", "封禁申诉期已结束，请重新登录。")
 
     allowed_guilds = parse_allowed_guild_ids(
         store.get_setting("discord_allowed_guild_ids", "")
@@ -664,19 +679,26 @@ async def complete_discord_oauth_detailed(
             message=auth_res.reason or "未通过社区服务器成员与身份组核验。",
         )
 
-    user, key_row = store.issue_or_get_discord_key(
-        discord_id=discord_id,
-        username=username,
-        global_name=global_name,
-        avatar=avatar,
-        guild_id=auth_res.guild_id,
-        roles=auth_res.roles,
-        resolved_tier_id=auth_res.tier_id,
-        access_token=access_token,
-        refresh_token=refresh_token,
-        token_expires_at=time.time() + max(60, expires_in),
-        activate_lease=True,
-    )
+    try:
+        user, key_row = store.issue_or_get_discord_key(
+            discord_id=discord_id,
+            username=username,
+            global_name=global_name,
+            avatar=avatar,
+            guild_id=auth_res.guild_id,
+            roles=auth_res.roles,
+            resolved_tier_id=auth_res.tier_id,
+            access_token=access_token,
+            refresh_token=refresh_token,
+            token_expires_at=time.time() + max(60, expires_in),
+            activate_lease=True,
+        )
+    except PermanentBanError as exc:
+        return OAuthOutcome(False, exc.reason_code, str(exc))
+    except ValueError as exc:
+        if str(exc) != "account_banned":
+            raise
+        return OAuthOutcome(False, "account_banned", "账号已被封禁。")
     if user.get("is_banned"):
         reason = f"（{user['ban_reason']}）" if user.get("ban_reason") else ""
         return OAuthOutcome(
@@ -785,7 +807,7 @@ async def reverify_discord_user(
     """Silently re-verify a Discord user's guild membership & roles using their encrypted OAuth token.
 
     - Serialized per `discord_id` via `asyncio.Lock` so rotating `refresh_token` never races.
-    - Definitively revokes user (`guild_status='revoked'`) if they left the server, lost required roles,
+    - Deletes the live user and key if they left the server, lost required roles,
       got muted/blocked, or revoked OAuth consent in Discord.
     - Fails open on transient Discord network/5xx/429 outages so legitimate users are never falsely kicked.
     """
@@ -808,6 +830,11 @@ async def reverify_discord_user(
             )
 
         now = time.time()
+        if store.is_admin_discord(did):
+            return ReverifyOutcome(ok=True, active=True, skipped=True, user=user)
+        if now >= user["activated_until"]:
+            store.kick_delete(did, reason="lease_expired", now=now, session_ver=user["session_ver"])
+            return ReverifyOutcome(ok=True, active=False, reason_code="lease_expired", message="租约已过期。")
         try:
             reverify_hours = float(store.get_setting("discord_reverify_hours", "24") or "24")
         except ValueError:
@@ -816,10 +843,6 @@ async def reverify_discord_user(
         if not force:
             if reverify_hours <= 0:
                 return ReverifyOutcome(ok=True, active=(user.get("guild_status") == "active"), skipped=True, user=user)
-            last_checked = max(
-                float(user.get("guild_verified_at") or 0.0),
-                float(user.get("reverify_backoff_until") or 0.0) - TRANSIENT_REVERIFY_BACKOFF_SECONDS,
-            )
             if float(user.get("reverify_backoff_until") or 0.0) > now:
                 return ReverifyOutcome(ok=True, active=(user.get("guild_status") == "active"), skipped=True, user=user)
             if (now - float(user.get("guild_verified_at") or 0.0)) < (reverify_hours * 3600.0):
@@ -857,18 +880,12 @@ async def reverify_discord_user(
                 if new_acc:
                     access_token = new_acc
                 elif is_perm:
-                    updated = store.set_discord_guild_status(
-                        did,
-                        guild_status="revoked",
-                        revoke_reason=err_msg,
-                        clear_tokens=True,
-                    )
+                    store.kick_delete(did, reason="guild_revoked", session_ver=user["session_ver"])
                     return ReverifyOutcome(
                         ok=True,
                         active=False,
                         reason_code="oauth_revoked",
                         message=err_msg,
-                        user=updated,
                     )
                 else:
                     store.bump_discord_reverify_backoff(did, now + TRANSIENT_REVERIFY_BACKOFF_SECONDS)
@@ -912,18 +929,12 @@ async def reverify_discord_user(
                     store=store,
                 )
             elif is_perm:
-                updated = store.set_discord_guild_status(
-                    did,
-                    guild_status="revoked",
-                    revoke_reason=err_msg,
-                    clear_tokens=True,
-                )
+                store.kick_delete(did, reason="guild_revoked", session_ver=user["session_ver"])
                 return ReverifyOutcome(
                     ok=True,
                     active=False,
                     reason_code="oauth_revoked",
                     message=err_msg,
-                    user=updated,
                 )
             else:
                 store.bump_discord_reverify_backoff(did, now + TRANSIENT_REVERIFY_BACKOFF_SECONDS)
@@ -962,19 +973,16 @@ async def reverify_discord_user(
                 user=user,
             )
 
-        # Definitive failure: left guild, pending, muted, missing required role, or hit blocked role
-        updated = store.set_discord_guild_status(
-            did,
-            guild_status="revoked",
-            revoke_reason=auth_res.reason or "未通过社区服务器成员复核",
-            clear_tokens=(auth_res.reason_code == "oauth_revoked"),
-        )
+        # Ignore stale checks that completed after a new OAuth login.
+        current = store.get_discord_user(did)
+        if current and current["activated_at"] != user["activated_at"]:
+            return ReverifyOutcome(ok=True, active=True, skipped=True, user=current)
+        store.kick_delete(did, reason="guild_revoked", session_ver=user["session_ver"])
         return ReverifyOutcome(
             ok=True,
             active=False,
             reason_code=auth_res.reason_code or "guild_revoked",
             message=auth_res.reason or "未通过社区服务器成员复核",
-            user=updated,
         )
 
 
@@ -991,7 +999,7 @@ def maybe_schedule_background_reverify(
     if not did:
         return
     user = store.get_discord_user(did)
-    if not user or user.get("is_banned") or user.get("guild_status") != "active":
+    if not user or user.get("is_banned") or user.get("guild_status") != "active" or store.is_admin_discord(did):
         return
     try:
         reverify_hours = float(store.get_setting("discord_reverify_hours", "24") or "24")

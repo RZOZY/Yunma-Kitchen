@@ -54,8 +54,8 @@ class TestDirectCacheModel(unittest.TestCase):
             "中转站",
         )
         self.assertEqual(
-            response_cache.normalize_model("流式扛截断-gemini-3.8-flash-缓存"),
-            "gemini-3.8-flash",
+            response_cache.normalize_model("流式扛截断-gemini-4-neon-缓存"),
+            "gemini-4-neon",
         )
         self.assertEqual(
             response_cache.normalize_model("抗截断-moon-gemini-4-neon-缓存"),
@@ -64,7 +64,7 @@ class TestDirectCacheModel(unittest.TestCase):
 
     def test_models_exposes_cache_variant_only_for_direct(self) -> None:
         fake_models = [
-            {"id": "gemini-3.8-flash", "name": "models/gemini-3.8-flash"},
+            {"id": "gemini-4-neon", "name": "models/gemini-4-neon"},
         ]
         with patch(
             "aistudio_api.infrastructure.gateway.model_discovery.model_discovery.get_models",
@@ -78,8 +78,8 @@ class TestDirectCacheModel(unittest.TestCase):
             r_direct = client.get("/v1/models", headers={"host": "127.0.0.1:8080"})
             self.assertEqual(r_direct.status_code, 200)
             ids_direct = [m["id"] for m in r_direct.json()["data"]]
-            self.assertIn("pg-gemini-3.8-flash", ids_direct)
-            self.assertIn("pg-gemini-3.8-flash-缓存", ids_direct)
+            self.assertIn("pg-gemini-4-neon", ids_direct)
+            self.assertIn("pg-gemini-4-neon-缓存", ids_direct)
 
             r_relay = client.get(
                 "/v1/models",
@@ -87,7 +87,7 @@ class TestDirectCacheModel(unittest.TestCase):
             )
             self.assertEqual(r_relay.status_code, 200)
             ids_relay = [m["id"] for m in r_relay.json()["data"]]
-            self.assertIn("pg-gemini-3.8-flash", ids_relay)
+            self.assertIn("pg-gemini-4-neon", ids_relay)
             self.assertFalse(any(mid.endswith("-缓存") for mid in ids_relay))
 
     def test_cache_model_replay_and_only_direct_saves(self) -> None:
@@ -96,16 +96,16 @@ class TestDirectCacheModel(unittest.TestCase):
         miss = client.post(
             "/v1/chat/completions",
             headers={"host": "127.0.0.1:8080"},
-            json={"model": "gemini-3.8-flash-缓存", "messages": [{"role": "user", "content": "hi"}]},
+            json={"model": "gemini-4-neon-缓存", "messages": [{"role": "user", "content": "hi"}]},
         )
         self.assertEqual(miss.status_code, 404)
 
         # 保存后可通过 -缓存 直接提取（非流与流式）
-        response_cache.save("gemini-3.8-flash", "hello direct cache", finish_reason="STOP")
+        response_cache.save("gemini-4-neon", "hello direct cache", finish_reason="STOP")
         hit_ns = client.post(
             "/v1/chat/completions",
             headers={"host": "127.0.0.1:8080"},
-            json={"model": "gemini-3.8-flash-缓存", "messages": [{"role": "user", "content": "hi"}]},
+            json={"model": "gemini-4-neon-缓存", "messages": [{"role": "user", "content": "hi"}]},
         )
         self.assertEqual(hit_ns.status_code, 200)
         self.assertEqual(hit_ns.headers.get("X-Aistudio-Cache"), "hit")
@@ -115,7 +115,7 @@ class TestDirectCacheModel(unittest.TestCase):
             "/v1/chat/completions",
             headers={"host": "127.0.0.1:8080"},
             json={
-                "model": "gemini-3.8-flash-缓存",
+                "model": "gemini-4-neon-缓存",
                 "stream": True,
                 "messages": [{"role": "user", "content": "hi"}],
             },

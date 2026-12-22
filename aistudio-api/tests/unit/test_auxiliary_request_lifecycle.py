@@ -94,6 +94,7 @@ def _account_service() -> tuple[MagicMock, AccountMeta, AccountMeta, list[Accoun
             name=name,
             email=None,
             created_at="2026-11-15",
+            tier="Pro",
             cookie_id="cookie-" + name,
         )
         for name in ("account-a", "account-b")
@@ -255,7 +256,7 @@ async def test_decision_replay_revalidates_cached_account_context(
             elif changed == "auth_user":
                 first.auth_user = "2"
             else:
-                first.tier = "Pro"
+                first.tier = "Ultra"
             raise AuthError("permission denied")
         assert kwargs["prepared"] is not original
         return _decision_success()
@@ -296,7 +297,7 @@ async def _invoke(kind: str, client: AIStudioClient) -> object:
     if kind == "decisions":
         return await gemini.handle_gemini_decisions(_decision_request(), client)
     return await gemini.handle_gemini_count_tokens(
-        "gemini-3.8-flash", _count_request(), client
+        "gemini-4-neon", _count_request(), client
     )
 
 
@@ -345,11 +346,11 @@ async def test_count_tokens_error_uses_pre_request_account_snapshot(
         assert switch_args.kwargs["failed_account_id"] == first.id
         if isinstance(failure, UsageLimitExceeded):
             rotator.record_rate_limited.assert_called_once_with(
-                first.id, model="models/gemini-3.8-flash", message=str(failure)
+                first.id, model="models/gemini-4-neon", message=str(failure)
             )
         else:
             rotator.record_error.assert_called_once_with(
-                first.id, model="models/gemini-3.8-flash"
+                first.id, model="models/gemini-4-neon"
             )
 
 
@@ -426,7 +427,7 @@ async def test_count_tokens_old_401_does_not_disable_reimported_generation(
     ready_client.count_tokens.side_effect = request
 
     response = await gemini.handle_gemini_count_tokens(
-        "gemini-3.8-flash", _count_request(), ready_client
+        "gemini-4-neon", _count_request(), ready_client
     )
 
     assert response.totalTokens == 3
@@ -461,7 +462,7 @@ async def test_count_tokens_rejects_unsupported_fields_in_both_inputs(
             transport=httpx.ASGITransport(app=app), base_url="http://testserver"
         ) as client:
             response = await client.post(
-                "/v1beta/models/gemini-3.8-flash:countTokens", json=payload
+                "/v1beta/models/gemini-4-neon:countTokens", json=payload
             )
     finally:
         app.dependency_overrides.clear()
@@ -492,7 +493,7 @@ async def test_count_tokens_empty_optional_fields_keep_contents_contract(
             transport=httpx.ASGITransport(app=app), base_url="http://testserver"
         ) as client:
             response = await client.post(
-                "/v1beta/models/gemini-3.8-flash:countTokens", json=payload
+                "/v1beta/models/gemini-4-neon:countTokens", json=payload
             )
     finally:
         app.dependency_overrides.clear()
@@ -516,12 +517,14 @@ async def test_completed_account_a_never_clears_account_b_penalties(
         name="虚构账户 A",
         email=None,
         storage_state={"cookies": []},
+        tier="Pro",
         cookie_id="synthetic-cookie-a",
     )
     second = store.save_account(
         name="虚构账户 B",
         email=None,
         storage_state={"cookies": []},
+        tier="Pro",
         cookie_id="synthetic-cookie-b",
     )
     active = [first]
@@ -534,7 +537,7 @@ async def test_completed_account_a_never_clears_account_b_penalties(
     )
     rotator = AccountRotator(store)
     model = (
-        "models/gemini-decision-1" if kind == "decisions" else "models/gemini-3.8-flash"
+        "models/gemini-decision-1" if kind == "decisions" else "models/gemini-4-neon"
     )
     rotator.record_auth_error(second.id, model=model)
     rotator.record_auth_error(second.id, model=model)
@@ -581,7 +584,7 @@ async def test_completed_account_a_never_clears_account_b_penalties(
             {"contents": [{"parts": [{"text": "Synthetic input."}]}]}
         )
         response = await gemini.handle_gemini_generate_content(
-            "gemini-3.8-flash", request, ready_client, stream=kind == "stream"
+            "gemini-4-neon", request, ready_client, stream=kind == "stream"
         )
         if kind == "stream":
             assert isinstance(response, StreamingResponse)
@@ -691,7 +694,7 @@ async def test_preparation_failure_keeps_original_account_snapshot(
     )
     ready_client.stream_generate_content = MagicMock(side_effect=stream)
     model = (
-        "models/gemini-decision-1" if kind == "decisions" else "models/gemini-3.8-flash"
+        "models/gemini-decision-1" if kind == "decisions" else "models/gemini-4-neon"
     )
 
     async def invoke() -> object:
@@ -703,7 +706,7 @@ async def test_preparation_failure_keeps_original_account_snapshot(
             {"contents": [{"parts": [{"text": "Synthetic input."}]}]}
         )
         result = await gemini.handle_gemini_generate_content(
-            "gemini-3.8-flash", request, ready_client, stream=kind == "stream"
+            "gemini-4-neon", request, ready_client, stream=kind == "stream"
         )
         if isinstance(result, StreamingResponse):
             return [chunk async for chunk in result.body_iterator]

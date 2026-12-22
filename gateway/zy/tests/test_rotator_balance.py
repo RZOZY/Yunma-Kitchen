@@ -56,17 +56,17 @@ tier_quotas:
     neon_models:
       match: {contains: ["neon"]}
       daily_limit: 50
-    hydrogen_models:
-      match: {contains: ["hydrogen"]}
-      daily_limit: 100
+    pro_preview_models:
+      match: {contains: ["3.1-pro-preview"]}
+      daily_limit: 50
     default_limit: 50
   Ultra:
     neon_models:
       match: {contains: ["neon"]}
       daily_limit: 100
-    hydrogen_models:
-      match: {contains: ["hydrogen"]}
-      daily_limit: 150
+    pro_preview_models:
+      match: {contains: ["3.1-pro-preview"]}
+      daily_limit: 100
     carbon_models:
       match: {contains: ["carbon"]}
       daily_limit: 150
@@ -98,15 +98,15 @@ tier_quotas:
     assert counts["acc_ultra"] == 20
 
     # Cool down Neon on acc_pro -> Neon must go exclusively to acc_ultra,
-    # while Hydrogen on acc_pro MUST remain fully available!
+    # while 3.1 Pro Preview on acc_pro MUST remain fully available!
     rotator.record_rate_limited("acc_pro", model="gemini-4-neon", message="daily quota exhausted")
     for _ in range(3):
         picked_neon = asyncio.run(rotator.get_next_account(model="gemini-4-neon"))
         assert picked_neon is not None and picked_neon.id == "acc_ultra"
 
-    assert rotator.is_account_available("acc_pro", model="gemini-4-hydrogen") is True
-    picked_h = asyncio.run(rotator.get_next_account(model="gemini-4-hydrogen"))
-    assert picked_h is not None and picked_h.id in ("acc_pro", "acc_ultra")
+    assert rotator.is_account_available("acc_pro", model="gemini-3.1-pro-preview") is True
+    picked_preview = asyncio.run(rotator.get_next_account(model="gemini-3.1-pro-preview"))
+    assert picked_preview is not None and picked_preview.id in ("acc_pro", "acc_ultra")
 
     # Verify Quota Matrix output (including tier gating and token limits)
     matrix = rotator.get_quota_matrix()
@@ -119,7 +119,9 @@ tier_quotas:
     assert ultra_row["models"]["gemini-4-carbon"]["supported"] is True
     assert pro_row["models"]["gemini-4-neon"]["used"] == 11  # 10 success + 1 rate_limited
     assert pro_row["models"]["gemini-4-neon"]["available"] is False
-    assert pro_row["models"]["gemini-4-hydrogen"]["available"] is True
+    assert pro_row["models"]["gemini-3.1-pro-preview"]["available"] is True
+    assert pro_row["models"]["gemini-3.1-pro-preview"]["limit"] == 50
+    assert ultra_row["models"]["gemini-3.1-pro-preview"]["limit"] == 100
 
 
 def test_default_protect_ultra_tier_reserves_ultra_until_pro_busy_or_exhausted(

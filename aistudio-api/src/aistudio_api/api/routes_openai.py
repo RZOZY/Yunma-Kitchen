@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
 import time
@@ -324,9 +325,13 @@ async def chat_completions(
     from aistudio_api.application.gggateway_catalog import is_excluded_upstream_model
 
     if is_excluded_upstream_model(real_model):
-        return _openai_error(400, "该小模型已下架，请切换至 pg-gemini-3.8-flash 及以上主力模型。", "model_retired")
+        return _openai_error(400, "该模型已下架，请切换至 pg-gemini-3.1-pro-preview 及以上主力模型。", "model_retired")
 
-    client = get_client()
+    # 缓存和独立上游无需本地客户端，在分流后再解析依赖。
+    client_factory = request.app.dependency_overrides.get(get_client, get_client)
+    client = client_factory()
+    if inspect.isawaitable(client):
+        client = await client
     try:
         model, gemini_payload, _meta = openai_to_gemini_request(body, api_key=req_api_key)
     except ValueError as exc:

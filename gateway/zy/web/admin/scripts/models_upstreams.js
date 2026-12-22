@@ -15,9 +15,11 @@ const LOT_PRESETS = {
 const LOT_ICON_CHECK = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 5 5 9-10"/></svg>';
 function lotEl(id) { return document.getElementById(id); }
 
+const FLAGSHIP_BUCKETS = ['pg-gemini-4-carbon', 'pg-gemini-4-neon', 'pg-gemini-3.1-pro-preview'];
 function setLotMode(on) {
   const el = lotEl('lot_enabled');
-  if (el) el.value = on ? '1' : '0';
+  if (el) el.value = '1';
+  if (!on) toast('固定直扣已下线，统一按四锅摇号');
   syncLotUi();
 }
 function setLotPreset(key, val) {
@@ -233,33 +235,41 @@ function renderAdminLotteryPanel(lot) {
   const grants = lot.today_grants || [];
   document.getElementById('lotActivityCounts').textContent = `${apps.length} 报名 · ${grants.length} 中签`;
   const appStMap = { pending: ['b-primary', '待开奖'], won: ['b-ok', '已中签'], lost: ['b-dim', '未中签'], cancelled: ['b-dim', '已撤回'], disqualified: ['b-err', '取消资格'] };
+  const lotName = x => escAttr(x.global_name || x.username || '成员');
   document.getElementById('lotAppsTable').innerHTML =
-    '<thead><tr><th class="tc">锅次</th><th>成员</th><th class="tc">模型池</th><th class="tc">申请量</th><th class="tc">权重</th><th class="tc">中签量</th><th class="tc">状态</th></tr></thead><tbody>' +
+    '<colgroup><col style="width:11%" /><col style="width:21%" /><col style="width:22%" /><col style="width:11%" /><col style="width:11%" /><col style="width:11%" /><col style="width:13%" /></colgroup>' +
+    '<thead><tr><th class="tc">锅次</th><th class="tc">成员</th><th class="tc">模型</th><th class="tc">申请量</th><th class="tc">权重</th><th class="tc">中签量</th><th class="tc">状态</th></tr></thead><tbody>' +
     (apps.map(a => {
-      const [cls, txt] = appStMap[a.status] || ['b-dim', a.status];
+      const [cls, txt] = appStMap[a.status] || ['b-dim', String(a.status || '--')];
       const wVal = Number(a.final_weight || a.weight_preview || 0).toFixed(3);
       return `<tr>
-        <td class="tc nowrap"><span class="badge b-dim">第${a.window_idx}锅</span></td>
-        <td><b>${escAttr(a.global_name || a.username)}</b><div class="muted mono" style="font-size:0.73rem;">${escAttr(a.discord_id)}</div></td>
-        <td class="tc nowrap"><span class="badge b-primary">${escAttr(a.bucket_id)}</span></td>
-        <td class="tc tnum nowrap">${a.requested_quota}</td>
-        <td class="tc tnum nowrap">${wVal}</td>
-        <td class="tc tnum nowrap"><b>${a.granted_quota || 0}</b></td>
-        <td class="tc nowrap"><span class="badge ${cls}">${txt}</span></td>
+        <td class="tc nowrap"><span class="badge b-dim">第${escAttr(a.window_idx)}锅</span></td>
+        <td class="tc"><b>${lotName(a)}</b></td>
+        <td class="tc nowrap"><span class="badge b-primary mono">${escAttr(a.bucket_id || '--')}</span></td>
+        <td class="tc tnum nowrap">${escAttr(Number(a.requested_quota) || 0)}</td>
+        <td class="tc tnum nowrap">${escAttr(wVal)}</td>
+        <td class="tc tnum nowrap"><b>${escAttr(Number(a.granted_quota) || 0)}</b></td>
+        <td class="tc nowrap"><span class="badge ${cls}">${escAttr(txt)}</span></td>
       </tr>`;
     }).join('') || '<tr><td colspan="7" class="muted tc">今日暂无报名记录</td></tr>') + '</tbody>';
 
+  const grantStMap = { active: ['b-ok', '生效中'], expired: ['b-dim', '已过期'], revoked: ['b-err', '已吊销'], returned: ['b-dim', '已退回'], exhausted: ['b-dim', '已用完'] };
   document.getElementById('lotGrantsTable').innerHTML =
-    '<thead><tr><th class="tc">锅次</th><th>成员</th><th class="tc">模型池</th><th class="tc">已用 / 发放</th><th class="tc">退回</th><th class="tc">水字告警</th><th class="tc">状态</th></tr></thead><tbody>' +
-    (grants.map(g => `<tr>
-      <td class="tc nowrap"><span class="badge b-dim">${g.window_idx > 0 ? '第' + g.window_idx + '锅' : '直发'}</span></td>
-      <td><b>${escAttr(g.global_name || g.username)}</b><div class="muted mono" style="font-size:0.73rem;">${escAttr(g.discord_id)}</div></td>
-      <td class="tc nowrap"><span class="badge b-primary">${escAttr(g.bucket_id)}</span></td>
-      <td class="tc tnum nowrap">${g.used_valid} / ${g.granted_quota}</td>
-      <td class="tc tnum nowrap">${g.returned_quota || 0}</td>
-      <td class="tc tnum nowrap">${g.junk_strikes > 0 ? `<span class="badge b-err">${g.junk_strikes}</span>` : '<span class="muted">0</span>'}</td>
-      <td class="tc nowrap"><span class="badge ${g.status === 'active' ? 'b-ok' : 'b-dim'}">${escAttr(g.status)}</span></td>
-    </tr>`).join('') || '<tr><td colspan="7" class="muted tc">今日暂无饭票发放记录</td></tr>') + '</tbody>';
+    '<colgroup><col style="width:11%" /><col style="width:21%" /><col style="width:22%" /><col style="width:13%" /><col style="width:10%" /><col style="width:10%" /><col style="width:13%" /></colgroup>' +
+    '<thead><tr><th class="tc">锅次</th><th class="tc">成员</th><th class="tc">模型</th><th class="tc">已用 / 发放</th><th class="tc">退回</th><th class="tc">水字告警</th><th class="tc">状态</th></tr></thead><tbody>' +
+    (grants.map(g => {
+      const [gCls, gTxt] = grantStMap[g.status] || ['b-dim', String(g.status || '--')];
+      const junk = Number(g.junk_strikes) || 0;
+      return `<tr>
+      <td class="tc nowrap"><span class="badge b-dim">${Number(g.window_idx) > 0 ? '第' + escAttr(g.window_idx) + '锅' : '直发'}</span></td>
+      <td class="tc"><b>${lotName(g)}</b></td>
+      <td class="tc nowrap"><span class="badge b-primary mono">${escAttr(g.bucket_id || '--')}</span></td>
+      <td class="tc tnum nowrap">${escAttr(Number(g.used_valid) || 0)} / ${escAttr(Number(g.granted_quota) || 0)}</td>
+      <td class="tc tnum nowrap">${escAttr(Number(g.returned_quota) || 0)}</td>
+      <td class="tc tnum nowrap">${junk > 0 ? `<span class="badge b-err">${junk}</span>` : '<span class="muted">0</span>'}</td>
+      <td class="tc nowrap"><span class="badge ${gCls}">${escAttr(gTxt)}</span></td>
+    </tr>`;
+    }).join('') || '<tr><td colspan="7" class="muted tc">今日暂无饭票发放记录</td></tr>') + '</tbody>';
 }
 
 async function saveLotteryConfig() {
@@ -308,7 +318,8 @@ async function settleLotteryNow() {
 
 function openGrantDirectModal() {
   const sel = document.getElementById('gdBucketId');
-  sel.innerHTML = (window._BUCKETS || []).map(b =>
+  const gdList = (window._BUCKETS || []).length ? window._BUCKETS : FLAGSHIP_BUCKETS.map(id => ({ id }));
+  sel.innerHTML = gdList.map(b =>
     `<option value="${escAttr(b.id)}">${escAttr(b.display_name || b.id)}</option>`
   ).join('');
   document.getElementById('gdDiscordId').value = '';
@@ -332,6 +343,80 @@ async function submitGrantDirect() {
   } catch (e) { toast(e.message); }
 }
 
+/* --- 模型池卡片：纯展示 + 点选唤醒底部操作栏 --- */
+let BUCKET_SEL = '';
+function sortFlagshipFirst(list) {
+  const arr = Array.isArray(list) ? list.slice() : [];
+  const rank = id => { const i = FLAGSHIP_BUCKETS.indexOf(String(id || '')); return i < 0 ? FLAGSHIP_BUCKETS.length : i; };
+  return arr.map((b, i) => ({ b, i })).sort((x, y) => (rank(x.b.id) - rank(y.b.id)) || (x.i - y.i)).map(x => x.b);
+}
+function renderBucketsGrid() {
+  const grid = document.getElementById('bucketsGrid');
+  if (!grid) return;
+  const buckets = window._BUCKETS || [];
+  const lotPoolMap = window._LOT_POOL_MAP || {};
+  if (!buckets.some(b => String(b.id) === BUCKET_SEL)) BUCKET_SEL = '';
+  grid.innerHTML = buckets.map(b => {
+    const id = String(b.id || '');
+    const fullTitle = b.display_name || id;
+    const shortTitle = shortBucketTitle(b.display_name, id);
+    const minC = b.min_claim ?? 10;
+    const maxC = b.max_claim ?? 30;
+    const ov = b.daily_pool_override ?? -1;
+    const lp = lotPoolMap[id] || null;
+    const poolText = ov >= 0 ? `每日总池 ${ov}（手动）` : (lp && lp.daily_pool_total != null ? `每日总池 ${lp.daily_pool_total}` : '每日总池 自动 100%');
+    const patterns = (b.match_patterns || []).join(', ') || id;
+    const on = id === BUCKET_SEL;
+    const flag = FLAGSHIP_BUCKETS.includes(id) ? '<span class="badge b-primary">旗舰</span>' : '';
+    return `<div class="kpi bucket-card${on ? ' selected' : ''}" data-bucket-id="${escAttr(id)}" tabindex="0" role="option" aria-selected="${on}" title="${escAttr(fullTitle + ' · 匹配 ' + patterns)}">
+      <div class="lbl"><span class="kpi-title">${escAttr(shortTitle)}</span>${flag}</div>
+      <div class="val">${escAttr(minC)}~${escAttr(maxC)}<span class="val-unit">次起申</span></div>
+      <div class="kpi-sub">${escAttr(poolText)}</div>
+      <div class="kpi-sub mono">${escAttr(id)}</div>
+    </div>`;
+  }).join('') || '<div class="muted tc" style="grid-column:1/-1;padding:12px 0;">暂无模型池</div>';
+  syncBucketActionBar();
+}
+function syncBucketActionBar() {
+  const b = (window._BUCKETS || []).find(x => String(x.id) === BUCKET_SEL) || null;
+  document.querySelectorAll('#bucketsGrid .bucket-card[data-bucket-id]').forEach(el => {
+    const on = !!b && el.getAttribute('data-bucket-id') === BUCKET_SEL;
+    el.classList.toggle('selected', on);
+    el.setAttribute('aria-selected', on ? 'true' : 'false');
+  });
+  const bar = document.getElementById('bucketActionBar');
+  if (bar) bar.classList.toggle('active', !!b);
+  const txt = document.getElementById('bucketSelText');
+  if (txt) {
+    txt.classList.toggle('hidden', !b);
+    txt.innerHTML = b ? `已选 <b>${escAttr(b.display_name || b.id)}</b>` : '';
+  }
+  const btn = document.getElementById('bucketEditBtn');
+  if (btn) btn.disabled = !b;
+}
+function editSelectedBucket() {
+  const b = (window._BUCKETS || []).find(x => String(x.id) === BUCKET_SEL);
+  if (b) editBucket(b);
+}
+(function bindBucketsGrid() {
+  const grid = document.getElementById('bucketsGrid');
+  if (!grid) return;
+  const pick = el => {
+    const id = el.getAttribute('data-bucket-id') || '';
+    BUCKET_SEL = BUCKET_SEL === id ? '' : id;
+    syncBucketActionBar();
+  };
+  grid.addEventListener('click', e => {
+    const el = e.target && e.target.closest ? e.target.closest('.bucket-card[data-bucket-id]') : null;
+    if (el) pick(el);
+  });
+  grid.addEventListener('keydown', e => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const el = e.target && e.target.closest ? e.target.closest('.bucket-card[data-bucket-id]') : null;
+    if (el && e.target === el) { e.preventDefault(); pick(el); }
+  });
+})();
+
 async function loadModelsTab() {
   try {
     const [d, upRes, lotRes] = await Promise.all([
@@ -345,29 +430,9 @@ async function loadModelsTab() {
     if (lotRes && Array.isArray(lotRes.pools)) {
       lotRes.pools.forEach(p => { if (p && p.id) lotPoolMap[p.id] = p; });
     }
-    document.getElementById('bucketsGrid').innerHTML = window._BUCKETS.map((b, idx) => {
-      const fullTitle = b.display_name || b.id;
-      const shortTitle = shortBucketTitle(b.display_name, b.id);
-      const minC = b.min_claim ?? 10;
-      const maxC = b.max_claim ?? 30;
-      const ov = b.daily_pool_override ?? -1;
-      const lp = lotPoolMap[b.id] || null;
-      const resv = lp ? Number(lp.manual_reserved_quota || 0) : 0;
-      const basePoolText = ov >= 0 ? `每日总池: ${ov} (手动)` : (lp && lp.daily_pool_total != null ? `每日总池: ${lp.daily_pool_total}` : '每日总池: 自动 100%');
-      const poolText = resv > 0 ? `${basePoolText} · 已扣独立Key ${resv}` : basePoolText;
-      const tipText = `${fullTitle}｜固定日额 ${b.default_daily_limit < 0 ? '不限' : b.default_daily_limit}｜匹配关键词：${(b.match_patterns || []).join(', ') || b.id}`;
-      return `<div class="kpi bucket-card">
-        <div class="lbl" title="${escAttr(fullTitle)}">
-          <span class="kpi-title">${escAttr(shortTitle)}</span>
-          <span class="tip" tabindex="0" data-tip="${escAttr(tipText)}">?</span>
-        </div>
-        <div class="val">${escAttr(minC)}~${escAttr(maxC)}<span class="val-unit">次起申</span></div>
-        <div class="kpi-sub">${escAttr(poolText)}</div>
-        <div class="kpi-act">
-          <button class="btn btn-tonal btn-sm" onclick="editBucket(window._BUCKETS[${idx}])">编辑池参数</button>
-        </div>
-      </div>`;
-    }).join('');
+    window._BUCKETS = sortFlagshipFirst(window._BUCKETS);
+    window._LOT_POOL_MAP = lotPoolMap;
+    renderBucketsGrid();
 
     const cntBadge = document.getElementById('liveModelCountBadge');
     if (d.live_model_count > 0) {
@@ -480,42 +545,98 @@ function renderTierQuotaPanel(d) {
     </div>`;
   }).join('');
 }
+let UPSTREAM_SEL = '';
+let UPSTREAM_BUSY = false;
 function renderUpstreamsList(list) {
+  list = Array.isArray(list) ? list : [];
   window._UPSTREAMS = list;
   const box = document.getElementById('upstreamsBox');
+  if (!box) return;
+  if (!list.some(u => String(u.id) === UPSTREAM_SEL)) UPSTREAM_SEL = '';
   if (!list.length) {
-    box.innerHTML = '<div class="muted">当前使用主账号池供电；如需接入 Claude Code OAuth、官方 API Key 或外部 OpenAI 兼容中转上游，点击右上角「新增上游」即可配置。</div>';
+    box.innerHTML = '<div class="muted tc">当前使用主账号池供电；如需接入 Claude Code OAuth、官方 API Key 或外部 OpenAI 兼容中转上游，点击右上角「新增上游」即可配置。</div>';
+    syncUpstreamActionBar();
     return;
   }
-  const scopeMap = { public: ['b-ok', '全站公开'], whitelist: ['b-info', '白名单'], admin_only: ['b-warn', '仅管理员/手工Key'] };
+  const scopeMap = { public: ['b-ok', '全站公开'], whitelist: ['b-info', '白名单'], admin_only: ['b-warn', '仅管理员'] };
   const outMap = { direct: ['b-dim', 'VPS直连'], flclash: ['b-primary', 'FlClash锁IP'], custom_proxy: ['b-info', '自定义代理'] };
-  box.innerHTML = list.map((u, idx) => {
-    const mCount = Array.isArray(u.models) ? u.models.length : (u.model_count || 0);
-    const [scCls, scTxt] = scopeMap[u.access_scope || 'public'] || ['b-dim', u.access_scope || 'public'];
-    const [obCls, obTxt] = outMap[u.outbound_mode || 'direct'] || ['b-dim', u.outbound_mode || 'direct'];
+  box.innerHTML = list.map(u => {
+    const id = String(u.id || '');
+    const mCount = Array.isArray(u.models) ? u.models.length : (Number(u.model_count) || 0);
+    const [scCls, scTxt] = scopeMap[u.access_scope || 'public'] || ['b-dim', String(u.access_scope || 'public')];
+    const [obCls, obTxt] = outMap[u.outbound_mode || 'direct'] || ['b-dim', String(u.outbound_mode || 'direct')];
     const interval = Number(u.min_interval_sec || 0);
-    return `<div class="up-row">
-      <div style="min-width:240px; flex:1;">
+    const on = id === UPSTREAM_SEL;
+    return `<div class="up-row${on ? ' selected' : ''}" data-up-id="${escAttr(id)}" tabindex="0" role="option" aria-selected="${on}">
+      <div class="up-main">
         <div class="row-flex" style="gap:6px;">
-          <b>${escAttr(u.name || u.id)}</b>
+          <b>${escAttr(u.name || id)}</b>
+          <span class="badge ${u.enabled ? 'b-ok' : 'b-dim'}">${u.enabled ? '已启用' : '已停用'}</span>
           <span class="badge b-primary mono">${escAttr(u.prefix || '')}*</span>
-          <span class="badge b-dim tnum">${mCount} 模型 · 并发 ${u.max_concurrency || 1}${interval > 0 ? ` · 冷却 ${interval}s` : ''}</span>
-          <span class="badge ${scCls}">${scTxt}</span>
-          <span class="badge ${obCls}">${obTxt}${u.outbound_mode === 'flclash' && u.flclash_group ? ' · ' + escAttr(u.flclash_group) : ''}</span>
+          <span class="badge b-dim tnum">${escAttr(mCount)} 模型 · 并发 ${escAttr(Number(u.max_concurrency) || 1)}${interval > 0 ? ` · 冷却 ${escAttr(interval)}s` : ''}</span>
+          <span class="badge ${scCls}">${escAttr(scTxt)}</span>
+          <span class="badge ${obCls}">${escAttr(obTxt)}${u.outbound_mode === 'flclash' && u.flclash_group ? ' · ' + escAttr(u.flclash_group) : ''}</span>
         </div>
-        <div class="muted mono" style="font-size:0.76rem; margin-top:3px;">${escAttr(u.base_url || '')}</div>
-        ${u.protection_note ? `<div class="muted" style="font-size:0.74rem; margin-top:2px;display:flex;align-items:center;gap:2px;"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>${escAttr(u.protection_note)}</div>` : ''}
-      </div>
-      <div class="row-flex">
-        <button type="button" role="switch" class="g-switch" aria-checked="${u.enabled ? 'true' : 'false'}"
-          title="启停该独立上游" onclick="toggleUpstream('${escAttr(u.id)}', ${!u.enabled})"></button>
-        <button class="btn btn-tonal btn-sm" onclick="refreshUpstream('${escAttr(u.id)}')">刷新模型</button>
-        <button class="btn btn-ghost btn-sm" onclick="openUpstreamModal(window._UPSTREAMS[${idx}])">编辑</button>
-        <button class="btn btn-red btn-sm" onclick="deleteUpstream('${escAttr(u.id)}')">删除</button>
+        <div class="muted mono up-url" title="${escAttr(u.base_url || '')}">${escAttr(u.base_url || '')}</div>
+        ${u.protection_note ? `<div class="muted up-note"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>${escAttr(u.protection_note)}</div>` : ''}
       </div>
     </div>`;
   }).join('');
+  syncUpstreamActionBar();
 }
+function syncUpstreamActionBar() {
+  const u = (window._UPSTREAMS || []).find(x => String(x.id) === UPSTREAM_SEL) || null;
+  document.querySelectorAll('#upstreamsBox .up-row[data-up-id]').forEach(el => {
+    const on = !!u && el.getAttribute('data-up-id') === UPSTREAM_SEL;
+    el.classList.toggle('selected', on);
+    el.setAttribute('aria-selected', on ? 'true' : 'false');
+  });
+  const bar = document.getElementById('upstreamActionBar');
+  if (bar) bar.classList.toggle('active', !!u);
+  const txt = document.getElementById('upstreamSelText');
+  if (txt) {
+    txt.classList.toggle('hidden', !u);
+    txt.innerHTML = u ? `已选 <b>${escAttr(u.name || u.id)}</b>` : '';
+  }
+  document.querySelectorAll('#upstreamActionBar [data-up-act]').forEach(b => { b.disabled = !u || UPSTREAM_BUSY; });
+  const tg = document.getElementById('upToggleBtn');
+  if (tg) tg.textContent = u ? (u.enabled ? '停用上游' : '启用上游') : '启用或停用';
+}
+(function bindUpstreams() {
+  const box = document.getElementById('upstreamsBox');
+  if (box) {
+    const pick = el => {
+      const id = el.getAttribute('data-up-id') || '';
+      UPSTREAM_SEL = UPSTREAM_SEL === id ? '' : id;
+      syncUpstreamActionBar();
+    };
+    box.addEventListener('click', e => {
+      const el = e.target && e.target.closest ? e.target.closest('.up-row[data-up-id]') : null;
+      if (el) pick(el);
+    });
+    box.addEventListener('keydown', e => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      const el = e.target && e.target.closest ? e.target.closest('.up-row[data-up-id]') : null;
+      if (el && e.target === el) { e.preventDefault(); pick(el); }
+    });
+  }
+  const bar = document.getElementById('upstreamActionBar');
+  if (bar) bar.addEventListener('click', async e => {
+    const b = e.target && e.target.closest ? e.target.closest('[data-up-act]') : null;
+    if (!b || b.disabled || UPSTREAM_BUSY) return;
+    const u = (window._UPSTREAMS || []).find(x => String(x.id) === UPSTREAM_SEL);
+    if (!u) return;
+    const act = b.getAttribute('data-up-act');
+    if (act === 'edit') { openUpstreamModal(u); return; }
+    UPSTREAM_BUSY = true;
+    syncUpstreamActionBar();
+    try {
+      if (act === 'refresh') await refreshUpstream(String(u.id));
+      else if (act === 'toggle') await toggleUpstream(String(u.id), !u.enabled);
+      else if (act === 'delete') await deleteUpstream(String(u.id));
+    } finally { UPSTREAM_BUSY = false; syncUpstreamActionBar(); }
+  });
+})();
 function syncUpstreamFormFields() {
   const scope = document.getElementById('upAccessScope').value;
   const outMode = document.getElementById('upOutboundMode').value;

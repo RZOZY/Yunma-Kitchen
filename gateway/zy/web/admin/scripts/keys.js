@@ -1,27 +1,109 @@
-/* ==================== 2. KEYS ==================== */
-/* ---------- Discord 社区成员：行选择 + 横向液态操作栏 ---------- */
+/* ==================== 2. 用户管理 ==================== */
+/* ---------- 三态成员列表 + 主身份组筛选 + 底部均匀操作面板 ---------- */
 const duSelectedIds = new Set();
 let DU_USERS = new Map();
 let DU_BUSY = false;
+let DU_LAST = null;
+const DU_STATE = { state: 'normal', role: '', q: '' };
+let _duSearchTimer = null;
+const DU_STATES = [['normal', '正常'], ['risk', '风险'], ['banned', '封禁'], ['all', '全部']];
 const DU_ACTION_LABELS = {
-  extend: '续期', reverify: '复核', set_tier: '改档位', clear_ua_flags: '清告警',
-  reset_key: '重置Key', ban: '封禁', unban: '解封',
+  reverify: '复核', clear_risk: '清风险', clear_penalties: '清DEBUFF', reset_key: '重置Key',
+  ban: '封禁', unban: '解封', kick_delete: '踢出重登',
 };
-function duSetTiers(tiers, users) {
-  const sel = document.getElementById('duBatchTierSel');
-  if (!sel) return;
-  let ids = [];
-  if (Array.isArray(tiers) && tiers.length) {
-    ids = tiers.map(t => (t && typeof t === 'object') ? [String(t.id || t.tier_id || ''), String(t.name || t.label || t.id || t.tier_id || '')] : [String(t), String(t)]);
-  } else {
-    ids = [...new Set((users || []).map(u => String(u.tier_id || '')).filter(Boolean))].map(t => [t, t]);
-  }
-  ids = ids.filter(([id]) => id);
-  const prev = sel.value;
-  sel.innerHTML = '<option value="">选择档位</option>' + ids.map(([id, label]) =>
-    `<option value="${escAttr(id)}">${escAttr(label === id ? id : label + ' (' + id + ')')}</option>`).join('');
-  if (prev && ids.some(([id]) => id === prev)) sel.value = prev;
+const DU_DEFAULT_BUCKETS = ['pg-gemini-4-carbon', 'pg-gemini-4-neon', 'pg-gemini-3.1-pro-preview'];
+
+/* ---------- 北京时间工具（全局复用） ---------- */
+function fmtBjtDate(d) {
+  try {
+    let date = d instanceof Date ? d : (d ? new Date(Number(d) > 1e12 ? Number(d) : Number(d) * 1000) : new Date());
+    if (isNaN(date.getTime())) date = new Date();
+    return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(date);
+  } catch { return ''; }
 }
+function bjtClockParts(date) {
+  const out = {};
+  try {
+    new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
+      .formatToParts(date).forEach(p => { out[p.type] = p.value; });
+  } catch {}
+  if (out.hour === '24') out.hour = '00';
+  return out;
+}
+function fmtBjtTs(ts) {
+  const n = Number(ts || 0);
+  if (!n) return '--';
+  try { return new Date((n > 1e12 ? n : n * 1000)).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }); } catch { return '--'; }
+}
+function duEsc(s) { return escAttr(s).replace(/'/g, '&#39;'); }
+function duNum(v) { const n = Number(v); return Number.isFinite(n) ? n : 0; }
+function duEpoch(v) { const n = duNum(v); return n > 1e12 ? n / 1000 : n; }
+
+/* ---------- 行渲染 ---------- */
+function duStateOf(u) {
+  const s = String(u.state || u.user_state || '').toLowerCase();
+  if (s === 'normal' || s === 'risk' || s === 'banned') return s;
+  if (u.is_banned) return 'banned';
+  if (duNum(u.code_strike_count) > 0 || duNum(u.penalty_stacks) > 0 || u.last_risk_reason) return 'risk';
+  return 'normal';
+}
+function duName(u) { return String(u.global_name || u.username || '成员'); }
+function duAvatarHtml(u, cls) {
+  const name = duName(u);
+  const url = String(u.avatar_url || '');
+  const inner = /^https:\/\//i.test(url)
+    ? `<img src="${duEsc(url)}" alt="" loading="lazy" referrerpolicy="no-referrer" />`
+    : duEsc(name.slice(0, 1).toUpperCase());
+  return `<span class="du-avatar ${cls || ''}">${inner}</span>`;
+}
+function duMemberCell(u) {
+  return `<div class="du-member">${duAvatarHtml(u)}<span class="du-member-name" title="${duEsc(duName(u))}">${duEsc(duName(u))}</span></div>`;
+}
+function duBanLeft(u) {
+  const end = duEpoch(u.ban_expires_at);
+  if (!end) return '永久';
+  const left = end - Date.now() / 1000;
+  if (left <= 0) return '即将到期';
+  const d = Math.floor(left / 86400), h = Math.floor((left % 86400) / 3600);
+  return d > 0 ? `剩余 ${d} 天 ${h} 时` : `剩余 ${h} 时 ${Math.floor((left % 3600) / 60)} 分`;
+}
+function duDetailCell(u, st) {
+  if (st === 'banned') {
+    return `<div class="du-detail">
+      <span class="badge b-err">封禁</span>
+      <span class="du-detail-main">${duEsc(u.ban_reason || '未填理由')}</span>
+      <span class="du-detail-sub tnum">${duEsc(duBanLeft(u))} · 前科 ${duNum(u.ban_count)}/3</span>
+    </div>`;
+  }
+  if (st === 'risk') {
+    return `<div class="du-detail">
+      <span class="badge b-warn">风险</span>
+      <span class="du-detail-main">${duEsc(u.last_risk_reason || '无最近原因')}</span>
+      <span class="du-detail-sub tnum">防码区 ${duNum(u.code_strike_count)}/3 · DEBUFF ${duNum(u.penalty_stacks)} 层</span>
+    </div>`;
+  }
+  const until = u.activated_until ? fmtBjtTs(u.activated_until) : '未激活';
+  return `<div class="du-detail">
+    <span class="badge b-ok">正常</span>
+    <span class="du-detail-main tnum">租约至 ${duEsc(until)}</span>
+    <span class="du-detail-sub mono">${duEsc(u.key_preview || '--')}</span>
+  </div>`;
+}
+function duTodayUsed(u) {
+  const t = u.today_used;
+  if (t && typeof t === 'object') return duNum(t.__total__ != null ? t.__total__ : Object.values(t).reduce((a, b) => a + duNum(b), 0));
+  return duNum(t);
+}
+function duGrantCell(u) {
+  const g = u.active_grant;
+  const used = duTodayUsed(u);
+  const grantHtml = g && typeof g === 'object'
+    ? `<span class="du-grant-bucket mono" title="${duEsc(g.bucket_id || '')}">${duEsc(g.bucket_id || '--')}</span><span class="du-detail-sub tnum">余 ${duNum(g.remaining)} / ${duNum(g.granted_quota)}</span>`
+    : '<span class="muted">无当锅额度</span>';
+  return `<div class="du-detail">${grantHtml}<span class="du-detail-sub tnum">今日已用 ${used}</span></div>`;
+}
+
+/* ---------- 选择与操作面板 ---------- */
 function syncDuSelectionUi() {
   const n = duSelectedIds.size;
   document.querySelectorAll('#dcUsersTable tr.du-row').forEach(tr => {
@@ -39,11 +121,12 @@ function syncDuSelectionUi() {
   }
   const txt = document.getElementById('duSelText');
   if (txt) {
-    if (!n) txt.textContent = '点击上方成员行或勾选框进行操作';
-    else if (n === 1) {
+    txt.classList.toggle('hidden', !n);
+    if (n === 1) {
       const u = DU_USERS.get([...duSelectedIds][0]) || {};
-      txt.innerHTML = `已选 1 人 · <b>${escAttr(u.global_name || u.username || [...duSelectedIds][0])}</b>`;
-    } else txt.textContent = `已选 ${n} 人`;
+      txt.innerHTML = `已选 <b>${duEsc(duName(u))}</b>`;
+    } else if (n > 1) txt.textContent = `已选 ${n} 人`;
+    else txt.textContent = '';
   }
   const clr = document.getElementById('duClearBtn');
   if (clr) clr.classList.toggle('hidden', !n);
@@ -93,28 +176,125 @@ function duClearSelection() {
     syncDuSelectionUi();
   });
 })();
+
+/* ---------- 三态 / 搜索 / 主身份组 ---------- */
+function setDuState(st) {
+  DU_STATE.state = DU_STATES.some(([k]) => k === st) ? st : 'normal';
+  duSelectedIds.clear();
+  loadKeysTab();
+}
+function onDuRoleChange(v) {
+  DU_STATE.role = String(v || '');
+  duSelectedIds.clear();
+  loadKeysTab();
+}
+function onDuSearchInput(v) {
+  clearTimeout(_duSearchTimer);
+  _duSearchTimer = setTimeout(() => {
+    DU_STATE.q = String(v || '').trim();
+    duSelectedIds.clear();
+    loadKeysTab();
+  }, 300);
+}
+function renderDuStateSeg(counts) {
+  const seg = document.getElementById('duStateSeg');
+  if (!seg) return;
+  const c = counts || {};
+  seg.innerHTML = DU_STATES.map(([k, label]) =>
+    `<button type="button" role="tab" class="${DU_STATE.state === k ? 'active' : ''}" aria-selected="${DU_STATE.state === k}" data-du-state="${k}">${label} <span class="tnum du-seg-cnt">${duNum(c[k])}</span></button>`
+  ).join('');
+}
+function renderDuRoleSelect(roles) {
+  const sel = document.getElementById('duRoleSel');
+  if (!sel) return;
+  const list = Array.isArray(roles) ? roles : [];
+  sel.innerHTML = '<option value="">全部身份组</option>' + list.map(r => {
+    const id = String(r.role_id || r.id || '');
+    return id ? `<option value="${duEsc(id)}">${duEsc(r.name || id)}</option>` : '';
+  }).join('');
+  if (DU_STATE.role && list.some(r => String(r.role_id || r.id) === DU_STATE.role)) sel.value = DU_STATE.role;
+  else { sel.value = ''; DU_STATE.role = ''; }
+}
+(function bindDuStateSeg() {
+  const seg = document.getElementById('duStateSeg');
+  if (!seg) return;
+  seg.addEventListener('click', e => {
+    const b = e.target && e.target.closest ? e.target.closest('[data-du-state]') : null;
+    if (b) setDuState(b.getAttribute('data-du-state'));
+  });
+})();
+
+async function loadKeysTab() {
+  const qs = new URLSearchParams({ state: DU_STATE.state });
+  if (DU_STATE.role) qs.set('role_id', DU_STATE.role);
+  if (DU_STATE.q) qs.set('q', DU_STATE.q);
+  try {
+    const d = await api(`/__zy/admin/keys-overview?${qs.toString()}`);
+    DU_LAST = d;
+    renderKeysOverview(d);
+  } catch (e) { toast(e.message); }
+}
+function renderKeysOverview(d) {
+  try {
+    const users = Array.isArray(d.users) ? d.users : (Array.isArray(d.discord_users) ? d.discord_users : []);
+    const list = DU_STATE.state === 'all' ? users : users.filter(u => duStateOf(u) === DU_STATE.state);
+    const counts = d.counts || {
+      normal: users.filter(u => duStateOf(u) === 'normal').length,
+      risk: users.filter(u => duStateOf(u) === 'risk').length,
+      banned: users.filter(u => duStateOf(u) === 'banned').length,
+      all: users.length,
+    };
+    renderDuStateSeg(counts);
+    renderDuRoleSelect(d.primary_roles);
+    DU_USERS = new Map(list.map(u => [String(u.discord_id), u]));
+    duSelectedIds.forEach(id => { if (!DU_USERS.has(id)) duSelectedIds.delete(id); });
+    const rows = list.map(u => {
+      const did = String(u.discord_id);
+      const st = duStateOf(u);
+      const isSel = duSelectedIds.has(did);
+      return `<tr class="du-row du-st-${st}${isSel ? ' selected' : ''}" data-did="${duEsc(did)}" aria-selected="${isSel}">
+        <td class="du-cb-col"><input type="checkbox" class="du-row-cb du-cb" data-did="${duEsc(did)}" aria-label="选择 ${duEsc(duName(u))}"${isSel ? ' checked' : ''} /></td>
+        <td>${duMemberCell(u)}</td>
+        <td>${duDetailCell(u, st)}</td>
+        <td>${duGrantCell(u)}</td>
+      </tr>`;
+    }).join('');
+    document.getElementById('dcUsersTable').innerHTML =
+      '<colgroup><col style="width:56px" /><col style="width:24%" /><col /><col style="width:28%" /></colgroup>' +
+      '<thead><tr><th class="du-cb-col"><input type="checkbox" id="duSelectAll" class="du-cb" aria-label="全选成员" /></th><th>成员</th><th>状态与详情</th><th>当锅额度 / 今日已用</th></tr></thead><tbody>' +
+      (rows || '<tr><td colspan="4" class="muted">当前筛选下暂无成员</td></tr>') + '</tbody>';
+    syncDuSelectionUi();
+  } catch (e) { toast(e.message); }
+}
+
+/* ---------- 批量 / 单人操作 ---------- */
+function duBatchResultText(r, n, okText) {
+  const num = v => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  const succeeded = num(r && r.succeeded);
+  const failed = num(r && r.failed);
+  const processed = num(r && r.processed) ?? n;
+  const msg = r && typeof r.message === 'string' ? r.message.trim() : '';
+  if ((failed != null && failed > 0) || succeeded === 0) {
+    return msg || `已完成 ${succeeded ?? 0}/${processed} 人操作，${failed ?? (processed - (succeeded ?? 0))} 人失败`;
+  }
+  if (msg) return msg;
+  if (succeeded != null) return `${okText}（成功 ${succeeded}/${processed}）`;
+  return okText;
+}
 async function duBatch(action) {
   const n = duSelectedIds.size;
   if (!n || DU_BUSY || !DU_ACTION_LABELS[action]) return;
   const body = { discord_ids: [...duSelectedIds], action };
-  if (action === 'set_tier') {
-    const tier = (document.getElementById('duBatchTierSel') || {}).value || '';
-    if (!tier) { toast('请先选择目标档位'); return; }
-    body.tier_id = tier;
-  } else if (action === 'reset_key') {
-    if (!confirm(`确认为选中的 ${n} 位成员重置 Key？旧 Key 将立即失效，今日已用次数保留。`)) return;
-  } else if (action === 'ban') {
-    openBanReasonModal();
-    return;
-  }
+  if (action === 'ban') { openBanReasonModal(); return; }
+  if (action === 'reset_key' && !confirm(`确认为选中的 ${n} 位成员重置 Key？旧 Key 将立即失效，今日已用次数保留。`)) return;
+  if (action === 'kick_delete' && !confirm(`确认踢出选中的 ${n} 位成员？其登录与 Key 将被清除，需重新登录门户。`)) return;
   DU_BUSY = true;
   syncDuSelectionUi();
   try {
     const r = await api('/__zy/admin/discord-users/batch', {
       method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body)
     });
-    const affected = r && (r.affected ?? r.updated ?? r.count);
-    toast((r && r.message) || `已对 ${affected != null ? affected : n} 位成员执行「${DU_ACTION_LABELS[action]}」`);
+    toast(duBatchResultText(r, n, `已对 ${n} 位成员执行「${DU_ACTION_LABELS[action]}」`));
     await loadKeysTab();
   } catch (e) { toast(e.message); }
   finally {
@@ -122,11 +302,20 @@ async function duBatch(action) {
     syncDuSelectionUi();
   }
 }
-function duEditSingle() {
-  if (duSelectedIds.size !== 1) { toast('编辑配额仅支持单选 1 位成员'); return; }
+function duGrantDirect() {
+  if (duSelectedIds.size !== 1) { toast('直发饭票仅支持单选 1 位成员'); return; }
   const did = [...duSelectedIds][0];
-  const u = DU_USERS.get(did) || {};
-  openEditUser(did, u.global_name || u.username || did);
+  if (typeof openGrantDirectModal === 'function') openGrantDirectModal();
+  else openModal('modalGrantDirect');
+  const sel = document.getElementById('gdBucketId');
+  if (sel && !sel.options.length) {
+    const lastBuckets = DU_LAST && Array.isArray(DU_LAST.buckets) && DU_LAST.buckets.length
+      ? DU_LAST.buckets.map(b => String((b && (b.bucket_id || b.id)) || b || '')).filter(Boolean)
+      : [];
+    sel.innerHTML = (lastBuckets.length ? lastBuckets : DU_DEFAULT_BUCKETS).map(b => `<option value="${duEsc(b)}">${duEsc(b)}</option>`).join('');
+  }
+  const inp = document.getElementById('gdDiscordId');
+  if (inp) inp.value = did;
 }
 
 /* ---------- 封禁理由弹窗 ---------- */
@@ -137,9 +326,9 @@ function openBanReasonModal() {
   if (t) {
     if (n === 1) {
       const u = DU_USERS.get([...duSelectedIds][0]) || {};
-      t.innerHTML = `即将封禁 <b>${escAttr(u.global_name || u.username || [...duSelectedIds][0])}</b>，封禁后自动归入「风险黑名单」。`;
+      t.innerHTML = `即将封禁 <b>${duEsc(duName(u))}</b>，封禁后进入「封禁」列表。`;
     } else {
-      t.innerHTML = `即将封禁 <b class="tnum">${n}</b> 位成员，封禁后自动归入「风险黑名单」。`;
+      t.innerHTML = `即将封禁 <b class="tnum">${n}</b> 位成员，封禁后进入「封禁」列表。`;
     }
   }
   const inp = document.getElementById('banReasonInput');
@@ -173,10 +362,8 @@ async function confirmBan() {
     });
     closeModal('modalBanReason');
     ids.forEach(id => duSelectedIds.delete(id));
-    duOptimisticSet(ids, true, reason);
-    const affected = r && (r.affected ?? r.updated ?? r.count);
-    toast(`已封禁 ${affected != null ? affected : ids.length} 人，已归入风险黑名单`);
-    duRefreshBothPanels();
+    toast(duBatchResultText(r, ids.length, `已封禁 ${ids.length} 人`));
+    await loadKeysTab();
   } catch (e) { toast(e.message); }
   finally {
     if (btn) btn.disabled = false;
@@ -185,374 +372,94 @@ async function confirmBan() {
   }
 }
 
-/* ---------- 风险黑名单：封禁名单（按理由分组） ---------- */
-const BL = { users: [], reason: '__all__', selected: new Set(), busy: false };
-function fmtBjtDate(d) {
-  try {
-    let date = d instanceof Date ? d : (d ? new Date(Number(d) > 1e12 ? Number(d) : Number(d) * 1000) : new Date());
-    if (isNaN(date.getTime())) date = new Date();
-    return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(date);
-  } catch { return ''; }
+/* ---------- 主身份组字典 ---------- */
+let PR_ROLES = [];
+const PR_ACCESS = [['normal', '普通'], ['required', '必选'], ['blocked', '禁入']];
+function prRowHtml(r, i) {
+  const acc = PR_ACCESS.some(([k]) => k === r.access) ? r.access : 'normal';
+  return `<div class="pr-row" data-pr-index="${i}">
+    <input class="mono pr-id" placeholder="Role ID" inputmode="numeric" value="${duEsc(r.role_id || '')}" aria-label="Role ID" />
+    <input class="pr-name" placeholder="名称" maxlength="40" value="${duEsc(r.name || '')}" aria-label="名称" />
+    <input class="pr-prio tnum" type="number" placeholder="优先级" value="${duEsc(r.priority ?? i + 1)}" aria-label="优先级" />
+    <select class="pr-access" aria-label="准入">${PR_ACCESS.map(([k, l]) => `<option value="${k}"${k === acc ? ' selected' : ''}>${l}</option>`).join('')}</select>
+    <button type="button" class="btn btn-ghost btn-sm" data-pr-remove="${i}" aria-label="删除">删除</button>
+  </div>`;
 }
-function bjtClockParts(date) {
-  const out = {};
-  try {
-    new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
-      .formatToParts(date).forEach(p => { out[p.type] = p.value; });
-  } catch {}
-  if (out.hour === '24') out.hour = '00';
-  return out;
+function prCollect() {
+  return [...document.querySelectorAll('#prRolesList .pr-row')].map(row => ({
+    role_id: String(row.querySelector('.pr-id').value || '').trim(),
+    name: String(row.querySelector('.pr-name').value || '').trim(),
+    priority: Number(row.querySelector('.pr-prio').value || 0),
+    access: row.querySelector('.pr-access').value || 'normal',
+  }));
 }
-function fmtBjtTs(ts) {
-  const n = Number(ts || 0);
-  if (!n) return '--';
-  try { return new Date((n > 1e12 ? n : n * 1000)).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }); } catch { return '--'; }
-}
-function blReasonOf(u) { return String((u && (u.ban_reason || u.banned_reason)) || '').trim() || '未填理由'; }
-function blSetUsers(list) {
-  BL.users = Array.isArray(list) ? list.filter(u => u && u.discord_id != null) : [];
-  const ids = new Set(BL.users.map(u => String(u.discord_id)));
-  BL.selected.forEach(id => { if (!ids.has(id)) BL.selected.delete(id); });
-  if (BL.reason !== '__all__' && !BL.users.some(u => blReasonOf(u) === BL.reason)) BL.reason = '__all__';
-  renderBlBanned();
-}
-function blPickReason(reason) {
-  BL.reason = reason || '__all__';
-  renderBlBanned();
-}
-function blVisibleUsers() {
-  return BL.reason === '__all__' ? BL.users : BL.users.filter(u => blReasonOf(u) === BL.reason);
-}
-function renderBlBanned() {
-  const box = document.getElementById('blBannedBox');
+function renderPrimaryRolesEditor() {
+  const box = document.getElementById('prRolesList');
   if (!box) return;
-  const cnt = document.getElementById('blBannedCount');
-  if (cnt) cnt.textContent = `${BL.users.length} 人`;
-  const counts = new Map();
-  BL.users.forEach(u => { const r = blReasonOf(u); counts.set(r, (counts.get(r) || 0) + 1); });
-  const pills = document.getElementById('blReasonPills');
-  if (pills) {
-    const sorted = [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-    pills.innerHTML = BL.users.length
-      ? `<button type="button" class="bl-pill${BL.reason === '__all__' ? ' active' : ''}" data-reason="__all__" onclick="blPickReason(this.dataset.reason)">全部 (${BL.users.length})</button>` +
-        sorted.map(([r, n]) => `<button type="button" class="bl-pill${BL.reason === r ? ' active' : ''}" data-reason="${escAttr(r)}" onclick="blPickReason(this.dataset.reason)">${escAttr(r)} (${n})</button>`).join('')
-      : '';
-  }
-  if (!BL.users.length) {
-    box.innerHTML = '<div class="empty-state"><div class="empty-cat-pad">__SLEEPY_CAT_SVG__</div><div class="empty-title">暂无封禁成员</div></div>';
-    syncBlSelectionUi();
-    return;
-  }
-  const rows = blVisibleUsers().map(u => {
-    const did = String(u.discord_id);
-    const on = BL.selected.has(did);
-    return `<tr class="bl-row${on ? ' selected' : ''}" data-did="${escAttr(did)}">
-      <td class="tc du-cb-col"><input type="checkbox" class="bl-row-cb du-cb" data-did="${escAttr(did)}"${on ? ' checked' : ''} aria-label="选择 ${escAttr(u.global_name || u.username || did)}" /></td>
-      <td><b>${escAttr(u.global_name || u.username || did)}</b><div class="muted mono" style="font-size:0.75rem;">${escAttr(did)}</div></td>
-      <td class="tc nowrap"><span class="badge b-primary">${escAttr(u.tier_id || '--')}</span></td>
-      <td><span class="badge b-err">${escAttr(blReasonOf(u))}</span>${u.banned_at ? `<div class="muted tnum" style="font-size:0.72rem;">${escAttr(fmtBjtTs(u.banned_at))}</div>` : ''}</td>
-      <td class="tc"><button type="button" class="btn btn-green btn-sm" data-did="${escAttr(did)}" onclick="event.stopPropagation(); blUnban([this.dataset.did])">解封</button></td>
-    </tr>`;
-  }).join('');
-  box.innerHTML = `<div style="overflow-x:auto;"><table id="blBannedTable">
-    <thead><tr><th class="tc du-cb-col"><input type="checkbox" id="blSelectAll" class="du-cb" aria-label="全选封禁成员" /></th><th>成员</th><th class="tc">档位</th><th>封禁理由</th><th class="tc">操作</th></tr></thead>
-    <tbody>${rows || '<tr><td colspan="5" class="muted tc">该理由下暂无成员</td></tr>'}</tbody></table></div>`;
-  syncBlSelectionUi();
+  box.innerHTML = PR_ROLES.length ? PR_ROLES.map(prRowHtml).join('') : '<div class="muted pr-empty">暂无身份组，点击下方新增</div>';
 }
-function syncBlSelectionUi() {
-  const visible = blVisibleUsers().map(u => String(u.discord_id));
-  document.querySelectorAll('#blBannedBox tr.bl-row').forEach(tr => {
-    const on = BL.selected.has(tr.dataset.did);
-    tr.classList.toggle('selected', on);
-    const cb = tr.querySelector('.bl-row-cb');
-    if (cb) cb.checked = on;
-  });
-  const all = document.getElementById('blSelectAll');
-  if (all) {
-    const selVisible = visible.filter(id => BL.selected.has(id)).length;
-    all.checked = visible.length > 0 && selVisible === visible.length;
-    all.indeterminate = selVisible > 0 && selVisible < visible.length;
-  }
-  const n = BL.selected.size;
-  const txt = document.getElementById('blSelText');
-  if (txt) txt.textContent = n ? `已选 ${n} 人` : '勾选成员后可批量解封';
-  const btn = document.getElementById('blBulkUnbanBtn');
-  if (btn) btn.disabled = BL.busy || !n;
-  const bar = document.getElementById('blBulkBar');
-  if (bar) bar.classList.toggle('hidden', !BL.users.length);
+let PR_LOADED = false;
+function prSetEditable(on) {
+  const save = document.getElementById('prSaveBtn');
+  if (save) save.disabled = !on;
+  document.querySelectorAll('#modalPrimaryRoles .pr-add').forEach(b => { b.disabled = !on; });
 }
-(function bindBlBox() {
-  const box = document.getElementById('blBannedBox');
+async function openPrimaryRolesModal() {
+  PR_LOADED = false;
+  PR_ROLES = [];
+  prSetEditable(false);
+  renderPrimaryRolesEditor();
+  openModal('modalPrimaryRoles');
+  try {
+    const r = await api('/__zy/admin/primary-roles');
+    PR_ROLES = Array.isArray(r && r.roles) ? r.roles : (Array.isArray(r) ? r : []);
+    renderPrimaryRolesEditor();
+    PR_LOADED = true;
+    prSetEditable(true);
+  } catch (e) {
+    PR_LOADED = false;
+    prSetEditable(false);
+    const box = document.getElementById('prRolesList');
+    if (box) box.innerHTML = '<div class="muted pr-empty">主身份组字典加载失败，请关闭后重试</div>';
+    toast(`主身份组字典加载失败：${e.message}`);
+  }
+}
+function addPrimaryRoleRow() {
+  if (!PR_LOADED) return;
+  PR_ROLES = prCollect();
+  PR_ROLES.push({ role_id: '', name: '', priority: PR_ROLES.length + 1, access: 'normal' });
+  renderPrimaryRolesEditor();
+}
+(function bindPrimaryRoles() {
+  const box = document.getElementById('prRolesList');
   if (!box) return;
-  box.addEventListener('change', e => {
-    const t = e.target;
-    if (!t) return;
-    if (t.id === 'blSelectAll') {
-      blVisibleUsers().forEach(u => { const id = String(u.discord_id); if (t.checked) BL.selected.add(id); else BL.selected.delete(id); });
-      syncBlSelectionUi();
-    } else if (t.classList && t.classList.contains('bl-row-cb')) {
-      if (t.checked) BL.selected.add(t.dataset.did); else BL.selected.delete(t.dataset.did);
-      syncBlSelectionUi();
-    }
-  });
   box.addEventListener('click', e => {
-    const t = e.target;
-    if (!t || !t.closest || t.closest('input, button, a, select, textarea, label')) return;
-    const tr = t.closest('tr.bl-row');
-    if (!tr) return;
-    const sel = window.getSelection ? String(window.getSelection()) : '';
-    if (sel && sel.trim()) return;
-    const id = tr.dataset.did;
-    if (BL.selected.has(id)) BL.selected.delete(id); else BL.selected.add(id);
-    syncBlSelectionUi();
+    const b = e.target && e.target.closest ? e.target.closest('[data-pr-remove]') : null;
+    if (!b) return;
+    PR_ROLES = prCollect();
+    PR_ROLES.splice(Number(b.getAttribute('data-pr-remove')), 1);
+    renderPrimaryRolesEditor();
   });
 })();
-async function blUnban(ids) {
-  ids = (ids || []).filter(Boolean);
-  if (!ids.length || BL.busy) return;
-  if (ids.length > 1 && !confirm(`确认解封选中的 ${ids.length} 位成员？解封后将回到「用户密钥 → 社区成员」。`)) return;
-  BL.busy = true;
-  syncBlSelectionUi();
+async function savePrimaryRoles() {
+  if (!PR_LOADED) { toast('主身份组字典尚未加载成功，无法保存'); return; }
+  const roles = prCollect().filter(r => r.role_id);
+  const badRole = roles.find(r => !/^[1-9][0-9]{0,19}$/.test(r.role_id) || BigInt(r.role_id) >= 18446744073709551616n);
+  if (badRole) { toast(`Role ID 无效：${badRole.role_id}（须为非零开头的 1~20 位纯数字且小于 2^64）`); return; }
+  const btn = document.getElementById('prSaveBtn');
+  if (btn) btn.disabled = true;
   try {
-    const r = await api('/__zy/admin/discord-users/batch', {
-      method: 'POST', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ discord_ids: ids, action: 'unban' })
+    await api('/__zy/admin/primary-roles', {
+      method: 'PUT', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ roles })
     });
-    ids.forEach(id => BL.selected.delete(id));
-    duOptimisticSet(ids, false);
-    const affected = r && (r.affected ?? r.updated ?? r.count);
-    toast(`已解封 ${affected != null ? affected : ids.length} 人，已回到社区成员`);
-    duRefreshBothPanels();
-  } catch (e) { toast(e.message); }
-  finally { BL.busy = false; syncBlSelectionUi(); }
-}
-function blUnbanSelected() { blUnban([...BL.selected]); }
-async function loadBlacklistBanned(d) {
-  if (d && Array.isArray(d.banned_users)) { blSetUsers(d.banned_users); return; }
-  try {
-    const k = await api('/__zy/admin/keys-overview');
-    blSetUsers(((k && k.discord_users) || []).filter(u => u && u.is_banned === true));
-  } catch (e) { renderBlBanned(); }
-}
-
-let DU_LAST = null;
-async function loadKeysTab() {
-  try {
-    const d = await api('/__zy/admin/keys-overview');
-    DU_LAST = d;
-    renderKeysOverview(d);
-  } catch (e) { toast(e.message); }
-}
-function duOptimisticSet(ids, banned, reason) {
-  const set = new Set((ids || []).map(String));
-  if (!set.size) return;
-  if (DU_LAST && Array.isArray(DU_LAST.discord_users)) {
-    DU_LAST.discord_users.forEach(u => {
-      if (!set.has(String(u.discord_id))) return;
-      u.is_banned = banned;
-      if (banned) { u.ban_reason = reason || u.ban_reason || ''; u.banned_at = Date.now() / 1000; }
-    });
-    renderKeysOverview(DU_LAST);
-  }
-  if (!banned) {
-    blSetUsers(BL.users.filter(u => !set.has(String(u.discord_id))));
-  } else if (!DU_LAST) {
-    const extra = [...set].map(id => Object.assign({}, DU_USERS.get(id) || { discord_id: id }, { is_banned: true, ban_reason: reason || '', banned_at: Date.now() / 1000 }));
-    blSetUsers(BL.users.filter(u => !set.has(String(u.discord_id))).concat(extra));
-  }
-}
-function duRefreshBothPanels() {
-  Promise.all([loadKeysTab(), loadSecurityTab()]).catch(e => console.warn('panel refresh failed', e));
-}
-function renderKeysOverview(d) {
-  try {
-    const duAll = d.discord_users || [];
-    const duList = duAll.filter(u => !u.is_banned);
-    const bannedUsers = duAll.filter(u => u.is_banned);
-    blSetUsers(bannedUsers);
-    const headStat = document.getElementById('duHeadStat');
-    if (headStat) {
-      headStat.innerHTML = `<span class="muted tnum">正常 ${duList.length} 人</span>` +
-        (bannedUsers.length ? `<button type="button" class="du-banned-pill tnum" onclick="showTab('blacklist')">已封禁 ${bannedUsers.length} 人 →</button>` : '');
-    }
-    DU_USERS = new Map(duList.map(u => [String(u.discord_id), u]));
-    duSelectedIds.forEach(id => { if (!DU_USERS.has(id)) duSelectedIds.delete(id); });
-    duSetTiers(d.tiers, duList);
-    const uRows = duList.map(u => {
-      const tu = u.today_usage || {};
-      const uText = Object.entries(tu).filter(([k]) => k !== '__total__').map(([k,v]) => `${k}:${v}`).join(' ') || '0';
-      const revoked = u.guild_status === 'revoked';
-      const actOk = Boolean(u.activation_active);
-      const actUntil = u.activated_until ? fmtBjtDate(u.activated_until) : '';
-      const flagCnt = Number(u.ua_flag_count || 0);
-      const ipCnt = Number(u.recent_ips_count || 0);
-      const penStacks = Number(u.penalty_stacks || 0);
-      const frozen = Boolean(u.application_frozen);
-      const guildHtml = revoked
-        ? `<span class="badge b-err" title="${escAttr(u.revoke_reason || '身份已吊销')}">已吊销</span>${u.revoke_reason ? `<div class="muted" style="font-size:0.72rem;">${escAttr(u.revoke_reason)}</div>` : ''}`
-        : `<span class="badge b-ok">在群有效</span>${u.has_oauth_token ? '<div class="muted" style="font-size:0.72rem;">支持复核</div>' : ''}`;
-      const actHtml = actOk
-        ? `<span class="badge b-primary">饭票有效</span>${actUntil ? `<div class="muted tnum" style="font-size:0.72rem;">至 ${escAttr(actUntil)}</div>` : ''}`
-        : `<span class="badge b-warn">待续期</span>`;
-      const debuffHtml = frozen
-        ? `<span class="badge b-err" title="${escAttr(u.freeze_reason || '')}">冻结 (${penStacks}层)</span>`
-        : (penStacks > 0 ? `<span class="badge b-warn">${penStacks} 层 DEBUFF</span>` : '<span class="badge b-dim">0 层</span>');
-      const secHtml = `${flagCnt > 0 ? `<span class="badge b-err" title="${escAttr(u.last_flagged_ua || '')}">UA告警 ${flagCnt}</span>` : '<span class="badge b-dim">正常</span>'}<div class="muted tnum" style="font-size:0.72rem;">IP ${ipCnt}</div>`;
-      const did = String(u.discord_id);
-      const isSel = duSelectedIds.has(did);
-      return `<tr class="du-row${isSel ? ' selected' : ''}" data-did="${escAttr(did)}" aria-selected="${isSel}">
-        <td class="tc du-cb-col"><input type="checkbox" class="du-row-cb du-cb" data-did="${escAttr(did)}" aria-label="选择 ${escAttr(u.global_name || u.username)}"${isSel ? ' checked' : ''} /></td>
-        <td><b>${escAttr(u.global_name || u.username)}</b><div class="muted mono" style="font-size:0.76rem;">${escAttr(u.discord_id)}</div></td>
-        <td class="tc nowrap"><span class="badge b-primary">${escAttr(u.tier_id)}</span></td>
-        <td class="mono">${escAttr(uText)}</td>
-        <td class="tc nowrap">${escAttr(u.custom_rpm_limit ?? '默认')}</td>
-        <td class="tc nowrap">${guildHtml}</td>
-        <td class="tc nowrap">${actHtml}</td>
-        <td class="tc nowrap">${debuffHtml}</td>
-        <td class="tc nowrap">${secHtml}</td>
-        <td class="tc nowrap">${u.is_banned ? '<span class="badge b-err">已封禁</span>' : '<span class="badge b-ok">正常</span>'}</td>
-      </tr>`;
-    }).join('');
-    document.getElementById('dcUsersTable').innerHTML =
-      '<thead><tr><th class="tc du-cb-col"><input type="checkbox" id="duSelectAll" class="du-cb" aria-label="全选成员" /></th><th>Discord 成员</th><th class="tc">档位</th><th>今日已用</th><th class="tc">RPM</th><th class="tc">群身份</th><th class="tc">饭票</th><th class="tc">DEBUFF / 冻结</th><th class="tc">UA/IP</th><th class="tc">账号状态</th></tr></thead><tbody>' +
-      (uRows || '<tr><td colspan="10" class="muted tc">暂无 Discord 领取记录</td></tr>') + '</tbody>';
-    syncDuSelectionUi();
-
-    window._KEYS_BY_ID = {};
-    const kRows = (d.keys || []).map(k => {
-      window._KEYS_BY_ID[k.id] = k;
-      const stCls = k.status_label === 'active' ? 'b-ok' : (k.status_label === 'disabled' ? 'b-warn' : 'b-err');
-      const isManual = k.owner_type === 'manual' || !k.discord_id;
-      return `<tr>
-        <td><b>${escAttr(k.name)}</b><div class="muted mono" style="font-size:0.76rem;">${escAttr(k.owner_type)} · ${escAttr(k.key_preview)}</div></td>
-        <td class="tc nowrap">
-          <div class="row-flex jc">
-            <button type="button" role="switch" class="g-switch" aria-checked="${k.enabled ? 'true' : 'false'}"
-              onclick="toggleKeyField(${k.id}, 'enabled', ${!k.enabled})" title="启停该 Key"></button>
-            <span class="badge ${stCls}">${escAttr(k.status_label)}</span>
-          </div>
-        </td>
-        <td class="tc nowrap">${k.total_used} / ${k.total_limit < 0 ? '∞' : k.total_limit}</td>
-        <td class="tc nowrap">
-          <button class="btn ${k.save_payload ? 'btn-ghost' : 'btn-tonal'} btn-sm" onclick="toggleKeyField(${k.id}, 'save_payload', ${!k.save_payload})">
-            ${k.save_payload ? '存正文' : '隐私隔离'}
-          </button>
-        </td>
-        <td class="tc"><div class="row-flex jc">
-          ${isManual ? `<button class="btn btn-ghost btn-sm" onclick="openKeyModal(window._KEYS_BY_ID[${k.id}])">编辑</button>` : ''}
-          <button class="btn btn-tonal btn-sm" data-kv="${escAttr(k.key_value)}" onclick="navigator.clipboard.writeText(this.dataset.kv);toast('已复制 Key')">复制</button>
-          <button class="btn btn-red btn-sm" onclick="deleteKey(${k.id})">删除</button>
-        </div></td>
-      </tr>`;
-    }).join('');
-    document.getElementById('allKeysTable').innerHTML =
-      '<thead><tr><th>Key 备注</th><th class="tc">启用状态</th><th class="tc">累计用量</th><th class="tc">隐私策略</th><th class="tc">操作</th></tr></thead><tbody>' +
-      (kRows || '<tr><td colspan="5" class="muted tc">暂无 API Key</td></tr>') + '</tbody>';
-  } catch (e) { toast(e.message); }
-}
-const MK_DEFAULT_BUCKETS = [
-  ['pg-gemini-4-carbon', 0],
-  ['pg-gemini-4-neon', 0],
-  ['pg-gemini-3.1-pro-preview', 0],
-  ['pg-gemini-4-hydrogen', 0],
-  ['pg-gemini-helium', 0],
-  ['pg-gemini-3.8-flash', 0],
-];
-const MK_DEFAULT_VAL_MAP = Object.fromEntries(MK_DEFAULT_BUCKETS);
-function mkShortModelLabel(bid) {
-  return String(bid || '')
-    .replace(/^pg-gemini-/, '')
-    .replace(/-preview$/, '');
-}
-function mkResolvedBuckets() {
-  const list = [];
-  const seen = new Set();
-  const live = Array.isArray(window._BUCKETS) ? window._BUCKETS.filter(b => b && b.enabled !== false && b.id) : [];
-  for (const b of live) {
-    const id = String(b.id);
-    if (!seen.has(id)) { seen.add(id); list.push(id); }
-  }
-  for (const [id] of MK_DEFAULT_BUCKETS) {
-    if (!seen.has(id)) { seen.add(id); list.push(id); }
-  }
-  return list;
-}
-function renderMkBucketsGrid(valuesMap, isEdit) {
-  const grid = document.getElementById('mkBucketsGrid');
-  if (!grid) return;
-  const ids = mkResolvedBuckets();
-  const ov = (valuesMap && typeof valuesMap === 'object') ? valuesMap : {};
-  grid.innerHTML = ids.map(bid => {
-    let val;
-    if (isEdit) val = ov[bid] != null ? Number(ov[bid]) : 0;
-    else val = ov[bid] != null ? Number(ov[bid]) : (MK_DEFAULT_VAL_MAP[bid] != null ? MK_DEFAULT_VAL_MAP[bid] : 0);
-    if (!Number.isFinite(val)) val = 0;
-    return `<div><label class="fld" title="${escAttr(bid)}">${escAttr(mkShortModelLabel(bid))} 日额</label><input type="number" data-mk-bucket="${escAttr(bid)}" value="${val}" /></div>`;
-  }).join('');
-}
-async function openKeyModal(keyObj = null) {
-  if (!Array.isArray(window._BUCKETS) || !window._BUCKETS.length) {
-    try {
-      const tr = await api('/__zy/admin/tier-reference');
-      if (tr && Array.isArray(tr.buckets)) window._BUCKETS = tr.buckets;
-    } catch {}
-  }
-  const isEdit = Boolean(keyObj && keyObj.id != null);
-  document.getElementById('mkEditKeyId').value = isEdit ? String(keyObj.id) : '';
-  document.getElementById('mkModalTitle').textContent = isEdit ? '编辑独立 Key' : '签发手工独立 Key';
-  document.getElementById('mkSubmitBtn').textContent = isEdit ? '保存修改' : '创建并复制 Key';
-  const expWrap = document.getElementById('mkExpWrap');
-  if (expWrap) expWrap.classList.toggle('hidden', isEdit);
-  document.getElementById('mkName').value = isEdit ? (keyObj.name || '') : '';
-  document.getElementById('mkRpm').value = isEdit ? String(keyObj.rpm_override != null ? keyObj.rpm_override : 10) : '10';
-  document.getElementById('mkTotal').value = isEdit ? String(keyObj.total_limit != null ? keyObj.total_limit : -1) : '-1';
-  document.getElementById('mkExpHours').value = '';
-  const am = isEdit ? (Array.isArray(keyObj.allowed_models) ? keyObj.allowed_models.join(', ') : String(keyObj.allowed_models || '')) : '';
-  document.getElementById('mkModels').value = am;
-  renderMkBucketsGrid(isEdit ? keyObj.bucket_limits_override : null, isEdit);
-  openModal('modalNewKey');
-}
-function mkParseNum(el, fb) {
-  if (!el) return fb;
-  const raw = String(el.value).trim();
-  if (raw === '') return fb;
-  const n = Number(raw);
-  return Number.isFinite(n) ? n : fb;
-}
-async function createManualKey() {
-  const editId = document.getElementById('mkEditKeyId') ? document.getElementById('mkEditKeyId').value.trim() : '';
-  const expH = document.getElementById('mkExpHours').value;
-  const models = document.getElementById('mkModels').value.split(',').map(s => s.trim()).filter(Boolean);
-  const limits = {};
-  document.querySelectorAll('#mkBucketsGrid input[data-mk-bucket]').forEach(inp => {
-    const bid = inp.getAttribute('data-mk-bucket');
-    if (bid) limits[bid] = mkParseNum(inp, 0);
-  });
-  const body = {
-    name: document.getElementById('mkName').value.trim() || 'friend',
-    bucket_limits_override: limits,
-    rpm_override: mkParseNum(document.getElementById('mkRpm'), 10),
-    total_limit: mkParseNum(document.getElementById('mkTotal'), -1),
-    allowed_models: models,
-  };
-  try {
-    if (editId) {
-      await api(`/__zy/admin/keys/${encodeURIComponent(editId)}`, {
-        method: 'PATCH', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body)
-      });
-      toast('已保存独立 Key 修改');
-    } else {
-      body.expires_in_hours = expH ? Number(expH) : null;
-      const r = await api('/__zy/admin/keys', {
-        method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body)
-      });
-      await navigator.clipboard.writeText(r.key.key_value).catch(() => {});
-      toast('已创建并复制: ' + r.key.key_preview);
-    }
-    closeModal('modalNewKey');
+    toast('主身份组字典已保存');
+    closeModal('modalPrimaryRoles');
     loadKeysTab();
   } catch (e) { toast(e.message); }
+  finally { if (btn) btn.disabled = !PR_LOADED; }
 }
+
+/* ---------- 单人额度（保留弹窗能力） ---------- */
 function openEditUser(did, name) {
   document.getElementById('euDiscordId').value = did;
   document.getElementById('editUserTitle').textContent = `调整「${name}」个人额度`;
@@ -563,7 +470,7 @@ async function saveUserQuota() {
   const proVal = Number(document.getElementById('euPro').value || 25);
   const flashVal = Number(document.getElementById('euFlash').value || 50);
   try {
-    await api(`/__zy/admin/discord-users/${did}`, {
+    await api(`/__zy/admin/discord-users/${encodeURIComponent(did)}`, {
       method: 'PATCH', headers: {'Content-Type':'application/json'},
       body: JSON.stringify({
         custom_bucket_limits: {
@@ -582,25 +489,3 @@ async function saveUserQuota() {
     loadKeysTab();
   } catch (e) { toast(e.message); }
 }
-async function toggleKeyField(id, field, val) {
-  try {
-    await api(`/__zy/admin/keys/${id}`, {
-      method: 'PATCH', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ [field]: val })
-    });
-    loadKeysTab();
-  } catch (e) { toast(e.message); }
-}
-async function deleteKey(id) {
-  if (!confirm('确认删除该 Key？')) return;
-  try { await api(`/__zy/admin/keys/${id}`, { method: 'DELETE' }); loadKeysTab(); }
-  catch (e) { toast(e.message); }
-}
-async function toggleBan(did, ban) {
-  try {
-    await api(`/__zy/admin/discord-users/${did}`, {
-      method: 'PATCH', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ is_banned: ban })
-    });
-    loadKeysTab();
-  } catch (e) { toast(e.message); }
-}
-

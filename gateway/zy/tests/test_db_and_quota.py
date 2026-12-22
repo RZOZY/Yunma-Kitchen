@@ -16,7 +16,7 @@ import pytest
 
 from gateway.zy import backup_mgr, token_crypto
 from gateway.zy.buckets import is_model_allowed, normalize_base_model, resolve_bucket
-from gateway.zy.db import UNLIMITED, ZyStore
+from gateway.zy.db import ZyStore
 from gateway.zy.time_utils import pt_date_key, seconds_until_pt_midnight
 
 
@@ -98,29 +98,22 @@ def test_default_buckets_and_model_matching(tmp_path: Path) -> None:
         "pg-gemini-4-carbon",
         "pg-gemini-4-neon",
         "pg-gemini-3.1-pro-preview",
-        "pg-gemini-4-hydrogen",
-        "pg-gemini-helium",
-        "pg-gemini-3.8-flash",
     ]
     by_id = {b["id"]: b for b in buckets}
     assert by_id["pg-gemini-4-carbon"]["min_claim"] == 10 and by_id["pg-gemini-4-carbon"]["max_claim"] == 30
     assert by_id["pg-gemini-4-neon"]["min_claim"] == 10 and by_id["pg-gemini-4-neon"]["max_claim"] == 30
     assert by_id["pg-gemini-3.1-pro-preview"]["min_claim"] == 10 and by_id["pg-gemini-3.1-pro-preview"]["max_claim"] == 30
-    assert by_id["pg-gemini-helium"]["min_claim"] == 30 and by_id["pg-gemini-helium"]["max_claim"] == 50
-    assert by_id["pg-gemini-4-hydrogen"]["min_claim"] == 30 and by_id["pg-gemini-4-hydrogen"]["max_claim"] == 50
-    assert by_id["pg-gemini-3.8-flash"]["min_claim"] == 30 and by_id["pg-gemini-3.8-flash"]["max_claim"] == 50
 
     assert normalize_base_model("models/pg-gemini-4-carbon-high") == "gemini-4-carbon"
     assert normalize_base_model("流式扛截断-pg-gemini-4-neon-xhigh") == "gemini-4-neon"
-    assert normalize_base_model("pg-gemini-helium-minimal") == "gemini-helium"
+    assert normalize_base_model("pg-gemini-3.1-pro-preview-high") == "gemini-3.1-pro-preview"
     # Thinking variants are accepted only for approved bases.
     assert resolve_bucket("gemini-4-carbon-high", buckets) == "pg-gemini-4-carbon"
     assert resolve_bucket("pg-gemini-4-neon-xhigh", buckets) == "pg-gemini-4-neon"
-    assert resolve_bucket("pg-gemini-helium-xhigh", buckets) == "pg-gemini-helium"
-    assert resolve_bucket("gemini-4-helium-high", buckets) == "pg-gemini-helium"
-    assert resolve_bucket("models/gemini-4-hydrogen-low", buckets) == "pg-gemini-4-hydrogen"
     assert resolve_bucket("pg-gemini-3.1-pro-preview-high", buckets) == "pg-gemini-3.1-pro-preview"
-    assert resolve_bucket("pg-gemini-3.8-flash-medium", buckets) == "pg-gemini-3.8-flash"
+    for model in ("gemini-4-hydrogen", "gemini-helium", "gemini-3.8-flash"):
+        assert resolve_bucket(model, buckets) == "other"
+        assert resolve_bucket(f"pg-{model}-high", buckets) == "other"
     for retired in ("3.6-flash-minimal", "3-flash-preview-low", "3.5-flash-lite-minimal", "3.1-flash-lite-high"):
         assert resolve_bucket(f"pg-gemini-{retired}", buckets) == "other"
     assert resolve_bucket("gemini-nano-banana-3", buckets) == "other"
@@ -171,11 +164,8 @@ def test_discord_key_rotation_preserves_daily_usage(tmp_path: Path) -> None:
 
 def test_failure_does_not_deduct_and_concurrency_never_overspends(tmp_path: Path) -> None:
     store = ZyStore(tmp_path / "egg.db")
-    mk = store.create_manual_key(
-        name="burst-test",
-        bucket_limits_override={"pg-gemini-4-carbon": 2},
-        rpm_override=100,
-    )
+    _, mk = store.issue_or_get_discord_key(discord_id="10002", username="burst-test")
+    store.grant_direct_ticket("10002", "pg-gemini-4-carbon", 2)
     kv = mk["key_value"]
 
     # Failed call releases slot with 0 deduction
@@ -211,7 +201,7 @@ def test_failure_does_not_deduct_and_concurrency_never_overspends(tmp_path: Path
 
 def test_pt_midnight_automatic_reset(tmp_path: Path) -> None:
     store = ZyStore(tmp_path / "egg.db")
-    mk = store.create_manual_key(name="pt-test", bucket_limits_override={"pg-gemini-4-hydrogen": 1}, rpm_override=100)
+    _, mk = store.issue_or_get_discord_key(discord_id="10003", username="pt-test")
     kv = mk["key_value"]
 
     # 2026-12-17 23:59:30 PST == 2026-12-18 07:59:30 UTC
@@ -222,26 +212,31 @@ def test_pt_midnight_automatic_reset(tmp_path: Path) -> None:
     assert pt_date_key(after_midnight) == "2026-12-18"
     assert 20 <= seconds_until_pt_midnight(before_midnight) <= 35
 
-    d1 = store.acquire_quota_slot(kv, "gemini-4-hydrogen", now=before_midnight)
+    model = "pg-gemini-4-carbon"
+    store.grant_direct_ticket("10003", model, 1, now=before_midnight)
+    d1 = store.acquire_quota_slot(kv, model, now=before_midnight)
     assert d1.allowed is True
     store.commit_quota_slot(d1.reservation)
 
-    d2 = store.acquire_quota_slot(kv, "gemini-4-hydrogen", now=before_midnight + 1)
+    d2 = store.acquire_quota_slot(kv, model, now=before_midnight + 1)
     assert d2.allowed is False
-    assert d2.status_code == 429
+    assert d2.status_code == 403 and d2.error_type == "no_active_claim"
 
-    # Crossed PT midnight -> fresh quota!
-    d3 = store.acquire_quota_slot(kv, "gemini-4-hydrogen", now=after_midnight)
+    assert not store.resolve_effective_policy(mk, now=after_midnight)["has_claim"]
+    grant = store.grant_direct_ticket("10003", model, 1, now=after_midnight)
+    assert grant["pt_date"] == "2026-12-18"
+    d3 = store.acquire_quota_slot(kv, model, now=after_midnight)
     assert d3.allowed is True
     store.commit_quota_slot(d3.reservation)
 
 
 def test_rpm_limit_and_privacy_isolation_and_hot_backup(tmp_path: Path) -> None:
     store = ZyStore(tmp_path / "egg.db")
-    mk = store.create_manual_key(name="rpm-priv", rpm_override=2, save_payload=False)
+    _, mk = store.issue_or_get_discord_key(discord_id="10004", username="rpm-priv")
+    store.update_discord_user("10004", {"custom_rpm_limit": 2})
     kv = mk["key_value"]
-
     t0 = 1_760_000_000.0
+    store.grant_direct_ticket("10004", "pg-gemini-4-neon", 5, now=t0)
     d1 = store.acquire_quota_slot(kv, "gemini-4-neon", now=t0)
     d2 = store.acquire_quota_slot(kv, "gemini-4-neon", now=t0 + 1)
     d3 = store.acquire_quota_slot(kv, "gemini-4-neon", now=t0 + 2)

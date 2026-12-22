@@ -31,6 +31,8 @@ const STATE = {
   lotWindowRemSec: 0,
   lotNextOpenSec: 0,
   appealDraft: '',
+  banInfo: null,
+  banRemSec: 0,
 };
 
 const REASON_MESSAGES = {
@@ -47,6 +49,8 @@ const REASON_MESSAGES = {
   role_blocked: '你的账号持有受限身份组，暂无法使用本站服务。',
   account_banned: '你的账号已被管理员限制使用。',
   guild_revoked: '社区身份复核未通过，重新合规后再次点击 Discord 登录即可恢复。',
+  lease_expired: '7 天登录租约已到期，请重新使用 Discord 登录即可恢复调用。',
+  permanent_banned: '你的账号累计封禁已达 3 次，已被永久禁入本站。',
 };
 
 const WARN_REASONS = new Set([
@@ -152,6 +156,8 @@ function fmtLocalTime(ts) {
 function switchView(view) {
   document.getElementById('bootView').classList.toggle('hidden', view !== 'boot');
   document.getElementById('gateView').classList.toggle('hidden', view !== 'gate');
+  const bv = document.getElementById('bannedView');
+  if (bv) bv.classList.toggle('hidden', view !== 'banned');
   document.getElementById('portalView').classList.toggle('hidden', view !== 'portal');
 }
 
@@ -186,10 +192,8 @@ function showGateView(gate, reason, message) {
   const gname = g.discord_guild_name || '类脑ΟΔΥΣΣΕΙΑ';
   document.getElementById('gateGuildName').textContent = gname;
 
-  const cycleDays = Number(g.activation_cycle_days ?? 7);
-  document.getElementById('gateCycleRule').textContent = cycleDays > 0
-    ? `饭票每 ${cycleDays} 天在门户一键续期一次，续期不改变你的 API Key。`
-    : '当前无需定期续期饭票，验证通过即可长期使用。';
+  const cycleEl = document.getElementById('gateCycleRule');
+  if (cycleEl) cycleEl.textContent = '每次 Discord 登录赋予 7 天有效租约，失效或失格后重新登录即可恢复。';
 
   const loginBtn = document.getElementById('gateLoginBtn');
   const loginSpan = loginBtn ? loginBtn.querySelector('span') : null;
@@ -237,56 +241,15 @@ function toggleKeyMask() {
 }
 
 function renderActivationCard() {
-  const act = STATE.activation;
-  const card = document.getElementById('activationCard');
   const lifeBadge = document.getElementById('lifetimeTicketBadge');
   const svcDot = document.getElementById('serviceDot');
-  const expBanner = document.getElementById('expiredQuickBanner');
-
-  if (!act || !act.required) {
-    card.classList.add('hidden');
-    if (expBanner) expBanner.classList.add('hidden');
+  if (lifeBadge) {
+    lifeBadge.textContent = (STATE.lastUser && STATE.lastUser.is_admin === true) ? '管理员直通' : '7 天登录租约';
     lifeBadge.classList.remove('hidden');
-    svcDot.className = 'dot-st dot-ok';
-    svcDot.textContent = '运行中';
-    syncNavBadges();
-    return;
   }
-
-  lifeBadge.classList.add('hidden');
-  card.classList.remove('hidden');
-  const active = Boolean(act.active);
-  if (expBanner) expBanner.classList.toggle('hidden', active);
-  const rem = Math.max(0, Number(act.remaining_seconds || 0));
-  const untilStr = fmtLocalTime(act.activated_until);
-  const cycleDays = Number(act.cycle_days || 7);
-
-  card.classList.toggle('expired', !active);
-  const titleEl = document.getElementById('ticketTitle');
-  const badgeEl = document.getElementById('ticketBadge');
-  const cdEl = document.getElementById('ticketCountdown');
-  const noteEl = document.getElementById('ticketNote');
-  const btnEl = document.getElementById('activateBtn');
-
-  if (active) {
-    titleEl.textContent = '饭票有效中';
-    badgeEl.className = rem < 86400 ? 'badge b-warn tnum' : 'badge b-primary tnum';
-    badgeEl.textContent = rem < 86400 ? '即将到期' : `周期 ${cycleDays} 天`;
-    cdEl.textContent = `剩余 ${fmtDurationDHM(rem)}${untilStr ? ` · 至 ${untilStr}` : ''}`;
-    noteEl.textContent = '续期会实时复核类脑身份并刷新有效期，不会改变你的 API Key，无需修改酒馆配置。';
-    btnEl.textContent = '一键续期饭票';
+  if (svcDot) {
     svcDot.className = 'dot-st dot-ok';
     svcDot.textContent = '运行中';
-  } else {
-    titleEl.textContent = '饭票已待续期，当前酒馆调用已暂停';
-    badgeEl.className = 'badge b-err tnum';
-    badgeEl.textContent = '待续期';
-    cdEl.textContent = untilStr ? `已于 ${untilStr} 到期 · 点击右侧按钮立即恢复` : '点击右侧按钮核验身份并激活饭票';
-    noteEl.textContent = '续期成功后酒馆立刻恢复调用；不会改变你的 API Key，无需修改酒馆配置。';
-    btnEl.textContent = '立即续期恢复';
-    svcDot.className = 'dot-st dot-err';
-    svcDot.textContent = '待续期';
   }
   syncNavBadges();
 }
-

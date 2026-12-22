@@ -48,6 +48,11 @@ async def _lottery_background_loop() -> None:
             await gw().zy_db.get_store().peer.tick()
         except Exception:
             pass
+        if tick_n % 6 == 0 and gw()._client is not None:
+            try:
+                await mihomo_mgr.maybe_run_sticky_failover(gw()._client, gw().zy_db.get_store())
+            except Exception:
+                pass
         if tick_n % 12 == 0 and gw()._client is not None:
             try:
                 await mihomo_mgr.maybe_auto_refresh_due_profiles(gw()._client)

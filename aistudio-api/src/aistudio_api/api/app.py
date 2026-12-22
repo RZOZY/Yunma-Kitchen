@@ -11,6 +11,7 @@ import sys
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, HTTPException, Request
@@ -22,6 +23,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from aistudio_api.application.api_service_gemini import classify_gemini_error_payload
 from aistudio_api.application import request_log
 from aistudio_api.config import ensure_web_password_initialized, settings
+from aistudio_api.infrastructure.account import account_store as _account_store_mod
 from aistudio_api.infrastructure.gateway.client import AIStudioClient
 from aistudio_api.infrastructure.gateway.model_defaults import (
     get_configured_logging_settings,
@@ -46,9 +48,76 @@ from .routes_system import (
 )
 from .state import runtime_state
 
+if TYPE_CHECKING:
+    from aistudio_api.application.account_rotator import AccountRotator
+    from aistudio_api.infrastructure.account.account_store import AccountStore
+
 _log_cfg = get_configured_logging_settings()
 setup_logging(str(_log_cfg.get("level", "INFO")))
 logger = get_logger("server")
+
+IDLE_AUTH_PROBE_INTERVAL_SEC = 300.0
+
+
+async def run_idle_auth_probe_once(
+    account_store: AccountStore, rotator: AccountRotator, *, idle_threshold_sec: float = 3600.0
+) -> None:
+    """仅用权益 RPC 验证闲置账号，不发起模型推理。"""
+    import httpx
+
+    from aistudio_api.infrastructure.account.cookie_parser import (
+        load_cookies_from_auth_file,
+        verify_makersuite_auth,
+    )
+
+    if not _account_store_mod.is_primary_write_allowed():
+        return
+    rows = rotator.get_account_rows()
+    throttle = False
+    async with httpx.AsyncClient(
+        timeout=8.0, proxy=settings.proxy_url, trust_env=not bool(settings.proxy_url)
+    ) as probe_client:
+        for acc in account_store.list_accounts():
+            if not acc.enabled or rows.get(acc.id, {}).get("health_state") != "healthy":
+                continue
+            if throttle and "pytest" not in sys.modules:
+                await asyncio.sleep(1.0)
+                throttle = False
+            if not _account_store_mod.is_primary_write_allowed():
+                return
+            try:
+                stats = rotator.get_account_stats(acc.id)
+                if not stats or not stats.is_available() or rotator.region_emergency_stop:
+                    continue
+                now = time.time()
+                last_active = max(stats.last_auth_verified_at, stats.last_success_ts)
+                if last_active > 0 and now - last_active < idle_threshold_sec:
+                    continue
+                if any(m.cooldown_until > now for m in stats.daily_models.values()):
+                    continue
+                cookie_id = acc.cookie_id
+                path = account_store.get_auth_path(acc.id)
+                cookies = load_cookies_from_auth_file(path) if path else None
+                if not cookies:
+                    continue
+                throttle = True
+                alive, code, reason = await verify_makersuite_auth(
+                    cookies, auth_user=acc.auth_user or "0", client=probe_client
+                )
+                if not _account_store_mod.is_primary_write_allowed():
+                    return
+                if reason.startswith("network_inconclusive:") or not (
+                    account_store.is_cookie_generation_current(acc.id, cookie_id)
+                ):
+                    continue
+                if not alive and code in (401, 403):
+                    rotator.record_session_expired(
+                        acc.id, reason="闲置静默真验权发现登录态已失效"
+                    )
+                elif alive and 200 <= code < 300:
+                    rotator.mark_auth_verified(acc.id)
+            except Exception as exc:
+                logger.debug("账号 %s 闲置验权未完成 (%s)", acc.id, type(exc).__name__)
 
 
 @asynccontextmanager
@@ -132,6 +201,8 @@ async def lifespan(_app: FastAPI):
     )
 
     async def _auto_refresh_tiers() -> None:
+        if not _account_store_mod.is_primary_write_allowed():
+            return
         import httpx
 
         from aistudio_api.infrastructure.account.cookie_parser import (
@@ -160,6 +231,8 @@ async def lifespan(_app: FastAPI):
                     async with sem_health:
                         if health_started and "pytest" not in sys.modules:
                             await asyncio.sleep(1.2)
+                        if not _account_store_mod.is_primary_write_allowed():
+                            return
                         health_started = True
                         try:
                             cdict_h = load_cookies_from_auth_file(apath_h)
@@ -171,10 +244,16 @@ async def lifespan(_app: FastAPI):
                                 auth_user=getattr(acc_item, "auth_user", "0") or "0",
                                 client=health_client,
                             )
+                            if not _account_store_mod.is_primary_write_allowed():
+                                return
                             if not account_service.is_cookie_generation_current(acc_item.id, cid_h):
                                 return
-                            if not alive_h and code_h in (401, 403):
-                                rotator.record_session_expired(acc_item.id)
+                            if alive_h and 200 <= code_h < 300:
+                                rotator.mark_auth_verified(acc_item.id)
+                            elif not alive_h and code_h in (401, 403):
+                                rotator.record_session_expired(
+                                    acc_item.id, reason="启动检查发现登录态已失效"
+                                )
                                 logger.warning(
                                     "启动探活发现账号 %s 登录态已失效 (HTTP %s/%s)，已标记需重登",
                                     acc_item.id,
@@ -217,6 +296,8 @@ async def lifespan(_app: FastAPI):
                 async with sem:
                     if tier_started and "pytest" not in sys.modules:
                         await asyncio.sleep(1.2)
+                    if not _account_store_mod.is_primary_write_allowed():
+                        return
                     tier_started = True
                     try:
                         cdict = load_cookies_from_auth_file(apath)
@@ -228,7 +309,7 @@ async def lifespan(_app: FastAPI):
                                 auth_user=a.auth_user or "0",
                                 client=probe_client,
                             )
-                            if em:
+                            if em and _account_store_mod.is_primary_write_allowed():
                                 account_store.update_account_email(a.id, em)
                         old_tier = a.tier or "Free"
                         probed_tier = await probe_account_benefit_tier(
@@ -244,6 +325,8 @@ async def lifespan(_app: FastAPI):
                                 a.auth_user,
                                 old_tier,
                             )
+                            return
+                        if not _account_store_mod.is_primary_write_allowed():
                             return
                         checked_count += 1
                         resolved_tier = (
@@ -275,9 +358,23 @@ async def lifespan(_app: FastAPI):
             upgraded_count,
         )
 
-    tier_task = asyncio.create_task(_auto_refresh_tiers())
+    async def _idle_auth_probe_loop() -> None:
+        while "pytest" not in sys.modules:
+            await asyncio.sleep(IDLE_AUTH_PROBE_INTERVAL_SEC)
+            try:
+                await run_idle_auth_probe_once(account_store, rotator)
+            except Exception:
+                logger.exception("闲置验权巡检失败")
 
-    yield
+    tier_task = asyncio.create_task(_auto_refresh_tiers())
+    idle_task = asyncio.create_task(_idle_auth_probe_loop())
+
+    try:
+        yield
+    finally:
+        tier_task.cancel()
+        idle_task.cancel()
+        await asyncio.gather(tier_task, idle_task, return_exceptions=True)
     logger.info("正在关闭服务")
     # 关闭前把请求历史与工具签名缓存刷盘，避免丢掉最后几秒的记录
     try:
@@ -293,8 +390,6 @@ async def lifespan(_app: FastAPI):
         openai_compat.save_tool_cache(force=True)
     except Exception as exc:  # noqa: BLE001
         logger.warning("保存工具签名缓存失败: %s", exc)
-    if not tier_task.done():
-        tier_task.cancel()
     if client:
         try:
             await client.close()
@@ -463,7 +558,7 @@ async def _require_catalog_model(request: Request) -> None:
         if is_excluded_upstream_model(real_model):
             raise HTTPException(400, detail={
                 "type": "model_retired",
-                "message": "该小模型已下架，请切换至 pg-gemini-3.8-flash 及以上主力模型。",
+                "message": "该模型已下架，请切换至 pg-gemini-3.1-pro-preview 及以上主力模型。",
             })
 
 

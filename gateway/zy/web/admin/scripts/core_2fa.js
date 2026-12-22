@@ -150,14 +150,11 @@ function startFlPoll() {
     const p = document.getElementById('tab-mihomo');
     if (!p || !p.classList.contains('active')) { stopFlPoll(); return; }
     if (document.hidden) return;
-    const st = window._FL_STATE.subTab;
-    if (st === 'dashboard') loadMihomoTab(true);
-    else if (st === 'connections' && !window._FL_STATE.connPaused) loadFcConnections(true);
-    else if (st === 'logs') loadFcLogs(true);
+    loadMihomoTab(true);
   }, 2500);
 }
 
-const ADM_TABS = ['accounts', 'keys', 'quotas', 'settings', 'mihomo', 'monitor', 'logs', 'audit', 'blacklist', 'admin-security'];
+const ADM_TABS = ['accounts', 'keys', 'quotas', 'settings', 'mihomo', 'monitor', 'logs', 'audit', 'admin-security'];
 const ADM_LEGACY_TABS = { models: 'quotas', security: 'audit', ops: 'monitor' };
 function showTab(name, btn) {
   name = ADM_LEGACY_TABS[name] || name;
@@ -176,7 +173,7 @@ function showTab(name, btn) {
   if (name === 'mihomo') { loadMihomoTab(false); startFlPoll(); }
   if (name === 'monitor') { loadMonitorTab(); loadCompLog(); startMonitorPoll(); }
   if (name === 'logs') loadLogsTab();
-  if (name === 'audit' || name === 'blacklist') loadSecurityTab();
+  if (name === 'audit') loadSecurityTab();
   if (name === 'admin-security') loadAdminAuthConfig();
   syncAdmMobNav(name);
 }
@@ -195,13 +192,14 @@ function setAuditView(view) {
 
 /* ---------- Mobile portrait shell ---------- */
 const ADM_TAB_TITLES = {
-  accounts: '账号蓄池', keys: '用户密钥', quotas: '模型配额', settings: '站点设置', mihomo: 'FLClash',
-  monitor: 'VPS监控', logs: '调用日志', audit: '用户审计', blacklist: '风险黑名单', 'admin-security': '管理员后台',
+  accounts: '账号蓄池', keys: '用户管理', quotas: '模型配额', settings: '站点设置', mihomo: 'FLClash',
+  monitor: 'VPS监控', logs: '调用日志', audit: '用户审计', 'admin-security': '管理员后台',
 };
+const ADM_TAB_SHORT = { keys: '用户' };
 const ADM_GROUPS = [
   { id: 'core', label: '核心', tabs: ['accounts', 'keys', 'quotas'] },
   { id: 'net', label: '网络', tabs: ['mihomo', 'monitor'] },
-  { id: 'risk', label: '风控', tabs: ['logs', 'audit', 'blacklist'] },
+  { id: 'risk', label: '风控', tabs: ['logs', 'audit'] },
   { id: 'sys', label: '系统', tabs: ['settings', 'admin-security'] },
 ];
 const admLastTabInGroup = new Map();
@@ -223,7 +221,7 @@ function admDockItemsHtml() {
   }
   const g = ADM_GROUPS.find(x => x.id === ADM_DOCK.group) || ADM_GROUPS[0];
   return g.tabs.map((t, i) =>
-    `<button type="button" class="adm-dock-item${t === ADM_DOCK.tab ? ' active' : ''}" style="--i:${i}" data-mtab="${t}" aria-current="${t === ADM_DOCK.tab ? 'page' : 'false'}" onclick="admMobGo('${t}')"><svg viewBox="0 0 24 24" aria-hidden="true">${admNavIcon(t)}</svg><span>${ADM_TAB_TITLES[t] || t}</span></button>`
+    `<button type="button" class="adm-dock-item${t === ADM_DOCK.tab ? ' active' : ''}" style="--i:${i}" data-mtab="${t}" aria-current="${t === ADM_DOCK.tab ? 'page' : 'false'}" onclick="admMobGo('${t}')"><svg viewBox="0 0 24 24" aria-hidden="true">${admNavIcon(t)}</svg><span>${ADM_TAB_SHORT[t] || ADM_TAB_TITLES[t] || t}</span></button>`
   ).join('');
 }
 function admDockRender(animate) {

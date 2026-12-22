@@ -240,11 +240,11 @@ async def test_decisions_endpoint_and_403_retry(
 
 def test_count_tokens_wire_codec_and_parser() -> None:
     body = encode_count_tokens_body(
-        model="gemini-3.8-flash",
+        model="gemini-4-neon",
         contents=[AistudioContent(role="user", parts=[AistudioPart(text="hello")])],
     )
     assert json.loads(body) == [
-        "models/gemini-3.8-flash",
+        "models/gemini-4-neon",
         [[[[None, "hello"]], "user"]],
     ]
     parsed = parse_count_tokens_response("[12,[],[[[2],1]],4,null,[[1,12]]]")
@@ -283,7 +283,7 @@ async def test_count_tokens_sdk_compat(
             )
             aio_client._api_client._async_httpx_client = custom_client
             result = await aio_client.models.count_tokens(
-                model="gemini-3.8-flash",
+                model="gemini-4-neon",
                 contents="Count these tokens",
             )
             assert result.total_tokens == 7
@@ -317,24 +317,24 @@ def test_list_models_includes_decision_and_quota_family_cooldowns(
         [
             [
                 [
-                    "gemini-3.8-flash",
+                    "gemini-4-neon",
                     None,
                     4,
-                    "gemini-3",
+                    "gemini-4",
                     [
-                        ["models/gemini-3.8-flash", [1], [8]],
-                        ["models/gemini-flash-latest", [1], [8]],
+                        ["models/gemini-4-neon", [1], [8]],
+                        ["models/gemini-neon-latest", [1], [8]],
                     ],
-                    "gemini-3.8-flash",
-                    "Gemini 3.8 Flash",
+                    "gemini-4-neon",
+                    "Gemini 4 Neon",
                 ]
             ]
         ]
     )
-    assert svc.resolve_quota_family("models/gemini-flash-latest") == "gemini-3.8-flash"
-    assert svc.get_quota_family_siblings("gemini-3.8-flash") == (
-        "gemini-3.8-flash",
-        "gemini-flash-latest",
+    assert svc.resolve_quota_family("models/gemini-neon-latest") == "gemini-4-neon"
+    assert svc.get_quota_family_siblings("gemini-4-neon") == (
+        "gemini-4-neon",
+        "gemini-neon-latest",
     )
 
     monkeypatch.setattr(
@@ -342,14 +342,14 @@ def test_list_models_includes_decision_and_quota_family_cooldowns(
     )
     store = AccountStore(accounts_dir=tmp_path / "accounts")
     acc = store.save_account(
-        name="acc1", email="u1@test.com", storage_state={"cookies": []}
+        name="acc1", email="u1@test.com", storage_state={"cookies": []}, tier="Pro"
     )
     rotator = AccountRotator(store)
-    rotator.record_rate_limited(acc.id, model="gemini-3.8-flash", message="daily quota")
+    rotator.record_rate_limited(acc.id, model="gemini-4-neon", message="daily quota")
 
-    assert rotator.is_account_available(acc.id, model="gemini-3.8-flash") is False
-    assert rotator.is_account_available(acc.id, model="gemini-flash-latest") is False
+    assert rotator.is_account_available(acc.id, model="gemini-4-neon") is False
+    assert rotator.is_account_available(acc.id, model="gemini-neon-latest") is False
     assert rotator.is_account_available(acc.id, model="gemini-3.1-pro-preview") is True
 
-    rotator.clear_cooldown(acc.id, model="gemini-flash-latest")
-    assert rotator.is_account_available(acc.id, model="gemini-3.8-flash") is True
+    rotator.clear_cooldown(acc.id, model="gemini-neon-latest")
+    assert rotator.is_account_available(acc.id, model="gemini-4-neon") is True

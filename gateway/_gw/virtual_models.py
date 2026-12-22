@@ -153,7 +153,7 @@ async def _serve_cached_model(
 
 
 async def list_models(request: Request) -> Response:
-    """透传上游模型列表，并追加每个模型的 <model>-缓存 回放变体。"""
+    """返回旗舰模型与可访问的独立上游模型。"""
     assert gw()._client is not None
 
     # 与 proxy 一致的 slug 校验（这个路由独立注册，不走 proxy）
@@ -168,7 +168,7 @@ async def list_models(request: Request) -> Response:
         return _quick
 
     _key = gw()._api_key(request)
-    _zkey, _ltok = await gw()._verify_any_key(_key)
+    _zkey, _ = await gw()._verify_any_key(_key)
     _zpolicy: dict[str, Any] | None = None
     if _zkey is not None:
         _ok_acc, _acc_code, _acc_type, _acc_msg, _zpolicy = gw().zy_db.get_store().check_non_gen_key_access(
@@ -183,12 +183,13 @@ async def list_models(request: Request) -> Response:
             store=gw().zy_db.get_store(),
             discord_id=_zkey.get("discord_id"),
         )
-    elif not _ltok:
-        return gw()._oa_error(401, "无效或已禁用的 API 密钥", "authentication_error")
+    else:
+        reason, message = gw().zy_db.get_store().invalid_key_error(_key)
+        return gw()._oa_error(401, message, reason)
 
     url = gw()._target("v1/models", request)
     headers = gw()._upstream_headers(gw()._fwd_headers(request))
-    if _ltok is not None or (_zkey is not None and _zkey.get("owner_type") == "manual"):
+    if _zpolicy["is_admin"]:
         headers["X-Egg-Is-Admin"] = "1"
     if _zkey is not None and _zkey.get("discord_id"):
         headers["X-Egg-Discord-Id"] = str(_zkey["discord_id"])
@@ -262,14 +263,13 @@ async def list_models(request: Request) -> Response:
             seen_clean.add(mid)
             clean_items.append(m)
         items = clean_items
-        if _zkey.get("owner_type") == "discord" and _zkey.get("discord_id") and gw().zy_db.get_store().is_lottery_mode_enabled():
+        if not _zpolicy["is_admin"]:
             _lstate = gw().zy_db.get_store().get_portal_lottery_state(str(_zkey["discord_id"]))
             _ag = ((_lstate.get("my_status") or {}).get("active_grant") or {}).get("bucket_id")
             if _ag:
                 items.sort(
                     key=lambda m: 0 if gw().zy_resolve_bucket(str(m.get("id") or ""), _zbuckets) == _ag else 1
                 )
-        data["data"] = items
 
     if _zpolicy is not None and _zpolicy.get("allowed_models"):
         _zbuckets = _zpolicy.get("buckets")
@@ -279,55 +279,13 @@ async def list_models(request: Request) -> Response:
             if isinstance(m, dict)
             and gw().zy_is_model_allowed(str(m.get("id") or ""), _zpolicy["allowed_models"], _zbuckets)
         ]
-        data["data"] = items
 
-    extra = []
-    if _zkey is None:
-        existing = set(real_ids)
-        for m in items:
-            if not isinstance(m, dict):
-                continue
-            mid = m.get("id")
-            if not mid or str(mid).endswith(gw().CACHE_SUFFIXES):
-                continue
-            if str(mid).startswith(("抗截断-", gw().SEGMENTED_PREFIX)):
-                continue
-            alias = f"{mid}-缓存"
-            if alias in existing:
-                continue
-            existing.add(alias)
-            extra.append(
-                {
-                    "id": alias,
-                    "object": "model",
-                    "created": m.get("created") or 0,
-                    "owned_by": m.get("owned_by") or "gateway-cache",
-                    "permission": [],
-                    "root": mid,
-                    "parent": mid,
-                }
-            )
-
-        if "查询额度" not in existing:
-            existing.add("查询额度")
-            extra.append(
-                {
-                    "id": "查询额度",
-                    "object": "model",
-                    "created": 0,
-                    "owned_by": "yunma-kitchen",
-                    "permission": [],
-                    "root": "查询额度",
-                    "parent": None,
-                }
-            )
-
-    data["data"] = items + extra
+    data["data"] = items
     body = gw().json.dumps(data, ensure_ascii=False).encode("utf-8")
     out_headers = gw()._back_headers(resp)
     out_headers.pop("content-length", None)
     out_headers["content-length"] = str(len(body))
-    out_headers["X-Gateway-Cache-Models"] = str(len(extra))
+    out_headers["X-Gateway-Cache-Models"] = "0"
     return gw().Response(content=body, status_code=200, headers=out_headers)
 
 
@@ -336,8 +294,8 @@ async def _serve_quota_query_model(
     tok: dict[str, Any] | None,
     stream: bool,
 ) -> Response:
-    known = await gw()._fetch_known_models()
-    summary = gw().quota_store.summary(api_key, known)
+    snapshot = gw().zy_db.get_store().get_quota_snapshot_for_key(tok)
+    summary = {"models": [dict(b, model=b["id"]) for b in snapshot["buckets"]]}
     kid = gw().quota_store.key_id(api_key)
     st = gw().log_store.stats(kid)
     name = (tok or {}).get("name") or gw().quota_store.key_preview(api_key)
@@ -345,7 +303,7 @@ async def _serve_quota_query_model(
     lines = [
         f"**密钥：{name}**",
         f"- 联网搜索权限：{search_flag}",
-        f"- 默认每模型上限：{summary.get('default', 0)} 次",
+        f"- 今日剩余额度：{snapshot['daily_total_remaining']}（-1 表示不限）",
         f"- 累计调用：{st.get('total', 0)} 次（成功 {st.get('ok', 0)} 次，总 Token {st.get('total_tokens', 0)}）",
         "",
         "| 模型 | 已用 | 上限 | 剩余 | 状态 |",
@@ -353,7 +311,7 @@ async def _serve_quota_query_model(
     ]
     for m in summary.get("models") or []:
         mname = str(m.get("model") or "")
-        status = "可用" if (m.get("remaining") or 0) > 0 else "已耗尽"
+        status = "可用" if m.get("remaining") else "已耗尽"
         lines.append(f"| {mname} | {m.get('used', 0)} | {m.get('limit', 0)} | {m.get('remaining', 0)} | {status} |")
     if not (summary.get("models") or []):
         lines.append("| 暂无模型记录 | - | - | - | - |")
@@ -415,9 +373,6 @@ def _save_from_response(
     payload = resp.content if content is None else content
     if resp.status_code != 200 or not model or not gw()._has_output(payload):
         return None
-    if zy_res is None:
-        # 旧版 token_store 配额扣次（ZyStore 键在主流程 commit_quota_slot 扣次）
-        gw().quota_store.consume(api_key, model)
     try:
         text, finish, usage = gw().cache_store.extract_reply(payload)
     except Exception:

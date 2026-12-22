@@ -52,8 +52,17 @@ from gateway import gateway  # noqa: E402
 import log_store  # noqa: E402
 
 ADMIN_HOST = "http://admin.example.com"
-KEY = "Bearer sk-unit-test-key"
-MODEL = "gemini-4-test"
+MODEL = "pg-gemini-4-carbon"
+
+
+def _admin_key(case, name):
+    db = gateway.zy_db
+    case.addCleanup(setattr, db, "_GLOBAL_STORE", db._GLOBAL_STORE)
+    store = db.reset_store_for_test(_tmp_path(f"{uuid.uuid4().hex}.db"))
+    did = "888001"
+    store.set_settings({"admin_discord_id": did})
+    _, key = store.issue_or_get_discord_key(discord_id=did, username=name)
+    return key["key_value"]
 
 
 # ------------------------------------------------------------------ 假上游
@@ -529,11 +538,18 @@ class TestGatewayApi(unittest.TestCase):
         self._orig_client = gateway._client
         self._orig_grace = gateway.GRACE
         self._orig_index = gateway._token_index_cached
-        self._orig_consume = gateway.quota_store.consume
         gateway._token_index_cached = lambda: {}  # 不读 New API 的 sqlite
-        gateway.token_store.seed_for_test(KEY.removeprefix("Bearer "), name="test-friend")
+        self.key = _admin_key(self, "test-friend")
         self.consumed: list[str] = []
-        gateway.quota_store.consume = lambda key, model: self.consumed.append(model)
+        store = gateway.zy_db.get_store()
+        commit = store.commit_quota_slot
+
+        def record_commit(reservation):
+            result = commit(reservation)
+            self.consumed.append(reservation.model)
+            return result
+
+        store.commit_quota_slot = record_commit
         gateway._ADMIN_SESSIONS["ut-session"] = time.time() + 3600
         # 直接塞一个会话 cookie，绕过密码登录
         self.client.cookies.set("gw_admin", "ut-session", domain="admin.example.com")
@@ -542,14 +558,13 @@ class TestGatewayApi(unittest.TestCase):
         gateway._client = self._orig_client
         gateway.GRACE = self._orig_grace
         gateway._token_index_cached = self._orig_index
-        gateway.quota_store.consume = self._orig_consume
         gateway._ADMIN_SESSIONS.pop("ut-session", None)
 
     def _post_chat(self, stream: bool, **extra):
         payload = {"model": MODEL, "stream": stream, "messages": [{"role": "user", "content": "hi"}]}
         payload.update(extra)
         return self.client.post(
-            "/v1/chat/completions", json=payload, headers={"Authorization": KEY}
+            "/v1/chat/completions", json=payload, headers={"Authorization": f"Bearer {self.key}"}
         )
 
     def test_logs_page_has_token_columns(self):
@@ -842,7 +857,7 @@ class TestGatewayApi(unittest.TestCase):
 
     def test_cache_replay_logs_no_new_tokens(self):
         cache_store.save(
-            "sk-unit-test-key", MODEL, "缓存正文",
+            self.key, MODEL, "缓存正文",
             finish_reason="stop",
             usage={"prompt_tokens": 50, "completion_tokens": 60, "total_tokens": 110},
         )
@@ -883,7 +898,7 @@ class TestQuickTunnel(unittest.TestCase):
         gateway.QUICK_URL_FILE.write_text(
             "https://new-abc.trycloudflare.com/\n", encoding="utf-8"
         )
-        gateway._client = _FakeClient({"data": [{"id": "m-test"}]})
+        gateway._client = _FakeClient({"data": [{"id": MODEL}]})
         gateway._ADMIN_SESSIONS["ut-session"] = time.time() + 3600
         self.admin.cookies.set("gw_admin", "ut-session", domain="admin.example.com")
 
@@ -902,8 +917,8 @@ class TestQuickTunnel(unittest.TestCase):
         self.assertEqual(gateway._quick_host(), "")
 
     def test_quick_host_allows_v1_models(self):
-        gateway.token_store.seed_for_test(KEY.removeprefix("Bearer "), name="quick-friend")
-        r = self.quick.get("/v1/models", headers={"Authorization": KEY})
+        self.key = _admin_key(self, "quick-friend")
+        r = self.quick.get("/v1/models", headers={"Authorization": f"Bearer {self.key}"})
         self.assertEqual(r.status_code, 200)
 
     def test_quick_host_serves_public_portal_and_rejects_admin_paths(self):
@@ -1184,11 +1199,8 @@ class TestDeletedKeysFiltered(unittest.TestCase):
 
     def test_model_consecutive_errors_do_not_block_later_requests(self):
         self.assertFalse(hasattr(gateway, "_MODEL_CIRCUIT"))
-        gateway.token_store.clear()
-        gateway.token_store.seed_for_test(KEY.removeprefix("Bearer "), name="cd-friend")
+        self.key = _admin_key(self, "cd-friend")
         orig_client = gateway._client
-        orig_consume = gateway.quota_store.consume
-        gateway.quota_store.consume = lambda k, m: None
         try:
             gateway._client = _FakeClient(
                 {"error": {"message": "upstream overloaded"}},
@@ -1198,8 +1210,8 @@ class TestDeletedKeysFiltered(unittest.TestCase):
             for _ in range(5):
                 r = client.post(
                     "/v1/chat/completions",
-                    headers={"Authorization": KEY},
-                    json={"model": "gemini-3.8-flash", "messages": [{"role": "user", "content": "hi"}]},
+                    headers={"Authorization": f"Bearer {self.key}"},
+                    json={"model": MODEL, "messages": [{"role": "user", "content": "hi"}]},
                 )
                 self.assertEqual(r.status_code, 503)
 
@@ -1211,33 +1223,35 @@ class TestDeletedKeysFiltered(unittest.TestCase):
             self.assertIn("我的 API 额度查询", my_page.text)
             my_bad = client.post("/__gateway/my-quota", json={"key": "sk-invalid"})
             self.assertEqual(my_bad.status_code, 401)
-            my_ok = client.post("/__gateway/my-quota", json={"key": KEY.removeprefix("Bearer ")})
+            # The standalone quota page still verifies legacy tokens.
+            legacy = gateway.token_store.create("cd-friend")
+            self.addCleanup(gateway.token_store.delete, legacy["id"])
+            my_ok = client.post("/__gateway/my-quota", json={"key": "sk-" + legacy["key"]})
             self.assertEqual(my_ok.status_code, 200)
             my_json = my_ok.json()
             self.assertTrue(my_json["success"])
             self.assertEqual(my_json["name"], "cd-friend")
 
             # 客户端直接选择虚拟模型「查询额度」发消息也能返回自己的额度
-            gateway._client = _FakeClient({"data": [{"id": "gemini-3.8-flash"}]})
-            m_list = client.get("/v1/models", headers={"Authorization": KEY}).json()["data"]
-            self.assertIn("查询额度", [m["id"] for m in m_list])
+            gateway._client = _FakeClient({"data": [{"id": MODEL}]})
+            m_list = client.get("/v1/models", headers={"Authorization": f"Bearer {self.key}"}).json()["data"]
+            self.assertEqual([m["id"] for m in m_list], [MODEL])
             q_ns = client.post(
                 "/v1/chat/completions",
-                headers={"Authorization": KEY},
+                headers={"Authorization": f"Bearer {self.key}"},
                 json={"model": "查询额度", "messages": [{"role": "user", "content": "1"}]},
             )
             self.assertEqual(q_ns.status_code, 200)
             self.assertIn("cd-friend", q_ns.json()["choices"][0]["message"]["content"])
             q_st = client.post(
                 "/v1/chat/completions",
-                headers={"Authorization": KEY},
+                headers={"Authorization": f"Bearer {self.key}"},
                 json={"model": "查询额度", "stream": True, "messages": [{"role": "user", "content": "1"}]},
             )
             self.assertEqual(q_st.status_code, 200)
             self.assertIn("cd-friend", q_st.text)
         finally:
             gateway._client = orig_client
-            gateway.quota_store.consume = orig_consume
 
 
 class TestOpenSourceOutOfBox(unittest.TestCase):

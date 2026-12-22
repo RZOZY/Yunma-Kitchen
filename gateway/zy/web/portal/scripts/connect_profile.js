@@ -45,6 +45,22 @@ function renderProfileCard(uname, tierName, avatarUrl) {
   if (nameEl) nameEl.textContent = uname || '社区成员';
   const tierEl = document.getElementById('profTierBadge');
   if (tierEl) tierEl.textContent = tierName || '默认档';
+  const isAdmin = Boolean(STATE.lastUser && STATE.lastUser.is_admin === true);
+  const anchor = tierEl || nameEl;
+  let adminEl = document.getElementById('profAdminBadge');
+  if (isAdmin && anchor) {
+    if (!adminEl) {
+      adminEl = document.createElement('span');
+      adminEl.id = 'profAdminBadge';
+      adminEl.className = 'badge b-ultra admin-badge';
+      adminEl.title = '免闭站与摇号直通特权';
+      adminEl.textContent = '管理员直通';
+      anchor.insertAdjacentElement('afterend', adminEl);
+    }
+    adminEl.classList.remove('hidden');
+  } else if (adminEl) {
+    adminEl.classList.add('hidden');
+  }
   const av = document.getElementById('profAvatar');
   if (av) {
     av.innerHTML = avatarUrl
@@ -102,11 +118,9 @@ function syncNavBadges() {
   const tEl = document.getElementById('navBadgeTicket');
   const rEl = document.getElementById('navBadgeRep');
   const my = (STATE.lottery && STATE.lottery.my_status) || {};
-  const actExpired = Boolean(STATE.activation && STATE.activation.required && !STATE.activation.active);
   const hasGrant = Boolean(my.active_grant);
   if (tEl) {
-    if (actExpired) tEl.innerHTML = '<span class="p-nav-dot err" title="饭票待续期"></span>';
-    else if (hasGrant) tEl.innerHTML = '<span class="p-nav-dot ok" title="碗里有有效饭票"></span>';
+    if (hasGrant) tEl.innerHTML = '<span class="p-nav-dot ok" title="碗里有有效饭票"></span>';
     else tEl.innerHTML = '';
   }
   const stacks = Number(my.penalty_stacks || 0);
@@ -117,41 +131,6 @@ function syncNavBadges() {
     else if (stacks > 0) rEl.innerHTML = `<span class="badge b-warn tnum" style="padding:1px 6px;font-size:0.68rem;">${stacks}层</span>`;
     else if (pendingApp) rEl.innerHTML = `<span class="badge b-info" style="padding:1px 6px;font-size:0.68rem;">审中</span>`;
     else rEl.innerHTML = '';
-  }
-}
-
-async function activateMealTicket() {
-  const btn = document.getElementById('activateBtn');
-  if (btn.disabled) return;
-  const prevText = btn.textContent;
-  btn.disabled = true;
-  btn.textContent = '核验身份中…';
-  try {
-    const r = await fetch('/api/portal/activate', { method: 'POST' });
-    const j = await r.json().catch(() => ({}));
-    if (r.status === 401 || r.status === 403) {
-      showGateView(STATE.lastGate, j.reason || j.error || 'guild_revoked', j.message || '身份复核未通过，请重新使用 Discord 登录。');
-      return;
-    }
-    if (!r.ok || !j.ok) {
-      showToast(j.message || '续期失败，请稍后重试');
-      return;
-    }
-    STATE.activation = j.activation || STATE.activation;
-    renderActivationCard();
-    if (j.tier_name && STATE.lastUser) {
-      STATE.lastUser.tier_name = j.tier_name;
-      const uname = STATE.lastUser.global_name || STATE.lastUser.username;
-      const rpm = STATE.lastQuota ? STATE.lastQuota.rpm_limit : '--';
-      document.getElementById('userMeta').textContent = `${uname} · 档位 ${j.tier_name} · 限速 ${rpm} 次/分`;
-    }
-    showToast(j.message || '饭票续期成功！');
-  } catch {
-    showToast('网络错误，请稍后重试');
-  } finally {
-    btn.disabled = false;
-    if (STATE.activation) renderActivationCard();
-    else btn.textContent = prevText;
   }
 }
 

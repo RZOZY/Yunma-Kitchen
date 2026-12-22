@@ -45,7 +45,7 @@
       </div>
       <div class="gate-rule">
         <span class="gate-rule-ic" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg></span>
-        <span id="gateCycleRule">饭票按周期一键续期，续期不改变你的 API Key，无需重配酒馆。</span>
+        <span id="gateCycleRule">每次 Discord 登录赋予 7 天有效租约，到期或复核失格后重新登录即可恢复，不改变个人配置。</span>
       </div>
     </div>
 
@@ -56,6 +56,51 @@
 
     <div class="gate-foot">
       <span id="gateFootHint">通过 OAuth2 安全授权进入</span>
+    </div>
+  </main>
+</div>
+
+<!-- ==================== 2. 封禁申诉期全屏视图（7 天倒计时 + 申诉工单） ==================== -->
+<div id="bannedView" class="gate-shell hidden">
+  <div class="gate-theme-float">__THEME_SWITCHER_HTML____ACCENT_PICKER_HTML__</div>
+  <main class="gate-card ban-card" aria-labelledby="banTitle">
+    <div class="gate-hero">
+      <div class="gate-cat-pad" aria-hidden="true">
+        <span class="cat-img gate-cat-img"></span>
+      </div>
+      <div class="gate-title-row">
+        <h1 class="gate-title" id="banTitle">账号处于封禁申诉期</h1>
+      </div>
+    </div>
+
+    <div id="banReasonBox" class="ban-reason-box" role="alert">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+      <div class="ban-reason-body">
+        <div class="ban-reason-title">封禁原因</div>
+        <div class="ban-reason-text" id="banReasonText">--</div>
+      </div>
+    </div>
+
+    <div class="ban-cd-box" aria-live="polite">
+      <div class="ban-cd-label">7 天申诉期倒计时</div>
+      <div class="ban-cd-value tnum" id="banCountdown">--</div>
+      <div class="muted tnum" id="banStartText" style="margin-top:4px;">封禁开始：--</div>
+      <div class="muted" style="margin-top:4px;">逾期未申诉或申诉驳回将自动清理账号并计封禁前科 +1（满 3 次永久禁入）</div>
+    </div>
+
+    <div class="ban-count-pill" id="banCountText">累计封禁记录计算中，累计 3 次将永久禁入。</div>
+
+    <section id="banAppealSection" class="ban-appeal">
+      <div class="ban-appeal-head">申诉工单</div>
+      <div id="banAppealStatus" class="ban-appeal-status hidden"></div>
+      <div id="banAppealForm" class="ban-appeal-form">
+        <textarea id="banAppealInput" rows="3" maxlength="800" placeholder="请客观说明封禁误判原因或整改说明..."></textarea>
+        <button type="button" class="btn btn-primary" id="banAppealSubmitBtn" onclick="submitBanAppeal()">提交申诉</button>
+      </div>
+    </section>
+
+    <div class="gate-foot">
+      <button type="button" class="btn btn-ghost" onclick="logoutPortal()">退出登录</button>
     </div>
   </main>
 </div>

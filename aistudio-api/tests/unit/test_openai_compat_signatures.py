@@ -42,7 +42,7 @@ def test_tool_signature_persists_across_simulated_restart(_isolated_tool_cache: 
             }
         ]
     }
-    resp = openai_compat.gemini_to_openai(gemini_payload, "gemini-4-argon")
+    resp = openai_compat.gemini_to_openai(gemini_payload, "gemini-4-neon")
     tool_calls = resp["choices"][0]["message"]["tool_calls"]
     assert tool_calls[0]["id"] == "call_context_restart"
 
@@ -56,7 +56,7 @@ def test_tool_signature_persists_across_simulated_restart(_isolated_tool_cache: 
 
     _, gemini_req, _ = openai_compat.openai_to_gemini_request(
         {
-            "model": "gemini-4-argon",
+            "model": "gemini-4-neon",
             "messages": [
                 {"role": "user", "content": "check"},
                 {
@@ -90,7 +90,7 @@ def test_tool_signature_persists_across_simulated_restart(_isolated_tool_cache: 
 def test_missing_signature_uses_validator_skip_fallback_for_uncached_history():
     _, gemini_req, _ = openai_compat.openai_to_gemini_request(
         {
-            "model": "gemini-4-argon",
+            "model": "gemini-4-neon",
             "messages": [
                 {"role": "user", "content": "read context"},
                 {
@@ -138,7 +138,7 @@ def test_parallel_cached_first_call_does_not_add_dummy_to_second_call():
 
     _, gemini_req, _ = openai_compat.openai_to_gemini_request(
         {
-            "model": "gemini-4-argon",
+            "model": "gemini-4-neon",
             "messages": [
                 {"role": "user", "content": "go"},
                 {
@@ -165,7 +165,7 @@ def test_client_passthrough_and_env_disable_behavior(monkeypatch: pytest.MonkeyP
 
     _, gemini_req, _ = openai_compat.openai_to_gemini_request(
         {
-            "model": "gemini-4-argon",
+            "model": "gemini-4-neon",
             "messages": [
                 {"role": "user", "content": "hi"},
                 {
@@ -189,7 +189,7 @@ def test_client_passthrough_and_env_disable_behavior(monkeypatch: pytest.MonkeyP
     monkeypatch.setenv("AISTUDIO_THOUGHT_SIGNATURE_FALLBACK", "off")
     _, strict_req, _ = openai_compat.openai_to_gemini_request(
         {
-            "model": "gemini-4-argon",
+            "model": "gemini-4-neon",
             "messages": [
                 {"role": "user", "content": "hi"},
                 {
@@ -222,11 +222,39 @@ async def test_openai_stream_captures_leading_and_trailing_standalone_signatures
         _sse([{"thoughtSignature": "trailing_sig_for_call2"}], finish="STOP"),
     ]
 
-    emitted = [frame async for frame in openai_compat.openai_stream(chunks, "gemini-4-argon")]
+    emitted = [frame async for frame in openai_compat.openai_stream(chunks, "gemini-4-neon")]
     assert any('"finish_reason": "tool_calls"' in frame for frame in emitted)
 
     assert openai_compat._recall_tool("stream_call_1")["signature"] == "leading_sig_for_call1"
     assert openai_compat._recall_tool("stream_call_2")["signature"] == "trailing_sig_for_call2"
+
+
+@pytest.mark.asyncio
+async def test_independent_upstream_skips_local_client(monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+
+    import httpx
+    from fastapi.responses import JSONResponse
+
+    from aistudio_api.api.app import app
+    from aistudio_api.api.dependencies import get_client
+    from aistudio_api.application import moon_upstream
+
+    local = Mock(side_effect=AssertionError("unexpected local client resolution"))
+    monkeypatch.setitem(app.dependency_overrides, get_client, local)
+    monkeypatch.setattr(moon_upstream, "match_upstream", lambda model: {"id": "moon"})
+    forward = AsyncMock(return_value=JSONResponse({"id": "remote"}))
+    monkeypatch.setattr(moon_upstream, "forward_openai_chat", forward)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={"model": "moon-gemini-4-neon", "messages": [{"role": "user", "content": "hi"}]},
+        )
+    assert response.json() == {"id": "remote"}
+    forward.assert_awaited_once()
+    local.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -259,7 +287,7 @@ async def test_openai_stream_preflight_returns_real_http_status_on_early_error(
             resp = await http_client.post(
                 "/v1/chat/completions",
                 json={
-                    "model": "gemini-4-argon",
+                    "model": "gemini-4-neon",
                     "stream": True,
                     "messages": [{"role": "user", "content": "hi"}],
                 },
@@ -305,7 +333,7 @@ async def test_openai_stream_preflight_timeout_continues_streaming_200(
             resp = await http_client.post(
                 "/v1/chat/completions",
                 json={
-                    "model": "gemini-4-argon",
+                    "model": "gemini-4-neon",
                     "stream": True,
                     "messages": [{"role": "user", "content": "hi"}],
                 },

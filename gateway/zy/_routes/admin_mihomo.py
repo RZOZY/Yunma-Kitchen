@@ -40,13 +40,76 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         deny = deps.require_admin_api(request)
         if deny is not None:
             return deny
+        store = routes.get_store()
+        client = deps.get_http_client()
+        if client is None:
+            return routes.JSONResponse({
+                "detail": "client not ready",
+                "sticky_policy": routes.mihomo_mgr.build_sticky_policy_snapshot({}, store),
+            }, status_code=503)
+        saved_url = store.get_setting("mihomo_subscription_url", "").strip()
+        st = await routes.mihomo_mgr.get_mihomo_status(client, legacy_url_hint=saved_url, store=store)
+        st["has_saved_url"] = bool(saved_url or (st.get("profiles", {}).get("count", 0) > 0))
+        return st
+
+    @router.post("/__zy/admin/mihomo/sticky-policy")
+    async def admin_mihomo_sticky_policy(request: Request) -> Any:
+        deny = deps.require_admin_api(request)
+        if deny is not None:
+            return deny
         client = deps.get_http_client()
         if client is None:
             return routes.JSONResponse({"detail": "client not ready"}, status_code=503)
-        saved_url = routes.get_store().get_setting("mihomo_subscription_url", "").strip()
-        st = await routes.mihomo_mgr.get_mihomo_status(client, legacy_url_hint=saved_url)
-        st["has_saved_url"] = bool(saved_url or (st.get("profiles", {}).get("count", 0) > 0))
-        return st
+        try:
+            body = await request.json()
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            return routes.JSONResponse({"detail": "无效的策略参数"}, status_code=400)
+        region = body.get("region_keywords", "")
+        sticky_node = body.get("sticky_node", "")
+        if not isinstance(region, str) or not isinstance(sticky_node, str):
+            return routes.JSONResponse({"detail": "地区关键词和节点名称必须是字符串"}, status_code=400)
+        updates = {}
+        if region.strip():
+            updates["mihomo_region_allow_keywords"] = region.strip()
+        if "auto_failover" in body:
+            auto = body["auto_failover"]
+            if auto not in (0, 1, "0", "1"):
+                return routes.JSONResponse({"detail": "auto_failover 必须为布尔值或 0/1"}, status_code=400)
+            updates["mihomo_auto_failover"] = str(int(auto))
+
+        store = routes.get_store()
+        mgr = routes.mihomo_mgr
+        sticky_node = sticky_node.strip()
+        switched = False
+        if updates or sticky_node:
+            state = mgr.sticky_state(store)
+            async with state.lock:
+                if sticky_node:
+                    ok, message = await mgr.select_mihomo_node(client, sticky_node)
+                    if not ok:
+                        return routes.JSONResponse({"ok": False, "detail": message}, status_code=400)
+                    updates["mihomo_selected_node"] = sticky_node
+                    switched = True
+                store.set_settings(updates)
+                state.streak = 0
+                if sticky_node:
+                    await mgr.close_all_connections(client)
+                    store.peer.schedule_mihomo_action({
+                        "op": "select", "name": sticky_node, "group": None, "flush": True,
+                    })
+        if body.get("trigger_failover") is True:
+            result = await mgr.evaluate_sticky_failover(
+                client, store, force_failover=True, reason="管理员手动触发容灾择优",
+            )
+            if result.get("ok") is False:
+                return routes.JSONResponse(result, status_code=502)
+            switched = switched or bool(result.get("switched"))
+        status = await mgr.get_mihomo_status(
+            client, legacy_url_hint=store.get_setting("mihomo_subscription_url", "").strip(), store=store,
+        )
+        return {"ok": True, "switched": switched, "sticky_policy": status["sticky_policy"]}
 
     @router.post("/__zy/admin/mihomo/mode")
     async def admin_mihomo_set_mode(request: Request) -> Any:

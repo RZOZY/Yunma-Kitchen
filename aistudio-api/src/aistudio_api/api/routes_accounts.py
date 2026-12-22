@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
+import time
 from typing import TYPE_CHECKING
 
 from fastapi import (
@@ -20,20 +22,31 @@ from aistudio_api.api.dependencies import (
     get_account_service,
     get_runtime_state,
 )
-from aistudio_api.infrastructure.account.account_store import (
-    AccountMeta,
-    is_primary_write_allowed,
+from aistudio_api.application.api_service_gemini import classify_gemini_error_payload
+from aistudio_api.domain.errors import (
+    AccountRestrictedError,
+    AccountVerificationRequiredError,
+    ModelLockedError,
+    StaleSessionError,
+    TransportError,
+    is_account_restricted_payload,
+    is_account_verification_required_payload,
+    is_region_restricted_payload,
 )
+from aistudio_api.infrastructure.account import account_store as _account_store_mod
+from aistudio_api.infrastructure.account.account_store import AccountMeta
 from aistudio_api.infrastructure.account.cookie_parser import (
     load_cookies_from_auth_file,
     parse_cookie_string,
     probe_account_benefit_tier,
     probe_account_email,
 )
+from aistudio_api.infrastructure.gateway.session import SessionContext
 from aistudio_api.infrastructure.utils.common import mask_email
 
 if TYPE_CHECKING:
     from aistudio_api.api.state import RuntimeState
+    from aistudio_api.application.account_rotator import AccountRotator
     from aistudio_api.application.account_service import AccountService
 from aistudio_api.infrastructure.utils.logger import get_logger
 
@@ -44,7 +57,7 @@ async def _guard_account_mutations(request: Request) -> None:
     # Reload only reads files already replicated by the peer.
     if request.method in {"GET", "HEAD", "OPTIONS"} or request.url.path.endswith("/accounts/reload"):
         return
-    if not is_primary_write_allowed():
+    if not _account_store_mod.is_primary_write_allowed():
         raise HTTPException(403, detail="Account changes require the active primary.")
 
 
@@ -191,6 +204,9 @@ class ImportBundleResponse(BaseModel):
 class AccountHealthResponse(AccountResponse):
     health_state: str = "healthy"
     session_expired: bool = False
+    session_expired_reason: str = ""
+    last_auth_verified_at: float = 0.0
+    last_success_ts: float = 0.0
     verification_required: bool = False
     verification_reason: str = ""
     verification_required_at: float = 0.0
@@ -239,6 +255,137 @@ async def get_active_account(
     if account is None:
         raise HTTPException(status_code=404, detail="没有活跃账号")
     return to_account_response(account)
+
+
+class ProbePongRequest(BaseModel, extra="forbid"):
+    account_ids: list[str] | None = None
+
+
+def _record_pong_failure(
+    rotator: AccountRotator, account_id: str, model: str, exc: Exception
+) -> int:
+    status = classify_gemini_error_payload(exc)[0]
+    message = str(exc)
+    if isinstance(exc, AccountVerificationRequiredError) or is_account_verification_required_payload(message):
+        rotator.record_verification_required(account_id, message)
+    elif (isinstance(exc, AccountRestrictedError) or is_account_restricted_payload(message)
+          or is_region_restricted_payload(message)):
+        rotator.record_restricted(account_id, reason=message)
+    elif status == 429:
+        rotator.record_rate_limited(
+            account_id, model=model, message=getattr(exc, "quota_detail", message)
+        )
+    elif status in (401, 403) and not isinstance(exc, ModelLockedError):
+        rotator.record_session_expired(
+            account_id, model=model, reason="一键真推理测活发现登录态已失效"
+        )
+    else:
+        rotator.record_error(account_id, model=model)
+    return status
+
+
+async def _probe_pong(
+    account_ids: list[str], service: AccountService, state: RuntimeState
+) -> list[dict[str, object]]:
+    """每个账号只发送一次绑定其凭据的推理，不经过轮询或重试。"""
+    client, rotator = state.client, state.rotator
+    if client is None or rotator is None:
+        raise HTTPException(503, detail="服务未就绪")
+    slots = asyncio.Semaphore(4)
+
+    async def probe(account_id: str) -> dict[str, object]:
+        async with slots:
+            started = time.monotonic()
+            acc = service.get_account(account_id)
+            result: dict[str, object] = {
+                "ok": False, "account_id": account_id, "model": "", "latency_ms": 0,
+            }
+            if not acc:
+                return {**result, "status_code": 404, "error": "账号不存在"}
+            model = "gemini-4-carbon" if "ultra" in acc.tier.lower() else "gemini-3.1-pro-preview"
+            result["model"] = model
+            if not _account_store_mod.is_primary_write_allowed():
+                return {**result, "status_code": 403, "error": "仅主节点可测活"}
+            if not acc.enabled:
+                return {**result, "status_code": 409, "error": "账号已禁用"}
+            if rotator.region_emergency_stop:
+                return {**result, "status_code": 503, "error": rotator.region_emergency_reason}
+            cookie_id = acc.cookie_id
+            path = service.get_account_auth_path(account_id)
+            cookies = load_cookies_from_auth_file(path) if path else {}
+            if not cookies:
+                return {**result, "status_code": 409, "error": "账号凭据缺失"}
+            ctx = SessionContext(
+                account_id=account_id, auth_file=str(path), cookies=cookies,
+                cookie_id=cookie_id or "", auth_user=acc.auth_user or "0", tier=acc.tier,
+            )
+
+            def current() -> bool:
+                return (_account_store_mod.is_primary_write_allowed()
+                        and service.is_cookie_generation_current(account_id, cookie_id))
+
+            failure = None
+            try:
+                prepared = await client.prepare_request(
+                    prompt="Reply with exact word PONG only.", model=model, max_tokens=16, ctx=ctx
+                )
+                if not current():
+                    raise StaleSessionError("节点角色或账号凭据已变更")
+                output = await client.generate_content(model=model, prepared=prepared)
+                reply = output.text.strip()
+                if reply.strip(" .!\n\r\t\"'").upper() != "PONG":
+                    raise TransportError("测活未收到预期回复 PONG")
+            except Exception as exc:
+                failure = exc
+            result["latency_ms"] = round((time.monotonic() - started) * 1000)
+            if isinstance(failure, StaleSessionError) or not current():
+                result.update(status_code=409, error="节点角色或账号凭据已变更")
+            elif failure is not None:
+                status = _record_pong_failure(rotator, account_id, model, failure)
+                result.update(status_code=status, error=str(failure))
+            else:
+                stats = rotator.get_account_stats(account_id)
+                now = time.time()
+                if stats and (
+                    stats.session_expired
+                    or stats.verification_required
+                    or (stats.restricted_until <= now and any(
+                        daily.cooldown_until > now for daily in stats.daily_models.values()
+                    ))
+                ):
+                    rotator.clear_cooldown(account_id, clear_auth_flags=True)
+                rotator.mark_auth_verified(account_id)
+                result.update(ok=True, status_code=200, reply=reply)
+            return result
+
+    results = await asyncio.gather(*(probe(key) for key in dict.fromkeys(account_ids)))
+    rows = rotator.get_account_rows()
+    for result in results:
+        row = rows.get(str(result["account_id"]), {})
+        result["health_state"] = row.get("health_state", "unknown")
+    return results
+
+
+@router.post("/probe-pong")
+async def probe_accounts_pong(
+    body: ProbePongRequest | None = None,
+    account_service: AccountService = Depends(get_account_service),
+    runtime_state: RuntimeState = Depends(get_runtime_state),
+) -> dict[str, object]:
+    ids = body.account_ids if body else None
+    if ids is None:
+        ids = [acc.id for acc in account_service.list_accounts() if acc.enabled]
+    results = await _probe_pong(ids, account_service, runtime_state)
+    return {"ok": all(item["ok"] for item in results), "results": results}
+
+
+@router.post("/{account_id}/probe-pong")
+async def probe_account_pong(
+    account_id: str = FastApiPath(..., pattern=r"^[a-zA-Z0-9_\-\.@]+$"),
+    account_service: AccountService = Depends(get_account_service),
+    runtime_state: RuntimeState = Depends(get_runtime_state),
+) -> dict[str, object]:
+    return (await _probe_pong([account_id], account_service, runtime_state))[0]
 
 
 @router.post("/{account_id}/activate", response_model=AccountResponse)

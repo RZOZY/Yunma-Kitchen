@@ -8,6 +8,8 @@ const ARENA_STATE = {
   simQuota: null,
   simServerProb: null,
   simTimer: null,
+  simSeq: 0,
+  simBoundsKey: '',
   busy: false,
   lastProb: null,
   lastDelta: 0,
@@ -19,22 +21,11 @@ const ARENA_EMPTY_CAT = `<div class="empty-cat-pad">__SLEEPY_CAT_SVG__</div>`;
 const ARENA_ICO = {
   pulse: '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>',
   users: '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>',
-  feed: '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 11a9 9 0 0 1 9 9"/><path d="M4 4a16 16 0 0 1 16 16"/><circle cx="5" cy="19" r="1"/></svg>',
-  award: '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="5"/><path d="M8.5 13 7 21l5-2.5L17 21l-1.5-8"/></svg>',
-  crown: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18 2 7l5.5 4L12 5l4.5 6L22 7l-1 11z"/></svg>',
-  cloud: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M17.5 19H7a4 4 0 0 1-.5-7.97A5.5 5.5 0 0 1 17 9a4 4 0 0 1 .5 10z"/></svg>',
 };
 
 function arenaNum(v, fb = 0) {
   const n = Number(v);
   return Number.isFinite(n) ? n : fb;
-}
-function arenaFmtTime(ts) {
-  if (!ts) return '--:--:--';
-  const d = bjtToDate(ts);
-  if (isNaN(d.getTime())) return '--:--:--';
-  const p = bjtParts(d);
-  return p.hour ? `${p.hour}:${p.minute}:${p.second || '00'}` : '--:--:--';
 }
 function arenaFmtCd(sec) {
   sec = Math.max(0, Math.floor(arenaNum(sec, 0)));
@@ -43,6 +34,11 @@ function arenaFmtCd(sec) {
   const s = sec % 60;
   const p2 = x => String(x).padStart(2, '0');
   return h > 0 ? `${p2(h)}:${p2(m)}:${p2(s)}` : `${p2(m)}:${p2(s)}`;
+}
+function arenaRemainSec(d) {
+  const my = (d && d.my_state) || {};
+  const w = (d && d.window) || {};
+  return arenaNum(w.remaining_seconds ?? (d && d.remaining_seconds) ?? my.seconds_until_close ?? (d && d.seconds_until_close), 0);
 }
 function arenaPoolsOf(d) {
   const raw = (d && (d.pools || d.buckets)) || [];
@@ -80,7 +76,7 @@ function arenaNormProb(v) {
   return Math.max(0, Math.min(100, n));
 }
 function arenaSimWinProb(pool, myBaseWeight, newQuota, alpha = 1.2, runs = 250) {
-  const cap = arenaNum(pool && (pool.pool_available ?? pool.available_quota ?? pool.capacity), 0);
+  const cap = arenaNum(pool && (pool.window_pool_available ?? pool.pool_available ?? pool.available_quota ?? pool.capacity), 0);
   const q = Math.max(1, Math.round(arenaNum(newQuota, 1)));
   if (cap <= 0 || q > cap) return 0;
   const a = Math.max(0.1, arenaNum(alpha, 1.2));
@@ -93,7 +89,11 @@ function arenaSimWinProb(pool, myBaseWeight, newQuota, alpha = 1.2, runs = 250) 
     };
   });
   const meW = Math.max(0.0001, arenaNum(myBaseWeight, 1) * Math.pow(minQ / Math.max(minQ, q), a));
-  if (!others.length) return 100;
+  if (!others.length) {
+    const reqSum = arenaNum(pool && pool.requested_sum, 0);
+    if (reqSum <= 0) return 100;
+    return Math.round(Math.min(100, (cap / Math.max(1, reqSum + q)) * 100) * 10) / 10;
+  }
   const totalReq = others.reduce((s, x) => s + x.q, 0) + q;
   if (totalReq <= cap) return 100;
   let wins = 0;
@@ -176,7 +176,7 @@ function arenaPickActivePool(d) {
 }
 function arenaMyBaseMult(d) {
   const my = (d && d.my_state) || {};
-  const m = arenaNum(my.user_weight_multiplier ?? my.pity_mult ?? my.streak_mult, 0);
+  const m = arenaNum(my.pity_multiplier_effective ?? my.user_weight_multiplier ?? my.pity_mult ?? my.streak_mult, 0);
   if (m > 0) return m;
   const a = arenaNum(d && d.alpha, 1.2);
   const w = arenaNum(my.weight, 0);
@@ -189,6 +189,43 @@ function arenaMyBaseMult(d) {
     return w / Math.pow(minQ / Math.max(minQ, q), a);
   }
   return 1;
+}
+function arenaPoolBounds(pool, my) {
+  my = my || {};
+  const myBid = String(my.bucket_id || my.bucket || '');
+  const sameInPool = Boolean(my.applied && pool && arenaBucketId(pool) === myBid);
+  const minQ = Math.max(1, arenaNum(pool && pool.min_claim, 1));
+  const rawMax = arenaNum(pool && (pool.effective_max_claim ?? pool.max_claim), sameInPool ? Math.max(minQ, arenaNum(my.requested_quota, minQ)) : minQ);
+  const claimable = Boolean(pool) && !(rawMax <= 0 || rawMax < minQ);
+  return { minQ, maxQ: claimable ? Math.max(minQ, Math.floor(rawMax)) : minQ, claimable, sameInPool };
+}
+function arenaResetSimProb() {
+  ARENA_STATE.simSeq++;
+  ARENA_STATE.simServerProb = null;
+  if (ARENA_STATE.simTimer) { clearTimeout(ARENA_STATE.simTimer); ARENA_STATE.simTimer = null; }
+}
+function arenaSyncSimQuota(pool, my, reset) {
+  if (!pool) return null;
+  const b = arenaPoolBounds(pool, my);
+  const boundsKey = `${arenaBucketId(pool)}:${b.minQ}:${b.maxQ}:${b.claimable ? 1 : 0}`;
+  const boundsChanged = Boolean(ARENA_STATE.simBoundsKey && ARENA_STATE.simBoundsKey !== boundsKey);
+  ARENA_STATE.simBoundsKey = boundsKey;
+  if (!b.claimable) {
+    ARENA_STATE.simQuota = null;
+    arenaResetSimProb();
+    return b;
+  }
+  if (reset || ARENA_STATE.simQuota == null) {
+    const baseQ = b.sameInPool ? arenaNum(my && my.requested_quota, b.minQ) : b.minQ;
+    ARENA_STATE.simQuota = Math.max(b.minQ, Math.min(b.maxQ, Math.round(baseQ)));
+    if (reset || boundsChanged) arenaResetSimProb();
+    return b;
+  }
+  const prevQ = ARENA_STATE.simQuota;
+  const curQ = Math.max(b.minQ, Math.min(b.maxQ, Math.round(arenaNum(prevQ, b.minQ))));
+  if (curQ !== prevQ) ARENA_STATE.simQuota = curQ;
+  if (boundsChanged || curQ !== prevQ) arenaResetSimProb();
+  return b;
 }
 function arenaSchedulePoll(open) {
   if (ARENA_STATE.timer) { clearInterval(ARENA_STATE.timer); ARENA_STATE.timer = null; }
@@ -246,16 +283,10 @@ async function loadArenaData(silent = false) {
       ARENA_PROB_HIST.push({ ts: Date.now(), v: curP });
       if (ARENA_PROB_HIST.length > 24) ARENA_PROB_HIST.shift();
     }
-    const secClose = arenaNum(my.seconds_until_close ?? d.seconds_until_close, 0);
+    const secClose = arenaRemainSec(d);
     ARENA_STATE.lastCloseAt = secClose > 0 ? Date.now() + secClose * 1000 : (d.close_at ? bjtToDate(d.close_at).getTime() : 0);
     const activePool = arenaPickActivePool(d);
-    if (activePool && ARENA_STATE.simQuota == null) {
-      const minQ = Math.max(1, arenaNum(activePool.min_claim, 1));
-      const maxQ = Math.max(minQ, arenaNum(activePool.effective_max_claim ?? activePool.max_claim, minQ));
-      const baseQ = my.applied && arenaBucketId(activePool) === String(my.bucket_id || my.bucket || '')
-        ? arenaNum(my.requested_quota, minQ) : minQ;
-      ARENA_STATE.simQuota = Math.max(minQ, Math.min(maxQ, Math.round(baseQ)));
-    }
+    arenaSyncSimQuota(activePool, my, false);
     if (prevOpen !== Boolean(d.window_open) && STATE.activePage === 'arena') {
       arenaSchedulePoll(Boolean(d.window_open));
     }
@@ -269,34 +300,38 @@ async function loadArenaData(silent = false) {
 }
 function arenaSelectPool(bid) {
   ARENA_STATE.selectedBucket = String(bid || '');
-  ARENA_STATE.simServerProb = null;
+  arenaResetSimProb();
   const pool = arenaPickActivePool(ARENA_STATE.data);
-  if (pool) {
-    const my = (ARENA_STATE.data && ARENA_STATE.data.my_state) || {};
-    const minQ = Math.max(1, arenaNum(pool.min_claim, 1));
-    const maxQ = Math.max(minQ, arenaNum(pool.effective_max_claim ?? pool.max_claim, minQ));
-    const baseQ = my.applied && arenaBucketId(pool) === String(my.bucket_id || my.bucket || '')
-      ? arenaNum(my.requested_quota, minQ) : minQ;
-    ARENA_STATE.simQuota = Math.max(minQ, Math.min(maxQ, Math.round(baseQ)));
-  }
+  const my = (ARENA_STATE.data && ARENA_STATE.data.my_state) || {};
+  arenaSyncSimQuota(pool, my, true);
   renderArena();
 }
 function arenaOnSimInput(val) {
-  const q = Math.max(1, Math.round(arenaNum(val, 1)));
-  ARENA_STATE.simQuota = q;
-  ARENA_STATE.simServerProb = null;
-  arenaUpdateSimReadout();
-  if (ARENA_STATE.simTimer) clearTimeout(ARENA_STATE.simTimer);
   const d = ARENA_STATE.data;
   const pool = arenaPickActivePool(d);
   if (!pool) return;
+  const bnd = arenaPoolBounds(pool, (d && d.my_state) || {});
+  if (!bnd.claimable) {
+    ARENA_STATE.simQuota = null;
+    arenaResetSimProb();
+    return;
+  }
+  const q = Math.max(bnd.minQ, Math.min(bnd.maxQ, Math.round(arenaNum(val, bnd.minQ))));
+  ARENA_STATE.simQuota = q;
+  arenaResetSimProb();
+  const simSeq = ++ARENA_STATE.simSeq;
+  arenaUpdateSimReadout();
   const bid = arenaBucketId(pool);
   ARENA_STATE.simTimer = setTimeout(async () => {
+    if (simSeq !== ARENA_STATE.simSeq) return;
+    ARENA_STATE.simTimer = null;
     try {
       const r = await fetch(`/api/portal/lottery/arena?sim_bucket=${encodeURIComponent(bid)}&sim_quota=${encodeURIComponent(q)}`, { cache: 'no-store' });
+      if (simSeq !== ARENA_STATE.simSeq) return;
       if (!r.ok) return;
       const j = await r.json();
-      const sp = j && (j.sim_win_prob_pct ?? (j.sim && j.sim.win_prob_pct));
+      if (simSeq !== ARENA_STATE.simSeq) return;
+      const sp = j && (j.sim_win_prob_pct ?? (j.simulation && j.simulation.win_prob_pct));
       if (sp != null && ARENA_STATE.simQuota === q && ARENA_STATE.selectedBucket === bid) {
         ARENA_STATE.simServerProb = arenaNormProb(sp);
         arenaUpdateSimReadout();
@@ -311,9 +346,13 @@ function arenaUpdateSimReadout() {
   if (!el || !d) return;
   const my = d.my_state || {};
   const myBid = String(my.bucket_id || my.bucket || '');
-  const pools = arenaPoolsOf(d);
-  const simPool = my.applied ? (pools.find(p => arenaBucketId(p) === myBid) || arenaPickActivePool(d)) : arenaPickActivePool(d);
+  const simPool = arenaPickActivePool(d);
   if (!simPool) return;
+  if (!arenaPoolBounds(simPool, my).claimable || ARENA_STATE.simQuota == null) {
+    el.textContent = '该池当前暂不可申领';
+    if (qEl) qEl.textContent = '--';
+    return;
+  }
   const q = Math.max(1, Math.round(arenaNum(ARENA_STATE.simQuota, simPool.min_claim || 1)));
   if (qEl) qEl.textContent = `${q} 次`;
   const est = ARENA_STATE.simServerProb != null
@@ -326,12 +365,18 @@ function arenaUpdateSimReadout() {
     const sign = diff > 0 ? '+' : '';
     el.innerHTML = `试算改申 <b>${q}</b> 次 → 预计胜率 <b>${est.toFixed(1)}%</b> ${cls ? `<span class="arena-delta ${cls}">${sign}${diff.toFixed(1)}%</span>` : ''}`;
   } else {
-    el.innerHTML = `试算申领 <b>${q}</b> 次 → 预计胜率 <b>${est.toFixed(1)}%</b>`;
+    el.innerHTML = `${my.applied ? '试算转投' : '试算申领'} <b>${q}</b> 次 → 预计胜率 <b>${est.toFixed(1)}%</b>`;
   }
 }
 async function arenaSubmitApply(bid, quota) {
-  if (STATE.maintenanceClosed) return showToast('技术性闭站维护中，暂不可报名');
+  const maintBlocked = STATE.maintenanceClosed && !(STATE.lastUser && STATE.lastUser.is_admin);
+  if (maintBlocked) return showToast('技术性闭站维护中，暂不可报名');
   if (ARENA_STATE.busy || !bid) return;
+  const subD = ARENA_STATE.data;
+  const subPool = arenaPoolsOf(subD).find(p => arenaBucketId(p) === String(bid));
+  const subBnd = subPool ? arenaPoolBounds(subPool, (subD && subD.my_state) || {}) : null;
+  if (!subBnd || !subBnd.claimable || quota == null) return showToast('该池当前暂不可申领');
+  quota = Math.max(subBnd.minQ, Math.min(subBnd.maxQ, Math.round(arenaNum(quota, subBnd.minQ))));
   ARENA_STATE.busy = true;
   try {
     const r = await fetch('/api/portal/lottery/apply', {
@@ -367,33 +412,76 @@ async function arenaCancelApply() {
   } catch { showToast('网络错误，请重试'); }
   finally { ARENA_STATE.busy = false; }
 }
+function arenaRenderPoolPills(d, selBid, myBid, applied) {
+  const pools = arenaPoolsOf(d);
+  if (pools.length <= 1) return '';
+  const pills = pools.map(p => {
+    const bid = arenaBucketId(p);
+    const cls = bid === selBid ? 'btn-primary' : 'btn-ghost';
+    const mine = applied && bid === myBid ? ' · 已入锅' : '';
+    return `<button type="button" class="btn ${cls} btn-sm" aria-pressed="${bid === selBid ? 'true' : 'false'}" data-arena-action="select" data-arena-bid="${escHtml(bid)}">${escHtml(arenaPoolLabel(p))}${escHtml(mine)}</button>`;
+  }).join('');
+  return `<div class="arena-pool-pills" role="group" aria-label="切换模型池" style="display:flex;flex-wrap:wrap;gap:6px;margin:0 0 10px;">${pills}</div>`;
+}
 function arenaRenderHero(d) {
   const my = d.my_state || {};
-  const pools = arenaPoolsOf(d);
   const myBid = String(my.bucket_id || my.bucket || '');
-  const cdSec = ARENA_STATE.lastCloseAt > 0 ? Math.max(0, (ARENA_STATE.lastCloseAt - Date.now()) / 1000) : arenaNum(my.seconds_until_close ?? d.seconds_until_close, 0);
+  const cdSec = ARENA_STATE.lastCloseAt > 0 ? Math.max(0, (ARENA_STATE.lastCloseAt - Date.now()) / 1000) : arenaRemainSec(d);
   const cdTxt = cdSec > 0 ? `距关窗 ${arenaFmtCd(cdSec)}` : '开窗进行中';
-  if (my.applied) {
-    const myPool = pools.find(p => arenaBucketId(p) === myBid) || arenaPickActivePool(d) || {};
-    const poolName = my.bucket_label || my.display_name || arenaPoolLabel(myPool);
-    const minQ = Math.max(1, arenaNum(myPool.min_claim, 1));
-    const maxQ = Math.max(minQ, arenaNum(myPool.effective_max_claim ?? myPool.max_claim, Math.max(minQ, arenaNum(my.requested_quota, minQ))));
-    const curQ = Math.max(minQ, Math.min(maxQ, Math.round(arenaNum(ARENA_STATE.simQuota ?? my.requested_quota, minQ))));
-    const curP = arenaNormProb(my.win_prob_pct);
-    const mult = arenaMyBaseMult(d);
-    const titleTxt = my.title_label || my.luck_title || my.title || '';
-    const pulseCls = ARENA_STATE.pulseDir === 'up' ? ' pulse-up' : (ARENA_STATE.pulseDir === 'down' ? ' pulse-down' : '');
-    const deltaHtml = Math.abs(ARENA_STATE.lastDelta) >= 0.1
-      ? `<span class="arena-delta ${ARENA_STATE.lastDelta > 0 ? 'up' : 'down'}">${ARENA_STATE.lastDelta > 0 ? '▲ +' : '▼ '}${ARENA_STATE.lastDelta.toFixed(1)}%</span>`
-      : '';
-    return `<div class="arena-card">
-      <div class="arena-head">
-        <h3 class="arena-title">${ARENA_ICO.pulse}实时胜率心电仪</h3>
-        <div class="arena-meta">
-          <span class="arena-live-dot">2.5s 实时</span>
-          <span data-arena-cd class="tnum">${escHtml(cdTxt)}</span>
-        </div>
+  const selPool = arenaPickActivePool(d);
+  const selBid = selPool ? arenaBucketId(selPool) : '';
+  const applied = Boolean(my.applied);
+  const sameInPool = applied && selBid && selBid === myBid;
+  const head = `<div class="arena-head">
+      <h3 class="arena-title">${ARENA_ICO.pulse}${applied ? '实时胜率心电仪' : '开窗博弈中'}</h3>
+      <div class="arena-meta">
+        <span class="arena-live-dot">2.5s 实时</span>
+        <span data-arena-cd class="tnum">${escHtml(cdTxt)}</span>
       </div>
+    </div>`;
+  if (!selPool) {
+    return `<div class="arena-card">${head}<div class="empty-state">${ARENA_EMPTY_CAT}<div class="empty-title">暂无开放模型池</div><div class="empty-sub">请稍后刷新查看。</div></div></div>`;
+  }
+  const pills = arenaRenderPoolPills(d, selBid, myBid, applied);
+  const bnd = arenaSyncSimQuota(selPool, my, false);
+  const claimable = bnd.claimable;
+  const minQ = bnd.minQ;
+  const maxQ = bnd.maxQ;
+  const curQ = claimable ? Math.max(minQ, Math.min(maxQ, Math.round(arenaNum(ARENA_STATE.simQuota, minQ)))) : minQ;
+  const dis = claimable ? '' : ' disabled';
+  let primaryLbl = '入锅参战';
+  if (applied) primaryLbl = sameInPool ? '确认改额' : '转投该池';
+  const cancelBtn = applied ? `<button type="button" class="btn btn-ghost btn-sm" data-arena-action="cancel">撤单换池</button>` : '';
+  const simBox = `<div class="arena-sim-box">
+        <div class="arena-sim-head">
+          <span>选中 <b>${escHtml(arenaPoolLabel(selPool))}</b> · <span data-arena-sim="readout">拖动滑块试算不同额度胜率</span></span>
+          <span class="muted">当前试算 <b data-arena-sim="quota">${claimable ? `${curQ} 次` : '--'}</b></span>
+        </div>
+        <input type="range" class="arena-sim-range" min="${minQ}" max="${maxQ}" step="1" value="${curQ}" oninput="arenaOnSimInput(this.value)" aria-label="试算申领次数"${dis} />
+        <div class="arena-sim-foot">
+          <span class="muted" style="font-size:0.74rem;">${claimable ? `范围 ${minQ}–${maxQ} 次 · 滑动试算 · 自动同步服务端精确概率` : '该池当前无可申领额度，暂不可申领'}</span>
+          <div class="arena-sim-btns">
+            <button type="button" class="btn btn-primary btn-sm" data-arena-action="apply" data-arena-bid="${escHtml(selBid)}"${dis}>${claimable ? primaryLbl : '暂不可申领'}</button>
+            ${cancelBtn}
+          </div>
+        </div>
+      </div>`;
+  if (!applied) {
+    return `<div class="arena-card">${head}${pills}${simBox}</div>`;
+  }
+  const pools = arenaPoolsOf(d);
+  const myPool = pools.find(p => arenaBucketId(p) === myBid) || {};
+  const poolName = my.bucket_label || my.display_name || arenaPoolLabel(myPool);
+  const curP = arenaNormProb(my.win_prob_pct);
+  const mult = arenaMyBaseMult(d);
+  const titleTxt = my.title_label || my.luck_title || my.title || '';
+  const pulseCls = ARENA_STATE.pulseDir === 'up' ? ' pulse-up' : (ARENA_STATE.pulseDir === 'down' ? ' pulse-down' : '');
+  const deltaHtml = Math.abs(ARENA_STATE.lastDelta) >= 0.1
+    ? `<span class="arena-delta ${ARENA_STATE.lastDelta > 0 ? 'up' : 'down'}">${ARENA_STATE.lastDelta > 0 ? '▲ +' : '▼ '}${ARENA_STATE.lastDelta.toFixed(1)}%</span>`
+    : '';
+  return `<div class="arena-card">
+      ${head}
+      ${pills}
       <div class="arena-hero">
         <div class="arena-prob-box">
           <div class="arena-meta">
@@ -415,204 +503,73 @@ function arenaRenderHero(d) {
           ${arenaEcgSvg(ARENA_PROB_HIST)}
         </div>
       </div>
-      <div class="arena-sim-box">
-        <div class="arena-sim-head">
-          <span data-arena-sim="readout">拖动滑块试算不同额度胜率</span>
-          <span class="muted">当前试算 <b data-arena-sim="quota">${curQ} 次</b></span>
-        </div>
-        <input type="range" class="arena-sim-range" min="${minQ}" max="${maxQ}" step="1" value="${curQ}" oninput="arenaOnSimInput(this.value)" aria-label="试算申领次数" />
-        <div class="arena-sim-foot">
-          <span class="muted" style="font-size:0.74rem;">范围 ${minQ}–${maxQ} 次 · 本地 250 次加权模拟</span>
-          <div class="arena-sim-btns">
-            <button type="button" class="btn btn-primary btn-sm" onclick="arenaSubmitApply('${escHtml(myBid)}', ARENA_STATE.simQuota)">确认改额</button>
-            <button type="button" class="btn btn-ghost btn-sm" onclick="arenaCancelApply()">撤单换池</button>
-          </div>
-        </div>
-      </div>
+      ${simBox}
     </div>`;
+}
+function arenaPeerCardHtml(r) {
+  const name = String((r && r.display_name) || '成员');
+  const pct = arenaNormProb(r && r.win_probability);
+  const q = arenaNum(r && r.requested_quota, 0);
+  return `<div class="arena-peer">
+    ${arenaAvatarHtml({ display_name: name, avatar_url: r && r.avatar_url })}
+    <span class="arena-peer-name" title="${escHtml(name)}">${escHtml(name)}</span>
+    <span class="arena-peer-sub">申 ${escHtml(String(q))} 次</span>
+    <span class="arena-peer-pct">${escHtml(pct.toFixed(1))}%</span>
+  </div>`;
+}
+function arenaRenderPeers(d) {
+  const pb = d && d.peer_band;
+  let body = '';
+  let meta = '';
+  if (!pb || !pb.active) {
+    body = `<div class="arena-peer-note">入锅报名后将为你匹配同池胜率 ±10% 内的相近对手</div>`;
+  } else {
+    const total = Math.max(0, Math.round(arenaNum(pb.total_in_band, 0)));
+    const myP = pb.my_win_probability != null ? arenaNormProb(pb.my_win_probability) : null;
+    meta = myP != null ? `<span class="muted">我的胜率 <b>${escHtml(myP.toFixed(1))}%</b></span>` : '';
+    if (pb.hidden_by_crowd === true) {
+      body = `<div class="arena-peer-note strong">同池胜率 ±10% 内共 <b>${escHtml(String(total))}</b> 位相近对手，超过 25 人已自动隐藏名单</div>`;
+    } else {
+      const rivals = Array.isArray(pb.rivals) ? pb.rivals : [];
+      body = rivals.length
+        ? `<div class="arena-peer-grid">${rivals.map(arenaPeerCardHtml).join('')}</div>`
+        : `<div class="arena-peer-note">当前暂无胜率差距 ±10% 内的同池对手</div>`;
+    }
   }
-  const selPool = arenaPickActivePool(d);
-  const minQ = selPool ? Math.max(1, arenaNum(selPool.min_claim, 1)) : 1;
-  const maxQ = selPool ? Math.max(minQ, arenaNum(selPool.effective_max_claim ?? selPool.max_claim, minQ)) : 1;
-  const curQ = Math.max(minQ, Math.min(maxQ, Math.round(arenaNum(ARENA_STATE.simQuota, minQ))));
   return `<div class="arena-card">
     <div class="arena-head">
-      <h3 class="arena-title">${ARENA_ICO.pulse}开窗博弈中</h3>
-      <div class="arena-meta">
-        <span class="arena-live-dot">2.5s 实时</span>
-        <span data-arena-cd class="tnum">${escHtml(cdTxt)}</span>
-      </div>
+      <h3 class="arena-title">${ARENA_ICO.users}同池 ±10% 相近对手</h3>
+      <div class="arena-meta">${meta}</div>
     </div>
-    ${selPool ? `<div class="arena-join-grid">
-      <div class="arena-sim-head">
-        <span>选中 <b>${escHtml(arenaPoolLabel(selPool))}</b> · <span data-arena-sim="readout">拖动滑块预估胜率</span></span>
-        <span class="muted">申领 <b data-arena-sim="quota">${curQ} 次</b></span>
-      </div>
-      <input type="range" class="arena-sim-range" min="${minQ}" max="${maxQ}" step="1" value="${curQ}" oninput="arenaOnSimInput(this.value)" aria-label="快捷入锅次数" />
-      <div class="arena-sim-foot">
-        <span class="muted" style="font-size:0.75rem;">先入锅即可实时追踪中签率波形跳动</span>
-        <button type="button" class="btn btn-primary btn-sm" onclick="arenaSubmitApply('${escHtml(arenaBucketId(selPool))}', ARENA_STATE.simQuota)">入锅参战</button>
-      </div>
-    </div>` : `<div class="empty-state">${ARENA_EMPTY_CAT}<div class="empty-title">暂无开放模型池</div><div class="empty-sub">请稍后刷新查看。</div></div>`}
+    ${body}
   </div>`;
 }
-function arenaRenderPools(d) {
-  const pools = arenaPoolsOf(d);
-  const my = d.my_state || {};
-  const myBid = String(my.bucket_id || my.bucket || '');
-  const sel = arenaPickActivePool(d);
-  const selBid = sel ? arenaBucketId(sel) : '';
-  const cards = pools.map(p => {
-    const bid = arenaBucketId(p);
-    const avail = arenaNum(p.window_pool_available ?? p.pool_available, 0);
-    const dailyTot = arenaNum(p.daily_pool_total, 0);
-    const ratio = arenaNum(p.crowding_ratio ?? (avail > 0 ? arenaNum(p.total_requested, 0) / avail : 0), 0);
-    const cCls = ratio < 1 ? 'safe' : (ratio <= 1.8 ? 'mid' : 'hot');
-    const cLbl = ratio < 1 ? '稳中' : (ratio <= 1.8 ? '争夺' : '修罗场');
-    const entryP = p.entry_prob_at_min_pct != null ? `${arenaNormProb(p.entry_prob_at_min_pct).toFixed(0)}%` : '--';
-    return `<button type="button" class="arena-pool-btn${bid === selBid ? ' active' : ''}" onclick="arenaSelectPool('${escHtml(bid)}')">
-      <div class="arena-pool-top">
-        <span class="arena-pool-name">${escHtml(arenaPoolLabel(p))}</span>
-        <span class="arena-crowd ${cCls}">${ratio.toFixed(1)}x ${cLbl}</span>
-      </div>
-      <div class="arena-pool-sub">
-        <span>${arenaNum(p.total_requested, 0)} / ${avail}</span>
-        <span>${dailyTot > 0 ? `总上限 ${dailyTot}` : `入场约 ${entryP}`}</span>
-      </div>
-    </button>`;
-  }).join('');
-  const entries = sel ? arenaPoolEntries(sel) : [];
-  const switchBtn = (sel && selBid && selBid !== myBid && d.window_open)
-    ? `<button type="button" class="btn btn-tonal btn-sm" onclick="arenaSubmitApply('${escHtml(selBid)}', ${Math.max(1, arenaNum(sel.min_claim, 1))})">一键转投此池</button>`
-    : '';
-  const roster = entries.length ? entries.map(e => {
-    const pct = arenaNormProb(e.win_prob_pct);
-    const name = String(e.display_name || e.username || e.name || '成员');
-    const title = e.title_label || e.luck_title || e.title || e.badge || '';
-    return `<div class="arena-p-row${e.is_me ? ' is-me' : ''}">
-      <div class="arena-who">
-        ${arenaAvatarHtml(e)}
-        <div class="arena-name-col">
-          <div class="arena-name-line">
-            <span class="arena-name">${escHtml(name)}</span>
-            ${e.is_me ? '<span class="arena-me-tag">我</span>' : ''}
-            ${arenaTitlePill(title)}
-          </div>
-        </div>
-      </div>
-      <span class="arena-quota-txt">申 ${arenaNum(e.requested_quota ?? e.quota, 0)} 次</span>
-      <div class="arena-bar-cell">
-        <div class="arena-bar"><i style="width:${pct.toFixed(1)}%"></i></div>
-        <span class="arena-pct">${pct.toFixed(1)}%</span>
-      </div>
-    </div>`;
-  }).join('') : `<div class="empty-state">${ARENA_EMPTY_CAT}<div class="empty-title">暂无成员报名此池</div><div class="empty-sub">现在入锅就是头筹。</div></div>`;
+function arenaRenderClosed() {
   return `<div class="arena-card">
     <div class="arena-head">
-      <h3 class="arena-title">${ARENA_ICO.users}各池修罗场 · 参赛名单</h3>
-      <div class="arena-meta">${switchBtn}<span class="muted">共 ${entries.length} 人</span></div>
+      <h3 class="arena-title">${ARENA_ICO.pulse}博弈台</h3>
+      <div class="arena-meta"><span class="arena-live-dot closed">休锅期</span></div>
     </div>
-    <div class="arena-pools">${cards}</div>
-    <div class="arena-roster">${roster}</div>
+    <div class="empty-state">${ARENA_EMPTY_CAT}<div class="empty-title">当前休锅中</div><div class="empty-sub">下一锅开窗后可入锅并实时追踪胜率（北京时间）。</div></div>
   </div>`;
 }
-function arenaRenderFeed(d) {
-  const feed = Array.isArray(d && d.live_feed) ? d.live_feed.slice(0, 15) : [];
-  const rows = feed.length ? feed.map(f => {
-    const ts = arenaFmtTime(f.ts || f.created_at || f.time);
-    const name = String(f.display_name || f.username || f.name || '');
-    const title = f.title_label || f.luck_title || f.title || '';
-    const act = String(f.text || f.message || f.action || '');
-    const bucket = f.bucket_label ? ` · ${escHtml(f.bucket_label)}` : '';
-    return `<div class="arena-feed-row">
-      <span class="arena-feed-ts">${escHtml(ts)}</span>
-      ${arenaTitlePill(title)}
-      ${name ? `<b>${escHtml(name)}</b>` : ''}
-      <span>${escHtml(act)}${bucket}</span>
-    </div>`;
-  }).join('') : `<div class="muted" style="font-size:0.8rem;padding:8px 0;text-align:center;">暂无最新战报</div>`;
-  return `<div class="arena-card">
-    <div class="arena-head">
-      <h3 class="arena-title">${ARENA_ICO.feed}实时战报</h3>
-      <span class="muted" style="font-size:0.74rem;">北京时间</span>
-    </div>
-    <div class="arena-feed">${rows}</div>
-  </div>`;
-}
-function arenaRenderSettlementAndBoards(d) {
-  const st = (d && d.latest_settlement) || null;
-  const stEntries = st && Array.isArray(st.entries || st.participants) ? (st.entries || st.participants) : [];
-  const stTitle = st ? [st.window_label || st.label || '最近一锅', st.settled_at ? fmtBjtDateTime(st.settled_at) : (st.bjt_date || '')].filter(Boolean).join(' · ') : '';
-  const stRows = stEntries.length ? stEntries.map(e => {
-    const won = Boolean(e.won ?? e.is_winner);
-    const prob = e.win_prob_pct != null ? arenaNormProb(e.win_prob_pct) : null;
-    const rawTag = String(e.highlight_tag || e.tag || '').trim();
-    const isEgg = Boolean(e.is_easter_egg) || rawTag.includes('彩蛋');
-    const tag = rawTag || (isEgg ? '彩蛋' : (prob != null && won && prob < 35 ? '神抽' : (prob != null && !won && prob >= 70 ? '翻车' : '')));
-    const tagCls = (tag === '神抽' || isEgg) ? 'god' : (tag === '翻车' ? 'flip' : 'lost');
-    const q = arenaNum(e.granted_quota ?? e.requested_quota ?? e.quota, 0);
-    return `<div class="arena-settle-row">
-      <div class="arena-who">
-        ${arenaAvatarHtml(e)}
-        <div class="arena-name-line">
-          <span class="arena-name">${escHtml(String(e.display_name || e.username || '成员'))}</span>
-          ${arenaTitlePill(e.title_label || e.luck_title || e.title)}
-          ${tag ? `<span class="arena-res-pill ${tagCls}">${escHtml(tag)}</span>` : ''}
-        </div>
-      </div>
-      <div style="display:flex;align-items:center;gap:6px;">
-        ${prob != null ? `<span class="muted tnum" style="font-size:0.73rem;">${prob.toFixed(0)}%</span>` : ''}
-        <span class="arena-res-pill ${won ? 'won' : 'lost'}">${won ? `中签 (+${q}次)` : '落榜'}</span>
-      </div>
-    </div>`;
-  }).join('') : `<div class="empty-state">${ARENA_EMPTY_CAT}<div class="empty-title">暂无开奖公示</div><div class="empty-sub">下一锅开奖后将在此揭晓战果。</div></div>`;
-  const settleCard = `<div class="arena-card">
-    <div class="arena-head">
-      <h3 class="arena-title">${ARENA_ICO.award}开锅公示</h3>
-      <div class="arena-meta">
-        ${!d.window_open ? '<span class="arena-live-dot closed">休锅期</span>' : ''}
-        <span>${escHtml(stTitle)}</span>
-      </div>
-    </div>
-    <div class="arena-settle-list">${stRows}</div>
-  </div>`;
-  const lucky = (d && (d.lucky_board || (d.leaderboards && d.leaderboards.lucky))) || [];
-  const unlucky = (d && (d.unlucky_board || (d.leaderboards && d.leaderboards.unlucky))) || [];
-  const renderBoard = (list, isLucky) => {
-    if (!Array.isArray(list) || !list.length) return `<div class="muted" style="font-size:0.8rem;padding:10px 0;text-align:center;">暂无上榜成员</div>`;
-    return `<div class="arena-lb-list">${list.slice(0, 10).map((u, idx) => {
-      const rankHtml = idx === 0
-        ? `<span class="arena-rank top" aria-label="第1名">${isLucky ? ARENA_ICO.crown : ARENA_ICO.cloud}</span>`
-        : `<span class="arena-rank">${idx + 1}</span>`;
-      const stat = isLucky
-        ? `中 ${arenaNum(u.wins ?? u.win_count, 0)} 次 · 胜率 ${arenaNormProb(u.win_rate_pct ?? u.win_rate).toFixed(0)}%`
-        : `黑 ${arenaNum(u.losses ?? u.loss_streak ?? u.loss_count, 0)} 次 · 保底 ×${arenaNum(u.pity_mult ?? u.streak_mult ?? 1, 1).toFixed(2)}`;
-      return `<div class="arena-lb-row">
-        <div class="arena-who">
-          ${rankHtml}
-          ${arenaAvatarHtml(u)}
-          <div class="arena-name-line">
-            <span class="arena-name">${escHtml(String(u.display_name || u.username || '成员'))}</span>
-            ${arenaTitlePill(u.title_label || u.luck_title || u.title)}
-          </div>
-        </div>
-        <span class="arena-lb-stat">${stat}</span>
-      </div>`;
-    }).join('')}</div>`;
-  };
-  const boards = `<div class="arena-boards">
-    <div class="arena-card">
-      <div class="arena-head"><h3 class="arena-title">${ARENA_ICO.award}欧皇榜</h3><span class="muted" style="font-size:0.74rem;">手气最旺</span></div>
-      ${renderBoard(lucky, true)}
-    </div>
-    <div class="arena-card">
-      <div class="arena-head"><h3 class="arena-title">${ARENA_ICO.pulse}非酋榜</h3><span class="muted" style="font-size:0.74rem;">保底蓄力</span></div>
-      ${renderBoard(unlucky, false)}
-    </div>
-  </div>`;
-  return settleCard + boards;
+let ARENA_EVENTS_BOUND = false;
+function arenaBindEvents() {
+  if (ARENA_EVENTS_BOUND) return;
+  ARENA_EVENTS_BOUND = true;
+  document.addEventListener('click', ev => {
+    const t = ev.target;
+    const btn = t && t.closest ? t.closest('#arenaRoot [data-arena-action]') : null;
+    if (!btn || btn.disabled) return;
+    const act = btn.dataset.arenaAction;
+    const bid = btn.dataset.arenaBid || '';
+    if (act === 'select') arenaSelectPool(bid);
+    else if (act === 'apply') arenaSubmitApply(bid, ARENA_STATE.simQuota);
+    else if (act === 'cancel') arenaCancelApply();
+  });
 }
 function renderArena() {
+  arenaBindEvents();
   const root = document.getElementById('arenaRoot');
   if (!root) return;
   const d = ARENA_STATE.data;
@@ -620,14 +577,11 @@ function renderArena() {
     root.innerHTML = `<div class="arena-card"><div class="empty-state">${ARENA_EMPTY_CAT}<div class="empty-title">${escHtml(ARENA_STATE.error || '正在同步博弈台...')}</div><div class="empty-sub">${ARENA_STATE.error ? '请稍后重试。' : '连接实时胜率引擎中。'}</div></div></div>`;
     return;
   }
-  const open = Boolean(d.window_open);
-  const b4 = arenaRenderSettlementAndBoards(d);
-  const b3 = arenaRenderFeed(d);
-  if (open) {
-    root.innerHTML = `<div class="arena-stack">${arenaRenderHero(d)}${arenaRenderPools(d)}${b3}${b4}</div>`;
+  if (d.window_open) {
+    root.innerHTML = `<div class="arena-stack">${arenaRenderHero(d)}${arenaRenderPeers(d)}</div>`;
     arenaUpdateSimReadout();
   } else {
-    root.innerHTML = `<div class="arena-stack">${b4}${b3}</div>`;
+    root.innerHTML = `<div class="arena-stack">${arenaRenderClosed()}</div>`;
   }
 }
 setInterval(() => {
@@ -635,5 +589,5 @@ setInterval(() => {
   const el = document.querySelector('#arenaRoot [data-arena-cd]');
   if (!el) return;
   const left = Math.max(0, (ARENA_STATE.lastCloseAt - Date.now()) / 1000);
-  el.textContent = left > 0 ? `距关窗 ${arenaFmtCd(left)}` : '正在结算开奖…';
+  el.textContent = left > 0 ? `距关窗 ${arenaFmtCd(left)}` : '正在结算开奖...';
 }, 1000);

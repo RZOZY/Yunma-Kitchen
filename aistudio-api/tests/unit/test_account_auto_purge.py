@@ -278,7 +278,7 @@ async def test_background_rotation_401_marks_expired_only_on_rpc_401_and_never_d
     path = store.get_auth_path(acc.id)
     before = path.read_bytes()
     async with app_module.lifespan(app_module.app):
-        assert [task.get_coro().__name__ for task in tasks] == ["_auto_refresh_tiers"]
+        assert [task.get_coro().__name__ for task in tasks] == ["_auto_refresh_tiers", "_idle_auth_probe_loop"]
         await asyncio.wait_for(tasks[0], timeout=2)
         cookie_parser.verify_makersuite_auth.assert_awaited_once()
         rotate.assert_not_awaited()

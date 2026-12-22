@@ -33,27 +33,30 @@ async def test_list_models_returns_gemini_format(monkeypatch):
 async def test_get_single_model_returns_model_object(monkeypatch):
     monkeypatch.setattr(settings, "api_keys", frozenset())
     async with _build_client() as client:
-        response = await client.get("/v1beta/models/gemini-3.8-flash")
+        response = await client.get("/v1beta/models/gemini-4-neon")
         assert response.status_code == 200
         data = response.json()
-        assert data["name"] == "models/gemini-3.8-flash"
+        assert data["name"] == "models/gemini-4-neon"
         assert "displayName" in data
         assert "supportedGenerationMethods" in data
 
-        retired = await client.get("/v1beta/models/gemini-3.6-flash")
-        assert retired.status_code == 404
+        for model in ("gemini-3.6-flash", "gemini-3.8-flash", "gemini-4-hydrogen", "gemini-helium"):
+            retired = await client.get(f"/v1beta/models/{model}")
+            assert retired.status_code == 404
 
 
 @pytest.mark.asyncio
-async def test_v1_models_endpoint_returns_six_approved_pg_models(monkeypatch):
+async def test_v1_models_endpoint_returns_three_approved_pg_models(monkeypatch):
     monkeypatch.setattr(settings, "api_keys", frozenset())
     async with _build_client() as client:
-        response = await client.get("/v1/models")
+        response = await client.get("/v1/models", headers={"X-Relay-Source": "test"})
         assert response.status_code == 200
         ids = [m["id"] for m in response.json()["data"]]
-        assert "pg-gemini-3.8-flash" in ids
-        assert "pg-gemini-3.6-flash" not in ids
-        assert "pg-gemini-3.5-flash-lite" not in ids
+        assert ids == [
+            "pg-gemini-4-carbon",
+            "pg-gemini-4-neon",
+            "pg-gemini-3.1-pro-preview",
+        ]
 
 
 @pytest.mark.asyncio

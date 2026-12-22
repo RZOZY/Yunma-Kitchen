@@ -29,7 +29,7 @@ class CatalogMixin:
                         "sort_order": int(r["sort_order"]),
                         "updated_at": float(r["updated_at"]),
                     }
-                    for r in rows
+                    for r in rows if not db.is_retired_ai_studio_model(r["id"])
                 ]
             finally:
                 conn.close()

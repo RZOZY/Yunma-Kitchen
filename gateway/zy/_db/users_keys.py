@@ -5,17 +5,48 @@ from typing import Any
 
 from .. import db
 from ..ua_security import UAVerdict
+from .standing import PermanentBanError, StandingMixin, WEEK
 
 
-class UsersKeysMixin:
+class UsersKeysMixin(StandingMixin):
     # ------------------------------------------------------------------ Discord Users & Keys
 
+    @staticmethod
+    def normalize_primary_roles(roles):
+        if not isinstance(roles, list):
+            raise ValueError("roles 必须为数组")
+        out = []
+        seen = set()
+        for item in roles:
+            if not isinstance(item, dict) or set(item) != {"role_id", "name", "priority", "access"}:
+                raise ValueError("每项须包含 role_id、name、priority、access 四个字段")
+            rid, name = item["role_id"], item["name"]
+            if not isinstance(rid, str) or not db.re.fullmatch(r"[1-9][0-9]{0,19}", rid.strip()):
+                raise ValueError("role_id 必须是正整数形式的 Discord ID 字符串")
+            rid = rid.strip()
+            if rid in seen or int(rid) >= 2**64:
+                raise ValueError("身份组 ID 重复或超出范围")
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("身份组名称不能为空")
+            if type(item["priority"]) is not int or item["access"] not in ("normal", "required", "blocked"):
+                raise ValueError("priority 必须是整数，access 必须为 normal、required 或 blocked")
+            out.append(dict(item, role_id=rid, name=name.strip()))
+            seen.add(rid)
+        return sorted(out, key=lambda r: r["priority"])
+
+    def primary_roles(self):
+        return self.normalize_primary_roles(db._json_loads(self.get_setting("discord_primary_roles_json", "[]"), []))
+
+    @staticmethod
+    def resolve_primary_role(roles, definitions):
+        ids = set(roles)
+        for role in definitions:
+            if role["role_id"] in ids:
+                return {"role_id": role["role_id"], "name": role["name"]}
+        return None
+
     def get_activation_cycle_days(self) -> int:
-        raw = (self.get_setting("portal_activation_days", "7") or "7").strip()
-        try:
-            return max(0, int(float(raw)))
-        except ValueError:
-            return 7
+        return 7
 
     def build_activation_snapshot(
         self,
@@ -26,7 +57,7 @@ class UsersKeysMixin:
     ) -> dict[str, Any]:
         ts = db.time.time() if now is None else float(now)
         days = self.get_activation_cycle_days() if cycle_days is None else max(0, int(cycle_days))
-        required = days > 0
+        required = days > 0 and not self.is_admin_discord(user.get("discord_id"))
         act_at = float(user.get("activated_at") or 0.0)
         act_until = float(user.get("activated_until") or 0.0)
         if not required:
@@ -58,8 +89,8 @@ class UsersKeysMixin:
         ts = db.time.time() if now is None else float(now)
         days = self.get_activation_cycle_days() if cycle_days is None else max(0, int(cycle_days))
         act_until = float(r["activated_until"] or 0.0)
-        act_active = True if days <= 0 else (act_until > ts)
-        return {
+        act_active = days <= 0 or act_until > ts or self.is_admin_discord(r["discord_id"])
+        user = {
             "discord_id": r["discord_id"],
             "username": r["username"],
             "global_name": r["global_name"],
@@ -83,7 +114,11 @@ class UsersKeysMixin:
             "custom_rpm_limit": r["custom_rpm_limit"],
             "is_banned": bool(r["is_banned"]),
             "ban_reason": r["ban_reason"],
-            "banned_at": float(r["updated_at"]) if r["is_banned"] else 0.0,
+            "banned_at": float(r["banned_at"] or 0),
+            "ban_expires_at": float(r["ban_expires_at"] or 0),
+            "code_strike_count": int(r["code_strike_count"] or 0),
+            "last_code_strike_at": float(r["last_code_strike_at"] or 0),
+            "last_risk_reason": r["last_risk_reason"] or "",
             "note": r["note"],
             "recent_uas": db._json_loads(r["recent_uas_json"], []),
             "ua_flag_count": int(r["ua_flag_count"] or 0),
@@ -97,6 +132,9 @@ class UsersKeysMixin:
             "created_at": float(r["created_at"]),
             "updated_at": float(r["updated_at"]),
         }
+
+        user["user_state"] = self.compute_user_state(user)
+        return user
 
     def _row_to_key(self, r: sqlite3.Row) -> dict[str, Any]:
         return {
@@ -149,7 +187,6 @@ class UsersKeysMixin:
         now = db.time.time()
         display = (global_name or username or did).strip()
         cycle_days = self.get_activation_cycle_days()
-        lease_span = max(1, cycle_days if cycle_days > 0 else 7) * 86400.0
         aad = f"discord:{did}"
         acc_enc = db.encrypt_secret(access_token, aad=aad) if access_token else ""
         ref_enc = db.encrypt_secret(refresh_token, aad=aad) if refresh_token else ""
@@ -157,13 +194,35 @@ class UsersKeysMixin:
         with self._lock:
             conn = self._connect()
             try:
+                conn.execute("BEGIN IMMEDIATE")
+                ledger = conn.execute("SELECT * FROM user_standing_ledger WHERE discord_id=?", (did,)).fetchone()
+                standing = dict(ledger) if ledger else {}
+                if standing.get("permanent_banned") or standing.get("ban_count", 0) >= 3:
+                    raise PermanentBanError()
                 existing_user = conn.execute(
                     "SELECT * FROM discord_users WHERE discord_id = ?", (did,)
                 ).fetchone()
+                if existing_user and existing_user["is_banned"]:
+                    raise ValueError("account_banned")
+                if existing_user and not self.is_admin_discord(did) and (
+                    existing_user["activated_until"] <= now or existing_user["guild_status"] != "active"
+                ):
+                    reason = "guild_revoked" if existing_user["guild_status"] != "active" else "lease_expired"
+                    self._delete_member_locked(conn, did, now, reason=reason)
+                    standing = dict(conn.execute(
+                        "SELECT * FROM user_standing_ledger WHERE discord_id=?", (did,)
+                    ).fetchone())
+                    # Peer tombstones include the deletion instant. A replacement must sort after it.
+                    now = db.math.nextafter(now, db.math.inf)
+                    existing_user = None
                 if existing_user is None:
+                    if not activate_lease:
+                        raise ValueError("请重新登录。")
+                    # A deleted account's signed cookies must never match its next session.
+                    session_ver = db.secrets.randbits(52) + 2 if standing else 1
                     tier_id = resolved_tier_id or "default"
                     act_at = now if activate_lease else 0.0
-                    act_until = (now + lease_span) if activate_lease else 0.0
+                    act_until = (now + WEEK) if activate_lease else 0.0
                     conn.execute(
                         """
                         INSERT INTO discord_users
@@ -171,7 +230,7 @@ class UsersKeysMixin:
                          guild_status, revoke_reason, session_ver, activated_at, activated_until,
                          reverify_backoff_until, oauth_access_token_enc, oauth_refresh_token_enc,
                          oauth_token_expires_at, tier_id, roles_json, is_banned, created_at, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?, 'active', '', 1, ?, ?, 0, ?, ?, ?, ?, ?, 0, ?, ?)
+                        VALUES (?, ?, ?, ?, ?, ?, 'active', '', ?, ?, ?, 0, ?, ?, ?, ?, ?, 0, ?, ?)
                         """,
                         (
                             did,
@@ -180,6 +239,7 @@ class UsersKeysMixin:
                             avatar,
                             guild_id,
                             now,
+                            session_ver,
                             act_at,
                             act_until,
                             acc_enc,
@@ -204,7 +264,7 @@ class UsersKeysMixin:
                     )
                     act_at = now if activate_lease else float(existing_user["activated_at"] or 0.0)
                     act_until = (
-                        max(float(existing_user["activated_until"] or 0.0), now + lease_span)
+                        now + WEEK
                         if activate_lease
                         else float(existing_user["activated_until"] or 0.0)
                     )
@@ -243,6 +303,11 @@ class UsersKeysMixin:
                         ),
                     )
 
+                if standing:
+                    conn.execute("""UPDATE discord_users SET penalty_stacks=?,application_frozen=?,freeze_reason=?
+                        WHERE discord_id=?""", (standing["penalty_stacks"], standing["application_frozen"],
+                                                 standing["freeze_reason"], did))
+                self._sync_standing_locked(conn, did, now)
                 key_row = conn.execute(
                     "SELECT * FROM api_keys WHERE owner_type='discord' AND discord_id=? ORDER BY id ASC LIMIT 1",
                     (did,),
@@ -294,31 +359,7 @@ class UsersKeysMixin:
         return current_tier_id
 
     def activate_discord_lease(self, discord_id: str, *, now: float | None = None) -> dict[str, Any] | None:
-        """Extend a Discord user's portal activation lease by 1 full cycle."""
-        did = str(discord_id).strip()
-        ts = db.time.time() if now is None else float(now)
-        cycle_days = self.get_activation_cycle_days()
-        lease_span = max(1, cycle_days if cycle_days > 0 else 7) * 86400.0
-        with self._lock:
-            conn = self._connect()
-            try:
-                cur = conn.execute(
-                    """
-                    UPDATE discord_users
-                    SET activated_at=?, activated_until=?, guild_status='active', revoke_reason='', updated_at=?
-                    WHERE discord_id=?
-                    """,
-                    (ts, ts + lease_span, ts, did),
-                )
-                conn.commit()
-                if cur.rowcount <= 0:
-                    return None
-                row = conn.execute(
-                    "SELECT * FROM discord_users WHERE discord_id = ?", (did,)
-                ).fetchone()
-                return self._row_to_discord_user(row, now=ts, cycle_days=cycle_days) if row else None
-            finally:
-                conn.close()
+        raise ValueError("请通过 Discord 重新登录。")
 
     def save_discord_oauth_tokens(
         self,
@@ -433,41 +474,16 @@ class UsersKeysMixin:
         clear_tokens: bool = False,
     ) -> dict[str, Any] | None:
         did = str(discord_id).strip()
-        status = "revoked" if guild_status == "revoked" else "active"
-        now = db.time.time()
-        with self._lock:
-            conn = self._connect()
-            try:
-                if clear_tokens:
-                    conn.execute(
-                        """
-                        UPDATE discord_users
-                        SET guild_status=?, revoke_reason=?,
-                            session_ver = CASE WHEN ? = 'revoked' THEN session_ver + 1 ELSE session_ver END,
-                            oauth_access_token_enc='', oauth_refresh_token_enc='', oauth_token_expires_at=0,
-                            updated_at=?
-                        WHERE discord_id=?
-                        """,
-                        (status, revoke_reason if status == "revoked" else "", status, now, did),
-                    )
-                else:
-                    conn.execute(
-                        """
-                        UPDATE discord_users
-                        SET guild_status=?, revoke_reason=?,
-                            session_ver = CASE WHEN ? = 'revoked' THEN session_ver + 1 ELSE session_ver END,
-                            updated_at=?
-                        WHERE discord_id=?
-                        """,
-                        (status, revoke_reason if status == "revoked" else "", status, now, did),
-                    )
-                conn.commit()
-                updated = conn.execute(
-                    "SELECT * FROM discord_users WHERE discord_id = ?", (did,)
-                ).fetchone()
-                return self._row_to_discord_user(updated, now=now) if updated else None
-            finally:
-                conn.close()
+        if guild_status == "revoked":
+            self.kick_delete(did, reason="guild_revoked")
+            return self.get_discord_user(did)
+        with self._lock, db.closing(self._connect()) as conn, conn:
+            conn.execute("""UPDATE discord_users SET guild_status='active', revoke_reason='', updated_at=?
+                WHERE discord_id=?""", (db.time.time(), did))
+            if clear_tokens:
+                conn.execute("""UPDATE discord_users SET oauth_access_token_enc='',oauth_refresh_token_enc='',
+                    oauth_token_expires_at=0 WHERE discord_id=?""", (did,))
+        return self.get_discord_user(did)
 
     def bump_discord_reverify_backoff(self, discord_id: str, until_ts: float) -> None:
         did = str(discord_id).strip()
@@ -563,10 +579,57 @@ class UsersKeysMixin:
             finally:
                 conn.close()
 
+    def keys_overview(self, state="all", role_id="", q=""):
+        from ..discord_auth import build_discord_avatar_url
+
+        roles = self.primary_roles()
+        q, role_id = q.strip().casefold(), role_id.strip()
+        counts = dict(all=0, normal=0, risk=0, banned=0)
+        users = []
+        with self._lock, db.closing(self._connect()) as conn:
+            rows = conn.execute("""SELECT u.discord_id,u.username,u.global_name,u.avatar,u.roles_json,
+                    u.is_banned,u.ban_reason,u.banned_at,u.ban_expires_at,u.activated_until,
+                    u.code_strike_count,u.last_code_strike_at,u.last_risk_reason,u.ua_flag_count,u.penalty_stacks,
+                    COALESCE(l.ban_count,0) AS ban_count,k.key_id,k.key_value,k.enabled AS key_enabled,
+                    k.save_payload,COALESCE(d.success_count,0) AS today_used
+                FROM discord_users u LEFT JOIN user_standing_ledger l USING(discord_id)
+                LEFT JOIN api_keys k ON k.id=(SELECT id FROM api_keys WHERE discord_id=u.discord_id ORDER BY id LIMIT 1)
+                LEFT JOIN daily_usage d ON d.subject_id='discord:'||u.discord_id
+                    AND d.pt_date=? AND d.bucket_id='__total__'
+                ORDER BY u.updated_at DESC""", (db.pt_date_key(),)).fetchall()
+            grants = {g["discord_id"]: g for g in conn.execute(
+                """SELECT * FROM quota_grants WHERE pt_date=? AND status='active'
+                   AND granted_quota>returned_quota+used_valid ORDER BY id""", (db.pt_date_key(),))}
+        for row in rows:
+            u = dict(row)
+            u["user_state"] = self.compute_user_state(u)
+            did = u["discord_id"]
+            counts["all"] += 1
+            counts[u["user_state"]] += 1
+            if state != "all" and state != u["user_state"]:
+                continue
+            if q.isdecimal():
+                if q != did:
+                    continue
+            elif q and not any(q in (u[k] or "").casefold() for k in ("global_name", "username")):
+                continue
+            primary = self.resolve_primary_role(db._json_loads(u.pop("roles_json"), []), roles)
+            if role_id and (not primary or primary["role_id"] != role_id):
+                continue
+            g = grants.get(did)
+            active = None
+            if g:
+                active = {field: g[field] for field in ("bucket_id", "granted_quota", "used_valid")}
+                active["remaining"] = g["granted_quota"] - g["used_valid"] - g["returned_quota"]
+            u.update(primary_role=primary, avatar_url=build_discord_avatar_url(did, u["avatar"]),
+                     key_preview=db.mask_api_key(u.pop("key_value") or ""), is_banned=bool(u["is_banned"]),
+                     key_enabled=bool(u["key_enabled"]), save_payload=bool(u["save_payload"]), active_grant=active)
+            users.append(u)
+        return dict(buckets=self.list_buckets(), primary_roles=roles, counts=counts, discord_users=users)
+
     def update_discord_user(self, discord_id: str, patch: dict[str, Any]) -> dict[str, Any] | None:
         now = db.time.time()
         cycle_days = self.get_activation_cycle_days()
-        lease_span = max(1, cycle_days if cycle_days > 0 else 7) * 86400.0
         with self._lock:
             conn = self._connect()
             try:
@@ -591,7 +654,10 @@ class UsersKeysMixin:
                 if "is_banned" in patch:
                     new_ban = bool(patch["is_banned"])
                     if new_ban and not u["is_banned"]:
-                        bump_session = True
+                        # Preserve the signed portal session for the appeal window.
+                        conn.execute("UPDATE discord_users SET banned_at=?,ban_expires_at=? WHERE discord_id=?",
+                                     (now, now + WEEK, discord_id))
+                        conn.execute("UPDATE api_keys SET enabled=0,updated_at=? WHERE discord_id=?", (now, discord_id))
                     u["is_banned"] = new_ban
                 if "ban_reason" in patch:
                     u["ban_reason"] = str(patch["ban_reason"] or "")
@@ -605,15 +671,12 @@ class UsersKeysMixin:
                         u["revoke_reason"] = ""
                 if "revoke_reason" in patch:
                     u["revoke_reason"] = str(patch["revoke_reason"] or "")
-                if patch.get("extend_activation"):
-                    u["activated_at"] = now
-                    u["activated_until"] = now + lease_span
-                    u["guild_status"] = "active"
-                    u["revoke_reason"] = ""
                 if patch.get("revoke_lease"):
                     u["activated_until"] = 1.0
                     bump_session = True
-                if patch.get("clear_ua_flags"):
+                if patch.get("clear_ua_flags") or patch.get("clear_risk"):
+                    conn.execute("""UPDATE discord_users SET code_strike_count=0,last_code_strike_at=0,
+                                  last_risk_reason='' WHERE discord_id=?""", (discord_id,))
                     u["ua_flag_count"] = 0
                     u["last_flagged_ua"] = ""
                 if "penalty_stacks" in patch and patch["penalty_stacks"] is not None:
@@ -674,6 +737,9 @@ class UsersKeysMixin:
                         discord_id,
                     ),
                 )
+                if "is_banned" in patch and not u["is_banned"] and r["is_banned"]:
+                    self._unban_locked(conn, discord_id, now)
+                self._sync_standing_locked(conn, discord_id, now)
                 conn.commit()
             finally:
                 conn.close()
@@ -695,48 +761,7 @@ class UsersKeysMixin:
         allow_web_search: bool = True,
         save_payload: bool = False,
     ) -> dict[str, Any]:
-        now = db.time.time()
-        kv = db.normalize_api_key(key_value) if key_value else self._generate_key_value(prefix)
-        kid = db.compute_key_id(kv)
-        with self._lock:
-            conn = self._connect()
-            try:
-                conn.execute(
-                    """
-                    INSERT INTO api_keys
-                    (key_value, key_id, owner_type, discord_id, name, enabled, allow_web_search,
-                     expires_at, total_limit, total_used, daily_total_override, bucket_limits_override_json,
-                     rpm_override, allowed_models_json, allowed_account_tiers_json, save_payload,
-                     created_at, updated_at)
-                    VALUES (?, ?, 'manual', NULL, ?, 1, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        kv,
-                        kid,
-                        (name or "friend").strip(),
-                        1 if allow_web_search else 0,
-                        float(expires_at) if expires_at is not None else None,
-                        int(total_limit),
-                        int(daily_total_override) if daily_total_override is not None else None,
-                        db._json_dumps(bucket_limits_override)
-                        if bucket_limits_override is not None
-                        else None,
-                        int(rpm_override) if rpm_override is not None else None,
-                        db._json_dumps(allowed_models or []),
-                        db._json_dumps(allowed_account_tiers or []),
-                        1 if save_payload else 0,
-                        now,
-                        now,
-                    ),
-                )
-                row = conn.execute(
-                    "SELECT * FROM api_keys WHERE key_id = ?", (kid,)
-                ).fetchone()
-                conn.commit()
-                assert row is not None
-                return self._row_to_key(row)
-            finally:
-                conn.close()
+        raise ValueError("endpoint_retired: 仅支持 Discord 绑定密钥")
 
     def list_keys(self) -> list[dict[str, Any]]:
         pt_today = db.pt_date_key()
@@ -767,9 +792,6 @@ class UsersKeysMixin:
             return "disabled"
         if kd.get("expires_at") is not None and ts >= float(kd["expires_at"]):
             return "expired"
-        tlim = int(kd.get("total_limit", db.UNLIMITED))
-        if tlim != db.UNLIMITED and int(kd.get("total_used", 0)) >= tlim:
-            return "exhausted"
         return "active"
 
     def get_key_by_id(self, row_id: int) -> dict[str, Any] | None:
@@ -780,6 +802,12 @@ class UsersKeysMixin:
                 return self._row_to_key(r) if r else None
             finally:
                 conn.close()
+
+    def get_discord_key(self, did):
+        with self._lock, db.closing(self._connect()) as conn:
+            row = conn.execute("""SELECT * FROM api_keys WHERE owner_type='discord' AND discord_id=?
+                                  ORDER BY id LIMIT 1""", (did,)).fetchone()
+            return self._row_to_key(row) if row else None
 
     def get_key_by_value(self, api_key: str) -> dict[str, Any] | None:
         full = db.normalize_api_key(api_key)
@@ -807,7 +835,9 @@ class UsersKeysMixin:
                 if "name" in patch and patch["name"] is not None:
                     k["name"] = str(patch["name"]).strip() or k["name"]
                 if "enabled" in patch:
-                    k["enabled"] = bool(patch["enabled"])
+                    k["enabled"] = bool(patch["enabled"]) and not bool(conn.execute(
+                        "SELECT 1 FROM discord_users WHERE discord_id=? AND is_banned=1", (k["discord_id"],)
+                    ).fetchone())
                 if "allow_web_search" in patch:
                     k["allow_web_search"] = bool(patch["allow_web_search"])
                 if "save_payload" in patch:
@@ -973,86 +1003,49 @@ class UsersKeysMixin:
         client_ip: str = "",
         now: float | None = None,
     ) -> UAVerdict:
-        """Evaluate client User-Agent, record telemetry, and enforce policy for Discord community keys.
+        risk = self.evaluate_and_record_coding_risk(
+            key_row, client_ua=client_ua, client_ip=client_ip, now=now)
+        return UAVerdict(allowed=not risk["blocked"], flagged=risk["blocked"],
+                         matched_rule=risk.get("risk_reason", ""),
+                         normalized_ua=risk["normalized_ua"], mode="denylist")
 
-        Admin manual keys (`owner_type != 'discord'`) and local loopback ops probes (`127.0.0.1` / `::1`)
-        are exempt from both UA blocking and community `observed_user_agents` risk-board pollution.
-        """
-        ts = db.time.time() if now is None else float(now)
-        pol = self.get_ua_security_policy()
-        norm_ua = db.normalize_ua(client_ua)
-        is_discord_key = key_row.get("owner_type") == "discord" and bool(str(key_row.get("discord_id") or "").strip())
-        if not is_discord_key or self._is_loopback_client_ip(client_ip):
-            return db.UAVerdict(
-                allowed=True,
-                flagged=False,
-                matched_rule="",
-                normalized_ua=norm_ua,
-                mode=pol["mode"],
-            )
-
-        verdict = db.evaluate_user_agent(
-            client_ua,
-            mode=pol["mode"],
-            denylist=pol["denylist_patterns"],
-            allowlist=pol["allowlist_patterns"],
-        )
+    def evaluate_and_record_coding_risk(
+        self, key_row, *, client_ua=None, client_ip="", request_body=b"", protocol="openai", now=None,
+    ) -> dict[str, Any]:
         did = str(key_row.get("discord_id") or "").strip()
+        if (key_row.get("owner_type") != "discord" or not did or self.is_admin_discord(did)
+                or self._is_loopback_client_ip(client_ip)):
+            return {"blocked": False, "normalized_ua": db.normalize_ua(client_ua)}
+        res = db.inspect_coding_and_client_risk(client_ua, request_body, protocol)
+        if not res.blocked:
+            return {"blocked": False, "normalized_ua": res.normalized_ua}
 
-        with self._lock:
-            conn = self._connect()
-            try:
-                obs = conn.execute(
-                    "SELECT sample_discord_ids_json FROM observed_user_agents WHERE user_agent = ?",
-                    (norm_ua,),
-                ).fetchone()
-                samples: list[str] = db._json_loads(obs["sample_discord_ids_json"], []) if obs else []
-                if did and did not in samples:
-                    samples = (samples + [did])[-50:]
-                conn.execute(
-                    """
-                    INSERT INTO observed_user_agents
-                    (user_agent, request_count, flagged_count, last_seen, sample_discord_ids_json)
-                    VALUES (?, 1, ?, ?, ?)
-                    ON CONFLICT(user_agent) DO UPDATE SET
-                        request_count = request_count + 1,
-                        flagged_count = flagged_count + ?,
-                        last_seen = excluded.last_seen,
-                        sample_discord_ids_json = excluded.sample_discord_ids_json
-                    """,
-                    (
-                        norm_ua,
-                        1 if verdict.flagged else 0,
-                        ts,
-                        db._json_dumps(samples),
-                        1 if verdict.flagged else 0,
-                    ),
-                )
-                if did:
-                    urow = conn.execute(
-                        "SELECT recent_uas_json, ua_flag_count, last_flagged_ua FROM discord_users WHERE discord_id = ?",
-                        (did,),
-                    ).fetchone()
-                    if urow is not None:
-                        recent_uas: list[str] = db._json_loads(urow["recent_uas_json"], [])
-                        recent_uas = [norm_ua] + [x for x in recent_uas if x != norm_ua]
-                        recent_uas = recent_uas[:5]
-                        flag_cnt = int(urow["ua_flag_count"] or 0) + (1 if verdict.flagged else 0)
-                        last_flag = norm_ua if verdict.flagged else str(urow["last_flagged_ua"] or "")
-                        conn.execute(
-                            """
-                            UPDATE discord_users
-                            SET recent_uas_json=?, ua_flag_count=?, last_flagged_ua=?
-                            WHERE discord_id=?
-                            """,
-                            (db._json_dumps(recent_uas), flag_cnt, last_flag, did),
-                        )
-                conn.commit()
-            finally:
-                conn.close()
-
-        return verdict
-
+        ts = db.time.time() if now is None else float(now)
+        reason = res.risk_reason[:200]
+        with self._lock, db.closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("""SELECT code_strike_count, last_code_strike_at, is_banned
+                FROM discord_users WHERE discord_id=?""", (did,)).fetchone()
+            strikes = int(row["code_strike_count"] or 0) if row else 0
+            last = float(row["last_code_strike_at"] or 0) if row else 0
+            debounced = last > 0 and ts - last < 60.0
+            if debounced:
+                conn.execute("UPDATE discord_users SET last_risk_reason=?, updated_at=? WHERE discord_id=?",
+                             (reason, ts, did))
+            elif row:
+                strikes += 1
+                conn.execute("""UPDATE discord_users SET code_strike_count=?, last_code_strike_at=?,
+                    last_risk_reason=?, updated_at=? WHERE discord_id=?""", (strikes, ts, reason, ts, did))
+                if strikes >= 3:
+                    ban_reason = f"连续 3 次触发防码区/脚本风控（{reason[:100]}）"
+                    conn.execute("""UPDATE discord_users SET is_banned=1, banned_at=?, ban_expires_at=?,
+                        ban_reason=? WHERE discord_id=?""", (ts, ts + WEEK, ban_reason, did))
+                    conn.execute("UPDATE api_keys SET enabled=0, updated_at=? WHERE discord_id=?", (ts, did))
+                    self._sync_standing_locked(conn, did, ts)
+        self.peer.schedule_notify()
+        return dict(blocked=True, reason_code=res.reason_code, strikes=strikes, is_banned=strikes >= 3,
+                    debounced=debounced, risk_reason=res.risk_reason, normalized_ua=res.normalized_ua,
+                    message=f"禁止接入编程客户端或脚本。已累计触发 {strikes} 次，满 3 次封禁 7 天。")
     def delete_observed_ua(self, user_agent: str, *, now: float | None = None) -> bool:
         """Delete an observed UA entry and record a peer tombstone so standby nodes purge it too."""
         ua = (user_agent or "").strip()

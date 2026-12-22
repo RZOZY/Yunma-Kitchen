@@ -168,6 +168,7 @@ def test_disconnect_cancels_reader_before_next_ping(ticket, monkeypatch):
         scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"},
                  "http_version": "1.1", "method": "POST", "path": CHAT, "scheme": "http",
                  "query_string": b"", "headers": [(b"host", b"localhost"),
+                 (b"user-agent", b"SillyTavern/1.12"),
                  (b"authorization", headers["Authorization"].encode()), (b"content-type", b"application/json")]}
 
         async def receive():
@@ -196,6 +197,8 @@ def test_pool_health_and_actions(store, monkeypatch):
                      "verification_reason": "verify" if i == 3 else "", "session_expired": i == 4,
                      "model_cooldowns": {"m": 20} if i == 6 else {}}
             for i, state in enumerate(states)}
+    rows["0"].update(last_auth_verified_at=123.75, last_success_ts=100.5)
+    rows["4"]["session_expired_reason"] = "登录态已失效"
     sent = []
 
     class Pool:
@@ -220,6 +223,7 @@ def test_pool_health_and_actions(store, monkeypatch):
     assert result["region_emergency_stop"] and result["region_emergency_reason"] == "region"
     assert result["region_emergency_at"] == 42
     assert [a["health_state"] for a in result["accounts"]] == states
+    assert result["accounts"][1]["last_auth_verified_at"] == 0.0
     for account in result["accounts"]:
         assert rows[account["id"]].items() <= account.items()
     for action in ("clear_cooldown", "unlock_verification", "clear_emergency_stop"):
