@@ -172,7 +172,7 @@ $NamePrefix = '{safe_prefix}'
 Write-Host '======================================================' -ForegroundColor Cyan
 Write-Host '  雲妈小锅饭 · 本地 AI Studio 多账号连抓工具' -ForegroundColor Yellow
 Write-Host '  * 全新洁净沙盒 + 彻底阻断 Chrome DBSC 硬件绑定 (防 2h 掉线)' -ForegroundColor Green
-Write-Host '  * Firefox 152 指纹对齐，支持通行密钥 / YubiKey，2h 无限连抓' -ForegroundColor Green
+Write-Host '  * 原生浏览器自洽指纹 + 登录期零 CDP 挂载，支持通行密钥 / YubiKey，2h 无限连抓' -ForegroundColor Green
 Write-Host '======================================================' -ForegroundColor Cyan
 Write-Host ''
 
@@ -254,40 +254,6 @@ $CoreNames = @(
     'SIDCC','__Secure-1PSIDCC','__Secure-3PSIDCC'
 )
 $AccountHostNames = @('LSID','__Host-1PLSID','__Host-3PLSID','__Host-GAPS','ACCOUNT_CHOOSER')
-$Firefox152Ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:152.0) Gecko/20100101 Firefox/152.0'
-
-function Disable-DbscOnPages([int]$CdpPort) {{
-    try {{
-        $ver = Invoke-RestMethod -Uri "http://127.0.0.1:$CdpPort/json/version" -TimeoutSec 2
-        if ($ver -and $ver.webSocketDebuggerUrl) {{
-            Invoke-CdpCommand $ver.webSocketDebuggerUrl 'Target.setDiscoverTargets' '{{"discover":true}}' | Out-Null
-            Invoke-CdpCommand $ver.webSocketDebuggerUrl 'Target.setAutoAttach' '{{"autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true}}' | Out-Null
-            Invoke-CdpCommand $ver.webSocketDebuggerUrl 'Network.enableDeviceBoundSessions' '{{"enable":false}}' | Out-Null
-        }}
-        $pages = Invoke-RestMethod -Uri "http://127.0.0.1:$CdpPort/json/list" -TimeoutSec 2
-        $uaOverride = ConvertTo-Json -InputObject @{{
-            userAgent = $Firefox152Ua
-            platform = 'Win32'
-            userAgentMetadata = @{{
-                brands = @()
-                fullVersionList = @()
-                platform = 'Windows'
-                platformVersion = '10.0.0'
-                architecture = 'x86'
-                model = ''
-                mobile = $false
-            }}
-        }} -Depth 5 -Compress
-        foreach ($p in $pages) {{
-            if (($p.type -in @('page', 'popup', 'other', 'iframe')) -and $p.webSocketDebuggerUrl) {{
-                Invoke-CdpCommand $p.webSocketDebuggerUrl 'Target.setAutoAttach' '{{"autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true}}' | Out-Null
-                Invoke-CdpCommand $p.webSocketDebuggerUrl 'Network.enable' '{{}}' | Out-Null
-                Invoke-CdpCommand $p.webSocketDebuggerUrl 'Network.enableDeviceBoundSessions' '{{"enable":false}}' | Out-Null
-                Invoke-CdpCommand $p.webSocketDebuggerUrl 'Emulation.setUserAgentOverride' $uaOverride | Out-Null
-            }}
-        }}
-    }} catch {{}}
-}}
 
 function Collect-CleanGoogleCookies([int]$CdpPort) {{
     $rawAll = @()
@@ -461,15 +427,13 @@ while ($true) {{
     $browserArgs = @(
         "--remote-debugging-port=$CdpPort",
         "--remote-debugging-address=127.0.0.1",
-        "--remote-allow-origins=*",
         "--user-data-dir=`"$TempProfile`"",
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-signin-scoped-device-id",
         "--enable-features=BoundSessionCredentialsKillSwitch",
-        "--disable-features=DeviceBoundSessions,DeviceBoundSessionCredentials,BoundSessionCredentials,EnableBoundSessionCredentials,EnableBoundSessionCredentialsContinuity,EnableChromeRefreshTokenBinding,EnableChromeRefreshTokenBindingUpgrade,DeviceBoundSessionsForSingleSignOn,DeviceBoundSessionsFederatedRegistration,DeviceBoundSessionsForRestrictedSites,DeviceBoundSessionJsApi",
-        "--user-agent=`"$Firefox152Ua`"",
-        "about:blank"
+        "--disable-features=DeviceBoundSessions,DeviceBoundSessionCredentials,BoundSessionCredentials,EnableBoundSessionCredentials,EnableBoundSessionCredentialsContinuity,EnableChromeRefreshTokenBinding,EnableChromeRefreshTokenBindingUpgrade,DeviceBoundSessionsForSingleSignOn,DeviceBoundSessionsFederatedRegistration,DeviceBoundSessionsForRestrictedSites,DeviceBoundSessionJsApi,StandardBoundSessionCredentials",
+        "https://aistudio.google.com/prompts/new_chat?temporary=true&model=gemini-3.8-flash"
     )
     $browserProc = Start-Process -PassThru -FilePath $browser -ArgumentList $browserArgs
 
@@ -493,18 +457,6 @@ while ($true) {{
         continue
     }}
 
-    # 在进入 Google 登录页前先通过 CDP 彻底关闭 DBSC 并抹除 Chrome Sec-CH-UA 品牌头，再导航至 AI Studio
-    Disable-DbscOnPages $CdpPort
-    try {{
-        $initPages = Invoke-RestMethod -Uri "http://127.0.0.1:$CdpPort/json/list" -TimeoutSec 2
-        foreach ($ip in $initPages) {{
-            if ($ip.type -eq 'page' -and $ip.webSocketDebuggerUrl) {{
-                Invoke-CdpCommand $ip.webSocketDebuggerUrl 'Page.navigate' '{{"url":"https://aistudio.google.com/prompts/new_chat?temporary=true&model=gemini-3.8-flash"}}' | Out-Null
-                break
-            }}
-        }}
-    }} catch {{}}
-
     Write-Host '[2/3] 请在弹出的浏览器中登录 Google 账号，直至进入 AI Studio 对话主界面...' -ForegroundColor Yellow
     Write-Host '      (全新空白沙盒互不串号，检测到完整凭据后自动入库并回收窗口)' -ForegroundColor Gray
 
@@ -517,7 +469,6 @@ while ($true) {{
             break
         }}
         try {{
-            Disable-DbscOnPages $CdpPort
             $pages = Invoke-RestMethod -Uri "http://127.0.0.1:$CdpPort/json/list" -TimeoutSec 2
             $onLoggedInApp = $false
             foreach ($p in $pages) {{

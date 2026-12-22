@@ -1157,10 +1157,15 @@ def test_round10_v107_anti_dbsc_dynamic_rotate_and_maintenance_close(
     )
     assert "BoundSessionCredentialsKillSwitch" in ps1
     assert "DeviceBoundSessions," in ps1
-    assert "Network.enableDeviceBoundSessions" in ps1
-    assert "Target.setDiscoverTargets" in ps1
-    assert "Target.setAutoAttach" in ps1
-    assert "Firefox/152.0" in ps1
+    assert "StandardBoundSessionCredentials" in ps1
+    assert "--disable-signin-scoped-device-id" in ps1
+    assert "https://aistudio.google.com/prompts/new_chat?temporary=true&model=gemini-3.8-flash" in ps1
+    assert "--remote-allow-origins=*" not in ps1
+    assert "Firefox/152.0" not in ps1
+    assert "setUserAgentOverride" not in ps1
+    assert "Disable-DbscOnPages" not in ps1
+    assert "Page.navigate" not in ps1
+    assert "Network.enable" not in ps1
 
     # Verify dynamic 2-step RotateCookiesPage -> RotateCookies token extraction
     seen_bodies: list[str] = []
