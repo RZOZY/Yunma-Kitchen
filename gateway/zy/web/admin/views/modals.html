@@ -1,0 +1,294 @@
+<!-- ==================== MODALS ==================== -->
+<div class="modal-bg" id="modalBanReason" onclick="if(event.target===this)closeModal('modalBanReason')">
+  <div class="modal ban-modal" role="dialog" aria-label="封禁成员">
+    <h3><span>封禁成员</span><button class="btn btn-ghost btn-sm" type="button" onclick="closeModal('modalBanReason')" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
+    <div class="ban-target" id="banTargetText"></div>
+    <div class="ban-pills" id="banReasonPills">
+      <button type="button" class="ban-pill" data-reason="中转盗刷" onclick="banPickReason(this)">中转盗刷</button>
+      <button type="button" class="ban-pill" data-reason="异常脚本" onclick="banPickReason(this)">异常脚本</button>
+      <button type="button" class="ban-pill" data-reason="账号共享" onclick="banPickReason(this)">账号共享</button>
+      <button type="button" class="ban-pill" data-reason="违反群规" onclick="banPickReason(this)">违反群规</button>
+      <button type="button" class="ban-pill" data-reason="测试封禁" onclick="banPickReason(this)">测试封禁</button>
+    </div>
+    <input id="banReasonInput" maxlength="120" placeholder="自定义封禁理由（可选）" oninput="banSyncPills()" />
+    <div class="row-flex" style="justify-content:flex-end;margin-top:14px;">
+      <button class="btn btn-ghost" type="button" onclick="closeModal('modalBanReason')">取消</button>
+      <button class="btn btn-red" type="button" id="banConfirmBtn" onclick="confirmBan()">确认封禁</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-bg" id="modalStepUp" onclick="if(event.target===this)cancelStepUp()">
+  <div class="modal" role="dialog" aria-label="高危操作二次验证">
+    <h3><span>高危操作二次验证</span><button class="btn btn-ghost btn-sm" type="button" style="width:auto;min-height:0;" onclick="cancelStepUp()" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
+    <div class="su-box">
+      <div class="aas-note">该操作涉及管理员凭证或数据导出，请完成一次身份验证；验证有效期内无需重复验证。</div>
+      <div class="su-box" id="stepUpTotpBox">
+        <input id="stepUpCode" class="su-code" type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="one-time-code" maxlength="6" placeholder="000000" aria-label="6 位 TOTP 验证码" />
+        <button class="btn btn-primary" type="button" id="stepUpTotpBtn" onclick="submitStepUpTotp()">验证 6 位 TOTP 验证码</button>
+      </div>
+      <div class="su-or" id="stepUpOr">或</div>
+      <button class="btn btn-tonal" type="button" id="stepUpPkBtn" onclick="stepUpPasskey()"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 11v3a8 8 0 0 1-1 4"/><path d="M8.5 7.5A5 5 0 0 1 17 11v1.5a12 12 0 0 1-.6 3.8"/><path d="M6 10a6.5 6.5 0 0 1 .7-2.9"/><path d="M6 13.5a14 14 0 0 1-.4 3.5"/><path d="M14 13.5c0 2.3-.4 4.4-1.2 6.3"/><path d="M4.5 4.9A9.5 9.5 0 0 1 21.5 11v1"/></svg>Passkey 刷脸 / 指纹验证</button>
+      <div class="su-msg" id="stepUpMsg"></div>
+    </div>
+  </div>
+</div>
+
+<div class="modal-bg" id="modalLocalGuide" onclick="if(event.target===this)closeModal('modalLocalGuide')">
+  <div class="modal">
+    <h3><span>本地抓号说明（多号连抓）</span><button class="btn btn-ghost btn-sm" onclick="closeModal('modalLocalGuide')" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
+    <ol style="padding-left:18px; line-height:1.85; font-size:0.88rem;">
+      <li>点击<b>「下载抓号器 (.bat)」</b>并<b>双击运行</b>（Windows 原生免装依赖）。</li>
+      <li>自动唤起本机正版 Chrome / Edge 打开 <code>aistudio.google.com</code>，使用 <b>Passkey / YubiKey / Google 账号</b>登录。</li>
+      <li>登完自动提取 <code>HttpOnly</code> Cookie、识别档位并加密同步回 VPS，<b>本地关机照常 24h 运行</b>。</li>
+      <li><b>一次下载 2 小时内可连续抓取多个账号</b>：每抓完一个按回车即可继续登录下一个号，无需重复下载。</li>
+    </ol>
+    <div class="row-flex" style="justify-content:flex-end; margin-top:12px;">
+      <a class="btn btn-primary btn-sm" href="/__zy/admin/accounts/local-login-bat" onclick="closeModal('modalLocalGuide');toast('已下载，双击运行即可')">立即下载 (.bat)</a>
+    </div>
+  </div>
+</div>
+
+<div class="modal-bg" id="modalImportAcc" onclick="if(event.target===this)closeModal('modalImportAcc')">
+  <div class="modal">
+    <h3><span>导入 Cookie</span><button class="btn btn-ghost btn-sm" onclick="closeModal('modalImportAcc')" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
+    <div class="imp-fmt-tips">
+      <div><b>支持 3 种标准格式：</b></div>
+      <div>1. 浏览器导出的 JSON Cookie 数组</div>
+      <div>2. 键值对 JSON（如 <code>{"SAPISID":"...", ...}</code>）</div>
+      <div>3. 原始 HTTP Cookie 请求头 / Netscape</div>
+    </div>
+    <div class="grid-2" style="gap:10px; margin-bottom:10px;">
+      <div>
+        <label class="fld">账号备注前缀</label>
+        <input id="impAccPrefix" value="Google" placeholder="可选，如 Google" />
+      </div>
+      <div>
+        <label class="fld">Google 账号序号</label>
+        <input id="impAccAuthUser" placeholder="/u/ 后数字，留空自动探测" inputmode="numeric" />
+      </div>
+    </div>
+    <div>
+      <div class="row-flex" style="justify-content:space-between; align-items:center; margin-bottom:5px;">
+        <label class="fld" style="margin:0;">Cookie 内容 <span class="tip" tabindex="0" data-tip="留空序号将自动探测全部子账号">?</span></label>
+        <button class="btn btn-ghost btn-sm" type="button" onclick="pasteImpCookies()">从剪贴板粘贴</button>
+      </div>
+      <textarea id="impAccCookies" rows="6" class="mono" placeholder="粘贴 JSON 数组、键值 JSON、Cookie 头或 Netscape..."></textarea>
+    </div>
+    <div class="row-flex" style="justify-content:flex-end; margin-top:14px;">
+      <button class="btn btn-ghost" onclick="closeModal('modalImportAcc')">取消</button>
+      <button class="btn btn-primary" id="btnDoImportAcc" onclick="doImportAccounts()">开始探测并导入</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-bg" id="modalNewKey" onclick="if(event.target===this)closeModal('modalNewKey')">
+  <div class="modal">
+    <h3><span id="mkModalTitle">签发手工独立 Key</span><button class="btn btn-ghost btn-sm" onclick="closeModal('modalNewKey')" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
+    <input type="hidden" id="mkEditKeyId" value="" />
+    <div class="modal-grid-2">
+      <div style="grid-column: 1 / -1;"><label class="fld">备注名</label><input id="mkName" placeholder="如 亲友A" /></div>
+      <div><label class="fld">每分钟限速 (RPM)</label><input id="mkRpm" type="number" value="10" /></div>
+      <div><label class="fld">生命周期总次 (-1 不限)</label><input id="mkTotal" type="number" value="-1" /></div>
+      <div id="mkExpWrap" style="grid-column: 1 / -1;">
+        <label class="fld">有效期</label>
+        <select id="mkExpHours">
+          <option value="">永久有效</option><option value="24">1 天</option>
+          <option value="168">7 天</option><option value="720">30 天</option>
+        </select>
+      </div>
+    </div>
+    <div class="muted" style="font-size:0.74rem; margin:10px 0 6px;">日额填 0 不占用摇号公池；填 -1 按实际调用扣减</div>
+    <div class="modal-grid-2" id="mkBucketsGrid"></div>
+    <div style="margin-top:10px;">
+      <label class="fld">模型白名单（留空全部可用，逗号分隔）</label>
+      <input id="mkModels" class="mono" placeholder="留空表示全部模型可用" />
+    </div>
+    <div class="row-flex" style="justify-content:flex-end; margin-top:14px;">
+      <button class="btn btn-ghost" onclick="closeModal('modalNewKey')">取消</button>
+      <button class="btn btn-primary" id="mkSubmitBtn" onclick="createManualKey()">创建并复制 Key</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-bg" id="modalEditUser" onclick="if(event.target===this)closeModal('modalEditUser')">
+  <div class="modal">
+    <h3><span id="editUserTitle">调整用户额度</span><button class="btn btn-ghost btn-sm" onclick="closeModal('modalEditUser')" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
+    <input type="hidden" id="euDiscordId" />
+    <div class="modal-grid-2">
+      <div><label class="fld">4-carbon 日额</label><input id="eu4C" type="number" value="25" /></div>
+      <div><label class="fld">4-neon 日额</label><input id="eu4N" type="number" value="25" /></div>
+      <div><label class="fld">helium 日额</label><input id="eu4He" type="number" value="50" /></div>
+      <div><label class="fld">4-hydrogen 日额</label><input id="eu4H" type="number" value="50" /></div>
+      <div><label class="fld">3.1-pro 日额</label><input id="euPro" type="number" value="25" /></div>
+      <div><label class="fld">3.8-flash 日额</label><input id="euFlash" type="number" value="50" /></div>
+      <div style="grid-column: 1 / -1;"><label class="fld">每分钟限速 (RPM)</label><input id="euRpm" type="number" value="10" /></div>
+    </div>
+    <div class="row-flex" style="justify-content:flex-end; margin-top:14px;">
+      <button class="btn btn-ghost" onclick="closeModal('modalEditUser')">取消</button>
+      <button class="btn btn-primary" onclick="saveUserQuota()">保存覆写</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-bg" id="modalBucket" onclick="if(event.target===this)closeModal('modalBucket')">
+  <div class="modal">
+    <h3><span>编辑标准 pg-* 模型池参数</span><button class="btn btn-ghost btn-sm" onclick="closeModal('modalBucket')" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
+    <div class="modal-grid-2">
+      <div style="grid-column: 1 / -1;"><label class="fld">标准模型 ID（如 pg-gemini-3.7-flash）</label><input id="bkId" class="mono" placeholder="pg-gemini-3.7-flash" /></div>
+      <div style="grid-column: 1 / -1;"><label class="fld">展示名称</label><input id="bkName" placeholder="pg-gemini-3.7-flash" /></div>
+      <div><label class="fld">最低起申 (min_claim)</label><input id="bkMinClaim" type="number" min="1" value="10" /></div>
+      <div><label class="fld">最高申请 (max_claim)</label><input id="bkMaxClaim" type="number" min="1" value="30" /></div>
+      <div><label class="fld">总池覆写 (-1=自动100%)</label><input id="bkPoolOverride" type="number" min="-1" value="-1" /></div>
+      <div><label class="fld">默认日额 (0关/-1不限)</label><input id="bkLimit" type="number" value="25" /></div>
+      <div style="grid-column: 1 / -1;"><label class="fld">匹配关键词（逗号分隔，如 gemini-3.7-flash）</label><input id="bkPatterns" class="mono" placeholder="gemini-3.7-flash" /></div>
+    </div>
+    <div class="row-flex" style="justify-content:flex-end; margin-top:14px;">
+      <button class="btn btn-ghost" onclick="closeModal('modalBucket')">取消</button>
+      <button class="btn btn-primary" onclick="saveBucket()">保存</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-bg" id="modalGrantDirect" onclick="if(event.target===this)closeModal('modalGrantDirect')">
+  <div class="modal">
+    <h3><span>手动直发单模型饭票</span><button class="btn btn-ghost btn-sm" onclick="closeModal('modalGrantDirect')" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
+    <div class="grid-2" style="gap:10px;">
+      <div><label class="fld">目标 Discord ID</label><input id="gdDiscordId" class="mono" placeholder="123456789012345678" /></div>
+      <div><label class="fld">模型池</label><select id="gdBucketId"></select></div>
+      <div style="grid-column: 1 / -1;"><label class="fld">直发额度（次）</label><input id="gdQuota" type="number" min="1" value="20" /></div>
+    </div>
+    <div class="row-flex" style="justify-content:flex-end; margin-top:14px;">
+      <button class="btn btn-ghost" onclick="closeModal('modalGrantDirect')">取消</button>
+      <button class="btn btn-primary" onclick="submitGrantDirect()">确认直发</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-bg" id="modalUpstream" onclick="if(event.target===this)closeModal('modalUpstream')">
+  <div class="modal" style="max-width:650px; max-height:90vh; overflow:auto;">
+    <h3>
+      <span id="upModalTitle">新增独立上游</span>
+      <div class="row-flex">
+        <button class="btn btn-tonal btn-sm" type="button" onclick="applyClaudeOAuthPreset()"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></svg>一键填入 Claude Code OAuth 防封保护预设</button>
+        <button class="btn btn-ghost btn-sm" onclick="closeModal('modalUpstream')" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+      </div>
+    </h3>
+    <input type="hidden" id="upId" />
+    <div class="grid-2" style="gap:10px;">
+      <div><label class="fld">上游名称</label><input id="upName" placeholder="如 Claude Code OAuth" /></div>
+      <div><label class="fld">模型路由前缀 <span class="tip" tabindex="0" data-tip="如 claude-，该前缀模型走此上游">?</span></label><input id="upPrefix" class="mono" placeholder="如 claude-" /></div>
+      <div style="grid-column: 1 / -1;"><label class="fld">接口 Base URL（OpenAI 兼容地址）</label><input id="upBaseUrl" class="mono" placeholder="https://api.example.com/v1" /></div>
+      <div><label class="fld">API Key / OAuth Token</label><input id="upApiKey" type="password" class="mono" placeholder="sk-... 或 OAuth Token" /></div>
+      <div><label class="fld">最大并发数 (max_concurrency)</label><input id="upMaxConc" type="number" min="1" value="1" /></div>
+      <div><label class="fld">最小请求冷却间隔秒数 (min_interval_sec)</label><input id="upMinInterval" type="number" min="0" step="0.5" value="0" placeholder="如 15" /></div>
+      <div>
+        <label class="fld">访问权限范围 (access_scope)</label>
+        <select id="upAccessScope" onchange="syncUpstreamFormFields()">
+          <option value="public">public — 全站公开</option>
+          <option value="whitelist">whitelist — 指定 Discord 白名单</option>
+          <option value="admin_only">admin_only — 仅管理员 / 手动 Key 自用</option>
+        </select>
+      </div>
+      <div id="upWhitelistWrap" class="hidden" style="grid-column: 1 / -1;">
+        <label class="fld">放行 Discord ID 白名单（逗号或换行分隔）</label>
+        <input id="upWhitelistIds" class="mono" placeholder="123456789012345678, 987654321098765432" />
+      </div>
+      <div>
+        <label class="fld">出站代理模式 (outbound_mode)</label>
+        <select id="upOutboundMode" onchange="syncUpstreamFormFields()">
+          <option value="direct">direct — VPS 直连</option>
+          <option value="flclash">flclash — 走内置 FlClash 并锁定策略组</option>
+          <option value="custom_proxy">custom_proxy — 自定义固定代理 URL</option>
+        </select>
+      </div>
+      <div id="upFlclashGrpWrap" class="hidden">
+        <label class="fld">锁定 FlClash 策略组 <span class="tip" tabindex="0" data-tip="自动写入分流规则，锁定纯净节点">?</span></label>
+        <input id="upFlclashGroup" list="fcGroupsDatalist" placeholder="选择或输入纯净节点策略组名" />
+        <datalist id="fcGroupsDatalist"></datalist>
+      </div>
+      <div id="upCustomProxyWrap" class="hidden">
+        <label class="fld">自定义代理 URL</label>
+        <input id="upCustomProxyUrl" class="mono" placeholder="http://127.0.0.1:7890 或 socks5://..." />
+      </div>
+      <div style="grid-column: 1 / -1;">
+        <label class="fld">防封与运维备注 (protection_note)</label>
+        <input id="upProtectionNote" placeholder="如 单并发 + 15s 间隔冷却 + 固定纯净节点防跳 IP" />
+      </div>
+    </div>
+    <div class="row-flex" style="justify-content:flex-end; margin-top:14px;">
+      <button class="btn btn-ghost" onclick="closeModal('modalUpstream')">取消</button>
+      <button class="btn btn-primary" onclick="saveUpstream()">保存上游</button>
+    </div>
+  </div>
+</div>
+
+<!-- FlClash Modals -->
+<div class="modal-bg" id="modalFcUrlProfile" onclick="if(event.target===this)closeModal('modalFcUrlProfile')">
+  <div class="modal">
+    <h3><span>新增远程订阅配置</span><button class="btn btn-ghost btn-sm" onclick="closeModal('modalFcUrlProfile')" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
+    <div class="grid-2" style="gap:10px;">
+      <div><label class="fld">配置名称（选填）</label><input id="fcUrlProfName" placeholder="如 机场主订阅" /></div>
+      <div><label class="fld">自动更新间隔（分钟，0=关闭）</label><input id="fcUrlProfAutoMin" type="number" min="0" value="720" /></div>
+      <div style="grid-column: 1 / -1;"><label class="fld">FlClash / Clash Meta 订阅链接</label><input id="fcUrlProfUrl" class="mono" placeholder="https://..." /></div>
+    </div>
+    <div class="row-flex" style="justify-content:flex-end; margin-top:14px;">
+      <button class="btn btn-ghost" onclick="closeModal('modalFcUrlProfile')">取消</button>
+      <button class="btn btn-primary" onclick="saveFcUrlProfile()">拉取并激活</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-bg" id="modalFcYamlProfile" onclick="if(event.target===this)closeModal('modalFcYamlProfile')">
+  <div class="modal" style="max-width:720px;">
+    <h3><span id="fcYamlModalTitle">导入 / 编辑本地 YAML 配置</span><button class="btn btn-ghost btn-sm" onclick="closeModal('modalFcYamlProfile')" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
+    <input type="hidden" id="fcYamlProfId" />
+    <div style="margin-bottom:10px;">
+      <label class="fld">配置名称</label>
+      <input id="fcYamlProfName" placeholder="FlClash 本地配置" />
+    </div>
+    <textarea id="fcYamlProfContent" rows="13" class="mono" placeholder="proxies:&#10;  - name: ..."></textarea>
+    <div class="row-flex" style="justify-content:flex-end; margin-top:14px;">
+      <button class="btn btn-ghost" onclick="closeModal('modalFcYamlProfile')">取消</button>
+      <button class="btn btn-primary" onclick="saveFcYamlProfile()">保存并热重载</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-bg" id="modalFcProfileMeta" onclick="if(event.target===this)closeModal('modalFcProfileMeta')">
+  <div class="modal">
+    <h3><span>编辑配置设置</span><button class="btn btn-ghost btn-sm" onclick="closeModal('modalFcProfileMeta')" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
+    <input type="hidden" id="fcMetaProfId" />
+    <div class="grid-2" style="gap:10px;">
+      <div><label class="fld">配置名称</label><input id="fcMetaProfName" /></div>
+      <div><label class="fld">自动更新间隔（分钟，0=关闭）</label><input id="fcMetaProfAutoMin" type="number" min="0" value="720" /></div>
+      <div style="grid-column: 1 / -1;"><label class="fld">更新订阅 URL（留空保持原 URL 不变）</label><input id="fcMetaProfUrl" class="mono" placeholder="https://..." /></div>
+    </div>
+    <div class="row-flex" style="justify-content:flex-end; margin-top:14px;">
+      <button class="btn btn-ghost" onclick="closeModal('modalFcProfileMeta')">取消</button>
+      <button class="btn btn-primary" onclick="saveFcProfileMeta()">保存设置</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-bg" id="modalFcOverrideRules" onclick="if(event.target===this)closeModal('modalFcOverrideRules')">
+  <div class="modal" style="max-width:680px;">
+    <h3>
+      <span>前置分流覆写规则 (Override Rules)</span>
+      <div class="row-flex">
+        <button class="btn btn-tonal btn-sm" type="button" onclick="insertAnthropicOverrideRule()">+ 插入 Claude 分流示例</button>
+        <button class="btn btn-ghost btn-sm" onclick="closeModal('modalFcOverrideRules')" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+      </div>
+    </h3>
+    <div class="muted" style="margin-bottom:8px;font-size:0.8rem;">每行一条标准 Clash 规则（置顶插入原订阅 rules 之前，优先级最高）。</div>
+    <textarea id="fcOverrideRulesInput" rows="10" class="mono" placeholder="DOMAIN-SUFFIX,anthropic.com,静态家宽组"></textarea>
+    <div class="row-flex" style="justify-content:flex-end; margin-top:14px;">
+      <button class="btn btn-ghost" onclick="closeModal('modalFcOverrideRules')">取消</button>
+      <button class="btn btn-primary" onclick="saveFcOverrideRules()">保存并热重载</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+<div id="zyTipBox" role="tooltip"></div>
+

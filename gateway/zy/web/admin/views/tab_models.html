@@ -1,0 +1,159 @@
+  <!-- ==================== 3. 模型与配额 ==================== -->
+  <section id="tab-quotas" class="panel">
+    <div class="page-head">
+      <div class="row-flex">
+        <button class="btn btn-tonal" onclick="loadModelsTab()">同步实时模型</button>
+      </div>
+    </div>
+
+    <!-- 四锅调控 -->
+    <div class="card" id="lotCtlCard">
+      <h3>
+        <span class="h-title"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 11h16v3a6 6 0 0 1-6 6h-4a6 6 0 0 1-6-6z"/><path d="M2 11h20M9 7c0-1 1-1 1-2M14 7c0-1 1-1 1-2"/></svg>四锅调控 <span class="tip" tabindex="0" data-tip="北京时间开窗报名，关窗按权重公平开奖">?</span></span>
+        <div class="row-flex">
+          <span class="lot-hint hidden" id="lotSettleHint">当前无正在报名的锅次</span>
+          <button class="btn btn-tonal btn-sm" type="button" id="lotBonusBtn" aria-expanded="false" aria-controls="lotBonusPicker" onclick="toggleLotBonusPicker()"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></svg>临时加锅</button>
+          <button class="btn btn-ghost btn-sm" type="button" id="lotSettleBtn" onclick="settleLotteryNow()"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="M8 8h.01M16 8h.01M12 12h.01M8 16h.01M16 16h.01"/></svg>立即开奖</button>
+          <button class="btn btn-ghost btn-sm" onclick="openGrantDirectModal()"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8a2 2 0 0 0 2-2h14a2 2 0 0 0 2 2v2a2 2 0 0 0 0 4v2a2 2 0 0 0-2 2H5a2 2 0 0 0-2-2v-2a2 2 0 0 0 0-4z"/><path d="M13 6v12"/></svg>直发饭票</button>
+          <button class="btn btn-primary btn-sm" onclick="saveLotteryConfig()">保存配置</button>
+        </div>
+      </h3>
+      <div class="lot-bonus-picker hidden" id="lotBonusPicker">
+        <span class="lbl">临时加锅 · 时长</span>
+        <button type="button" class="lot-pill" onclick="openBonusLotteryWindow(15)">15m</button>
+        <button type="button" class="lot-pill active" onclick="openBonusLotteryWindow(30)">30m</button>
+        <button type="button" class="lot-pill" onclick="openBonusLotteryWindow(45)">45m</button>
+        <button type="button" class="lot-pill" onclick="openBonusLotteryWindow(60)">60m</button>
+        <span class="lot-gap" style="flex:1;"></span>
+        <button type="button" class="btn btn-ghost btn-sm" onclick="toggleLotBonusPicker(false)">取消</button>
+      </div>
+
+      <div class="lot-ctl">
+        <div class="lot-ctl-row">
+          <span class="lot-ctl-lbl">抽签模式</span>
+          <div class="lot-ctl-body">
+            <div class="fc-view-seg" role="group" aria-label="抽签模式">
+              <button type="button" id="lotModeOnBtn" class="active" onclick="setLotMode(true)">四锅摇号</button>
+              <button type="button" id="lotModeOffBtn" onclick="setLotMode(false)">固定直扣</button>
+            </div>
+            <input type="hidden" id="lot_enabled" value="1" />
+            <span class="lot-gap"></span>
+            <span class="muted tnum" id="lotAdminStatusSummary" style="font-size:0.79rem;">同步中...</span>
+          </div>
+        </div>
+        <div class="lot-notice hidden" id="lotFixedNotice">当前为固定日额直扣模式，保存后立即按各模型池默认日额生效</div>
+
+        <div class="lot-params" id="lotParamsSection">
+          <div class="lot-ctl-row">
+            <span class="lot-ctl-lbl">开窗时刻</span>
+            <div class="lot-ctl-body">
+              <div class="lot-chips" id="lotTimeChips"></div>
+              <input type="hidden" id="lot_window_times_bjt" value="16:00,20:00,00:00,10:00" />
+              <span class="lot-gap"></span>
+              <button type="button" class="lot-pill" onclick="addLotTime()">+ 加一锅</button>
+              <button type="button" class="lot-pill" onclick="applyLotTimePreset('16:00,20:00,00:00,10:00')">默认四锅</button>
+              <button type="button" class="lot-pill" onclick="applyLotTimePreset('09:00,14:00,19:00,23:00')">均衡四锅</button>
+            </div>
+          </div>
+          <div class="lot-ctl-row">
+            <span class="lot-ctl-lbl">开窗时长</span>
+            <div class="lot-ctl-body">
+              <div class="lot-chips" id="lotPills_minutes"></div>
+              <div class="lot-stepper" title="自定义分钟数 (5~180)">
+                <button type="button" aria-label="减少 5 分钟" onclick="stepLotMinutes(-5)">&minus;</button>
+                <input id="lot_window_minutes" type="number" min="5" max="180" value="30" oninput="syncLotUi()" />
+                <span class="unit">分钟</span>
+                <button type="button" aria-label="增加 5 分钟" onclick="stepLotMinutes(5)">+</button>
+              </div>
+            </div>
+          </div>
+          <div class="lot-ctl-row">
+            <span class="lot-ctl-lbl">投放比例</span>
+            <div class="lot-ctl-body"><div class="lot-chips" id="lotPills_safety"></div></div>
+          </div>
+          <div class="lot-ctl-row">
+            <span class="lot-ctl-lbl">权重系数</span>
+            <div class="lot-ctl-body"><div class="lot-chips" id="lotPills_alpha"></div></div>
+          </div>
+          <div class="lot-ctl-row">
+            <span class="lot-ctl-lbl">保底倍率</span>
+            <div class="lot-ctl-body"><div class="lot-chips" id="lotPills_pity"></div></div>
+          </div>
+          <div class="lot-ctl-row">
+            <span class="lot-ctl-lbl">惩罚衰减</span>
+            <div class="lot-ctl-body"><div class="lot-chips" id="lotPills_penalty"></div></div>
+          </div>
+          <details class="lot-adv">
+            <summary><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>高级微调</summary>
+            <div class="lot-adv-grid">
+              <div>
+                <label class="fld">号池安全投放系数 (0.1~1.0)</label>
+                <input id="lot_pool_safety_ratio" type="number" step="0.05" min="0.1" max="1" value="1.0" oninput="syncLotUi()" />
+              </div>
+              <div>
+                <label class="fld">反比权重指数 alpha</label>
+                <input id="lot_weight_alpha" type="number" step="0.1" min="0" max="5" value="1.2" oninput="syncLotUi()" />
+              </div>
+              <div>
+                <label class="fld">连黑保底倍率 (每锅)</label>
+                <input id="lot_pity_multiplier" type="number" step="0.05" min="1" max="3" value="1.25" oninput="syncLotUi()" />
+              </div>
+              <div>
+                <label class="fld">每层 DEBUFF 权重系数</label>
+                <input id="lot_penalty_factor" type="number" step="0.05" min="0.1" max="1" value="0.5" oninput="syncLotUi()" />
+              </div>
+            </div>
+          </details>
+        </div>
+      </div>
+      <div class="grid-4" id="lotAdminWindowsGrid" style="margin-bottom:0;"></div>
+    </div>
+
+    <div class="card">
+      <h3>
+        <span class="h-title">模型池配置 <span class="tip" tabindex="0" data-tip="点卡片调整起申区间、总池与默认日额">?</span></span>
+        <button class="btn btn-tonal btn-sm" onclick="openModal('modalBucket')">新增模型池</button>
+      </h3>
+      <div class="grid-4" id="bucketsGrid" style="margin-bottom:0;"></div>
+    </div>
+
+    <div class="card">
+      <h3>
+        <span class="h-title">今日摇号明细</span>
+        <span class="muted tnum" id="lotActivityCounts">0 报名 · 0 中签</span>
+      </h3>
+      <div style="margin-bottom:14px;">
+        <div class="muted" style="font-size:0.78rem;margin-bottom:6px;font-weight:600;">本轮 / 今日报名队列</div>
+        <div style="overflow-x:auto;"><table id="lotAppsTable"></table></div>
+      </div>
+      <div>
+        <div class="muted" style="font-size:0.78rem;margin-bottom:6px;font-weight:600;">今日已发放饭票</div>
+        <div style="overflow-x:auto;"><table id="lotGrantsTable"></table></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>
+        <span class="h-title">配额上限 <span class="tip" tabindex="0" data-tip="点模型行查看思考档位与三档对照">?</span></span>
+        <span class="badge b-primary" id="liveModelCountBadge">正在同步...</span>
+      </h3>
+      <div class="seg-ctrl tq-seg" role="tablist" aria-label="订阅档位">
+        <button type="button" id="tqSegFree" role="tab" aria-selected="false" onclick="setTierRefTab('free')">Free</button>
+        <button type="button" id="tqSegPro" class="active" role="tab" aria-selected="true" onclick="setTierRefTab('pro')">Pro</button>
+        <button type="button" id="tqSegUltra" role="tab" aria-selected="false" onclick="setTierRefTab('ultra')">Ultra</button>
+      </div>
+      <div class="tq-pool-stat" id="tqPoolStat">当前号池：读取中...</div>
+      <div class="tq-sub-head" id="tqSubHead">Pro · 0 个模型</div>
+      <div id="tierRefTable" class="tq-list"></div>
+    </div>
+
+    <!-- 外部上游 -->
+    <div class="card">
+      <h3>
+        <span class="h-title">外部上游 <span class="tip" tabindex="0" data-tip="按模型前缀路由到外部兼容上游">?</span></span>
+        <button class="btn btn-tonal btn-sm" onclick="openUpstreamModal()">新增上游</button>
+      </h3>
+      <div id="upstreamsBox" class="muted">加载中...</div>
+    </div>
+  </section>
+

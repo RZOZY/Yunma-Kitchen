@@ -1,0 +1,69 @@
+      <!-- ==================== 页面 3：酒馆接入 (#connect) ==================== -->
+      <section id="p-page-connect" class="p-page">
+        <div class="p-page-head">
+          <h2>酒馆接入</h2>
+          <span class="muted" style="font-size:0.79rem;">SillyTavern · OpenAI 兼容</span>
+        </div>
+
+        <section class="card">
+          <div class="endpoint-hero">
+            <div class="ep-top-row">
+              <div class="ep-label">
+                <svg viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                <span>Base URL</span>
+              </div>
+              <button class="btn btn-tonal btn-sm" type="button" onclick="copyText(document.getElementById('oaiBaseUrl').textContent, '已复制 OpenAI Base URL')">复制地址</button>
+            </div>
+            <div class="endpoint-click" onclick="copyText(document.getElementById('oaiBaseUrl').textContent, '已复制 OpenAI 兼容接口地址')" title="点击复制接口地址">
+              <div class="ep-url mono tnum" id="heroEndpointDisplay">--</div>
+            </div>
+            <span id="oaiBaseUrl" class="hidden"></span>
+            <span id="gemBaseUrl" class="hidden"></span>
+          </div>
+
+          <hr class="g-div" />
+
+          <div id="userCard">
+            <div class="kv-row" style="margin-bottom:8px;">
+              <div>
+                <div style="font-weight:600; font-size:0.92rem; display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                  <span>API Key</span>
+                  <span class="tip" tabindex="0" data-tip="勿外传 Key，疑似泄露请立即重置">?</span>
+                  <span class="badge b-ok hidden" id="lifetimeTicketBadge">长期有效</span>
+                </div>
+                <div class="muted tnum" id="userMeta"></div>
+              </div>
+              <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                <button class="btn btn-ghost btn-sm" type="button" onclick="toggleKeyMask()">显示 / 隐藏</button>
+                <button class="btn btn-tonal btn-sm" type="button" onclick="copyText(STATE.rawKey, '已复制个人 API Key')">复制 Key</button>
+                <button class="btn btn-danger btn-sm" type="button" onclick="rotateKey()">重置 Key</button>
+              </div>
+            </div>
+            <div class="code-bar mono">
+              <span class="code-txt" id="myKeyDisplay">sk-••••••••</span>
+              <span class="badge b-primary">隐私隔离</span>
+            </div>
+          </div>
+
+          <hr class="g-div" />
+
+          <div class="metric-split">
+            <div class="metric-col">
+              <div class="metric-lbl">可用模型数</div>
+              <div class="metric-val" id="heroBucketMetric">-- / --</div>
+            </div>
+            <div class="v-div"></div>
+            <div class="metric-col">
+              <div class="metric-lbl">号池平均余量</div>
+              <div class="metric-val" style="color:var(--primary-ink);" id="heroPoolPct">--%</div>
+            </div>
+            <div class="v-div"></div>
+            <div class="metric-col">
+              <div class="metric-lbl">本周期重置倒计时</div>
+              <div class="metric-val" id="heroCountdown">--:--:--</div>
+            </div>
+          </div>
+        </section>
+      </section>
+
+

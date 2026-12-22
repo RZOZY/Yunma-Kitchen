@@ -1,0 +1,110 @@
+  <!-- ==================== 6. 调用日志 ==================== -->
+  <section id="tab-logs" class="panel">
+    <div class="page-head">
+      <div class="row-flex">
+        <input id="logSearch" placeholder="按 Key / 模型 / 状态搜索..." style="width:230px;" onkeydown="if(event.key==='Enter')loadLogsTab()" />
+        <button class="btn btn-tonal" onclick="loadLogsTab()">搜索</button>
+      </div>
+    </div>
+    <div class="card">
+      <div style="overflow-x:auto;"><table id="logsTable"></table></div>
+    </div>
+  </section>
+
+  <!-- ==================== 8. 用户审计 ==================== -->
+  <section id="tab-audit" class="panel">
+    <div class="page-head">
+      <div class="seg-ctrl" role="tablist" aria-label="用户审计视图">
+        <button type="button" class="active" id="auditSegAppeals" role="tab" aria-selected="true" onclick="setAuditView('appeals')">申诉工单</button>
+        <button type="button" id="auditSegPenalty" role="tab" aria-selected="false" onclick="setAuditView('penalty')">违规调控</button>
+      </div>
+      <button class="btn btn-ghost btn-sm" type="button" onclick="loadSecurityTab()">刷新</button>
+    </div>
+
+    <div class="card" id="auditAppealsView">
+      <h3>
+        <span class="h-title"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.5 5h13l3.5 7v6a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-6z"/></svg>申诉工单 <span class="tip" tabindex="0" data-tip="审批 DEBUFF 申诉：清零、减层或驳回">?</span></span>
+        <div class="row-flex">
+          <select id="appealFilterSel" style="width:130px;" onchange="loadAppealsList()">
+            <option value="pending">仅待审核</option>
+            <option value="all">全部历史申诉</option>
+          </select>
+          <span class="badge b-warn tnum" id="secPendingAppealsBadge">0 待审</span>
+        </div>
+      </h3>
+      <div id="secAppealsBox"></div>
+    </div>
+
+    <div class="card hidden" id="auditPenaltyView">
+      <h3>
+        <span class="h-title"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/></svg>违规调控 <span class="tip" tabindex="0" data-tip="带 DEBUFF 或被冻结申领的成员">?</span></span>
+      </h3>
+      <div style="overflow-x:auto;"><table id="secPenalizedTable"></table></div>
+    </div>
+  </section>
+
+  <!-- ==================== 9. 风险黑名单 ==================== -->
+  <section id="tab-blacklist" class="panel">
+    <div class="page-head">
+      <button class="btn btn-ghost btn-sm" type="button" onclick="loadSecurityTab()">刷新</button>
+    </div>
+
+    <div class="card" id="blBannedCard">
+      <h3>
+        <span class="h-title">封禁名单 <span class="tip" tabindex="0" data-tip="封禁成员自动归档，可按理由筛选解封">?</span></span>
+        <span class="muted tnum" id="blBannedCount">0 人</span>
+      </h3>
+      <div class="bl-pills" id="blReasonPills"></div>
+      <div id="blBannedBox"></div>
+      <div class="bl-bulk" id="blBulkBar">
+        <span id="blSelText">勾选成员后可批量解封</span>
+        <button class="btn btn-green btn-sm" type="button" id="blBulkUnbanBtn" disabled onclick="blUnbanSelected()">解封</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>
+        <span class="h-title">异常告警 <span class="tip" tabindex="0" data-tip="触发可疑 /v1 User-Agent 告警的成员。">?</span></span>
+        <span class="muted tnum" id="secFlaggedCount">0 人</span>
+      </h3>
+      <div style="overflow-x:auto;"><table id="secFlaggedTable"></table></div>
+    </div>
+
+    <div class="card">
+      <h3>
+        <span class="h-title">客户端观测 <span class="tip" tabindex="0" data-tip="近期 /v1 UA，可一键加白或拉黑">?</span></span>
+        <span class="muted tnum" id="secObservedCount">0 条</span>
+      </h3>
+      <div style="overflow-x:auto;"><table id="secObservedTable"></table></div>
+    </div>
+
+    <div class="card">
+      <h3>
+        <span class="h-title">过滤策略 <span class="tip" tabindex="0" data-tip="子串或 re: 正则，<empty> 为空 UA">?</span></span>
+        <div class="row-flex">
+          <span class="badge b-primary" id="secModeBadge">--</span>
+          <button class="btn btn-primary btn-sm" type="button" onclick="saveSecurityPolicy()">保存策略</button>
+        </div>
+      </h3>
+      <div style="margin-bottom:12px; max-width:340px;">
+        <label class="fld">拦截模式</label>
+        <select id="sec_mode">
+          <option value="off">off — 关闭检测</option>
+          <option value="audit">audit — 仅标记告警（推荐初期观察）</option>
+          <option value="denylist">denylist — 拦截黑名单 UA</option>
+          <option value="allowlist">allowlist — 仅放行白名单 UA</option>
+        </select>
+      </div>
+      <div class="grid-2">
+        <div>
+          <label class="fld">黑名单规则（每行一条）</label>
+          <textarea id="sec_denylist" rows="5" class="mono" placeholder="Go-http-client&#10;One-API&#10;New-API&#10;<empty>"></textarea>
+        </div>
+        <div>
+          <label class="fld">白名单规则（每行一条）</label>
+          <textarea id="sec_allowlist" rows="5" class="mono" placeholder="SillyTavern&#10;undici&#10;node-fetch&#10;Mozilla/5.0"></textarea>
+        </div>
+      </div>
+    </div>
+  </section>
+

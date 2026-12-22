@@ -1,0 +1,43 @@
+  <!-- ==================== 2. 用户与密钥 ==================== -->
+  <section id="tab-keys" class="panel">
+    <div class="page-head">
+      <div class="row-flex">
+        <button class="btn btn-primary" onclick="openKeyModal(null)">签发密钥</button>
+        <button class="btn btn-ghost" onclick="loadKeysTab()">刷新</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>
+        <span class="h-title">社区成员 <span class="tip" tabindex="0" data-tip="一号一账本，重置 Key 不清今日用量">?</span></span>
+        <span class="du-head-stat" id="duHeadStat"></span>
+      </h3>
+      <div style="overflow-x:auto;"><table id="dcUsersTable"></table></div>
+      <div class="du-action-bar" id="duActionBar" role="toolbar" aria-label="社区成员操作">
+        <div class="du-status">
+          <span id="duSelText">点击上方成员行或勾选框进行操作</span>
+          <button type="button" class="du-clear hidden" id="duClearBtn" onclick="duClearSelection()">清空</button>
+        </div>
+        <div class="du-actions">
+          <button type="button" class="btn btn-tonal btn-sm" data-du-act onclick="duBatch('extend')" title="手动续满一个饭票周期并恢复在群状态">续期</button>
+          <button type="button" class="btn btn-tonal btn-sm" data-du-act onclick="duBatch('reverify')" title="使用加密 OAuth Token 向 Discord 立即复核">复核</button>
+          <span class="du-tier">
+            <select id="duBatchTierSel" aria-label="目标档位" data-du-act></select>
+            <button type="button" class="btn btn-ghost btn-sm" data-du-act onclick="duBatch('set_tier')">改档位</button>
+          </span>
+          <button type="button" class="btn btn-ghost btn-sm" data-du-act onclick="duBatch('clear_ua_flags')">清告警</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-du-act onclick="duBatch('reset_key')">重置Key</button>
+          <button type="button" class="btn btn-red btn-sm" data-du-act onclick="duBatch('ban')">封禁</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-du-act data-du-single onclick="duEditSingle()" title="仅选中 1 人时可用">编辑配额</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>
+        <span class="h-title">全部密钥 <span class="tip" tabindex="0" data-tip="拨动开关启停 Key 或切换隐私隔离">?</span></span>
+      </h3>
+      <div style="overflow-x:auto;"><table id="allKeysTable"></table></div>
+    </div>
+  </section>
+

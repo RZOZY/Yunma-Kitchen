@@ -1,0 +1,62 @@
+  /* Main Content Area */
+  main { flex: 1; min-width: 0; padding: 24px 28px 48px; max-width: 1440px; }
+  .mobile-top { display: none; }
+  .panel { display: none; }
+  .panel.active { display: block; }
+
+  .page-head {
+    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
+    gap: 12px; margin-bottom: 16px;
+  }
+  .page-head h2 {
+    margin: 0; font-size: 1.18rem; font-weight: 700; letter-spacing: -0.01em;
+    display: flex; align-items: center; gap: 8px;
+  }
+  .card h3 {
+    margin: 0 0 13px; font-size: 0.94rem; font-weight: 600;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  }
+  .h-title { display: inline-flex; align-items: center; gap: 6px; }
+
+  /* Grids & Centered KPI / Bucket Tiles */
+  .grid-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(225px, 1fr)); gap: 11px; margin-bottom: 14px; }
+  .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 11px; }
+  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 13px; }
+  .kpi {
+    background: var(--surface-low); border: 1px solid var(--outline-variant, var(--border));
+    border-radius: 16px; padding: 15px 14px;
+    transition: border-color .16s ease, transform .16s var(--ease-press, ease);
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    text-align: center; gap: 5px; min-height: 96px; min-width: 0;
+  }
+  .kpi.surface { background: var(--surface); box-shadow: var(--shadow-card); }
+  .kpi .lbl {
+    color: var(--muted); font-size: 0.78rem; font-weight: 500;
+    display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+    max-width: 100%; min-width: 0;
+  }
+  .kpi .kpi-title {
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%;
+  }
+  .kpi .val {
+    font-size: 1.24rem; font-weight: 700; line-height: 1.25;
+    font-variant-numeric: tabular-nums; max-width: 100%;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .kpi .kpi-sub {
+    font-size: 0.75rem; color: var(--muted); line-height: 1.35;
+    font-variant-numeric: tabular-nums; max-width: 100%;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .kpi .kpi-act { margin-top: 4px; display: flex; justify-content: center; }
+  .bucket-card { min-height: 128px; gap: 7px; background: var(--surface); box-shadow: var(--shadow-card); }
+  .bucket-card:hover { border-color: var(--primary-border); }
+  .bucket-card .kpi-title { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.77rem; font-weight: 700; color: var(--text); }
+  .bucket-card .val { font-size: 1.28rem; color: var(--primary-ink); }
+  .bucket-card .val-unit { font-size: 0.78rem; font-weight: 500; color: var(--muted); margin-left: 2px; }
+  .kpi-bar {
+    width: 100%; height: 5px; border-radius: 999px; background: var(--track);
+    overflow: hidden; margin-top: 3px;
+  }
+  .kpi-bar > span { display: block; height: 100%; border-radius: 999px; background: var(--primary); transition: width .25s ease; }
+
