@@ -1,0 +1,176 @@
+  <!-- ==================== 4. 站点设置 ==================== -->
+  <section id="tab-settings" class="panel">
+    <div class="page-head">
+      <button class="btn btn-primary" onclick="saveSettings()">保存全部设置</button>
+    </div>
+
+    <div class="card maint-card" id="maintSettingCard">
+      <div class="maint-head">
+        <div class="maint-head-left">
+          <span class="h-title">技术性闭站 <span class="tip" tabindex="0" data-tip="闭站暂停社区调用，免未用饭票审计">?</span></span>
+          <span class="badge b-ok" id="maintStatusBadge">正常营业</span>
+        </div>
+        <div class="maint-head-right">
+          <input type="hidden" id="set_site_maintenance_closed" value="0" />
+          <button type="button" role="switch" class="g-switch" id="set_site_maintenance_closed_sw" aria-checked="false" aria-label="切换技术性闭站" onclick="toggleMaintClosedSwitch()"></button>
+        </div>
+      </div>
+      <div class="maint-sub">开启后暂停社区 Discord 登录、摇号与社区 Key 调用；管理员后台与手动自用 Key 不受影响，闭站期间未用中签额度自动豁免违规审计。</div>
+      <div>
+        <label class="fld" for="set_site_maintenance_message">闭站维护公告</label>
+        <textarea id="set_site_maintenance_message" rows="2" placeholder="雲妈小锅饭当前处于技术性闭站维护与号池调优中，期间暂停摇号与社区调用（已中签未用额度自动豁免违规审计），整备完成后重新开锅！"></textarea>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="grid-2">
+        <div>
+          <label class="fld">站点名称</label>
+          <input id="set_site_title" />
+        </div>
+        <div>
+          <label class="fld">公网域名 Base URL <span class="tip" tabindex="0" data-tip="填固定域名，留空沿用当前地址">?</span></label>
+          <input id="set_public_base_url" placeholder="https://yunma.yourdomain.me" />
+        </div>
+        <div>
+          <label class="fld">Discord Client ID <span class="tip" tabindex="0" data-tip="Discord OAuth2 应用 ID">?</span></label>
+          <input id="set_discord_client_id" />
+        </div>
+        <div>
+          <label class="fld">Discord Client Secret <span class="tip" tabindex="0" data-tip="不回显明文，留空保持原 Secret">?</span></label>
+          <input id="set_discord_client_secret" type="password" placeholder="留空不修改" />
+        </div>
+        <div>
+          <label class="fld">目标服务器 Guild ID <span class="tip" tabindex="0" data-tip="多个服务器 ID 用英文逗号分隔">?</span></label>
+          <input id="set_discord_allowed_guild_ids" />
+        </div>
+        <div>
+          <label class="fld">目标服务器展示名称</label>
+          <input id="set_discord_guild_name" />
+        </div>
+        <div>
+          <label class="fld">Discord Redirect URI <span class="tip" tabindex="0" data-tip="留空自动拼当前域名回调地址">?</span></label>
+          <input id="set_discord_redirect_uri" />
+        </div>
+        <div>
+          <label class="fld">Discord 核验模式 <span class="tip" tabindex="0" data-tip="默认纯 OAuth2 核验，无需 Bot">?</span></label>
+          <select id="set_discord_auth_mode">
+            <option value="oauth_guild">纯 OAuth2 服务器成员核验（推荐）</option>
+            <option value="bot_role">Bot 身份组分档（预留）</option>
+          </select>
+        </div>
+        <div>
+          <label class="fld">全局隐私正文开关 <span class="tip" tabindex="0" data-tip="建议保持 0，仅排障时临时开启">?</span></label>
+          <select id="set_global_save_payload">
+            <option value="0">0 — 严格隐私隔离（推荐）</option>
+            <option value="1">1 — 允许按 Key 单独留存</option>
+          </select>
+        </div>
+      </div>
+      <div style="margin-top:14px;">
+        <label class="fld">门户顶部公告</label>
+        <textarea id="set_site_announcement" rows="2"></textarea>
+      </div>
+      <div style="margin-top:14px;">
+        <label class="fld">未登录大门副标题文案</label>
+        <input id="set_gate_subtitle" placeholder="类脑社区专属公益酒馆反代 · 验证成员身份后即可开饭" />
+      </div>
+      <hr class="g-div" />
+      <h3 style="margin-top:4px;">
+        <span class="h-title">身份组与周期 <span class="tip" tabindex="0" data-tip="留空仅核验在群，命中禁入组即拒绝">?</span></span>
+      </h3>
+      <div class="grid-2">
+        <div>
+          <label class="fld">必选身份组 Role ID（逗号或换行分隔，满足其一放行）</label>
+          <textarea id="set_discord_required_role_ids" rows="2" class="mono" placeholder="留空表示仅核验在群且过筛查"></textarea>
+        </div>
+        <div>
+          <label class="fld">禁入身份组 Role ID（逗号或换行分隔，命中任意拒绝）</label>
+          <textarea id="set_discord_blocked_role_ids" rows="2" class="mono" placeholder="例如违规/受限身份组 ID"></textarea>
+        </div>
+        <div>
+          <label class="fld">饭票周期续期天数 <span class="tip" tabindex="0" data-tip="每 N 天续期一次，0 为无需续期">?</span></label>
+          <input id="set_portal_activation_days" type="number" min="0" placeholder="7" />
+        </div>
+        <div>
+          <label class="fld">后台静默复核间隔（小时） <span class="tip" tabindex="0" data-tip="定时静默复核身份，0 为仅登录时">?</span></label>
+          <input id="set_discord_reverify_hours" type="number" min="0" placeholder="24" />
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== 10. 管理员后台 ==================== -->
+  <section id="tab-admin-security" class="panel">
+    <div class="page-head">
+      <button class="btn btn-ghost btn-sm" type="button" onclick="loadAdminAuthConfig()">刷新</button>
+    </div>
+
+    <div class="card peer-card" id="adminAuthSecurityCard">
+      <h3>
+        <span class="h-title"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>管理员 2FA 与设备安全</span>
+        <span class="aas-head-badges" id="aasBadges"><span class="badge b-dim">读取中...</span></span>
+      </h3>
+      <div class="aas-note hidden" id="aasFallbackNote" style="margin-bottom:10px;">认证配置接口暂未就绪，以下为默认状态；后端上线后刷新本页即可读取真实配置。</div>
+      <div class="aas-grid">
+        <div class="aas-sec">
+          <h4><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>修改密码</h4>
+          <input id="aasCurPw" type="password" placeholder="当前密码" autocomplete="current-password" />
+          <input id="aasNewPw" type="password" placeholder="新密码（至少 10 位）" autocomplete="new-password" />
+          <input id="aasNewPw2" type="password" placeholder="再次输入新密码" autocomplete="new-password" />
+          <div class="aas-note" id="aasPwNote">修改密码属于高危操作，提交时可能需要完成二次验证。</div>
+          <div class="aas-row"><button class="btn btn-primary btn-sm" type="button" id="aasPwBtn" onclick="changeAdminPassword()">更新密码</button></div>
+        </div>
+
+        <div class="aas-sec">
+          <h4><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M8.5 7.6a13 13 0 0 1 7 0M8.5 16.6c2.3.7 4.7.7 7 0"/><path d="M7.4 7.8 5 8.6C3.5 11.3 2.8 14 3 17c1.4 1.1 2.9 1.8 4.5 2.2l1-1.8M16.6 7.8l2.4.8c1.5 2.7 2.2 5.4 2 8.4-1.4 1.1-2.9 1.8-4.5 2.2l-1-1.8"/><circle cx="9.5" cy="13" r="1"/><circle cx="14.5" cy="13" r="1"/></svg>Discord 绑定 <span class="tip" tabindex="0" data-tip="绑定管理员本人 Discord，作为登录双通道主凭证。">?</span></h4>
+          <div class="aas-note" id="aasDiscordStatus">未绑定</div>
+          <div class="aas-row"><button class="btn btn-tonal btn-sm" type="button" onclick="startAdminDiscordBind()">OAuth 一键绑定</button></div>
+          <div class="aas-row">
+            <input id="aasDiscordId" class="mono" inputmode="numeric" placeholder="Discord ID" />
+            <button class="btn btn-ghost btn-sm" type="button" onclick="saveAdminDiscord()">保存绑定</button>
+            <button class="btn btn-red btn-sm" type="button" id="aasDiscordUnbindBtn" onclick="unbindAdminDiscord()">解绑</button>
+          </div>
+        </div>
+
+        <div class="aas-sec">
+          <h4><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>动态验证码 <span class="tip" tabindex="0" data-tip="支持 iOS 密码等 TOTP 应用">?</span> <span class="badge b-dim" id="aasTotpBadge">未启用</span></h4>
+          <div class="aas-row">
+            <button class="btn btn-tonal btn-sm" type="button" id="aasTotpSetupBtn" onclick="setupAdminTotp()">开启 / 重置 TOTP</button>
+            <button class="btn btn-red btn-sm hidden" type="button" id="aasTotpDisableBtn" onclick="disableAdminTotp()">停用 TOTP</button>
+          </div>
+          <div class="aas-setup hidden" id="aasTotpSetup">
+            <div class="aas-qr" id="aasTotpQr"></div>
+            <div class="aas-setup-side">
+              <div class="aas-note">用密码 App 扫码，或手动输入以下密钥：</div>
+              <div class="aas-secret" id="aasTotpSecret"></div>
+              <div class="aas-row">
+                <button class="btn btn-ghost btn-sm" type="button" onclick="copyAdminTotpSecret()">复制密钥</button>
+                <a class="btn btn-ghost btn-sm" id="aasTotpUri" href="#">在密码 App 中打开</a>
+              </div>
+              <input id="aasTotpCode" class="aas-code" type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="one-time-code" maxlength="6" placeholder="000000" />
+              <button class="btn btn-primary btn-sm" type="button" id="aasTotpEnableBtn" onclick="enableAdminTotp()">确认启用</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="aas-sec">
+          <h4><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>通行密钥 <span class="tip" tabindex="0" data-tip="FaceID、指纹或 YubiKey 多设备">?</span></h4>
+          <div class="aas-pk-list" id="aasPkList"><div class="aas-note">暂无已注册的 Passkey</div></div>
+          <div class="aas-row">
+            <input id="aasPkName" placeholder="设备名称" maxlength="40" />
+            <button class="btn btn-primary btn-sm" type="button" id="aasPkAddBtn" onclick="registerAdminPasskey('platform', this)">本机指纹 / FaceID</button>
+            <button class="btn btn-ghost btn-sm" type="button" id="aasPkAddXBtn" onclick="registerAdminPasskey('cross-platform', this)">硬件密钥 / 扫码</button>
+          </div>
+        </div>
+
+        <div class="aas-sec">
+          <h4><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="14" height="11" rx="2"/><rect x="15" y="9" width="7" height="12" rx="1.5"/><path d="M6 19h6"/></svg>信任设备</h4>
+          <div class="aas-note">当前信任凭证版本：<b class="tnum" id="aasSessVer">--</b>。吊销后，所有勾选过「信任此设备 30 天」的手机和电脑都需要重新完成二步验证。</div>
+          <div class="aas-row"><button class="btn btn-red btn-sm" type="button" onclick="revokeAdminSessions()">注销全部信任设备</button></div>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+

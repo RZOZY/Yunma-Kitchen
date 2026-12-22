@@ -1,0 +1,217 @@
+  /* ==================== Liquid Glass (液态玻璃) unification ==================== */
+  .gate-card,
+  nav.p-side,
+  .p-modal,
+  .lot-banner, .bowl-card, .ticket-card {
+    background: var(--liquid-sheen), var(--liquid-bg, var(--glass-bg));
+    -webkit-backdrop-filter: blur(var(--liquid-blur, 28px)) saturate(205%) contrast(104%);
+    backdrop-filter: blur(var(--liquid-blur, 28px)) saturate(205%) contrast(104%);
+  }
+  .gate-card, .p-modal {
+    border: 1px solid var(--glass-border);
+    box-shadow: inset 0 1.5px 0.5px var(--glass-rim), inset 0 -1px 0 var(--liquid-edge-bottom), inset 1px 0 0 var(--liquid-edge-top), var(--shadow-glass);
+    isolation: isolate;
+  }
+  .gate-card::after {
+    content: ""; position: absolute; inset: 0; border-radius: inherit;
+    background: var(--liquid-caustic); pointer-events: none; z-index: -1;
+  }
+  nav.p-side {
+    border-right: 1px solid var(--glass-border);
+    box-shadow: inset -1px 0 0 var(--liquid-edge-top), inset 0 1px 0 var(--glass-rim);
+  }
+  .lot-banner, .bowl-card, .ticket-card {
+    box-shadow: inset 0 1.5px 0.5px var(--glass-rim), inset 0 -1px 0 var(--liquid-edge-bottom), var(--shadow-card);
+  }
+  .lot-banner { background: var(--liquid-caustic), var(--liquid-sheen), linear-gradient(150deg, var(--primary-soft), var(--liquid-bg, var(--surface)) 82%); }
+  .bowl-card { background: var(--liquid-caustic), var(--liquid-sheen), linear-gradient(155deg, var(--primary-soft), var(--liquid-bg, var(--surface)) 78%); }
+  .lot-banner.closed { background: var(--liquid-sheen), var(--liquid-bg, var(--surface)); }
+  .rec-seg {
+    background-image: var(--liquid-sheen);
+    box-shadow: inset 0 1px 0 var(--liquid-edge-top), inset 0 -1px 0 var(--liquid-edge-bottom);
+  }
+  .rec-seg button.active { background-image: var(--liquid-sheen); }
+
+  /* Overflow guard: no horizontal scroll at any width */
+  html, body { max-width: 100%; overflow-x: clip; }
+  .portal-shell, .p-main, .p-stage { overflow-x: clip; }
+
+  /* ==================== Mobile: Liquid Floating Bottom Dock (<= 859px, covers <= 820px) ==================== */
+  @media (max-width: 859px) {
+    .p-mob-top, .p-mob-bar {
+      padding-top: calc(10px + env(safe-area-inset-top));
+      padding-left: max(14px, env(safe-area-inset-left));
+      padding-right: max(14px, env(safe-area-inset-right));
+      background: var(--liquid-sheen), var(--liquid-bg, var(--glass-bg));
+      -webkit-backdrop-filter: blur(var(--liquid-blur, 28px)) saturate(205%) contrast(104%);
+      backdrop-filter: blur(var(--liquid-blur, 28px)) saturate(205%) contrast(104%);
+      border-bottom: 1px solid var(--glass-border);
+      box-shadow: inset 0 -1px 0 var(--liquid-edge-bottom), 0 6px 18px -12px rgba(0, 0, 0, 0.25);
+    }
+    .p-mob-nav {
+      position: fixed; top: auto; left: 10px; right: 10px;
+      bottom: calc(10px + env(safe-area-inset-bottom)); z-index: 60;
+      display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 2px;
+      padding: 5px; border-radius: 999px;
+      background: var(--liquid-sheen), var(--liquid-bg, var(--glass-bg));
+      -webkit-backdrop-filter: blur(var(--liquid-blur, 28px)) saturate(205%) contrast(104%);
+      backdrop-filter: blur(var(--liquid-blur, 28px)) saturate(205%) contrast(104%);
+      border: 1px solid var(--glass-border);
+      box-shadow: inset 0 1.5px 0.5px var(--glass-rim), inset 0 -1px 0 var(--liquid-edge-bottom), inset 1px 0 0 var(--liquid-edge-top), var(--shadow-glass);
+    }
+    .p-mob-nav .p-nav-btn {
+      min-height: 40px; height: 40px; padding: 0 2px; border-radius: 999px;
+      justify-content: center; align-items: center; text-align: center;
+      font-size: 0.72rem; white-space: nowrap; min-width: 0;
+    }
+    .p-mob-nav .p-nav-btn.active {
+      background: var(--liquid-sheen), var(--primary-soft);
+      box-shadow: inset 0 1px 0 var(--glass-rim), var(--shadow-seg);
+    }
+    .p-main { padding-bottom: calc(86px + env(safe-area-inset-bottom)); }
+    .rec-day-head { top: calc(56px + env(safe-area-inset-top)); }
+    .toast {
+      left: 16px; right: 16px; text-align: center;
+      bottom: calc(76px + env(safe-area-inset-bottom));
+    }
+  }
+  @media (max-width: 640px) {
+    .p-modal { padding-bottom: calc(24px + env(safe-area-inset-bottom)); }
+  }
+
+  /* ==================== Mobile portrait ergonomics (<= 768px) ==================== */
+  @media (max-width: 768px) {
+    input, textarea, select { font-size: 16px !important; }
+    .btn-primary, .btn.btn-primary, .btn-tonal, button.submit { min-height: 42px; }
+    .btn-sm.btn-primary, .btn-sm.btn-tonal { min-height: 38px; }
+    .code-bar, pre, .p-page table {
+      max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; overscroll-behavior-x: contain;
+    }
+    .p-page table { display: block; }
+    .p-page-head { gap: 8px; }
+    .rec-head-actions { width: 100%; }
+    .rec-head-actions .rec-seg { flex: 1; min-width: 0; }
+    .rec-head-actions .rec-seg button { flex: 1; padding: 0 8px; }
+  }
+
+  /* ==================== Liquid Glass v2 (液态玻璃) — every portal surface ==================== */
+  .card, .inset-group,
+  .rec-stat, .rec-group, .rep-kpi, .stat-tile,
+  .lot-pool-card, .lot-apply-box, .appeal-card, .user-chip,
+  .lot-banner.closed {
+    background: var(--liquid-sheen), var(--liquid-bg, var(--surface));
+    -webkit-backdrop-filter: blur(var(--liquid-blur, 28px)) saturate(205%) contrast(104%); backdrop-filter: blur(var(--liquid-blur, 28px)) saturate(205%) contrast(104%);
+    box-shadow: inset 0 1.5px 0.5px var(--glass-rim), inset 1px 0 0 var(--liquid-edge-top), inset 0 -1px 0 var(--liquid-edge-bottom), var(--shadow-glass);
+  }
+  .card, .inset-group, .rec-stat, .rec-group, .rep-kpi, .stat-tile, .lot-pool-card, .lot-banner.closed, .user-chip {
+    border-color: var(--glass-border);
+  }
+  .lot-pool-card.selected { background: var(--liquid-sheen), var(--primary-soft); }
+  .lot-pool-card:hover { box-shadow: inset 0 1.5px 0.5px var(--glass-rim), inset 1px 0 0 var(--liquid-edge-top), inset 0 -1px 0 var(--liquid-edge-bottom), var(--shadow-glass), 0 0 0 3px var(--primary-soft); }
+  .lot-pool-card:active, .choice-btn:active, .seed-pill:active, .rec-pill:active { filter: brightness(1.04); }
+  nav.p-side {
+    background: var(--liquid-sheen), var(--liquid-bg-soft, var(--liquid-bg));
+    -webkit-backdrop-filter: blur(var(--liquid-blur, 28px)) saturate(205%) contrast(104%); backdrop-filter: blur(var(--liquid-blur, 28px)) saturate(205%) contrast(104%);
+  }
+  /* Inner tiles: translucent wells (no nested blur) */
+  .rep-rule-tile, .pen-item, .lot-calc-tile, .lot-win-pill, .rec-split, .rec-pill, .seed-pill {
+    background: color-mix(in srgb, var(--surface-low) 55%, transparent);
+    border-color: var(--glass-border);
+  }
+  .lot-win-pill.w-open { background: var(--liquid-sheen), var(--primary-soft); }
+  .rec-pill.active { background: var(--liquid-sheen), var(--primary-soft); }
+  .choice-btn { background: color-mix(in srgb, var(--surface-low) 55%, transparent); border-color: var(--glass-border); }
+  .choice-btn:hover { background: color-mix(in srgb, var(--liquid-bg-soft) 70%, transparent); }
+  .choice-btn.active {
+    background: var(--liquid-sheen), var(--liquid-bg-strong, var(--surface));
+    box-shadow: inset 0 1px 0.5px var(--glass-rim), inset 0 -1px 0 var(--liquid-edge-bottom), var(--shadow-seg);
+  }
+  .rec-seg button.active {
+    background: var(--liquid-sheen), var(--liquid-bg-strong, var(--surface));
+    box-shadow: inset 0 1px 0.5px var(--glass-rim), inset 0 -1px 0 var(--liquid-edge-bottom), var(--shadow-seg);
+  }
+  html[data-theme-mode="dark"] .rec-seg button.active,
+  html[data-theme-mode="dark"] .choice-btn.active { background: var(--liquid-sheen), color-mix(in srgb, var(--surface-highest) 78%, transparent); }
+  .rec-day-head {
+    background: color-mix(in srgb, var(--bg) 62%, transparent);
+    -webkit-backdrop-filter: blur(var(--liquid-blur, 28px)) saturate(205%) contrast(104%); backdrop-filter: blur(var(--liquid-blur, 28px)) saturate(205%) contrast(104%);
+    border-radius: 12px;
+  }
+  .p-nav-btn.active { background: var(--liquid-sheen), var(--primary-soft); box-shadow: inset 0 1px 0 var(--glass-rim); }
+  .p-nav-btn:active { filter: brightness(1.04); }
+  .gate-shell::before { opacity: 0.7; }
+
+  /* ==================== Appearance controls (theme + 6 accents) ==================== */
+  .gate-theme-float {
+    display: flex; flex-direction: column; align-items: flex-end; gap: 8px;
+    top: calc(14px + env(safe-area-inset-top)); right: calc(14px + env(safe-area-inset-right));
+    max-width: calc(100vw - 28px);
+  }
+  .p-side-appear {
+    width: 100%; display: flex; flex-direction: column; align-items: center; gap: 8px;
+    padding: 8px; border-radius: 16px;
+    background: color-mix(in srgb, var(--liquid-bg-soft) 70%, transparent);
+    border: 1px solid var(--glass-border);
+    box-shadow: inset 0 1px 0.5px var(--glass-rim), inset 0 -1px 0 var(--liquid-edge-bottom);
+  }
+  .p-side-appear .theme-seg { width: 100%; justify-content: space-between; }
+  .p-side-appear .theme-seg button { flex: 1; justify-content: center; }
+  .p-side-appear .accent-dots { background: transparent; border-color: transparent; box-shadow: none; -webkit-backdrop-filter: none; backdrop-filter: none; }
+
+  @media (max-width: 859px) {
+    .p-mob-top {
+      display: flex; align-items: center; justify-content: space-between; flex-wrap: nowrap; gap: 8px;
+    }
+    .p-mob-top > * { box-sizing: border-box; }
+    .p-mob-brand {
+      min-width: 0; flex: 1 1 auto; display: flex; align-items: center; gap: 6px; overflow: hidden;
+    }
+    .p-mob-brand .brand-cat { flex-shrink: 0; }
+    .p-mob-title { font-size: 0.98rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+    .p-mob-actions {
+      position: relative; flex: 0 0 auto; display: flex; align-items: center; gap: 6px; white-space: nowrap;
+    }
+    .p-mob-logout { margin-right: 0; }
+  }
+  .p-appear-btn {
+    appearance: none; height: 32px; padding: 0 11px 0 9px; border-radius: 999px; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 5px; white-space: nowrap;
+    font-size: 0.78rem; font-weight: 600; color: var(--text);
+    background: var(--liquid-sheen), var(--liquid-bg-soft, var(--surface-low));
+    border: 1px solid var(--glass-border);
+    box-shadow: inset 0 1px 0.5px var(--glass-rim), inset 0 -1px 0 var(--liquid-edge-bottom);
+    transition: background .18s ease, transform .12s var(--ease-press, ease), filter .18s ease;
+  }
+  .p-appear-btn:hover { background: var(--liquid-sheen), var(--liquid-bg-strong, var(--surface)); }
+  .p-appear-btn:active { transform: scale(0.96); filter: brightness(1.04); }
+  .p-appear-btn.active { color: var(--primary-ink); background: var(--liquid-sheen), var(--primary-soft); border-color: var(--primary-border); }
+  .p-appear-btn svg { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
+  .p-appear-pop {
+    position: absolute; top: calc(100% + 10px); right: 0; z-index: 90;
+    width: max-content; max-width: calc(100vw - 24px); min-width: 210px;
+    display: flex; flex-direction: column; align-items: stretch; gap: 8px; padding: 12px;
+    border-radius: 18px; white-space: normal;
+    background: var(--liquid-sheen), var(--liquid-bg-strong, var(--surface));
+    -webkit-backdrop-filter: blur(var(--liquid-blur, 28px)) saturate(205%) contrast(104%); backdrop-filter: blur(var(--liquid-blur, 28px)) saturate(205%) contrast(104%);
+    border: 1px solid var(--glass-border);
+    box-shadow: inset 0 1.5px 0.5px var(--glass-rim), inset 1px 0 0 var(--liquid-edge-top), inset 0 -1px 0 var(--liquid-edge-bottom), var(--shadow-glass);
+    animation: appearIn .18s var(--ease-press, ease);
+  }
+  .p-appear-pop.hidden { display: none; }
+  @keyframes appearIn { from { opacity: 0; transform: translateY(-4px) scale(0.98); } to { opacity: 1; transform: none; } }
+  .p-appear-lbl { font-size: 0.72rem; font-weight: 600; color: var(--muted); padding: 0 2px; }
+  .p-appear-pop .theme-seg { width: 100%; justify-content: space-between; }
+  .p-appear-pop .theme-seg button { flex: 1; justify-content: center; }
+  .p-appear-pop .accent-dots { justify-content: space-between; padding: 6px 10px; }
+  @media (max-width: 380px) { .p-appear-btn span { display: none; } .p-appear-btn { padding: 0 9px; } }
+
+  @media (max-width: 640px) {
+    .gate-shell { padding-top: calc(96px + env(safe-area-inset-top)); }
+    .gate-theme-float .accent-dots { padding: 4px 7px; gap: 5px; }
+  }
+  @media (max-width: 768px) {
+    .p-stage, .p-page, .card, .rec-group, .rec-filter-card { max-width: 100%; min-width: 0; }
+    .rec-filter-row { flex-wrap: wrap; }
+    .rec-pills { flex-wrap: wrap; }
+  }
+

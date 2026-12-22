@@ -1,0 +1,49 @@
+      <!-- ==================== 页面 1：开锅摇号 (#lottery) ==================== -->
+      <section id="p-page-lottery" class="p-page active">
+        <div id="portalMaintenanceBox" class="maint-banner hidden" role="status">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
+          <div class="maint-banner-body">
+            <div class="maint-banner-title"><span>技术性闭站维护中</span><span class="badge b-warn">暂不扣罚未用饭票</span></div>
+            <div class="maint-banner-msg" id="portalMaintenanceMsg"></div>
+          </div>
+        </div>
+        <div id="announcementBox" class="notice notice-info hidden"></div>
+        <div id="expiredQuickBanner" class="notice notice-err hidden" style="justify-content:space-between;align-items:center;flex-wrap:wrap;">
+          <span>饭票已到期暂停调用，一键续期即可立刻恢复酒馆使用（不改 API Key）。</span>
+          <button class="btn btn-primary btn-sm" type="button" onclick="activateMealTicket()">立即续期</button>
+        </div>
+
+        <div id="lotterySection" class="hidden">
+          <div class="p-page-head">
+            <h2>开锅摇号大厅</h2>
+            <span class="muted tnum" style="font-size:0.79rem;" id="lotPtDateLabel">每 6 秒自动同步热度</span>
+          </div>
+
+          <div class="lot-timeline" id="lotTimeline"></div>
+          <div class="lot-banner" id="lotWindowBanner">
+            <div class="lot-cd-title" id="lotBannerTitle">正在同步摇号窗口…</div>
+            <div class="lot-cd-clock" id="lotBannerClock">--:--</div>
+            <div class="muted" style="font-size:0.79rem;" id="lotBannerSub">上一锅未抽完余量将自动合并至下一锅</div>
+            <div class="lot-meta-row" id="lotBannerMeta"></div>
+          </div>
+
+          <div class="sec-head">
+            <span class="sec-title">标准 pg-* 模型池实时热度 · 点击卡片弹出申报台</span>
+            <span class="muted" style="font-size:0.78rem;">申请越少，中签权重越高</span>
+          </div>
+          <div class="notice notice-info" style="margin-bottom:10px; font-size:0.8rem;">
+            <span>中签后刷新 <code class="inline">/v1/models</code> 选用对应 <code class="inline">pg-*</code> 模型；思考强度在客户端切换（仍兼容手填 <code class="inline">-minimal ~ -xhigh</code> 后缀，共用中签次数）。</span>
+          </div>
+          <div class="lot-pool-grid" id="lotPoolsGrid"></div>
+        </div>
+
+        <!-- 兼容回退：关闭抽签模式时展示常规每日额度 -->
+        <div id="myQuotaSection">
+          <div class="sec-head">
+            <span class="sec-title">我的今日额度</span>
+            <span class="muted tnum" style="font-size:0.78rem;" id="myQuotaSummary">仅 HTTP 200 成功响应计次</span>
+          </div>
+          <div class="grid-cards" id="myQuotaGrid"></div>
+        </div>
+      </section>
+

@@ -1,0 +1,97 @@
+  /* ===== 四锅抽签调控面板 (prism_ui pill controls) ===== */
+  .lot-ctl { display: flex; flex-direction: column; gap: 12px; margin-bottom: 14px; }
+  .lot-ctl-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; min-width: 0; }
+  .lot-ctl-lbl { flex-shrink: 0; width: 108px; font-size: 0.78rem; font-weight: 600; color: var(--muted); }
+  .lot-ctl-body { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .lot-ctl-body .lot-gap { flex: 1; min-width: 8px; }
+  .lot-params { display: flex; flex-direction: column; gap: 12px; transition: opacity .2s ease, filter .2s ease; }
+  .lot-params.dim { opacity: 0.38; filter: saturate(0.4); pointer-events: none; user-select: none; }
+  .lot-notice {
+    font-size: 0.8rem; line-height: 1.5; padding: 9px 12px; border-radius: 12px;
+    background: var(--warn-soft); color: var(--warn); border: 1px solid var(--warn-soft);
+  }
+  .lot-pill {
+    appearance: none; height: 30px; padding: 0 12px; border-radius: 999px; white-space: nowrap;
+    border: 1px solid var(--outline-variant, var(--border)); background: var(--surface-low); color: var(--muted);
+    font-size: 0.78rem; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; gap: 5px;
+    transition: background .14s ease, color .14s ease, border-color .14s ease, transform .12s var(--ease-press, ease);
+  }
+  .lot-pill:hover { color: var(--text); background: var(--surface-high); }
+  .lot-pill:active { transform: scale(0.97); }
+  .lot-pill.active { background: var(--primary-soft); border-color: var(--primary-border); color: var(--primary-ink); }
+  .lot-pill .ico { margin-right: 0; width: 13px; height: 13px; }
+  .lot-chips { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+  .lot-chip {
+    display: inline-flex; align-items: center; height: 30px; border-radius: 999px; overflow: hidden;
+    background: var(--primary-soft); color: var(--primary-ink); border: 1px solid var(--primary-border);
+  }
+  .lot-chip-main {
+    appearance: none; border: 0; background: transparent; color: inherit; height: 100%;
+    padding: 0 4px 0 11px; font-size: 0.78rem; font-weight: 600; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 5px; white-space: nowrap;
+  }
+  .lot-chip-main b { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
+  .lot-chip-x {
+    appearance: none; border: 0; background: transparent; color: inherit; width: 26px; height: 100%;
+    cursor: pointer; font-size: 0.95rem; line-height: 1; padding: 0; opacity: 0.7;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+  .lot-chip-x:hover:not(:disabled) { opacity: 1; background: var(--primary-border); }
+  .lot-chip-x:disabled { opacity: 0.3; cursor: not-allowed; }
+  .lot-chip-x svg { width: 14px; height: 14px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  .lot-chip.editing { background: var(--surface); border-color: var(--primary); gap: 6px; padding-left: 10px; font-size: 0.78rem; font-weight: 600; }
+  .lot-chip.editing input[type="time"] {
+    width: auto; height: 24px; padding: 0 6px; font-size: 0.78rem; border-radius: 8px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  .lot-stepper {
+    display: inline-flex; align-items: center; height: 30px; border-radius: 999px; overflow: hidden;
+    border: 1px solid var(--border-strong); background: var(--surface-low);
+  }
+  .lot-stepper button {
+    appearance: none; border: 0; background: transparent; width: 30px; height: 100%;
+    cursor: pointer; color: var(--text); font-size: 1rem; line-height: 1; padding: 0;
+  }
+  .lot-stepper button:hover { background: var(--surface-high); }
+  .lot-stepper input {
+    width: 46px; height: 100%; border: 0; border-radius: 0; background: transparent; padding: 0;
+    text-align: center; font-variant-numeric: tabular-nums; font-size: 0.8rem; font-weight: 600;
+  }
+  .lot-stepper input:focus { box-shadow: none; background: transparent; }
+  .lot-stepper .unit { font-size: 0.72rem; color: var(--muted); padding-right: 8px; }
+  .lot-adv summary {
+    cursor: pointer; list-style: none; display: inline-flex; align-items: center; gap: 6px;
+    font-size: 0.78rem; font-weight: 600; color: var(--muted); padding: 5px 12px; border-radius: 999px;
+    background: var(--surface-low); border: 1px solid var(--outline-variant, var(--border));
+  }
+  .lot-adv summary::-webkit-details-marker { display: none; }
+  .lot-adv summary svg { width: 13px; height: 13px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; transition: transform .18s ease; }
+  .lot-adv[open] summary { color: var(--primary-ink); border-color: var(--primary-border); }
+  .lot-adv[open] summary svg { transform: rotate(90deg); }
+  .lot-adv-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; margin-top: 10px; }
+  .lot-bonus-picker {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: -4px 0 12px;
+    padding: 10px 12px; border-radius: 14px; background: var(--primary-soft); border: 1px solid var(--primary-border);
+  }
+  .lot-bonus-picker .lbl { font-size: 0.78rem; font-weight: 600; color: var(--primary-ink); margin-right: 4px; }
+  .lot-hint { font-size: 0.74rem; color: var(--muted); font-weight: 500; }
+  .lot-win { min-height: 82px; padding: 11px 12px; }
+  .lot-win.open { background: var(--primary-soft); border-color: var(--primary-border); }
+  .lot-win .kpi-act { margin-top: 4px; }
+  .lot-seed {
+    width: 100%; margin-top: 6px; padding-top: 8px; border-top: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 7px; text-align: left;
+  }
+  .lot-seed-row { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+  .lot-seed-row .k { display: flex; align-items: center; justify-content: space-between; font-size: 0.7rem; color: var(--muted); }
+  .lot-seed-row code {
+    font-size: 0.69rem; line-height: 1.45; word-break: break-all; padding: 5px 7px; border-radius: 8px;
+    background: var(--surface-low); border: 1px solid var(--outline-variant, var(--border));
+  }
+  .lot-copy { appearance: none; border: 0; background: transparent; color: var(--primary-ink); font-size: 0.7rem; font-weight: 600; cursor: pointer; padding: 0 2px; }
+  .lot-copy:hover { text-decoration: underline; }
+  .lot-seed-sum { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; text-align: center; }
+  .lot-seed-sum div { background: var(--surface-low); border-radius: 8px; padding: 5px 2px; display: flex; flex-direction: column; gap: 1px; }
+  .lot-seed-sum b { font-size: 0.86rem; font-variant-numeric: tabular-nums; }
+  .lot-seed-sum span { font-size: 0.66rem; color: var(--muted); }
+

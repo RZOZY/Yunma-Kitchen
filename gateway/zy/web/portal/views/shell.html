@@ -1,0 +1,91 @@
+<!-- ==================== 2. 已登录正式门户（HTTP 200 · 4 页面 App Shell） ==================== -->
+<div id="portalView" class="portal-shell hidden">
+  <!-- 移动端顶部栏 -->
+  <div class="p-mob-top">
+    <div class="p-mob-brand">
+      __BRAND_CAT_HTML__
+      <b id="siteTitleMob" class="p-mob-title">雲妈小锅饭</b>
+    </div>
+    <div class="p-mob-actions" id="appearWrap">
+      <button type="button" class="p-appear-btn" id="appearBtn" aria-haspopup="dialog" aria-expanded="false" aria-controls="appearPop" title="外观设置" onclick="toggleAppearPop()"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18c1.1 0 1.8-.8 1.8-1.7 0-.5-.2-.9-.5-1.2-.3-.3-.5-.7-.5-1.2 0-.9.8-1.7 1.7-1.7H16a5 5 0 0 0 5-5c0-4-4-7.2-9-7.2z"/><circle cx="7.5" cy="11.5" r="1.1"/><circle cx="10" cy="7.5" r="1.1"/><circle cx="14.5" cy="7.5" r="1.1"/></svg><span>外观</span></button>
+      <button class="btn btn-ghost btn-sm p-mob-logout" type="button" onclick="logoutPortal()">退出</button>
+      <div class="p-appear-pop hidden" id="appearPop" role="dialog" aria-label="外观设置">
+        <div class="p-appear-lbl">显示模式</div>
+        __THEME_SWITCHER_HTML__
+        <div class="p-appear-lbl">主题色</div>
+        __ACCENT_PICKER_HTML__
+      </div>
+    </div>
+  </div>
+
+  <!-- 移动端五格胶囊导航 -->
+  <div class="p-mob-nav" role="tablist" aria-label="门户导航">
+    <button type="button" class="p-nav-btn active" data-ppage="lottery" aria-label="开锅摇号" onclick="switchPortalPage('lottery')">
+      <span class="p-nav-label">摇号</span>
+    </button>
+    <button type="button" class="p-nav-btn" data-ppage="arena" aria-label="博弈台" onclick="switchPortalPage('arena')">
+      <span class="p-nav-label">博弈</span>
+    </button>
+    <button type="button" class="p-nav-btn" data-ppage="ticket" aria-label="我的饭票" onclick="switchPortalPage('ticket')">
+      <span class="p-nav-label">饭票</span>
+    </button>
+    <button type="button" class="p-nav-btn" data-ppage="connect" aria-label="酒馆接入" onclick="switchPortalPage('connect')">
+      <span class="p-nav-label">接入</span>
+    </button>
+    <button type="button" class="p-nav-btn" data-ppage="profile" aria-label="个人中心 · 调用记录 / 信誉与申诉" onclick="switchPortalPage('profile')">
+      <span class="p-nav-label">个人</span>
+    </button>
+  </div>
+
+  <!-- 桌面端左侧导航栏 -->
+  <nav class="p-side" aria-label="门户导航">
+    <div class="p-side-brand">
+      __BRAND_CAT_HTML__
+      <div style="min-width:0;max-width:100%;">
+        <div class="p-side-brand-row">
+          <h1 id="siteTitle">雲妈小锅饭</h1>
+          <span class="dot-st dot-ok" id="serviceDot" style="font-size:0.72rem;">运行中</span>
+        </div>
+        <div class="muted tnum" style="font-size:0.72rem;margin-top:2px;" id="resetCountdown">北京时间 16:00 刷新 · 计算中...</div>
+      </div>
+    </div>
+
+    <div class="p-nav-list">
+      <button type="button" class="p-nav-btn active" data-ppage="lottery" aria-label="开锅摇号" onclick="switchPortalPage('lottery')">
+        <span class="p-nav-label">摇号</span>
+      </button>
+      <button type="button" class="p-nav-btn" data-ppage="arena" aria-label="博弈台" onclick="switchPortalPage('arena')">
+        <span class="p-nav-label">博弈</span>
+      </button>
+      <button type="button" class="p-nav-btn" data-ppage="ticket" aria-label="我的饭票" onclick="switchPortalPage('ticket')">
+        <span class="p-nav-label">饭票</span>
+        <span id="navBadgeTicket"></span>
+      </button>
+      <button type="button" class="p-nav-btn" data-ppage="connect" aria-label="酒馆接入" onclick="switchPortalPage('connect')">
+        <span class="p-nav-label">接入</span>
+      </button>
+      <button type="button" class="p-nav-btn" data-ppage="profile" aria-label="个人中心 · 调用记录 / 信誉与申诉" onclick="switchPortalPage('profile')">
+        <span class="p-nav-label">个人</span>
+        <span id="navBadgeRep"></span>
+      </button>
+    </div>
+
+    <div class="p-side-foot">
+      <div id="headerActions" style="display:flex;align-items:center;justify-content:center;gap:6px;flex-wrap:wrap;"></div>
+      <div class="p-side-appear">
+        __THEME_SWITCHER_HTML__
+        __ACCENT_PICKER_HTML__
+      </div>
+      <div class="p-side-legal">
+        <a href="/terms" target="_blank" rel="noopener">服务条款</a>
+        <span aria-hidden="true">·</span>
+        <a href="/privacy" target="_blank" rel="noopener">隐私政策</a>
+      </div>
+    </div>
+  </nav>
+
+  <!-- 右侧宽屏主舞台 -->
+  <main class="p-main">
+    <div class="p-stage">
+      <div id="portalAlert" class="notice notice-err hidden"></div>
+

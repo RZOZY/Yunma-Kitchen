@@ -1,0 +1,35 @@
+      <!-- ==================== 页面 2：我的饭票 (#ticket) ==================== -->
+      <section id="p-page-ticket" class="p-page">
+        <div class="p-page-head">
+          <h2>我的饭票</h2>
+          <span class="muted tnum" style="font-size:0.79rem;" id="ticketResetHint">北京时间 16:00 刷新</span>
+        </div>
+
+        <div id="lotBowlCard" class="bowl-card"></div>
+
+        <!-- 门户 7 天饭票周期续期卡 -->
+        <section id="activationCard" class="ticket-card hidden" aria-live="polite">
+          <div class="ticket-main">
+            <div class="ticket-top">
+              <span class="ticket-title" id="ticketTitle">饭票有效中</span>
+              <span class="badge b-primary tnum" id="ticketBadge">剩余计算中</span>
+            </div>
+            <div class="ticket-countdown tnum" id="ticketCountdown">--</div>
+            <div class="ticket-note" id="ticketNote">续期不会改变你的 API Key，无需修改酒馆配置。</div>
+          </div>
+          <div class="ticket-actions">
+            <button class="btn btn-primary" type="button" id="activateBtn" onclick="activateMealTicket()">一键续期饭票</button>
+          </div>
+        </section>
+
+        <!-- 今日摇号开奖记录与公平验签 -->
+        <div id="lotHistoryWrap">
+          <div class="sec-head">
+            <span class="sec-title">今日摇号记录与公平验签</span>
+            <span class="muted" style="font-size:0.78rem;">SHA-256 封印 → 公开种子</span>
+          </div>
+          <div class="card" id="lotHistoryList" style="padding:14px 16px;"></div>
+          <div class="card" id="lotSeedsList" style="padding:14px 16px;"></div>
+        </div>
+      </section>
+

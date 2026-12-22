@@ -1,0 +1,82 @@
+  /* ===== FlClash 服务状态 (Service Status) unified component ===== */
+  .fc-svc { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+  .fc-svc-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .fc-svc-title { display: inline-flex; align-items: center; gap: 10px; font-size: 1rem; font-weight: 700; min-width: 0; }
+  .fc-svc-iconbtn {
+    appearance: none; width: 32px; height: 32px; border-radius: 50%; border: 0; padding: 0;
+    background: var(--surface-high); color: var(--text); cursor: pointer; flex-shrink: 0;
+    display: inline-flex; align-items: center; justify-content: center;
+    transition: background .14s ease, color .14s ease, box-shadow .16s ease, transform .12s var(--ease-press, ease);
+  }
+  .fc-svc-iconbtn:hover { background: var(--surface-highest, var(--surface-high)); }
+  .fc-svc-iconbtn:active { transform: scale(0.94); }
+  .fc-svc-iconbtn:disabled { cursor: default; }
+  .fc-svc-iconbtn svg { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+  .fc-svc-actions {
+    display: inline-flex; align-items: center; gap: 2px; padding: 3px; border-radius: 999px;
+    background: var(--surface-high); border: 1px solid var(--outline-variant, var(--border));
+  }
+  .fc-svc-actions .fc-svc-iconbtn { width: 30px; height: 30px; background: transparent; }
+  .fc-svc-actions .fc-svc-iconbtn:hover { background: var(--surface); }
+  .fc-svc-actions .fc-svc-iconbtn.on { background: var(--surface); color: var(--primary-ink); box-shadow: var(--shadow-seg, 0 3px 8px rgba(0,0,0,.12)); }
+  .fc-svc-iconbtn.spinning { color: var(--primary-ink); }
+  .fc-svc-iconbtn.spinning svg { animation: fcSvcSpin .9s linear infinite; }
+  @keyframes fcSvcSpin { to { transform: rotate(360deg); } }
+  .fc-svc-list {
+    background: var(--surface); border: 1px solid var(--outline-variant, var(--border));
+    border-radius: 16px; overflow: hidden;
+  }
+  .fc-svc-row {
+    position: relative; display: flex; align-items: center; gap: 12px; width: 100%;
+    appearance: none; border: 0; background: transparent; color: var(--text); font: inherit; text-align: left;
+    padding: 10px 14px; cursor: pointer; transition: background .14s ease;
+  }
+  .fc-svc-row + .fc-svc-row::before {
+    content: ""; position: absolute; top: 0; left: 66px; right: 0; height: 1px; background: var(--border);
+  }
+  .fc-svc-row:hover { background: var(--surface-low); }
+  .fc-svc-row:active { background: var(--surface-high); }
+  .fc-svc-row:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--primary-border); }
+  .fc-svc-row.mrow { cursor: default; }
+  .fc-svc-row.mrow:hover, .fc-svc-row.mrow:active { background: transparent; }
+  .fc-svc-row.off .fc-svc-logo, .fc-svc-row.off .fc-svc-name { opacity: 0.45; }
+  .fc-svc-logo {
+    position: relative; width: 40px; height: 40px; border-radius: 12px; flex-shrink: 0;
+    background: var(--surface-high); color: var(--text);
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+  .fc-svc-logo svg { width: 20px; height: 20px; stroke: currentColor; fill: none; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+  .fc-svc-dot { position: absolute; right: -2px; bottom: -2px; width: 11px; height: 11px; border-radius: 50%; border: 2px solid var(--surface); }
+  .fc-svc-dot.available { background: var(--ok); }
+  .fc-svc-dot.restricted { background: var(--warn); }
+  .fc-svc-dot.timeout, .fc-svc-dot.failed { background: var(--err); }
+  .fc-svc-dot.pending { display: none; }
+  .fc-svc-mid { flex: 1; min-width: 0; display: flex; flex-direction: column; justify-content: center; gap: 4px; }
+  .fc-svc-name { font-size: 0.9rem; font-weight: 600; line-height: 1.2; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .fc-svc-sub { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 0.75rem; color: var(--muted); line-height: 1.2; }
+  .fc-svc-region {
+    flex-shrink: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.66rem; font-weight: 700; letter-spacing: 0.04em; padding: 1px 6px; border-radius: 5px;
+    background: var(--surface-high); color: var(--text); border: 1px solid var(--border);
+  }
+  .fc-svc-ip {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--ok);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0;
+  }
+  .fc-svc-delay {
+    flex-shrink: 0; min-width: 58px; display: inline-flex; align-items: center; justify-content: flex-end;
+    font-size: 0.82rem; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--text);
+  }
+  .fc-svc-delay.pending { color: var(--muted); font-weight: 500; }
+  .fc-svc-delay.warn { color: var(--warn); }
+  .fc-svc-delay.err { color: var(--err); }
+  .fc-svc-spin {
+    width: 14px; height: 14px; border-radius: 50%; border: 2px solid var(--border-strong);
+    border-top-color: var(--primary); animation: fcSvcSpin .8s linear infinite;
+  }
+  .fc-svc-note { font-size: 0.76rem; color: var(--muted); padding: 0 4px; line-height: 1.5; }
+  .fc-svc-note.warn { color: var(--warn); }
+  .fc-svc-mbtns { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
+  .fc-svc-mbtns .fc-svc-iconbtn { width: 28px; height: 28px; }
+  .fc-svc-mbtns .fc-svc-iconbtn:disabled { opacity: 0.35; }
+

@@ -1,0 +1,161 @@
+  <!-- ==================== 1. 上游账号池 ==================== -->
+  <section id="tab-accounts" class="panel active">
+    <div class="page-head">
+      <div class="row-flex">
+        <button class="btn btn-primary" type="button" id="addAccountToggle" aria-controls="addAccountSection" aria-expanded="true" onclick="toggleAddAccountSection()"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span id="addAccountToggleLbl">收起添加</span></button>
+        <button class="btn btn-ghost" onclick="loadAccountsTab()">刷新</button>
+      </div>
+    </div>
+
+    <!-- 全局地区受限急停横幅 -->
+    <div class="acc-emergency hidden" id="regionEmergencyBanner" role="alert">
+      <span class="acc-em-ico" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M12 8v4M12 16h.01"/></svg></span>
+      <div class="acc-em-body">
+        <b class="acc-em-title">全局地区受限急停已触发</b>
+        <div class="acc-em-reason" id="regionEmergencyReason"></div>
+        <div class="acc-em-time tnum" id="regionEmergencyAt"></div>
+      </div>
+      <button class="btn btn-red btn-sm" type="button" id="regionEmergencyClearBtn" data-acc-action="clear_emergency_stop" data-acc-id="_global">解除地区急停</button>
+    </div>
+
+    <!-- GGGateway Accounts 顶部号池健康总卡 -->
+    <div class="card acc-health-card">
+      <div class="row-flex" style="justify-content:space-between; align-items:center;">
+        <div style="display:flex; align-items:baseline; gap:8px;">
+          <span class="tnum" style="font-size:1.55rem; font-weight:700;" id="accAvailHero">0</span>
+          <span class="muted tnum" id="accTotalHero">/ 0 可参与调度</span>
+        </div>
+        <span class="muted tnum" style="font-size:0.84rem;font-weight:600;" id="accTodayHero">今日 0 次</span>
+      </div>
+      <div class="pool-bar" id="accPoolBar" style="margin-top:11px;">
+        <div class="pool-seg" style="width:100%; background:var(--track);"></div>
+      </div>
+      <div class="acc-reset-row">
+        <span class="acc-reset-badge" title="北美西岸零点 (America/Los_Angeles) 日配额重置">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+          PT 00:00 重置 <b class="tnum" id="accPtCountdown">--:--:--</b>
+        </span>
+        <span class="muted tnum acc-reset-hint" id="accPtHint">北京时间 16:00</span>
+      </div>
+      <div class="acc-pool-stats tnum" id="accPoolStats">今日调用 0 次 · 今日 Token 0 · 在途并发 0</div>
+      <div class="acc-health-filter" id="accHealthFilterBar" role="toolbar" aria-label="按健康状态筛选"></div>
+    </div>
+
+    <!-- v1.0.6 容量与调度可视化调控面板 -->
+    <div class="card cap-card" id="poolCapCard">
+      <div class="cap-head">
+        <span class="h-title">容量与调度 <span class="tip" tabindex="0" data-tip="调控并发容量、换号策略与专号保护">?</span></span>
+        <button class="btn btn-ghost btn-sm" type="button" id="capToggleBtn" aria-expanded="false" onclick="togglePoolCapacityCard()">展开</button>
+      </div>
+      <div class="cap-body hidden" id="poolCapBody">
+        <div class="cap-grid">
+          <div><label class="fld" for="cap_resident_workers">常驻 Worker</label><input id="cap_resident_workers" type="number" min="1" max="16" value="2" /></div>
+          <div><label class="fld" for="cap_max_workers">峰值 Worker</label><input id="cap_max_workers" type="number" min="1" max="24" value="4" /></div>
+          <div><label class="fld" for="cap_startup_concurrency">启动并发</label><input id="cap_startup_concurrency" type="number" min="1" max="8" value="2" /></div>
+          <div><label class="fld" for="cap_per_account_concurrency">单号并发</label><input id="cap_per_account_concurrency" type="number" min="1" max="10" value="4" /></div>
+          <div>
+            <label class="fld" for="cap_strategy">调度策略</label>
+            <select id="cap_strategy">
+              <option value="per_model_round_robin">轮询</option>
+              <option value="quota_balanced">配额均衡</option>
+              <option value="least_used">最少调用</option>
+              <option value="sticky">黏性优先</option>
+            </select>
+          </div>
+          <div><label class="fld" for="cap_switch_max_retries">换号上限</label><input id="cap_switch_max_retries" type="number" min="1" max="10" value="3" /></div>
+          <div>
+            <label class="fld" for="cap_quota_exhausted_switch_limit">额度耗尽换号</label>
+            <select id="cap_quota_exhausted_switch_limit">
+              <option value="0">不限</option>
+              <option value="1">1 次</option>
+              <option value="3">3 次</option>
+              <option value="5">5 次</option>
+            </select>
+          </div>
+          <div>
+            <label class="fld" for="cap_min_switch_interval_sec">换号间隔</label>
+            <select id="cap_min_switch_interval_sec">
+              <option value="0">关闭</option>
+              <option value="1">1 秒</option>
+              <option value="2">2 秒</option>
+              <option value="5">5 秒</option>
+            </select>
+          </div>
+          <div class="cap-switch-row">
+            <span>Ultra 专号保护</span>
+            <button type="button" role="switch" class="g-switch" id="cap_protect_ultra_tier" aria-checked="true"
+              onclick="this.setAttribute('aria-checked', this.getAttribute('aria-checked') === 'true' ? 'false' : 'true')"></button>
+          </div>
+        </div>
+      </div>
+      <div class="cap-foot">
+        <span class="cap-summary" id="poolCapSummary">最多同时处理 -- 路 · 可用 -- 号 · 在途 -- 路 · 指纹时区 Auto</span>
+        <button class="btn btn-primary btn-sm" type="button" id="capSaveBtn" onclick="savePoolCapacity()">保存</button>
+      </div>
+    </div>
+
+    <div id="addAccountSection" class="collapsible open"><div class="collapsible-inner">
+    <div class="hero-actions">
+      <div class="hero-tile recommended">
+        <div>
+          <strong>
+            <span>本地抓号</span>
+            <span class="badge b-primary">推荐</span>
+            <span class="tip" tabindex="0" data-tip="一次下载 2 小时内可连续抓取多号">?</span>
+          </strong>
+          <div class="muted hero-sub">本机浏览器直登 · 支持通行密钥与多号连抓</div>
+        </div>
+        <div class="row-flex">
+          <a class="btn btn-primary btn-sm" href="/__zy/admin/accounts/local-login-bat" onclick="toast('下载完成，双击 egg-relay-local-login.bat 登录即可')">下载抓号器 (.bat)</a>
+          <button class="btn btn-ghost btn-sm" onclick="openModal('modalLocalGuide')">说明</button>
+        </div>
+      </div>
+
+      <div class="hero-tile">
+        <div>
+          <strong>
+            <span>导入 Cookie</span>
+            <span class="tip" tabindex="0" data-tip="支持 JSON 数组、键值或请求头">?</span>
+          </strong>
+          <div class="muted hero-sub">手工兜底 · 自动探测多号与档位</div>
+        </div>
+        <div class="row-flex">
+          <button class="btn btn-tonal btn-sm" onclick="openModal('modalImportAcc')">导入 Cookie</button>
+        </div>
+      </div>
+    </div>
+    </div></div>
+
+    <div class="seg-ctrl acc-view-seg" role="tablist" aria-label="模型与账号视图">
+      <button type="button" class="active" id="accSegQuota" role="tab" aria-selected="true" onclick="setAccountsView('quota')">模型额度</button>
+      <button type="button" id="accSegList" role="tab" aria-selected="false" onclick="setAccountsView('accounts')">账号</button>
+    </div>
+
+    <div id="accountsViewQuota">
+      <div class="card">
+        <div class="pq-head-bar">
+          <span class="h-title">全池模型额度 <span class="tip" tabindex="0" data-tip="点模型行展开单账号分摊明细">?</span></span>
+          <select id="rotatorStrategySel" class="pq-strat-sel" aria-label="调度策略" onchange="saveStrategy()">
+            <option value="quota_balanced">比例均衡（推荐）</option>
+            <option value="per_model_round_robin">分模型轮询</option>
+            <option value="least_used">最少使用</option>
+            <option value="sticky">粘性优先</option>
+          </select>
+        </div>
+        <button type="button" class="pq-unused-bar hidden" id="pqUnusedBar" onclick="toggleUnusedQuotaModels()">
+          <span id="pqUnusedLbl">收起未使用的模型</span>
+          <span id="pqUnusedArrow">▾</span>
+        </button>
+        <div id="matrixTable" class="pq-list"></div>
+      </div>
+    </div>
+
+    <div id="accountsViewList" class="hidden">
+    <div class="sec-head">
+      <span class="sec-title">已入库账号 <span class="tip" tabindex="0" data-tip="Pro/Ultra 混放，按剩余比例调度">?</span></span>
+      <span class="muted tnum" id="accCountLabel"></span>
+    </div>
+    <div id="accountsContainer"></div>
+    </div>
+  </section>
+

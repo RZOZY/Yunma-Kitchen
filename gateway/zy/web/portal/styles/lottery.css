@@ -1,0 +1,171 @@
+  /* ==================== 4-Window Lottery Hall (FlClash M3 Mint Teal) ==================== */
+  .lot-timeline {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 8px; margin-bottom: 14px;
+  }
+  .lot-win-pill {
+    border-radius: 14px; padding: 10px 12px; text-align: center;
+    background: var(--surface-low); border: 1px solid var(--outline-variant, var(--border));
+    transition: background .18s ease, border-color .18s ease;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
+    min-width: 0;
+  }
+  .lot-win-pill.w-open {
+    background: var(--primary-soft); border-color: var(--primary-border);
+    box-shadow: 0 0 0 3px var(--primary-soft), var(--shadow-card);
+  }
+  .lot-win-pill.w-settled { opacity: 0.82; }
+  .lot-win-title {
+    font-size: 0.83rem; font-weight: 700; color: var(--text);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%;
+  }
+  .lot-win-sub { font-size: 0.74rem; color: var(--muted); white-space: nowrap; display: inline-flex; align-items: center; }
+  .lot-banner {
+    background: linear-gradient(150deg, var(--primary-soft), var(--surface-lowest, var(--surface)) 82%);
+    border: 1px solid var(--primary-border); border-radius: 18px; box-shadow: var(--shadow-card);
+    padding: 16px 18px; margin-bottom: 14px; text-align: center;
+    display: flex; flex-direction: column; align-items: center; gap: 8px;
+  }
+  .lot-banner.closed {
+    background: var(--surface); border-color: var(--outline-variant, var(--border));
+  }
+  .lot-cd-title { font-size: 0.96rem; font-weight: 700; color: var(--text); }
+  .lot-cd-clock {
+    font-size: 1.65rem; font-weight: 800; color: var(--primary-ink);
+    letter-spacing: 0.02em; font-variant-numeric: tabular-nums; line-height: 1.15;
+  }
+  .lot-meta-row {
+    display: flex; align-items: center; justify-content: center; gap: 8px; flex-wrap: wrap;
+  }
+  .seed-pill {
+    display: inline-flex; align-items: center; gap: 5px; font-size: 0.73rem;
+    padding: 3px 9px; border-radius: 999px; background: var(--surface-low);
+    border: 1px solid var(--border); color: var(--muted); cursor: pointer; white-space: nowrap;
+    transition: border-color .14s ease, color .14s ease, transform .12s var(--ease-press, ease);
+  }
+  .seed-pill:active { transform: scale(0.97); }
+  .seed-pill:hover { border-color: var(--primary-border); color: var(--primary-ink); }
+
+  /* Active Bowl Ticket Card */
+  .bowl-card {
+    background: linear-gradient(155deg, var(--primary-soft), var(--surface-lowest, var(--surface)) 78%);
+    border: 1px solid var(--primary-border); border-radius: 18px;
+    padding: 18px 20px; margin-bottom: 14px; box-shadow: var(--shadow-card);
+    display: flex; flex-direction: column; align-items: center; text-align: center; gap: 9px;
+  }
+  .bowl-model {
+    font-size: 1.05rem; font-weight: 700; color: var(--text);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%;
+  }
+  .bowl-num { font-size: 1.55rem; font-weight: 800; color: var(--primary-ink); font-variant-numeric: tabular-nums; line-height: 1.15; }
+  .bowl-warn { font-size: 0.78rem; color: var(--muted); max-width: 560px; line-height: 1.55; }
+  .bowl-actions { display: flex; align-items: center; justify-content: center; gap: 10px; flex-wrap: wrap; margin-top: 2px; }
+
+  /* Standard pg-* Model Pool Heat & Application Grid */
+  .lot-pool-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(236px, 1fr)); gap: 10px; }
+  .lot-pool-card {
+    background: var(--surface); border: 1px solid var(--outline-variant, var(--border)); border-radius: 16px;
+    padding: 14px 14px; cursor: pointer; box-shadow: var(--shadow-card);
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    text-align: center; gap: 6px; min-height: 148px; min-width: 0;
+    transition: border-color .16s ease, background .16s ease, transform .16s var(--ease-press, ease), box-shadow .16s ease;
+  }
+  .lot-pool-card:hover { border-color: var(--primary-border); transform: translateY(-1px); }
+  .lot-pool-card:active { transform: scale(0.985); }
+  .lot-pool-card.selected { background: var(--primary-soft); border-color: var(--primary); box-shadow: 0 0 0 3px var(--primary-soft); }
+  .lot-pool-card.applied { border-color: var(--ok); }
+  .lot-pool-name {
+    font-size: 0.8rem; font-weight: 700; color: var(--text);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%;
+  }
+  .lot-pool-avail { font-size: 1.28rem; font-weight: 800; color: var(--primary-ink); font-variant-numeric: tabular-nums; line-height: 1.2; }
+  .lot-pool-sub { font-size: 0.76rem; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .lot-pool-tags { display: flex; align-items: center; justify-content: center; gap: 5px; flex-wrap: wrap; }
+
+  /* Interactive Quota Slider & Real-time Weight Calculator */
+  .lot-apply-box {
+    margin-top: 12px; background: var(--surface); border: 1.5px solid var(--primary-border);
+    border-radius: 18px; padding: 18px 20px; box-shadow: var(--shadow-card);
+  }
+  .lot-apply-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    margin-bottom: 12px;
+  }
+  .lot-slider-row {
+    display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 10px 0 12px;
+  }
+  .lot-range {
+    flex: 1; min-width: 180px; accent-color: var(--primary); cursor: pointer;
+    padding: 0; border: 0; background: transparent;
+  }
+  .lot-range:focus { box-shadow: none; }
+  .lot-calc-strip {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px;
+    margin: 12px 0 14px;
+  }
+  .lot-calc-tile {
+    background: var(--surface-low); border: 1px solid var(--border); border-radius: 14px;
+    padding: 11px 12px; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 3px;
+  }
+  .lot-calc-lbl { font-size: 0.74rem; color: var(--muted); }
+  .lot-calc-val { font-size: 1.15rem; font-weight: 700; font-variant-numeric: tabular-nums; color: var(--text); }
+
+  /* Penalty & Appeal Card */
+  .appeal-card {
+    background: var(--surface); border: 1.5px solid rgba(214, 54, 56, 0.28);
+    border-radius: 18px; padding: 16px 18px; margin-bottom: 14px; box-shadow: var(--shadow-card);
+  }
+  .pen-item {
+    background: var(--surface-low); border: 1px solid var(--outline-variant, var(--border)); border-radius: 12px;
+    padding: 10px 13px; font-size: 0.8rem; margin-bottom: 8px; min-width: 0;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  }
+
+  /* GGGateway FunctionChoices Horizontal Segmented Selector */
+  .choice-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px; margin-bottom: 14px; }
+  .choice-btn {
+    appearance: none; text-align: left; cursor: pointer;
+    padding: 11px 13px; border-radius: 12px;
+    background: var(--surface-low); color: var(--muted);
+    border: 1px solid var(--outline-variant, var(--border)); min-width: 0;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    transition: background .16s ease, border-color .16s ease, color .16s ease, transform .12s var(--ease-press, ease), box-shadow .16s ease;
+  }
+  .choice-btn:hover { color: var(--text); background: var(--surface-high); }
+  .choice-btn:active { transform: scale(0.985); }
+  .choice-btn.active {
+    background: var(--surface-lowest, var(--surface)); color: var(--primary-ink);
+    border-color: var(--primary-border); box-shadow: var(--shadow-seg, var(--shadow-card));
+  }
+  .choice-btn .c-title { font-size: 0.86rem; font-weight: 600; display: block; }
+  .choice-btn .c-sub { font-size: 0.75rem; opacity: 0.82; display: block; margin-top: 2px; }
+
+  /* Clean 3-Step List */
+  .step-list { list-style: none; padding: 0; margin: 12px 0 0; display: flex; flex-direction: column; gap: 9px; }
+  .step-list li {
+    display: flex; align-items: flex-start; gap: 10px; font-size: 0.87rem; line-height: 1.58; color: var(--text);
+  }
+  .step-num {
+    width: 21px; height: 21px; border-radius: 6px;
+    background: var(--primary-soft); color: var(--primary-ink);
+    font-size: 0.75rem; font-weight: 700;
+    display: inline-flex; align-items: center; justify-content: center;
+    flex-shrink: 0; margin-top: 1px;
+  }
+  code.inline {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.82em; padding: 1.5px 5px; border-radius: 5px;
+    background: var(--surface-high); color: var(--primary-ink);
+  }
+
+  @media (max-width: 640px) {
+    .gate-card { padding: 28px 20px 22px; border-radius: 18px; }
+    .wrap { padding: 16px 12px 48px; }
+    .ep-url { font-size: 1.02rem; }
+    .v-div { display: none; }
+    .ticket-card { padding: 14px; }
+    .ticket-actions { width: 100%; }
+    .ticket-actions .btn { flex: 1; justify-content: center; }
+  }
+

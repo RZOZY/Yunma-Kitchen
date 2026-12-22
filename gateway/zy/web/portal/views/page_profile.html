@@ -1,0 +1,83 @@
+      <!-- ==================== 页面 5：个人中心 (#profile) ==================== -->
+      <section id="p-page-profile" class="p-page">
+        <div class="card prof-card">
+          <div class="prof-main">
+            <span class="prof-avatar" id="profAvatar">?</span>
+            <div class="prof-meta">
+              <div class="prof-name-row">
+                <b class="prof-name" id="profName">社区成员</b>
+                <span class="badge b-primary" id="profTierBadge">--</span>
+                <span class="badge b-ultra hidden" id="profTitleBadge"></span>
+              </div>
+              <div class="prof-sub tnum" id="profRepSummary">信誉倍率 ×1.00 · 连黑保底 0 锅</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="seg-ctrl prof-seg" role="tablist" aria-label="个人中心">
+          <button type="button" class="active" id="profSegRecords" data-ppage="records" role="tab" aria-selected="true" onclick="setProfileView('calls')">调用记录</button>
+          <button type="button" id="profSegLotlog" role="tab" aria-selected="false" onclick="setProfileView('lotlog')">摇号流水</button>
+          <button type="button" id="profSegRep" role="tab" aria-selected="false" onclick="setProfileView('reputation')">信誉申诉</button>
+        </div>
+
+      <!-- 个人 · 调用记录 / 摇号流水 -->
+      <section id="p-page-records" class="prof-view" aria-label="调用记录">
+        <div class="p-page-head prof-rec-head">
+          <div class="rec-head-actions">
+            <div class="rec-seg hidden" id="recTabSeg" role="tablist" aria-label="记录类型">
+              <button type="button" class="active" data-rtab="calls" role="tab" aria-selected="true" onclick="switchRecTab('calls')">调用记录</button>
+              <button type="button" data-rtab="lottery" role="tab" aria-selected="false" onclick="switchRecTab('lottery')">摇号流水</button>
+            </div>
+            <button class="btn btn-ghost btn-sm" type="button" id="recRefreshBtn" onclick="loadRecords()">刷新</button>
+          </div>
+        </div>
+        <div id="recNotice" class="notice notice-info hidden"></div>
+
+        <div id="recCallsPane">
+          <div class="card rec-filter-card">
+            <div class="rec-search">
+              <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+              <input id="recSearch" type="text" placeholder="搜索模型、模型池、协议、状态码或报错信息" autocomplete="off" oninput="onRecSearchInput(this.value)" />
+              <button type="button" class="rec-search-clear hidden" id="recSearchClear" onclick="clearRecSearch()" aria-label="清除搜索">&times;</button>
+            </div>
+            <div class="rec-seg rec-seg-full" id="recStatusSeg" role="tablist" aria-label="状态筛选"></div>
+            <div class="rec-filter-row"><span class="rec-filter-lbl">时间</span><div class="rec-pills" id="recRangePills"></div></div>
+            <div class="rec-filter-row hidden" id="recModelRow"><span class="rec-filter-lbl">模型</span><div class="rec-pills" id="recModelPills"></div></div>
+            <div class="rec-active" id="recActiveChips"></div>
+          </div>
+          <div class="rec-stats" id="recStats"></div>
+          <div id="recList"><div class="rec-loading">正在加载调用记录...</div></div>
+          <div class="rec-more hidden" id="recMoreWrap">
+            <button class="btn btn-ghost btn-sm" type="button" onclick="loadMoreRecords()">加载更多</button>
+          </div>
+        </div>
+
+        <div id="recLotteryPane" class="hidden">
+          <div id="recLotList"><div class="rec-loading">正在加载摇号流水...</div></div>
+        </div>
+      </section>
+
+      <!-- 个人 · 信誉申诉 -->
+      <section id="p-page-reputation" class="prof-view hidden" aria-label="信誉与申诉">
+        <div class="prof-view-note muted">信誉与申诉 · 公开透明的防浪费与保底机制</div>
+
+        <div class="rep-kpi-grid" id="repKpiGrid"></div>
+
+        <div class="rep-rules-grid">
+          <div class="rep-rule-tile">
+            <b><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 20A7 7 0 0 1 9.8 6.1C15.5 5 17 4.5 19 2c1 2 2 4.2 2 8 0 5.5-4.8 10-10 10Z"/><path d="M2 21c0-3 1.9-5.4 5.2-6"/></svg>良性履约自动消层</b>
+            <span>日结浪费度 &le; 40% 且正常对话履约，系统自动逐步消除历史惩罚层数。</span>
+          </div>
+          <div class="rep-rule-tile">
+            <b><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 3v6h-6"/></svg>提前退回免计浪费</b>
+            <span>下一锅开窗前退回剩余额度，并入下锅且免计浪费度。</span>
+          </div>
+          <div class="rep-rule-tile">
+            <b><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>满 3 层冻结可随时申诉</b>
+            <span>若因临时断网、误判或特殊原因触发 DEBUFF 或冻结，可在此提交申诉由管理员复核减免。</span>
+          </div>
+        </div>
+
+        <div id="lotAppealCard" class="appeal-card"></div>
+      </section>
+      </section>

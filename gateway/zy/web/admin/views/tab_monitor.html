@@ -1,0 +1,70 @@
+  <!-- ==================== 5. 概览与监控 ==================== -->
+  <section id="tab-monitor" class="panel">
+    <div class="page-head">
+      <button class="btn btn-ghost" onclick="loadMonitorTab()">刷新数据</button>
+    </div>
+
+    <div class="card peer-card" id="peerClusterCard">
+      <h3>
+        <span class="h-title"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="8" height="16" rx="2"/><rect x="14" y="4" width="8" height="16" rx="2"/><path d="M10 9h4M14 15h-4"/><path d="m12.5 7.5 1.5 1.5-1.5 1.5M11.5 13.5 10 15l1.5 1.5"/></svg>主备容灾集群 <span class="tip" tabindex="0" data-tip="主备节点状态与双向同步">?</span></span>
+        <span class="badge b-dim" id="peerHealthBadge">读取中...</span>
+      </h3>
+      <div id="peerClusterBody"><div class="muted" style="font-size:0.8rem;">正在读取集群状态...</div></div>
+    </div>
+
+    <!-- 双机实时资源与组件状态 -->
+    <div class="dual-nodes-grid" id="dualNodesGrid"><div class="card"><div class="muted" style="font-size:0.8rem;">正在读取双机节点状态...</div></div></div>
+
+    <!-- 7 天历史压力曲线 -->
+    <div class="card" id="vpsHistoryCard">
+      <h3>
+        <span class="h-title"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 15c2-4 3.5-6 5-6s2.5 3 4 3 2.5-3 4-5"/></svg>负载趋势 <span class="tip" tabindex="0" data-tip="双机资源与请求趋势历史，后端最多保留 7 天采样。">?</span></span>
+        <div class="vh-ctrls">
+          <div class="seg-ctrl" role="tablist" aria-label="时间跨度" id="vhRangeSeg">
+            <button type="button" data-vh-range="1h" onclick="setVpsHistRange('1h')">1 小时</button>
+            <button type="button" data-vh-range="24h" class="active" onclick="setVpsHistRange('24h')">24 小时</button>
+            <button type="button" data-vh-range="7d" onclick="setVpsHistRange('7d')">7 天</button>
+          </div>
+          <div class="seg-ctrl" role="tablist" aria-label="指标" id="vhMetricSeg">
+            <button type="button" data-vh-metric="cpu" class="active" onclick="setVpsHistMetric('cpu')">CPU 负载</button>
+            <button type="button" data-vh-metric="mem" onclick="setVpsHistMetric('mem')">内存占用</button>
+            <button type="button" data-vh-metric="net" onclick="setVpsHistMetric('net')">网络吞吐</button>
+            <button type="button" data-vh-metric="req" onclick="setVpsHistMetric('req')">请求趋势</button>
+          </div>
+        </div>
+      </h3>
+      <div class="vh-legend" id="vhLegend"></div>
+      <div class="vh-chart" id="vhChart"><div class="vh-empty">正在读取历史数据...</div></div>
+      <div class="vh-summary" id="vhSummary"></div>
+    </div>
+
+    <div class="grid-4" id="vpsKpis"></div>
+
+    <div class="card">
+      <h3>组件运行状态</h3>
+      <div class="grid-4" id="svcHealth" style="margin-bottom:0;"></div>
+    </div>
+
+    <div class="card" id="opsLogsCard">
+      <h3>
+        <span class="h-title">组件运行日志 <span class="tip" tabindex="0" data-tip="实时拉取各核心组件尾部日志，并可一键重启对应服务。">?</span></span>
+        <div class="row-flex">
+          <select id="logNodeSel" style="width:130px;" onchange="loadCompLog()" aria-label="日志节点">
+            <option value="">当前节点</option>
+          </select>
+          <select id="logCompSel" style="width:150px;" onchange="loadCompLog()">
+            <option value="gateway">gateway</option>
+            <option value="aistudio">aistudio-api</option>
+            <option value="mihomo">mihomo</option>
+            <option value="cloudflared">cloudflared</option>
+            <option value="cloudflared_peer">cloudflared-peer</option>
+            <option value="watchdog">watchdog</option>
+          </select>
+          <button class="btn btn-ghost btn-sm" onclick="loadCompLog()">刷新</button>
+          <button class="btn btn-red btn-sm" onclick="restartComp()">重启服务</button>
+        </div>
+      </h3>
+      <pre class="logbox" id="compLogBox">加载中...</pre>
+    </div>
+  </section>
+

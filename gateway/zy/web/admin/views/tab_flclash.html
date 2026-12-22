@@ -1,0 +1,158 @@
+  <!-- ==================== 4. 内置 FlClash 五大模块工作台 ==================== -->
+  <section id="tab-mihomo" class="panel">
+    <div class="fc-subnav" role="tablist" aria-label="FlClash 模块导航">
+      <button type="button" class="fc-subtab active" id="fc-sub-dashboard" onclick="switchFcSubTab('dashboard')">仪表盘</button>
+      <button type="button" class="fc-subtab" id="fc-sub-proxies" onclick="switchFcSubTab('proxies')">代理</button>
+      <button type="button" class="fc-subtab" id="fc-sub-profiles" onclick="switchFcSubTab('profiles')">配置</button>
+      <button type="button" class="fc-subtab" id="fc-sub-connections" onclick="switchFcSubTab('connections')">连接</button>
+      <button type="button" class="fc-subtab" id="fc-sub-logs" onclick="switchFcSubTab('logs')">日志</button>
+    </div>
+
+    <!-- 4.1 仪表盘 (Dashboard) -->
+    <div id="fc-panel-dashboard" class="fc-subpanel active">
+      <div class="fc-bento">
+        <!-- 实时网速波形卡 -->
+        <div class="fc-bento-card fc-col-8">
+          <div class="fc-card-head">
+            <span class="fc-card-title">实时网速波形</span>
+            <div class="row-flex tnum" style="font-size:0.84rem;font-weight:700;">
+              <span style="color:var(--primary-ink);" id="fcDashDown">↓ 0 B/s</span>
+              <span style="color:var(--info);" id="fcDashUp">↑ 0 B/s</span>
+            </div>
+          </div>
+          <div class="fc-wave-wrap" id="fcSpeedWaveBox">
+            <svg class="fc-wave-svg" viewBox="0 0 600 112" preserveAspectRatio="none"></svg>
+          </div>
+          <div class="muted tnum" style="font-size:0.75rem;display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;">
+            <span id="fcDashTotals">累计 ↓ 0 B / ↑ 0 B</span>
+            <span>每 2.5 秒自动静默采样</span>
+          </div>
+        </div>
+
+        <!-- 内核状态 -->
+        <div class="fc-bento-card fc-col-4">
+          <div class="fc-card-head">
+            <span class="fc-card-title">内核状态</span>
+            <span class="dot-st dot-err" id="fcDashReachDot">未启动</span>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:4px;font-size:0.8rem;">
+            <div style="display:flex;justify-content:space-between;gap:8px;"><span class="muted">内核版本</span><b class="mono" id="fcDashVersion">--</b></div>
+            <div style="display:flex;justify-content:space-between;gap:8px;"><span class="muted">本机端口</span><span class="mono" id="fcDashPort">--</span></div>
+            <div style="display:flex;justify-content:space-between;gap:8px;"><span class="muted">激活配置</span><span id="fcDashProfile" style="max-width:170px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">--</span></div>
+          </div>
+        </div>
+
+        <!-- 当前出站与落地节点 -->
+        <div class="fc-bento-card fc-col-6">
+          <div class="fc-card-head">
+            <span class="fc-card-title">当前落地节点</span>
+            <span class="badge b-primary mono" id="fcDashPrimaryGrp">--</span>
+          </div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+            <div style="min-width:0;flex:1;">
+              <div style="font-size:1.12rem;font-weight:800;color:var(--primary-ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" id="fcDashLandingNode">--</div>
+              <div class="muted" style="font-size:0.78rem;margin-top:3px;" id="fcDashLandingSub">--</div>
+            </div>
+            <div id="fcDashLandingDelay"><span class="badge b-dim">--</span></div>
+          </div>
+        </div>
+
+        <!-- 内存占用与活跃连接 -->
+        <div class="fc-bento-card fc-col-6">
+          <div class="fc-card-head">
+            <span class="fc-card-title">内存与连接</span>
+            <button class="btn btn-red btn-sm" type="button" onclick="closeAllFcConnections()">断开重置长连接</button>
+          </div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+            <div>
+              <div class="tnum" style="font-size:1.15rem;font-weight:800;" id="fcDashMem">0 MB</div>
+              <div class="muted tnum" style="font-size:0.78rem;margin-top:2px;" id="fcDashConnCnt">0 条活跃连接</div>
+            </div>
+            <div style="width:180px;height:42px;border-radius:10px;background:var(--surface-low);border:1px solid var(--border);overflow:hidden;" id="fcMemSparkBox"></div>
+          </div>
+        </div>
+
+        <!-- FlClash 服务状态 (统一组件：仪表盘 + 弹窗共用) -->
+        <div class="fc-bento-card fc-col-12">
+          <div id="fcSvcDash" class="fc-svc-host"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 4.2 代理 (Proxies) -->
+    <div id="fc-panel-proxies" class="fc-subpanel">
+      <div class="fc-toolbar">
+        <div class="row-flex" style="flex:1;min-width:220px;">
+          <input id="fcProxySearch" placeholder="搜索策略组或节点名称 / 协议..." style="max-width:250px;" oninput="renderFcProxies()" />
+          <div class="fc-view-seg" role="group" aria-label="节点排序">
+            <button type="button" id="fcSortDefaultBtn" class="active" onclick="setFcProxySort('default')">默认排序</button>
+            <button type="button" id="fcSortDelayBtn" onclick="setFcProxySort('delay')">延迟升序</button>
+          </div>
+        </div>
+        <div class="row-flex">
+          <button class="btn btn-tonal btn-sm" type="button" id="fcAllDelayBtn" onclick="testFcAllDelay()" title="对全部策略组与节点并发测速"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></svg>总代理测速</button>
+          <button class="btn btn-ghost btn-sm" type="button" id="fcHideTimeoutBtn" onclick="toggleFcHideTimeout()">隐藏超时：关</button>
+          <button class="btn btn-ghost btn-sm" type="button" id="fcToggleAllAccBtn" onclick="toggleFcAllAccordions()">全部展开</button>
+          <div class="fc-view-seg" role="group" aria-label="代理视图模式">
+            <button type="button" id="fcViewListBtn" class="active" onclick="setFcProxyViewMode('list')">列表折叠</button>
+            <button type="button" id="fcViewTabBtn" onclick="setFcProxyViewMode('tab')">标签切换</button>
+          </div>
+        </div>
+      </div>
+      <div class="fc-group-bar hidden" id="fcGroupBar"></div>
+      <div id="fcProxiesContainer"></div>
+    </div>
+
+    <!-- 4.3 配置 (Profiles) -->
+    <div id="fc-panel-profiles" class="fc-subpanel">
+      <div class="card">
+        <h3>
+          <span class="h-title">订阅配置</span>
+          <div class="row-flex fc-prof-actions">
+            <button class="btn btn-primary btn-sm" type="button" onclick="openFcUrlProfileModal()">新增订阅</button>
+            <button class="btn btn-tonal btn-sm" type="button" onclick="openFcYamlProfileModal()">导入 YAML</button>
+            <button class="btn btn-ghost btn-sm" type="button" onclick="refreshAllFcProfiles()">更新全部</button>
+            <button class="btn btn-ghost btn-sm" type="button" onclick="openFcOverrideModal()">分流覆写</button>
+          </div>
+        </h3>
+        <div class="fc-prof-grid" id="fcProfilesGrid">
+          <div class="muted">加载配置仓库中...</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 4.4 连接 (Connections) -->
+    <div id="fc-panel-connections" class="fc-subpanel">
+      <div class="card">
+        <h3>
+          <span class="h-title">活跃连接</span>
+          <div class="row-flex">
+            <input id="fcConnSearch" placeholder="按域名 / 规则 / 节点过滤..." style="width:220px;" oninput="loadFcConnections()" />
+            <button class="btn btn-ghost btn-sm" type="button" id="fcConnPauseBtn" onclick="toggleFcConnPause()">暂停刷新</button>
+            <button class="btn btn-red btn-sm" type="button" onclick="closeAllFcConnections()">一键全断</button>
+          </div>
+        </h3>
+        <div class="muted tnum" id="fcConnMeta" style="margin-bottom:10px;font-size:0.8rem;">0 条活跃连接</div>
+        <div style="overflow-x:auto;"><table id="fcConnsTable"></table></div>
+      </div>
+    </div>
+
+    <!-- 4.5 日志 (Logs) -->
+    <div id="fc-panel-logs" class="fc-subpanel">
+      <div class="card">
+        <h3>
+          <span class="h-title">内核日志</span>
+          <div class="row-flex">
+            <button class="btn btn-tonal btn-sm" type="button" data-fclv="all" onclick="setFcLogLevel('all')">全部</button>
+            <button class="btn btn-ghost btn-sm" type="button" data-fclv="info" onclick="setFcLogLevel('info')">Info</button>
+            <button class="btn btn-ghost btn-sm" type="button" data-fclv="warning" onclick="setFcLogLevel('warning')">Warning</button>
+            <button class="btn btn-ghost btn-sm" type="button" data-fclv="error" onclick="setFcLogLevel('error')">Error</button>
+            <input id="fcLogSearch" placeholder="搜索日志关键词..." style="width:190px;" oninput="loadFcLogs()" />
+            <button class="btn btn-red btn-sm" type="button" onclick="clearFcLogs()">清空</button>
+          </div>
+        </h3>
+        <div class="fc-log-stream" id="fcLogsStream">加载中...</div>
+      </div>
+    </div>
+  </section>
+

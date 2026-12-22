@@ -1,0 +1,79 @@
+__THEME_SHARED_CSS__
+
+  body { display: flex; min-height: 100vh; font-size: 14px; }
+
+  /* Sidebar Rail */
+  nav.sidebar {
+    width: 220px; flex-shrink: 0; background: var(--side); border-right: 1px solid var(--outline-variant, var(--border));
+    padding: 16px 12px; display: flex; flex-direction: column; gap: 4px;
+    position: sticky; top: 0; height: 100vh; overflow-y: auto;
+  }
+  .logo-bar {
+    display: flex; align-items: center; justify-content: center; gap: 10px; text-align: center;
+    padding: 4px 8px 14px; border-bottom: 1px solid var(--border); margin-bottom: 6px;
+  }
+  .logo-left { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; min-width: 0; text-align: center; }
+  .logo-text { font-size: 1rem; font-weight: 700; letter-spacing: -0.01em; white-space: nowrap; }
+  .nav-group {
+    font-size: 0.72rem; font-weight: 600; letter-spacing: 0.04em;
+    color: var(--muted); padding: 11px 10px 4px;
+  }
+  .nav-btn {
+    appearance: none; width: 100%; text-align: left; position: relative; flex-shrink: 0;
+    background: transparent; border: 0; color: var(--muted);
+    height: 40px; padding: 0 12px 0 14px; border-radius: 10px; cursor: pointer;
+    font-size: 0.87rem; font-weight: 500; line-height: 1; white-space: nowrap;
+    display: flex; align-items: center; gap: 10px;
+    transition: background .16s var(--ease-press, ease), color .16s ease, transform .12s var(--ease-press, ease);
+    text-decoration: none;
+  }
+  .nav-btn::before {
+    content: ""; position: absolute; left: 3px; top: 50%;
+    width: 3px; height: 16px; margin-top: -8px; border-radius: 3px;
+    background: var(--primary); opacity: 0; transform: scaleY(0.4);
+    transition: opacity .18s ease, transform .2s var(--ease-press, ease);
+  }
+  .nav-btn:active { transform: scale(0.985); }
+  .nav-btn.active::before { opacity: 1; transform: scaleY(1); }
+
+  /* Monochrome inline glyphs (replaces colour emoji) */
+  .ico {
+    width: 15px; height: 15px; flex-shrink: 0; display: inline-block; vertical-align: -2.5px;
+    stroke: currentColor; fill: none; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round;
+    margin-right: 4px;
+  }
+  .btn .ico { margin-right: 0; }
+  .h-title > .ico { color: var(--primary-ink); margin-right: 0; }
+  button > .ico:only-child { width: 16px; height: 16px; }
+
+  /* Collapsible add-account section */
+  .collapsible {
+    display: grid; grid-template-rows: 0fr; opacity: 0;
+    transition: grid-template-rows .28s var(--ease-press, ease), opacity .2s ease;
+  }
+  .collapsible-inner { min-height: 0; overflow: hidden; }
+  .collapsible.open { grid-template-rows: 1fr; opacity: 1; }
+  .nav-btn svg {
+    width: 16px; height: 16px; stroke: currentColor; fill: none;
+    stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0;
+  }
+  .nav-btn:hover { background: var(--surface-high); color: var(--text); }
+  .nav-btn.active {
+    background: var(--primary-soft); color: var(--primary-ink);
+    border-color: transparent; font-weight: 600;
+  }
+  .side-foot {
+    padding-top: 12px; align-items: center; border-top: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 6px;
+  }
+  .side-foot .theme-seg { width: 100%; justify-content: space-between; }
+  .side-foot .theme-seg button { flex: 1; justify-content: center; padding: 6px 4px; }
+
+  /* Centered sidebar: brand / nav block (vertically centered) / footer */
+  .nav-main { display: flex; flex-direction: column; gap: 4px; margin: auto 0; width: 100%; }
+  .nav-group { text-align: center; padding-left: 0; padding-right: 0; }
+  nav.sidebar .nav-btn { justify-content: center; align-items: center; text-align: center; padding: 0 16px; }
+  .nav-btn:not(.active):not(:hover) { background: transparent; border: none; box-shadow: none; outline: none; }
+  .nav-btn { border: none; outline: none; box-shadow: none; }
+  .nav-btn.nav-btn:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--primary-border); }
+

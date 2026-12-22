@@ -1,0 +1,62 @@
+  /* ==================== VPS监控: dual nodes + history chart ==================== */
+  .dual-nodes-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 13px; margin-bottom: 14px; }
+  .dual-nodes-grid > .card { margin-bottom: 0; min-width: 0; }
+  .nd-card { display: flex; flex-direction: column; gap: 12px; }
+  .nd-card.current { border-color: var(--primary-border); }
+  .nd-card.offline { opacity: 0.78; }
+  .nd-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; flex-wrap: wrap; min-width: 0; }
+  .nd-title { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .nd-title b { font-size: 0.95rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .nd-badges { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .nd-off { color: var(--muted); }
+  .nd-bars { display: flex; flex-direction: column; gap: 9px; }
+  .nd-bar-top { display: flex; justify-content: space-between; gap: 8px; font-size: 0.78rem; margin-bottom: 4px; }
+  .nd-bar-top span:first-child { color: var(--muted); font-weight: 600; }
+  .nd-track { height: 7px; border-radius: 999px; background: var(--track); overflow: hidden; box-shadow: inset 0 1px 1px var(--liquid-edge-bottom); }
+  .nd-fill {
+    display: block; height: 100%; border-radius: 999px;
+    background: linear-gradient(90deg, color-mix(in srgb, var(--primary) 70%, #fff), var(--primary));
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35); transition: width .5s var(--ease-press, ease);
+  }
+  .nd-fill.warn { background: linear-gradient(90deg, color-mix(in srgb, var(--warn) 70%, #fff), var(--warn)); }
+  .nd-fill.err { background: linear-gradient(90deg, color-mix(in srgb, var(--err) 70%, #fff), var(--err)); }
+  .nd-sub { font-size: 0.7rem; color: var(--muted); margin-top: 3px; }
+  .nd-meta { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 0.78rem; color: var(--muted); }
+  .nd-meta b { color: var(--text); }
+  .nd-svcs { display: flex; flex-wrap: wrap; gap: 6px; }
+  .nd-svc {
+    display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px;
+    font-size: 0.72rem; font-weight: 600; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    background: color-mix(in srgb, var(--surface-low) 60%, transparent); border: 1px solid var(--glass-border);
+  }
+  .nd-svc::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
+  .nd-svc.ok { color: var(--ok); }
+  .nd-svc.ok::before { background: var(--ok); box-shadow: 0 0 0 2px var(--ok-soft); }
+  .nd-svc.err { color: var(--err); }
+  .nd-svc.err::before { background: var(--err); box-shadow: 0 0 0 2px var(--err-soft); }
+  .nd-svc.unknown { color: var(--muted); }
+  .vh-ctrls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .vh-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin-bottom: 8px; font-size: 0.76rem; }
+  .vh-leg { display: inline-flex; align-items: center; gap: 6px; }
+  .vh-leg i { width: 14px; height: 3px; border-radius: 2px; display: inline-block; }
+  .vh-chart {
+    width: 100%; min-height: 160px; border-radius: 14px; overflow: hidden;
+    background: color-mix(in srgb, var(--surface-low) 50%, transparent); border: 1px solid var(--glass-border);
+  }
+  .vh-chart svg { width: 100%; height: auto; display: block; }
+  .vh-grid { stroke: var(--border); stroke-width: 1; vector-effect: non-scaling-stroke; }
+  .vh-axis { fill: var(--muted); font-size: 10px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .vh-empty { min-height: 200px; display: flex; align-items: center; justify-content: center; text-align: center; padding: 16px; font-size: 0.8rem; color: var(--muted); }
+  .vh-summary { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
+  .vh-sum { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; font-size: 0.76rem; color: var(--muted); }
+  .vh-sum b { color: var(--text); }
+  @media (max-width: 768px) {
+    .dual-nodes-grid { grid-template-columns: minmax(0, 1fr); }
+    .vh-ctrls { width: 100%; }
+    .vh-ctrls .seg-ctrl { width: 100%; display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); }
+    .vh-ctrls .seg-ctrl button { padding: 7px 4px; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+    .vh-axis { font-size: 12px; }
+    #opsLogsCard h3 .row-flex { width: 100%; }
+    #opsLogsCard h3 select { flex: 1 1 130px; width: auto !important; min-width: 0; }
+  }
+

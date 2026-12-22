@@ -1,0 +1,312 @@
+// ==================== Page 5: 调用记录 (GGGateway Records.kt) ====================
+const REC = {
+  tab: 'calls', range: 'current_cycle', status: 'all', protocol: '', model: '', q: '',
+  limit: 80, loaded: false, loading: false, seq: 0, data: null,
+};
+const REC_PAGE_SIZE = 80;
+const REC_RANGES = [['current_cycle', '本周期'], ['previous_cycle', '上周期'], ['last_24h', '近 24 小时'], ['all', '全部']];
+const REC_PROTOS = [['', '不限'], ['openai', 'OpenAI'], ['gemini', 'Gemini']];
+const REC_LOT_STATUS = {
+  won: ['中签', 'b-ok'], lost: ['未中', 'b-dim'], pending: ['待开奖', 'b-warn'],
+  cancelled: ['已取消', 'b-dim'], direct: ['直扣', 'b-info'],
+};
+let _recSearchTimer = null;
+
+function recNum(v) { const n = Number(v); return Number.isFinite(n) ? n : 0; }
+function recTrim0(str) { return str.endsWith('.0') ? str.slice(0, -2) : str; }
+function recCompact(v) {
+  const n = recNum(v);
+  if (Math.abs(n) >= 1e9) return recTrim0((n / 1e9).toFixed(1)) + 'B';
+  if (Math.abs(n) >= 1e6) return recTrim0((n / 1e6).toFixed(1)) + 'M';
+  if (Math.abs(n) >= 1e3) return recTrim0((n / 1e3).toFixed(1)) + 'K';
+  return String(Math.round(n));
+}
+function recDurParts(ms) {
+  const n = recNum(ms);
+  if (n >= 1000) return [(n / 1000).toFixed(2), 's'];
+  return [String(Math.round(n)), 'ms'];
+}
+function recDateKey(d) {
+  return fmtBjtDate(d);
+}
+function recDayLabel(key) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(key)) return key;
+  const now = new Date();
+  if (key === recDateKey(now)) return '今天';
+  if (key === recDateKey(new Date(now.getTime() - 86400000))) return '昨天';
+  return key.slice(5);
+}
+function recClock(ts) {
+  const n = recNum(ts);
+  if (!n) return '--:--:--';
+  const p = bjtParts(new Date(n * 1000));
+  return p.hour ? `${p.hour}:${p.minute}:${p.second}` : '--:--:--';
+}
+function recGroupByDay(items, tsOf) {
+  const groups = [];
+  const map = new Map();
+  items.forEach(it => {
+    const ts = recNum(tsOf(it));
+    const key = ts ? recDateKey(new Date(ts * 1000)) : String(it.bjt_date || it.pt_date || '未知日期');
+    if (!map.has(key)) { const g = { key, items: [] }; map.set(key, g); groups.push(g); }
+    map.get(key).items.push(it);
+  });
+  return groups;
+}
+
+function recNormalize(d) {
+  d = (d && typeof d === 'object') ? d : {};
+  const records = Array.isArray(d.records) ? d.records : [];
+  const c = d.counts || {};
+  const okN = records.filter(r => r && r.ok).length;
+  const st = d.stats || {};
+  const total = st.total_calls != null ? recNum(st.total_calls) : records.length;
+  const succ = st.success_calls != null ? recNum(st.success_calls) : okN;
+  const fail = st.failure_calls != null ? recNum(st.failure_calls) : Math.max(0, total - succ);
+  const durs = records.map(r => recNum(r.duration_ms)).filter(x => x > 0);
+  const tpss = records.map(r => recNum(r.tps)).filter(x => x > 0);
+  const sum = (arr, k) => arr.reduce((a, r) => a + recNum(r[k]), 0);
+  const pIn = st.prompt_tokens != null ? recNum(st.prompt_tokens) : sum(records, 'prompt_tokens');
+  const pOut = st.completion_tokens != null ? recNum(st.completion_tokens) : sum(records, 'completion_tokens');
+  return {
+    pt_date: d.pt_date || '',
+    counts: {
+      all: c.all != null ? recNum(c.all) : total,
+      success: c.success != null ? recNum(c.success) : succ,
+      failure: c.failure != null ? recNum(c.failure) : fail,
+    },
+    stats: {
+      total_calls: total, success_calls: succ, failure_calls: fail,
+      success_rate_pct: st.success_rate_pct != null ? recNum(st.success_rate_pct) : (total ? (succ / total) * 100 : 0),
+      avg_duration_ms: st.avg_duration_ms != null ? recNum(st.avg_duration_ms) : (durs.length ? durs.reduce((a, b) => a + b, 0) / durs.length : 0),
+      avg_tps: st.avg_tps != null ? recNum(st.avg_tps) : (tpss.length ? tpss.reduce((a, b) => a + b, 0) / tpss.length : 0),
+      prompt_tokens: pIn, completion_tokens: pOut,
+      total_tokens: st.total_tokens != null ? recNum(st.total_tokens) : pIn + pOut,
+      cache_hits: st.cache_hits != null ? recNum(st.cache_hits) : records.filter(r => r && r.is_cache).length,
+    },
+    models: Array.isArray(d.models) ? d.models.filter(m => m && m.model) : [],
+    records,
+    lottery_history: Array.isArray(d.lottery_history) ? d.lottery_history : [],
+  };
+}
+
+async function loadRecords() {
+  const seq = ++REC.seq;
+  REC.loading = true;
+  const btn = document.getElementById('recRefreshBtn');
+  if (btn) btn.disabled = true;
+  const qs = new URLSearchParams({
+    range: REC.range, status: REC.status, protocol: REC.protocol,
+    model: REC.model, q: REC.q, limit: String(REC.limit),
+  });
+  let data = null;
+  let note = '';
+  try {
+    const r = await fetch('/api/portal/records?' + qs.toString(), { cache: 'no-store' });
+    if (r.status === 401) note = '登录态已失效，请刷新页面重新登录后查看调用记录。';
+    else if (r.status === 404) note = '调用记录服务即将上线，暂时没有可展示的数据。';
+    else if (!r.ok) note = `调用记录加载失败（HTTP ${r.status}），请稍后点击刷新重试。`;
+    else data = await r.json().catch(() => null);
+  } catch (e) {
+    note = '网络异常，调用记录加载失败，请稍后重试。';
+  }
+  if (seq !== REC.seq) return;
+  REC.loading = false;
+  REC.loaded = true;
+  if (btn) btn.disabled = false;
+  REC.data = recNormalize(data);
+  const nEl = document.getElementById('recNotice');
+  if (nEl) { nEl.textContent = note; nEl.classList.toggle('hidden', !note); }
+  renderRecords();
+}
+
+function switchRecTab(tab) {
+  REC.tab = tab === 'lottery' ? 'lottery' : 'calls';
+  document.querySelectorAll('#recTabSeg [data-rtab]').forEach(b => {
+    const on = b.dataset.rtab === REC.tab;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-selected', on ? 'true' : 'false');
+  });
+  document.getElementById('recCallsPane').classList.toggle('hidden', REC.tab !== 'calls');
+  document.getElementById('recLotteryPane').classList.toggle('hidden', REC.tab !== 'lottery');
+  if (!REC.loaded && !REC.loading) loadRecords();
+}
+function onRecSearchInput(v) {
+  const clr = document.getElementById('recSearchClear');
+  if (clr) clr.classList.toggle('hidden', !v);
+  clearTimeout(_recSearchTimer);
+  _recSearchTimer = setTimeout(() => {
+    REC.q = String(v || '').trim();
+    REC.limit = REC_PAGE_SIZE;
+    loadRecords();
+  }, 250);
+}
+function clearRecSearch() {
+  const inp = document.getElementById('recSearch');
+  if (inp) inp.value = '';
+  const clr = document.getElementById('recSearchClear');
+  if (clr) clr.classList.add('hidden');
+  clearTimeout(_recSearchTimer);
+  REC.q = '';
+  REC.limit = REC_PAGE_SIZE;
+  loadRecords();
+}
+function setRecFilter(key, val) {
+  if (!['range', 'status', 'protocol', 'model'].includes(key)) return;
+  REC[key] = (key === 'model' && REC.model === val) ? '' : val;
+  REC.limit = REC_PAGE_SIZE;
+  loadRecords();
+}
+function setRecModelIdx(i) {
+  const m = (REC.data && REC.data.models[i]) || null;
+  if (m) setRecFilter('model', String(m.model));
+}
+function clearRecChip(key) {
+  if (key === 'q') { clearRecSearch(); return; }
+  if (key === 'range') REC.range = 'current_cycle';
+  else if (key === 'status') REC.status = 'all';
+  else if (key === 'protocol') REC.protocol = '';
+  else if (key === 'model') REC.model = '';
+  REC.limit = REC_PAGE_SIZE;
+  loadRecords();
+}
+function clearAllRecFilters() {
+  REC.range = 'current_cycle'; REC.status = 'all'; REC.protocol = ''; REC.model = '';
+  const inp = document.getElementById('recSearch');
+  if (inp) inp.value = '';
+  const clr = document.getElementById('recSearchClear');
+  if (clr) clr.classList.add('hidden');
+  clearTimeout(_recSearchTimer);
+  REC.q = '';
+  REC.limit = REC_PAGE_SIZE;
+  loadRecords();
+}
+function loadMoreRecords() {
+  REC.limit += REC_PAGE_SIZE;
+  loadRecords();
+}
+
+function renderRecFilters() {
+  const d = REC.data || recNormalize(null);
+  const segEl = document.getElementById('recStatusSeg');
+  if (segEl) {
+    const opts = [['all', '全部', d.counts.all], ['success', '成功', d.counts.success], ['failure', '失败', d.counts.failure]];
+    segEl.innerHTML = opts.map(([k, lbl, n]) =>
+      `<button type="button" role="tab" class="${REC.status === k ? 'active' : ''}" aria-selected="${REC.status === k}" onclick="setRecFilter('status','${k}')">${lbl} <span class="cnt tnum">${recNum(n)}</span></button>`
+    ).join('');
+  }
+  const pill = (key, val, label, active) =>
+    `<button type="button" class="rec-pill${active ? ' active' : ''}" onclick="setRecFilter('${key}','${val}')">${escHtml(label)}</button>`;
+  const rEl = document.getElementById('recRangePills');
+  if (rEl) rEl.innerHTML = REC_RANGES.map(([v, l]) => pill('range', v, l, REC.range === v)).join('');
+  REC.protocol = '';
+  const mRow = document.getElementById('recModelRow');
+  const mEl = document.getElementById('recModelPills');
+  if (mEl && mRow) {
+    mRow.classList.toggle('hidden', !d.models.length);
+    mEl.innerHTML = d.models.map((m, i) =>
+      `<button type="button" class="rec-pill${REC.model === m.model ? ' active' : ''}" title="${escHtml(m.model)}" onclick="setRecModelIdx(${i})"><span class="mono">${escHtml(m.model)}</span><span class="cnt">(${recNum(m.count)})</span></button>`
+    ).join('');
+  }
+  const chips = [];
+  const chip = (key, label) => `<span class="rec-chip"><span>${escHtml(label)}</span><button type="button" aria-label="移除筛选" onclick="clearRecChip('${key}')">&times;</button></span>`;
+  if (REC.q) chips.push(chip('q', '搜索：' + REC.q));
+  if (REC.status !== 'all') chips.push(chip('status', REC.status === 'success' ? '仅成功' : '仅失败'));
+  if (REC.range !== 'current_cycle') chips.push(chip('range', (REC_RANGES.find(x => x[0] === REC.range) || ['', REC.range])[1]));
+  if (REC.model) chips.push(chip('model', REC.model));
+  const aEl = document.getElementById('recActiveChips');
+  if (aEl) aEl.innerHTML = chips.length ? chips.join('') + '<button type="button" class="rec-clear-all" onclick="clearAllRecFilters()">全部清除</button>' : '';
+}
+
+function renderRecStats() {
+  const el = document.getElementById('recStats');
+  if (!el) return;
+  const s = (REC.data || recNormalize(null)).stats;
+  const [dv, du] = recDurParts(s.avg_duration_ms);
+  const tile = (lbl, val, unit, sub) =>
+    `<div class="rec-stat"><div class="rec-stat-lbl">${lbl}</div><div class="rec-stat-val">${val}${unit ? `<small>${unit}</small>` : ''}</div><div class="rec-stat-sub">${sub}</div></div>`;
+  el.innerHTML = [
+    tile('调用', recNum(s.total_calls).toLocaleString(), '次', `成功率 ${recNum(s.success_rate_pct).toFixed(1)}% · 失败 ${recNum(s.failure_calls)}`),
+    tile('平均耗时', s.avg_duration_ms ? dv : '--', s.avg_duration_ms ? du : '', `生成均速 ${Math.round(recNum(s.avg_tps))} t/s`),
+    tile('输入 Token', recCompact(s.prompt_tokens), '', `缓存命中 ${recNum(s.cache_hits)} 次`),
+    tile('输出 Token', recCompact(s.completion_tokens), '', `总计 ${recCompact(s.total_tokens)} Tokens`),
+  ].join('');
+}
+
+function recStatusBadge(r) {
+  const code = recNum(r.status_code);
+  if (r.ok) return `<span class="badge b-ok tnum">${code || 200} 成功</span>`;
+  if (code === 429) return '<span class="badge b-warn tnum">429 限流</span>';
+  return `<span class="badge b-err tnum">${code || 'ERR'} 失败</span>`;
+}
+function recRowHtml(r) {
+  const proto = String(r.protocol || '').toLowerCase();
+  const meta = [];
+  if (proto) meta.push(`<span class="badge b-primary">${proto === 'gemini' ? 'Gemini' : (proto === 'openai' ? 'OpenAI' : escHtml(r.protocol))}</span>`);
+  meta.push(`<span class="badge b-dim">${r.is_stream ? '流式' : '非流'}</span>`);
+  if (r.is_cache) meta.push('<span class="badge b-info">缓存命中</span>');
+  if (r.bucket_id) meta.push(`<span class="badge b-dim mono" title="${escHtml(r.bucket_id)}">${escHtml(r.bucket_id)}</span>`);
+  let detail = '';
+  if (r.ok) {
+    detail = `<div class="rec-split"><div><span class="l">输入 Token</span><span class="v">${recNum(r.prompt_tokens).toLocaleString()}</span></div><div><span class="l">输出 Token</span><span class="v">${recNum(r.completion_tokens).toLocaleString()}</span></div></div>`;
+  } else {
+    const msg = [r.error_type, r.error_message].filter(Boolean).join(' · ') || '请求失败，未返回详细错误信息';
+    detail = `<div class="rec-err" title="${escHtml(msg)}">${escHtml(msg)}</div>`;
+  }
+  const [dv, du] = recDurParts(r.duration_ms);
+  const foot = [];
+  if (recNum(r.duration_ms) > 0) foot.push(`耗时 ${dv}${du}`);
+  if (recNum(r.tps) > 0) foot.push(`${Math.round(recNum(r.tps))} t/s`);
+  return `<div class="rec-row">
+    <div class="rec-top">${recStatusBadge(r)}<span class="rec-model" title="${escHtml(r.model)}">${escHtml(r.model || '未知模型')}</span><span class="rec-time">${recClock(r.ts)}</span></div>
+    <div class="rec-meta">${meta.join('')}</div>
+    ${detail}
+    ${foot.length ? `<div class="rec-foot">${foot.join(' · ')}</div>` : ''}
+  </div>`;
+}
+function renderRecList() {
+  const el = document.getElementById('recList');
+  const more = document.getElementById('recMoreWrap');
+  if (!el) return;
+  const recs = (REC.data || recNormalize(null)).records;
+  if (!recs.length) {
+    el.innerHTML = `<div class="card"><div class="empty-state"><div class="empty-cat-pad">__SLEEPY_CAT_SVG__</div><div class="empty-title">暂无调用记录</div><div class="empty-sub">试试切换时间范围或清除筛选。</div></div></div>`;
+    if (more) more.classList.add('hidden');
+    return;
+  }
+  el.innerHTML = recGroupByDay(recs, r => r.ts).map(g =>
+    `<div class="rec-day"><div class="rec-day-head"><span>${escHtml(recDayLabel(g.key))}</span><span class="cnt">${g.items.length} 条</span></div><div class="rec-group">${g.items.map(recRowHtml).join('')}</div></div>`
+  ).join('');
+  if (more) more.classList.toggle('hidden', recs.length < REC.limit);
+}
+function renderRecLottery() {
+  const el = document.getElementById('recLotList');
+  if (!el) return;
+  const items = (REC.data || recNormalize(null)).lottery_history;
+  if (!items.length) {
+    el.innerHTML = `<div class="card"><div class="empty-state"><div class="empty-cat-pad">__SLEEPY_CAT_SVG__</div><div class="empty-title">暂无摇号流水</div><div class="empty-sub">参与摇号或获得饭票后会显示在这里。</div></div></div>`;
+    return;
+  }
+  el.innerHTML = recGroupByDay(items, it => it.updated_at).map(g =>
+    `<div class="rec-day"><div class="rec-day-head"><span>${escHtml(recDayLabel(g.key))}</span><span class="cnt">${g.items.length} 条</span></div><div class="rec-group">${g.items.map(it => {
+      const st = REC_LOT_STATUS[it.status] || [escHtml(it.status || '未知'), 'b-dim'];
+      const win = recNum(it.window_idx) ? `<span class="badge b-primary tnum">第 ${recNum(it.window_idx)} 锅</span>` : '<span class="badge b-primary">直发</span>';
+      return `<div class="rec-row">
+        <div class="rec-top">${win}<span class="rec-model" title="${escHtml(it.bucket_id)}">${escHtml(it.bucket_id || '未知模型池')}</span><span class="badge ${st[1]}">${st[0]}</span></div>
+        <div class="rec-split">
+          <div><span class="l">申请 / 获批</span><span class="v">${recNum(it.requested_quota)} / ${recNum(it.granted_quota)}</span></div>
+          <div><span class="l">有效使用</span><span class="v">${recNum(it.used_valid)}</span></div>
+          <div><span class="l">退回</span><span class="v">${recNum(it.returned_quota)}</span></div>
+        </div>
+        <div class="rec-foot">${escHtml(it.bjt_date || it.pt_date || '')}${recNum(it.updated_at) ? ' · 更新于 ' + recClock(it.updated_at) : ''}</div>
+      </div>`;
+    }).join('')}</div></div>`
+  ).join('');
+}
+function renderRecords() {
+  renderRecFilters();
+  renderRecStats();
+  renderRecList();
+  renderRecLottery();
+}
+

@@ -1,0 +1,846 @@
+__THEME_WIDGET_JS__
+
+let CSRF = '';
+function readCsrfCookie() {
+  try {
+    const m = document.cookie.match(/(?:^|;\s*)gw_csrf=([^;]*)/);
+    if (m) {
+      const v = decodeURIComponent(m[1] || '');
+      if (v) { CSRF = v; return v; }
+    }
+  } catch (e) {}
+  return '';
+}
+function isCsrfFailure(status, data) {
+  if (status !== 403) return false;
+  const t = typeof data === 'string' ? data : JSON.stringify(data || {});
+  return /csrf/i.test(t);
+}
+function isStepUpRequired(status, data) {
+  if (status === 428) return true;
+  if (status !== 403 || !data || typeof data !== 'object') return false;
+  return data.error === 'stepup_required' || data.detail === 'stepup_required' || data.code === 'stepup_required';
+}
+async function api(url, opts = {}, _stepUpRetried = false, _csrfRetried = false) {
+  opts.headers = Object.assign({}, opts.headers || {});
+  const tok = readCsrfCookie() || CSRF;
+  if (tok) opts.headers['X-CSRF-Token'] = tok;
+  const r = await fetch(url, opts);
+  const ct = r.headers.get('content-type') || '';
+  const data = ct.includes('application/json') ? await r.json() : await r.text();
+  if (!_csrfRetried && isCsrfFailure(r.status, data)) {
+    await initCsrf();
+    return api(url, opts, _stepUpRetried, true);
+  }
+  if (!_stepUpRetried && isStepUpRequired(r.status, data)) {
+    const ok = await ensureStepUp(data && data.methods, true);
+    if (ok) return api(url, opts, true, _csrfRetried);
+    throw new Error('已取消高危操作二次验证');
+  }
+  if (!r.ok) throw new Error((data && (data.detail || data.message || (data.error && data.error.message) || data.error)) || `HTTP ${r.status}`);
+  return data;
+}
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg; el.classList.add('show');
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => el.classList.remove('show'), 2500);
+}
+function syncModalScrollLock() {
+  document.documentElement.classList.toggle('modal-open', !!document.querySelector('.modal-bg.open'));
+}
+function openModal(id) {
+  const bg = document.getElementById(id);
+  if (!bg) return;
+  bg.classList.add('open');
+  bg.scrollTop = 0;
+  const box = bg.querySelector('.modal');
+  if (box) box.scrollTop = 0;
+  syncModalScrollLock();
+}
+function closeModal(id) {
+  const bg = document.getElementById(id);
+  if (bg) bg.classList.remove('open');
+  syncModalScrollLock();
+}
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') {
+    const open = Array.from(document.querySelectorAll('.modal-bg.open'));
+    const top = open[open.length - 1];
+    if (top) {
+      if (top.id === 'modalStepUp') cancelStepUp();
+      else { top.classList.remove('open'); syncModalScrollLock(); }
+    }
+  }
+});
+function fmtTok(n) {
+  n = Number(n || 0);
+  if (n >= 1e6) return (n / 1e6).toFixed(1) + 'M';
+  if (n >= 1e3) return (n / 1e3).toFixed(0) + 'K';
+  return String(n);
+}
+function fmtBytes(b) {
+  const n = Number(b || 0);
+  if (!isFinite(n) || n <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let idx = 0, val = n;
+  while (val >= 1024 && idx < units.length - 1) { val /= 1024; idx++; }
+  return (val >= 100 || idx === 0 ? val.toFixed(0) : val.toFixed(2)) + ' ' + units[idx];
+}
+function fmtSpeed(bps) {
+  return fmtBytes(bps) + '/s';
+}
+function fmtExpire(ts) {
+  const n = Number(ts || 0);
+  if (!n) return '';
+  return fmtBjtDate(n);
+}
+function shortBucketTitle(name, fallbackId) {
+  const raw = String(name || fallbackId || '').trim();
+  return raw.replace(/\s*[\(（][^\)）]*[\)）]\s*$/g, '').trim() || raw;
+}
+function escAttr(s) {
+  return String(s ?? '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+window._BUCKETS = [];
+window._UPSTREAMS = [];
+window._FL_STATE = {
+  data: null,
+  subTab: 'dashboard',
+  proxyViewMode: 'list',
+  expandedGroups: new Set(),
+  activeGroup: '',
+  hideTimeout: false,
+  connPaused: false,
+  logLevel: 'all',
+  probeData: null,
+  maskIp: true,
+  proxySort: 'default',
+  pollTimer: null,
+};
+
+function stopFlPoll() {
+  if (window._FL_STATE.pollTimer) {
+    clearInterval(window._FL_STATE.pollTimer);
+    window._FL_STATE.pollTimer = null;
+  }
+}
+let MON_POLL = null;
+function stopMonitorPoll() {
+  if (MON_POLL) { clearInterval(MON_POLL); MON_POLL = null; }
+}
+function startMonitorPoll() {
+  stopMonitorPoll();
+  MON_POLL = setInterval(() => {
+    const p = document.getElementById('tab-monitor');
+    if (!p || !p.classList.contains('active')) { stopMonitorPoll(); return; }
+    if (document.hidden) return;
+    loadMonitorTab(true);
+  }, 5000);
+}
+document.addEventListener('visibilitychange', () => {
+  const p = document.getElementById('tab-monitor');
+  if (document.hidden || !p || !p.classList.contains('active')) return;
+  loadMonitorTab(true);
+  if (!MON_POLL) startMonitorPoll();
+});
+function startFlPoll() {
+  stopFlPoll();
+  window._FL_STATE.pollTimer = setInterval(() => {
+    const p = document.getElementById('tab-mihomo');
+    if (!p || !p.classList.contains('active')) { stopFlPoll(); return; }
+    if (document.hidden) return;
+    const st = window._FL_STATE.subTab;
+    if (st === 'dashboard') loadMihomoTab(true);
+    else if (st === 'connections' && !window._FL_STATE.connPaused) loadFcConnections(true);
+    else if (st === 'logs') loadFcLogs(true);
+  }, 2500);
+}
+
+const ADM_TABS = ['accounts', 'keys', 'quotas', 'settings', 'mihomo', 'monitor', 'logs', 'audit', 'blacklist', 'admin-security'];
+const ADM_LEGACY_TABS = { models: 'quotas', security: 'audit', ops: 'monitor' };
+function showTab(name, btn) {
+  name = ADM_LEGACY_TABS[name] || name;
+  if (!ADM_TABS.includes(name) || !document.getElementById('tab-' + name)) name = 'accounts';
+  stopFlPoll();
+  stopMonitorPoll();
+  document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+  document.querySelectorAll('.nav-btn').forEach(b => b.classList.remove('active'));
+  document.getElementById('tab-' + name).classList.add('active');
+  const navBtn = btn || document.getElementById('nav-' + name);
+  if (navBtn) navBtn.classList.add('active');
+  if (name === 'accounts') loadAccountsTab();
+  if (name === 'keys') loadKeysTab();
+  if (name === 'quotas') loadModelsTab();
+  if (name === 'settings') loadSettingsTab();
+  if (name === 'mihomo') { loadMihomoTab(false); startFlPoll(); }
+  if (name === 'monitor') { loadMonitorTab(); loadCompLog(); startMonitorPoll(); }
+  if (name === 'logs') loadLogsTab();
+  if (name === 'audit' || name === 'blacklist') loadSecurityTab();
+  if (name === 'admin-security') loadAdminAuthConfig();
+  syncAdmMobNav(name);
+}
+function setAuditView(view) {
+  const penalty = view === 'penalty';
+  const a = document.getElementById('auditSegAppeals');
+  const b = document.getElementById('auditSegPenalty');
+  if (a) { a.classList.toggle('active', !penalty); a.setAttribute('aria-selected', penalty ? 'false' : 'true'); }
+  if (b) { b.classList.toggle('active', penalty); b.setAttribute('aria-selected', penalty ? 'true' : 'false'); }
+  const va = document.getElementById('auditAppealsView');
+  const vb = document.getElementById('auditPenaltyView');
+  if (va) va.classList.toggle('hidden', penalty);
+  if (vb) vb.classList.toggle('hidden', !penalty);
+  if (penalty) loadSecurityTab(); else loadAppealsList();
+}
+
+/* ---------- Mobile portrait shell ---------- */
+const ADM_TAB_TITLES = {
+  accounts: '账号蓄池', keys: '用户密钥', quotas: '模型配额', settings: '站点设置', mihomo: 'FLClash',
+  monitor: 'VPS监控', logs: '调用日志', audit: '用户审计', blacklist: '风险黑名单', 'admin-security': '管理员后台',
+};
+const ADM_GROUPS = [
+  { id: 'core', label: '核心', tabs: ['accounts', 'keys', 'quotas'] },
+  { id: 'net', label: '网络', tabs: ['mihomo', 'monitor'] },
+  { id: 'risk', label: '风控', tabs: ['logs', 'audit', 'blacklist'] },
+  { id: 'sys', label: '系统', tabs: ['settings', 'admin-security'] },
+];
+const admLastTabInGroup = new Map();
+const ADM_DOCK = { mode: 'tabs', group: 'core', tab: 'accounts', shownGroup: '', shownMode: '', anim: 0, quiet: false };
+function admReducedMotion() {
+  try { return window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches; } catch (e) { return false; }
+}
+function admGroupOf(tab) { return (ADM_GROUPS.find(g => g.tabs.includes(tab)) || ADM_GROUPS[0]).id; }
+function admNavIcon(tab) {
+  const svg = document.querySelector('#nav-' + tab + ' svg');
+  return svg ? svg.innerHTML : '<circle cx="12" cy="12" r="8"/>';
+}
+function admDockItemsHtml() {
+  if (ADM_DOCK.mode === 'groups') {
+    const curGroup = admGroupOf(ADM_DOCK.tab);
+    return ADM_GROUPS.map((g, i) =>
+      `<button type="button" class="adm-dock-item group${g.id === curGroup ? ' active' : ''}" style="--i:${i}" aria-label="${g.label}分组" onclick="admDockPickGroup('${g.id}', event)">${g.label}</button>`
+    ).join('');
+  }
+  const g = ADM_GROUPS.find(x => x.id === ADM_DOCK.group) || ADM_GROUPS[0];
+  return g.tabs.map((t, i) =>
+    `<button type="button" class="adm-dock-item${t === ADM_DOCK.tab ? ' active' : ''}" style="--i:${i}" data-mtab="${t}" aria-current="${t === ADM_DOCK.tab ? 'page' : 'false'}" onclick="admMobGo('${t}')"><svg viewBox="0 0 24 24" aria-hidden="true">${admNavIcon(t)}</svg><span>${ADM_TAB_TITLES[t] || t}</span></button>`
+  ).join('');
+}
+function admDockRender(animate) {
+  const slots = document.getElementById('admDockSlots');
+  const dock = document.getElementById('admMobDock');
+  const toggle = document.getElementById('admDockToggle');
+  if (!slots) return;
+  const groupsMode = ADM_DOCK.mode === 'groups';
+  if (dock) dock.classList.toggle('is-groups', groupsMode);
+  if (toggle) toggle.setAttribute('aria-expanded', groupsMode ? 'true' : 'false');
+  const token = ++ADM_DOCK.anim;
+  const html = admDockItemsHtml();
+  ADM_DOCK.shownMode = ADM_DOCK.mode;
+  ADM_DOCK.shownGroup = ADM_DOCK.group;
+  if (!animate || admReducedMotion() || !slots.children.length) {
+    slots.classList.remove('entering-groups', 'entering-tabs');
+    slots.innerHTML = html;
+    return;
+  }
+  const olds = [...slots.children];
+  olds.forEach((el, i) => { el.style.setProperty('--i', i); el.classList.add('leaving'); });
+  const exitMs = 150 + Math.max(0, olds.length - 1) * 30;
+  setTimeout(() => {
+    if (token !== ADM_DOCK.anim) return;
+    slots.classList.remove('entering-groups', 'entering-tabs');
+    slots.innerHTML = html;
+    void slots.offsetWidth;
+    slots.classList.add(groupsMode ? 'entering-groups' : 'entering-tabs');
+  }, exitMs);
+}
+function admDockRipple(ev) {
+  if (admReducedMotion()) return;
+  const dock = document.getElementById('admMobDock');
+  if (!dock) return;
+  const r = dock.getBoundingClientRect();
+  let x = r.width / 2, y = r.height / 2;
+  if (ev && (ev.clientX || ev.clientY)) { x = ev.clientX - r.left; y = ev.clientY - r.top; }
+  else if (ev && ev.currentTarget && ev.currentTarget.getBoundingClientRect) {
+    const b = ev.currentTarget.getBoundingClientRect();
+    x = b.left + b.width / 2 - r.left; y = b.top + b.height / 2 - r.top;
+  }
+  const size = Math.max(r.width, r.height) * 2.4;
+  const sp = document.createElement('span');
+  sp.className = 'dock-ripple';
+  sp.style.cssText = `left:${x}px;top:${y}px;width:${size}px;height:${size}px;`;
+  dock.appendChild(sp);
+  const done = () => { if (sp.parentNode) sp.remove(); };
+  sp.addEventListener('animationend', done);
+  setTimeout(done, 1000);
+}
+function admDockToggle(ev) {
+  admDockRipple(ev);
+  if (ADM_DOCK.mode === 'tabs') {
+    ADM_DOCK.mode = 'groups';
+  } else {
+    ADM_DOCK.mode = 'tabs';
+    ADM_DOCK.group = admGroupOf(ADM_DOCK.tab);
+  }
+  admDockRender(true);
+}
+function admDockPickGroup(gid, ev) {
+  const g = ADM_GROUPS.find(x => x.id === gid);
+  if (!g) return;
+  admDockRipple(ev);
+  ADM_DOCK.mode = 'tabs';
+  ADM_DOCK.group = gid;
+  if (admGroupOf(ADM_DOCK.tab) !== gid) {
+    const target = admLastTabInGroup.get(gid) || g.tabs[0];
+    ADM_DOCK.quiet = true;
+    try { showTab(target, document.getElementById('nav-' + target)); } finally { ADM_DOCK.quiet = false; }
+    try { window.scrollTo({ top: 0, behavior: 'smooth' }); } catch (e) { window.scrollTo(0, 0); }
+  }
+  admDockRender(true);
+}
+function syncAdmMobNav(name) {
+  const t = document.getElementById('admMobTitle');
+  if (t) t.textContent = ADM_TAB_TITLES[name] || '管理控制台';
+  const gid = admGroupOf(name);
+  ADM_DOCK.tab = name;
+  admLastTabInGroup.set(gid, name);
+  if (ADM_DOCK.quiet) return;
+  if (ADM_DOCK.mode === 'tabs') {
+    ADM_DOCK.group = gid;
+    if (ADM_DOCK.shownMode === 'tabs' && ADM_DOCK.shownGroup === gid) {
+      document.querySelectorAll('#admDockSlots [data-mtab]').forEach(b => {
+        const on = b.dataset.mtab === name;
+        b.classList.toggle('active', on);
+        b.setAttribute('aria-current', on ? 'page' : 'false');
+      });
+    } else {
+      admDockRender(false);
+    }
+  } else {
+    document.querySelectorAll('#admDockSlots .adm-dock-item.group').forEach((b, i) => b.classList.toggle('active', ADM_GROUPS[i] && ADM_GROUPS[i].id === gid));
+  }
+}
+function admMobGo(name) {
+  showTab(name, document.getElementById('nav-' + name));
+  try { window.scrollTo({ top: 0, behavior: 'smooth' }); } catch (e) { window.scrollTo(0, 0); }
+}
+function toggleAdmAppear(force) {
+  const pop = document.getElementById('admAppearPop');
+  const btn = document.getElementById('admAppearBtn');
+  if (!pop || !btn) return;
+  const open = typeof force === 'boolean' ? force : pop.classList.contains('hidden');
+  pop.classList.toggle('hidden', !open);
+  btn.classList.toggle('active', open);
+  btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+}
+document.addEventListener('click', e => {
+  const wrap = document.getElementById('admAppearWrap');
+  if (wrap && e.target && !wrap.contains(e.target)) toggleAdmAppear(false);
+});
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Escape') return;
+  toggleAdmAppear(false);
+  if (ADM_DOCK.mode === 'groups') { ADM_DOCK.mode = 'tabs'; ADM_DOCK.group = admGroupOf(ADM_DOCK.tab); admDockRender(true); }
+});
+admLastTabInGroup.set('core', 'accounts');
+admDockRender(false);
+
+/* ---------- Dual-active peer cluster ---------- */
+function peerAgo(ts) {
+  let t = Number(ts || 0);
+  if (!t) return '从未同步';
+  if (t > 1e12) t = t / 1000;
+  const sec = Math.max(0, Math.round(Date.now() / 1000 - t));
+  if (sec < 5) return '刚刚';
+  if (sec < 60) return sec + ' 秒前';
+  if (sec < 3600) return Math.floor(sec / 60) + ' 分钟前';
+  if (sec < 86400) return Math.floor(sec / 3600) + ' 小时前';
+  return Math.floor(sec / 86400) + ' 天前';
+}
+function peerRemoteLine(remote) {
+  if (!remote) return '';
+  if (typeof remote === 'string') return remote;
+  if (typeof remote !== 'object') return String(remote);
+  const parts = [];
+  if (remote.node_id) parts.push('节点 ' + remote.node_id);
+  if (remote.role) parts.push(/^(primary|main|master)$/i.test(String(remote.role)) ? '主节点' : '姊妹节点');
+  const healthy = remote.ok ?? remote.healthy ?? remote.online;
+  if (healthy !== undefined) parts.push(healthy ? '远端在线' : '远端异常');
+  if (remote.version) parts.push('版本 ' + fmtCoreVer(remote.version));
+  if (remote.uptime_seconds != null) parts.push('运行 ' + Math.floor(Number(remote.uptime_seconds) / 3600) + ' 小时');
+  if (remote.error) parts.push('错误：' + remote.error);
+  if (!parts.length) {
+    Object.keys(remote).slice(0, 4).forEach(k => {
+      const v = remote[k];
+      if (v !== null && typeof v !== 'object') parts.push(k + ': ' + v);
+    });
+  }
+  return parts.join(' · ');
+}
+function renderPeerCluster(ps, remote) {
+  ps = ps || {};
+  window._ADM_PS = ps;
+  const body = document.getElementById('peerClusterBody');
+  const badge = document.getElementById('peerHealthBadge');
+  const dot = document.getElementById('admMobPeerDot');
+  let health = '单机未启用', cls = 'b-dim', dotCls = '';
+  if (ps.enabled) {
+    if (ps.last_pull_error) { health = '同步异常'; cls = 'b-err'; dotCls = 'err'; }
+    else if (ps.last_pull_ok_at) {
+      let t = Number(ps.last_pull_ok_at); if (t > 1e12) t = t / 1000;
+      const age = Date.now() / 1000 - t;
+      if (age > 600) { health = '同步延迟'; cls = 'b-warn'; dotCls = 'warn'; }
+      else { health = '主备同步健康'; cls = 'b-ok'; dotCls = 'ok'; }
+    } else { health = '等待首次同步'; cls = 'b-warn'; dotCls = 'warn'; }
+    if (ps.failover_active) { health = '容灾接管中'; cls = 'b-warn'; dotCls = 'warn'; }
+  }
+  if (badge) { badge.className = 'badge ' + cls; badge.textContent = health; }
+  if (dot) { dot.className = 'adm-peer-dot' + (dotCls ? ' ' + dotCls : ''); dot.title = '主备集群：' + health; }
+  if (!body) return;
+  const roleTxt = /^(primary|main|master)$/i.test(String(ps.role || '')) ? '主节点' : (ps.role ? '姊妹节点' : '单机');
+  const peerId = ps.last_peer_node_id || ps.peer_url || '--';
+  const primaryNode = ps.primary_node || ps.node_id || '本机';
+  const standbyNode = [ps.node_id, ps.last_peer_node_id].find(x => x && x !== primaryNode) || peerId;
+  const remoteTxt = peerRemoteLine(remote || ps.peer_remote_status);
+  body.innerHTML = `
+    <div class="peer-grid">
+      <div class="peer-metric"><span class="k">当前主站</span><span class="v" title="${escAttr(primaryNode)}">${escAttr(primaryNode)}${ps.tunnel_state ? ` <span class="muted" style="font-size:0.74rem;font-weight:600;">(${escAttr(ps.tunnel_state)})</span>` : ''}</span></div>
+      <div class="peer-metric"><span class="k">热备副机</span><span class="v mono" title="${escAttr(standbyNode)}">${escAttr(standbyNode)}</span></div>
+      <div class="peer-metric"><span class="k">同步次数</span><span class="v">${Number(ps.pull_count || 0).toLocaleString()} <span class="muted" style="font-size:0.74rem;font-weight:600;">次</span></span></div>
+      <div class="peer-metric"><span class="k">最近同步</span><span class="v">${escAttr(ps.enabled ? peerAgo(ps.last_pull_ok_at) : '--')}</span></div>
+    </div>
+    ${ps.enabled && ps.last_pull_error ? `<div class="peer-line err">最近一次拉取失败：${escAttr(ps.last_pull_error)}</div>` : ''}
+    ${remoteTxt ? `<div class="peer-line">远端状态：${escAttr(remoteTxt)}</div>` : ''}
+    ${!ps.enabled ? '<div class="peer-line">当前为单机模式，配置姊妹节点地址后即可开启双活冗余与双向互拉。</div>' : ''}
+  `;
+}
+setTimeout(() => {
+  api('/__zy/admin/overview')
+    .then(d => renderPeerCluster(d && d.peer_sync, d && d.peer_remote_status))
+    .catch(() => {});
+}, 1500);
+
+/* ==================== Admin 2FA, Passkey & Step-up ==================== */
+let STEPUP_UNTIL = 0;
+let ADMIN_AUTH = null;
+let _stepUpPending = null;
+
+function zyB64uToBuf(str) {
+  let s = String(str || '').replace(/-/g, '+').replace(/_/g, '/');
+  while (s.length % 4) s += '=';
+  const bin = atob(s);
+  const u = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+  return u;
+}
+function zyBufToB64u(buf) {
+  if (!buf) return null;
+  const u = new Uint8Array(buf);
+  let s = '';
+  for (let i = 0; i < u.length; i++) s += String.fromCharCode(u[i]);
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function zyPkOptions(o) {
+  o = o || {};
+  return o.publicKey || (o.options && (o.options.publicKey || o.options)) || o;
+}
+function zyAssertionJson(cred) {
+  return {
+    id: cred.id, rawId: zyBufToB64u(cred.rawId), type: cred.type,
+    response: {
+      authenticatorData: zyBufToB64u(cred.response.authenticatorData),
+      clientDataJSON: zyBufToB64u(cred.response.clientDataJSON),
+      signature: zyBufToB64u(cred.response.signature),
+      userHandle: zyBufToB64u(cred.response.userHandle),
+    },
+  };
+}
+async function zyRawPost(url, body, _csrfRetried = false) {
+  const headers = { 'Content-Type': 'application/json' };
+  const tok = readCsrfCookie() || CSRF;
+  if (tok) headers['X-CSRF-Token'] = tok;
+  const r = await fetch(url, { method: 'POST', headers, credentials: 'same-origin', body: JSON.stringify(body || {}) });
+  const j = await r.json().catch(() => ({}));
+  if (!_csrfRetried && isCsrfFailure(r.status, j)) {
+    await initCsrf();
+    return zyRawPost(url, body, true);
+  }
+  if (!r.ok || j.success === false) throw new Error(j.message || j.detail || (j.error && (j.error.message || j.error)) || `HTTP ${r.status}`);
+  return j;
+}
+function zyTs(ts) {
+  let t = Number(ts || 0);
+  if (!t) return '从未';
+  if (t < 1e12) t *= 1000;
+  const d = new Date(t);
+  const p2 = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}`;
+}
+function stepUpActive() { return STEPUP_UNTIL > Date.now() / 1000 + 5; }
+function noteStepUpUntil(v) {
+  let t = Number(v || 0);
+  if (t > 1e12) t = t / 1000;
+  if (t > STEPUP_UNTIL) STEPUP_UNTIL = t;
+}
+
+/* ---------- Step-up modal ---------- */
+function setStepUpMsg(text, cls) {
+  const el = document.getElementById('stepUpMsg');
+  if (el) { el.textContent = text || ''; el.className = 'su-msg' + (cls ? ' ' + cls : ''); }
+}
+function ensureStepUp(methods, force) {
+  if (!force && stepUpActive()) return Promise.resolve(true);
+  if (_stepUpPending) return _stepUpPending.promise;
+  const list = (Array.isArray(methods) && methods.length) ? methods : ['totp', 'passkey'];
+  const hasTotp = list.includes('totp');
+  const hasPk = list.includes('passkey') && Boolean(window.PublicKeyCredential);
+  document.getElementById('stepUpTotpBox').classList.toggle('hidden', !hasTotp);
+  document.getElementById('stepUpPkBtn').classList.toggle('hidden', !hasPk);
+  document.getElementById('stepUpOr').classList.toggle('hidden', !(hasTotp && hasPk));
+  document.getElementById('stepUpCode').value = '';
+  setStepUpMsg(hasTotp || hasPk ? '' : '当前浏览器不支持可用的验证方式', hasTotp || hasPk ? '' : 'err');
+  let resolveFn;
+  const promise = new Promise(res => { resolveFn = res; });
+  _stepUpPending = { promise, resolve: resolveFn };
+  openModal('modalStepUp');
+  if (hasTotp) setTimeout(() => { const c = document.getElementById('stepUpCode'); if (c) c.focus(); }, 80);
+  return promise;
+}
+function finishStepUp(ok, validUntil) {
+  if (ok) noteStepUpUntil(validUntil || (Date.now() / 1000 + 300));
+  closeModal('modalStepUp');
+  const p = _stepUpPending;
+  _stepUpPending = null;
+  if (p) p.resolve(Boolean(ok));
+  if (ok && ADMIN_AUTH) renderAdminAuth(ADMIN_AUTH);
+}
+function cancelStepUp() { finishStepUp(false); }
+let _stepUpTotpBusy = false;
+async function submitStepUpTotp() {
+  const code = String(document.getElementById('stepUpCode').value || '').replace(/[^0-9]/g, '');
+  if (code.length !== 6) { setStepUpMsg('请输入 6 位验证码', 'err'); return; }
+  if (_stepUpTotpBusy) return;
+  _stepUpTotpBusy = true;
+  const btn = document.getElementById('stepUpTotpBtn');
+  btn.disabled = true;
+  setStepUpMsg('验证中...');
+  try {
+    const j = await zyRawPost('/__zy/admin/auth/stepup/totp', { code });
+    setStepUpMsg('验证通过', 'ok');
+    finishStepUp(true, j.stepup_valid_until || j.valid_until);
+  } catch (e) {
+    setStepUpMsg(e.message || '验证码错误或已过期', 'err');
+    document.getElementById('stepUpCode').value = '';
+  } finally {
+    _stepUpTotpBusy = false;
+    btn.disabled = false;
+  }
+}
+async function stepUpPasskey() {
+  if (!window.PublicKeyCredential || !navigator.credentials) { setStepUpMsg('当前浏览器不支持 Passkey', 'err'); return; }
+  const btn = document.getElementById('stepUpPkBtn');
+  btn.disabled = true;
+  setStepUpMsg('请在设备上完成刷脸 / 指纹验证...');
+  try {
+    const o = zyPkOptions(await zyRawPost('/__zy/admin/auth/stepup/passkey/options', {}));
+    const publicKey = Object.assign({}, o, { challenge: zyB64uToBuf(o.challenge) });
+    if (Array.isArray(o.allowCredentials)) publicKey.allowCredentials = o.allowCredentials.map(c => Object.assign({}, c, { id: zyB64uToBuf(c.id) }));
+    const cred = await navigator.credentials.get({ publicKey });
+    if (!cred) throw new Error('未获取到 Passkey 凭据');
+    const j = await zyRawPost('/__zy/admin/auth/stepup/passkey/verify', { credential: zyAssertionJson(cred) });
+    setStepUpMsg('验证通过', 'ok');
+    finishStepUp(true, j.stepup_valid_until || j.valid_until);
+  } catch (e) {
+    setStepUpMsg(e && e.name === 'NotAllowedError' ? '已取消 Passkey 验证或操作超时' : (e.message || 'Passkey 验证失败'), 'err');
+  } finally {
+    btn.disabled = false;
+  }
+}
+document.addEventListener('input', e => {
+  if (!e.target) return;
+  if (e.target.id === 'stepUpCode' || e.target.id === 'aasTotpCode') {
+    const v = String(e.target.value || '').replace(/[^0-9]/g, '').slice(0, 6);
+    if (v !== e.target.value) e.target.value = v;
+    if (e.target.id === 'stepUpCode' && v.length === 6) submitStepUpTotp();
+  }
+});
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && _stepUpPending) cancelStepUp();
+  if (e.key === 'Enter' && e.target && e.target.id === 'stepUpCode') { e.preventDefault(); submitStepUpTotp(); }
+});
+
+/* ---------- Admin auth config panel ---------- */
+function guessDeviceName() {
+  const ua = navigator.userAgent || '';
+  if (/iPhone/.test(ua)) return 'iPhone';
+  if (/iPad/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)) return 'iPad';
+  if (/Android/.test(ua)) return 'Android';
+  if (/Macintosh|Mac OS X/.test(ua)) return 'Mac';
+  if (/Windows/.test(ua)) return 'Windows PC';
+  return '当前设备';
+}
+async function loadAdminAuthConfig() {
+  const note = document.getElementById('aasFallbackNote');
+  try {
+    const cfg = await api('/__zy/admin/auth/config');
+    ADMIN_AUTH = (cfg && typeof cfg === 'object') ? cfg : {};
+    if (note) note.classList.add('hidden');
+  } catch (e) {
+    ADMIN_AUTH = ADMIN_AUTH || {};
+    if (note) note.classList.remove('hidden');
+  }
+  renderAdminAuth(ADMIN_AUTH);
+}
+function renderAdminAuth(cfg) {
+  cfg = cfg || {};
+  noteStepUpUntil(cfg.stepup_valid_until);
+  const badges = [];
+  const twoFa = Boolean(cfg.two_fa_active || cfg.totp_enabled || (cfg.passkeys || []).length);
+  badges.push(twoFa ? '<span class="badge b-ok">2FA 已开启</span>' : '<span class="badge b-warn">未开启 2FA</span>');
+  if (cfg.admin_host) badges.push(`<span class="badge b-dim mono">${escAttr(cfg.admin_host)}</span>`);
+  if (stepUpActive()) badges.push(`<span class="badge b-info tnum">高危验证剩余 ${Math.max(1, Math.ceil((STEPUP_UNTIL - Date.now() / 1000) / 60))} 分钟</span>`);
+  const bEl = document.getElementById('aasBadges');
+  if (bEl) bEl.innerHTML = badges.join('');
+
+  const pwNote = document.getElementById('aasPwNote');
+  if (pwNote) {
+    pwNote.textContent = stepUpActive()
+      ? '高危验证有效期内，可直接修改密码（仍建议填写当前密码）。'
+      : (cfg.has_custom_password ? '修改密码属于高危操作，提交时可能需要完成二次验证。' : '当前使用部署时的初始密码，建议尽快设置自定义密码。');
+  }
+
+  const dEl = document.getElementById('aasDiscordStatus');
+  if (dEl) {
+    dEl.innerHTML = cfg.admin_discord_id
+      ? `<span class="badge b-ok">已绑定</span> <b>@${escAttr(cfg.admin_discord_username || '未知用户')}</b> <span class="mono muted">(${escAttr(cfg.admin_discord_id)})</span>`
+      : '<span class="badge b-dim">未绑定</span> 绑定后可在登录页使用本人 Discord 一键验证进入后台。';
+  }
+  const dIn = document.getElementById('aasDiscordId');
+  if (dIn && document.activeElement !== dIn) dIn.value = cfg.admin_discord_id || '';
+  const unb = document.getElementById('aasDiscordUnbindBtn');
+  if (unb) unb.disabled = !cfg.admin_discord_id;
+
+  const tBadge = document.getElementById('aasTotpBadge');
+  if (tBadge) { tBadge.className = 'badge ' + (cfg.totp_enabled ? 'b-ok' : 'b-dim'); tBadge.textContent = cfg.totp_enabled ? '已启用' : '未启用'; }
+  const tDis = document.getElementById('aasTotpDisableBtn');
+  if (tDis) tDis.classList.toggle('hidden', !cfg.totp_enabled);
+
+  const list = document.getElementById('aasPkList');
+  const pks = Array.isArray(cfg.passkeys) ? cfg.passkeys : [];
+  if (list) {
+    list.innerHTML = pks.length ? pks.map(pk => `<div class="aas-pk-row">
+        <div class="aas-pk-main">
+          <span class="aas-pk-name" title="${escAttr(pk.name || pk.id)}">${escAttr(pk.name || '未命名 Passkey')}</span>
+          <span class="aas-pk-meta">添加于 ${zyTs(pk.created_at)} · 最近使用 ${zyTs(pk.last_used_at)}</span>
+        </div>
+        <button class="btn btn-red btn-sm" type="button" data-cid="${escAttr(pk.id)}" onclick="deleteAdminPasskey(this.dataset.cid)">删除</button>
+      </div>`).join('') : '<div class="aas-note">暂无已注册的 Passkey，添加后可在登录页刷脸 / 指纹一键进入。</div>';
+  }
+  const nameIn = document.getElementById('aasPkName');
+  if (nameIn && !nameIn.value) nameIn.value = guessDeviceName();
+  const ver = document.getElementById('aasSessVer');
+  if (ver) ver.textContent = cfg.trusted_sessions_ver != null ? String(cfg.trusted_sessions_ver) : '--';
+}
+
+async function changeAdminPassword() {
+  const cur = document.getElementById('aasCurPw').value;
+  const n1 = document.getElementById('aasNewPw').value;
+  const n2 = document.getElementById('aasNewPw2').value;
+  if (!n1 || n1.length < 10) { toast('新密码至少 10 位'); return; }
+  if (n1 !== n2) { toast('两次输入的新密码不一致'); return; }
+  if (!cur && !stepUpActive()) { toast('请输入当前密码'); return; }
+  const btn = document.getElementById('aasPwBtn');
+  btn.disabled = true;
+  try {
+    await api('/__zy/admin/auth/password', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ current_password: cur, new_password: n1 })
+    });
+    ['aasCurPw', 'aasNewPw', 'aasNewPw2'].forEach(id => { document.getElementById(id).value = ''; });
+    toast('管理员密码已更新');
+    loadAdminAuthConfig();
+  } catch (e) { toast(e.message); }
+  finally { btn.disabled = false; }
+}
+async function startAdminDiscordBind() {
+  try {
+    if (!ADMIN_AUTH) await loadAdminAuthConfig();
+    const cfg = ADMIN_AUTH || {};
+    if (cfg.two_fa_active && !stepUpActive()) {
+      const methods = [];
+      if (cfg.totp_enabled) methods.push('totp');
+      if (Array.isArray(cfg.passkeys) && cfg.passkeys.length) methods.push('passkey');
+      const ok = await ensureStepUp(methods);
+      if (!ok) return;
+    }
+    window.location.href = '/auth/discord/admin-bind';
+  } catch (e) { toast(e.message || '二次验证已取消'); }
+}
+async function postAdminDiscord(id, okMsg) {
+  try {
+    await api('/__zy/admin/auth/discord', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ admin_discord_id: id })
+    });
+    toast(okMsg);
+    loadAdminAuthConfig();
+  } catch (e) { toast(e.message); }
+}
+function saveAdminDiscord() {
+  const id = String(document.getElementById('aasDiscordId').value || '').trim();
+  if (!/^[0-9]{15,22}$/.test(id)) { toast('请输入有效的 Discord User ID（15~22 位数字）'); return; }
+  postAdminDiscord(id, '管理员 Discord 绑定已保存');
+}
+function unbindAdminDiscord() {
+  if (!confirm('确认解绑管理员 Discord？解绑后将无法使用 Discord 通道登录后台。')) return;
+  postAdminDiscord('', '已解绑管理员 Discord');
+}
+
+let ADMIN_TOTP_SECRET = '';
+async function setupAdminTotp() {
+  const btn = document.getElementById('aasTotpSetupBtn');
+  btn.disabled = true;
+  try {
+    const j = await api('/__zy/admin/auth/totp/setup', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
+    });
+    ADMIN_TOTP_SECRET = j.secret || '';
+    document.getElementById('aasTotpQr').innerHTML = j.qr_svg || '<span class="aas-note">未返回二维码</span>';
+    document.getElementById('aasTotpSecret').textContent = ADMIN_TOTP_SECRET || '--';
+    const link = document.getElementById('aasTotpUri');
+    link.href = j.otpauth_uri || '#';
+    link.classList.toggle('hidden', !j.otpauth_uri);
+    document.getElementById('aasTotpCode').value = '';
+    document.getElementById('aasTotpSetup').classList.remove('hidden');
+    setTimeout(() => document.getElementById('aasTotpCode').focus(), 80);
+  } catch (e) { toast(e.message); }
+  finally { btn.disabled = false; }
+}
+function copyAdminTotpSecret() {
+  if (!ADMIN_TOTP_SECRET) return;
+  navigator.clipboard.writeText(ADMIN_TOTP_SECRET).then(() => toast('已复制 TOTP 密钥')).catch(() => toast('复制失败，请手动选择复制'));
+}
+async function enableAdminTotp() {
+  const code = String(document.getElementById('aasTotpCode').value || '').replace(/[^0-9]/g, '');
+  if (code.length !== 6) { toast('请输入密码 App 中显示的 6 位验证码'); return; }
+  const btn = document.getElementById('aasTotpEnableBtn');
+  btn.disabled = true;
+  try {
+    await api('/__zy/admin/auth/totp/enable', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code })
+    });
+    document.getElementById('aasTotpSetup').classList.add('hidden');
+    ADMIN_TOTP_SECRET = '';
+    toast('TOTP 已启用');
+    loadAdminAuthConfig();
+  } catch (e) { toast(e.message); }
+  finally { btn.disabled = false; }
+}
+async function disableAdminTotp() {
+  if (!confirm('确认停用 TOTP 动态验证码？')) return;
+  try {
+    await api('/__zy/admin/auth/totp/disable', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
+    });
+    toast('TOTP 已停用');
+    loadAdminAuthConfig();
+  } catch (e) { toast(e.message); }
+}
+
+function zyPkCreate(o) {
+  // authenticatorSelection / residentKey / userVerification are passed through untouched from the server
+  const publicKey = Object.assign({}, o, { challenge: zyB64uToBuf(o.challenge) });
+  if (o.user) publicKey.user = Object.assign({}, o.user, { id: zyB64uToBuf(o.user.id) });
+  if (Array.isArray(o.excludeCredentials)) publicKey.excludeCredentials = o.excludeCredentials.map(c => Object.assign({}, c, { id: zyB64uToBuf(c.id) }));
+  return navigator.credentials.create({ publicKey });
+}
+function zyPkNeedsCompat(e) {
+  const name = e && e.name;
+  return name === 'UnknownError' || name === 'NotSupportedError' || /credential manager/i.test(String((e && e.message) || ''));
+}
+function zyPkErrZh(e) {
+  const name = (e && e.name) || '';
+  const msg = String((e && e.message) || '');
+  if (name === 'NotAllowedError') return '已取消 Passkey 操作或等待超时，请重试';
+  if (name === 'InvalidStateError') return '本设备已注册过 Passkey，无需重复添加';
+  if (name === 'NotSupportedError' || name === 'UnknownError' || /credential manager/i.test(msg)) {
+    return '当前设备系统凭据管理器不支持本机指纹，可尝试点击「硬件密钥 / 扫码」、更换浏览器，或使用动态验证码';
+  }
+  if (name === 'SecurityError') return '当前连接不满足 Passkey 安全要求（需 HTTPS 且域名与后台一致）';
+  if (name === 'AbortError') return 'Passkey 操作已中断，请重试';
+  return msg || 'Passkey 添加失败';
+}
+async function registerAdminPasskey(attachment = 'platform', btnEl = null) {
+  if (!window.PublicKeyCredential || !navigator.credentials) { toast('当前浏览器不支持 Passkey'); return; }
+  attachment = attachment === 'cross-platform' ? 'cross-platform' : 'platform';
+  const name = String(document.getElementById('aasPkName').value || '').trim() || guessDeviceName();
+  const btn = btnEl || document.getElementById('aasPkAddBtn');
+  btn.disabled = true;
+  const fetchRegOptions = att => api('/__zy/admin/auth/passkey/register/options', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, attachment: att })
+  }).then(zyPkOptions);
+  try {
+    let cred;
+    try {
+      cred = await zyPkCreate(await fetchRegOptions(attachment));
+    } catch (e1) {
+      if (attachment === 'platform' && zyPkNeedsCompat(e1)) {
+        toast('本机凭据管理器不兼容，正在以兼容模式重试...');
+        cred = await zyPkCreate(await fetchRegOptions('platform_compat'));
+      } else {
+        throw e1;
+      }
+    }
+    if (!cred) throw new Error('未创建 Passkey 凭据');
+    const transports = (cred.response && typeof cred.response.getTransports === 'function') ? cred.response.getTransports() : [];
+    await api('/__zy/admin/auth/passkey/register/verify', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name,
+        credential: {
+          id: cred.id, rawId: zyBufToB64u(cred.rawId), type: cred.type,
+          response: {
+            attestationObject: zyBufToB64u(cred.response.attestationObject),
+            clientDataJSON: zyBufToB64u(cred.response.clientDataJSON),
+            transports,
+          },
+        },
+      })
+    });
+    toast(`已添加 Passkey：${name}`);
+    loadAdminAuthConfig();
+  } catch (e) {
+    toast(zyPkErrZh(e));
+  } finally { btn.disabled = false; }
+}
+async function deleteAdminPasskey(credId) {
+  if (!credId || !confirm('确认删除该 Passkey？删除后该设备将无法使用通行密钥登录。')) return;
+  try {
+    await api(`/__zy/admin/auth/passkey/${encodeURIComponent(credId)}`, { method: 'DELETE' });
+    toast('Passkey 已删除');
+    loadAdminAuthConfig();
+  } catch (e) { toast(e.message); }
+}
+async function revokeAdminSessions() {
+  if (!confirm('确认注销所有已信任的手机和电脑？这些设备下次登录需重新完成二步验证。')) return;
+  try {
+    await api('/__zy/admin/auth/revoke-sessions', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
+    });
+    toast('已注销所有已信任设备');
+    loadAdminAuthConfig();
+  } catch (e) { toast(e.message); }
+}
+
+async function initCsrf() {
+  try {
+    const z = await fetch('/__zy/admin/csrf', { credentials: 'same-origin', cache: 'no-store' }).then(r => r.json());
+    if (z && z.csrf) CSRF = z.csrf;
+  } catch {}
+  readCsrfCookie();
+}
+async function logoutAdmin() {
+  await api('/__gateway/logout', { method: 'POST' });
+  window.location.href = '/login';
+}
+
