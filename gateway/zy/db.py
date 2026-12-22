@@ -1,4 +1,4 @@
-"""Unified SQLite persistence & quota/key/Discord/log engine for Egg-Relay-ZY.
+"""Unified SQLite persistence & quota/key/Discord/log engine for Yunma-Kitchen.
 
 All persistent state lives under `<EGG_DATA_DIR>/gateway/egg_relay.db` (default `./data/gateway/egg_relay.db`)
 so backup and VPS migration (Altare -> GitHub Student Pack DigitalOcean/Azure) is a single archive.
@@ -717,6 +717,7 @@ class ZyStore:
                         "UPDATE system_settings SET value='named', updated_at=? "
                         "WHERE key='tunnel_mode' AND LOWER(TRIM(value)) IN ('', 'quick')", (now,),
                     )
+                # Only migrate historical default titles. Preserve custom site names.
                 conn.execute(
                     "UPDATE system_settings SET value = ?, updated_at = ? WHERE key = 'site_title' AND value IN ('Egg-Relay-ZY 公益发鸡蛋站', 'Egg-Relay-ZY 公益站', 'Egg-Relay-ZY')",
                     ("雲妈小锅饭", now),

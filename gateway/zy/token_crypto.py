@@ -1,4 +1,4 @@
-"""Zero-dependency authenticated encryption & master secret management for Egg-Relay-ZY.
+"""Zero-dependency authenticated encryption & master secret management for Yunma-Kitchen.
 
 Uses RFC 5869 HKDF-SHA256 key derivation + SHA256-CTR stream cipher + Encrypt-then-HMAC-SHA256
 (IND-CPA & INT-CTXT authenticated encryption) using only Python's standard library so native
@@ -16,7 +16,12 @@ import struct
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-_TOKEN_PREFIX = "v1:"
+_WRITE_VERSION = "v2"
+_TOKEN_SALTS = {
+    "v2": b"yunma-kitchen-oauth-token-vault-v2",
+    # Existing OAuth and TOTP envelopes must retain the original HKDF salt.
+    "v1": b"egg-relay-zy-oauth-token-vault-v1",
+}
 _NONCE_LEN = 16
 _TAG_LEN = 32
 
@@ -59,11 +64,11 @@ def hkdf_sha256(ikm: bytes, *, salt: bytes, info: bytes, length: int = 64) -> by
     return bytes(out[:length])
 
 
-def _derive_aead_keys(master: bytes | None = None) -> tuple[bytes, bytes]:
+def _derive_aead_keys(master: bytes | None, *, version: str) -> tuple[bytes, bytes]:
     ikm = master if master is not None else get_portal_secret()
     km = hkdf_sha256(
         ikm,
-        salt=b"egg-relay-zy-oauth-token-vault-v1",
+        salt=_TOKEN_SALTS[version],
         info=b"enc+mac-keys",
         length=64,
     )
@@ -88,33 +93,36 @@ def _keystream_xor(enc_key: bytes, nonce: bytes, data: bytes) -> bytes:
     return bytes(out)
 
 
-def encrypt_secret(plaintext: str, *, aad: str = "", master: bytes | None = None) -> str:
-    """Encrypt a sensitive token string into a compact URL-safe AEAD envelope (`v1:...`)."""
-    if not plaintext:
-        return ""
-    enc_key, mac_key = _derive_aead_keys(master)
-    nonce = secrets.token_bytes(_NONCE_LEN)
-    pt_bytes = plaintext.encode("utf-8")
-    ct_bytes = _keystream_xor(enc_key, nonce, pt_bytes)
+def _token_tag(mac_key: bytes, version: str, aad: str, nonce: bytes, ciphertext: bytes) -> bytes:
     aad_bytes = aad.encode("utf-8")
     mac_input = (
-        b"v1|"
+        version.encode("ascii") + b"|"
         + struct.pack(">I", len(aad_bytes))
         + aad_bytes
         + nonce
-        + ct_bytes
+        + ciphertext
     )
-    tag = hmac.new(mac_key, mac_input, hashlib.sha256).digest()
+    return hmac.new(mac_key, mac_input, hashlib.sha256).digest()
+
+
+def encrypt_secret(plaintext: str, *, aad: str = "", master: bytes | None = None) -> str:
+    """Encrypt a sensitive token string into a compact URL-safe AEAD envelope (`v2:...`)."""
+    if not plaintext:
+        return ""
+    enc_key, mac_key = _derive_aead_keys(master, version=_WRITE_VERSION)
+    nonce = secrets.token_bytes(_NONCE_LEN)
+    pt_bytes = plaintext.encode("utf-8")
+    ct_bytes = _keystream_xor(enc_key, nonce, pt_bytes)
+    tag = _token_tag(mac_key, _WRITE_VERSION, aad, nonce, ct_bytes)
     blob = base64.urlsafe_b64encode(nonce + ct_bytes + tag).decode("ascii").rstrip("=")
-    return f"{_TOKEN_PREFIX}{blob}"
+    return f"{_WRITE_VERSION}:{blob}"
 
 
 def decrypt_secret(envelope: str | None, *, aad: str = "", master: bytes | None = None) -> str | None:
-    """Verify HMAC tag in constant time and decrypt a `v1:...` token envelope. Returns None on tamper/mismatch."""
-    raw = (envelope or "").strip()
-    if not raw or not raw.startswith(_TOKEN_PREFIX):
+    """Authenticate and decrypt v2 or legacy v1 envelopes, returning None on mismatch."""
+    version, _, b64 = (envelope or "").strip().partition(":")
+    if version not in _TOKEN_SALTS or not b64:
         return None
-    b64 = raw[len(_TOKEN_PREFIX) :]
     pad = "=" * ((4 - len(b64) % 4) % 4)
     try:
         decoded = base64.urlsafe_b64decode(b64 + pad)
@@ -125,16 +133,8 @@ def decrypt_secret(envelope: str | None, *, aad: str = "", master: bytes | None 
     nonce = decoded[:_NONCE_LEN]
     tag = decoded[-_TAG_LEN:]
     ct_bytes = decoded[_NONCE_LEN:-_TAG_LEN]
-    enc_key, mac_key = _derive_aead_keys(master)
-    aad_bytes = aad.encode("utf-8")
-    mac_input = (
-        b"v1|"
-        + struct.pack(">I", len(aad_bytes))
-        + aad_bytes
-        + nonce
-        + ct_bytes
-    )
-    expected_tag = hmac.new(mac_key, mac_input, hashlib.sha256).digest()
+    enc_key, mac_key = _derive_aead_keys(master, version=version)
+    expected_tag = _token_tag(mac_key, version, aad, nonce, ct_bytes)
     if not hmac.compare_digest(tag, expected_tag):
         return None
     try:

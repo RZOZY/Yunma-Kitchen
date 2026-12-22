@@ -124,7 +124,7 @@ def test_token_crypto_aead_and_migration_roundtrip(tmp_path: Path, monkeypatch) 
     monkeypatch.delenv("GATEWAY_PORTAL_SECRET", raising=False)
 
     ct = token_crypto.encrypt_secret("discord_refresh_super_secret_123", aad="discord:1001")
-    assert ct.startswith("v1:")
+    assert ct.startswith("v2:")
     assert "discord_refresh_super_secret_123" not in ct
 
     # Valid AAD decrypts cleanly

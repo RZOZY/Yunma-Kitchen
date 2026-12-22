@@ -1,1 +1,1 @@
-"""Egg-Relay-ZY gateway package."""
+"""Yunma-Kitchen gateway package."""

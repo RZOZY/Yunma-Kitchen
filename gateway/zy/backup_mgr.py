@@ -15,10 +15,12 @@ from .db import ZyStore, get_data_dir
 from .token_crypto import get_portal_secret
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
+_MIGRATION_FORMAT = "yunma-kitchen-migration-v1"
+_SUPPORTED_FORMATS = (_MIGRATION_FORMAT, "egg-relay-zy-migration-v1")
 
 
 def export_migration_tar_bytes(store: ZyStore) -> bytes:
-    """Create a consistent, self-contained .tar.gz containing all persistent Egg-Relay-ZY state."""
+    """Create a consistent, self-contained .tar.gz containing all persistent Yunma-Kitchen state."""
     data_dir = get_data_dir()
     buf = io.BytesIO()
 
@@ -56,7 +58,7 @@ def export_migration_tar_bytes(store: ZyStore) -> bytes:
 
         # 5. Migration manifest
         manifest = {
-            "format": "egg-relay-zy-migration-v1",
+            "format": _MIGRATION_FORMAT,
             "created_at": time.time(),
             "created_iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "includes": ["gateway/egg_relay.db", "aistudio/", "mihomo/"],
@@ -104,6 +106,7 @@ def import_migration_tar_bytes(raw_bytes: bytes) -> dict[str, Any]:
     mirror = _REPO_ROOT / "aistudio-api" / "data"
     pending: list[tuple[Path, Path]] = []
     seen: set[str] = set()
+    manifest_validated = False
     total = 0
     with tempfile.TemporaryDirectory(prefix="egg_restore_") as tmp:
         with tarfile.open(fileobj=io.BytesIO(raw_bytes), mode="r|gz") as tf:
@@ -124,7 +127,19 @@ def import_migration_tar_bytes(raw_bytes: bytes) -> dict[str, Any]:
                 ):
                     raise ValueError(f"非法归档路径，已拒绝导入: {name}")
                 seen.add(key)
-                if member.isdir() or rel.as_posix() == "manifest.json":
+                if member.isdir():
+                    continue
+                if rel.as_posix() == "manifest.json":
+                    if member.size > 1024 * 1024:
+                        raise ValueError("备份清单过大")
+                    src = tf.extractfile(member)
+                    if src is None:
+                        raise ValueError("无法读取备份清单")
+                    with src:
+                        manifest = json.load(src)
+                    if not isinstance(manifest, dict) or manifest.get("format") not in _SUPPORTED_FORMATS:
+                        raise ValueError("不支持的备份格式")
+                    manifest_validated = True
                     continue
                 _restore_target(data_dir, rel)
                 if rel.parts[0] == "aistudio":
@@ -137,6 +152,8 @@ def import_migration_tar_bytes(raw_bytes: bytes) -> dict[str, Any]:
                     shutil.copyfileobj(src, dst)
                 pending.append((staged, rel))
 
+        if not manifest_validated:
+            raise ValueError("缺少备份清单 manifest.json")
         for staged, rel in pending:
             _install_file(staged, data_dir, rel)
             if rel.parts[0] == "aistudio":

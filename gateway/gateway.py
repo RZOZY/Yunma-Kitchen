@@ -1020,7 +1020,7 @@ async def list_models(request: Request) -> Response:
                     "id": "查询额度",
                     "object": "model",
                     "created": 0,
-                    "owned_by": "egg-relay",
+                    "owned_by": "yunma-kitchen",
                     "permission": [],
                     "root": "查询额度",
                     "parent": None,
@@ -3375,7 +3375,7 @@ MY_QUOTA_HTML = """<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>我的额度查询 - Egg Relay</title>
+<title>我的额度查询 - Yunma-Kitchen</title>
 <style>
   * { box-sizing: border-box; }
   body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f5f7fa; color: #111827; padding: 28px 16px; }
@@ -3715,7 +3715,7 @@ async def upstream_vite_assets_fallback(request: Request, subpath: str) -> Respo
     return await _handle_upstream_console(request, f"assets/{subpath}")
 
 
-# ------------------------------------------------------------------ Egg-Relay-ZY 公益门户与超级管理路由
+# ------------------------------------------------------------------ Yunma-Kitchen 公益门户与超级管理路由
 
 
 @app.get("/__zy/admin/ssh-sso")
@@ -3985,7 +3985,7 @@ async def proxy(request: Request, path: str) -> Response:
                 extra_headers={"Retry-After": str(rem_cd)},
             )
 
-    # ---------- Egg-Relay-ZY 分 Key 权限 / 饭票续期 / UA 安全 / RPM / 模型桶配额并发预占 ----------
+    # ---------- Yunma-Kitchen 分 Key 权限 / 饭票续期 / UA 安全 / RPM / 模型桶配额并发预占 ----------
     if _verified_tok is not None or (_zkey is not None and _zkey.get("owner_type") == "manual"):
         headers["X-Egg-Is-Admin"] = "1"
     if _zkey is not None and _zkey.get("discord_id"):

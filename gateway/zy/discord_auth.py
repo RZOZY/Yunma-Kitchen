@@ -1,6 +1,6 @@
 """Discord OAuth2 authentication with zero-Bot guild + role verification & silent re-verification.
 
-Core design (aligned with casino.soliumbra.com + Egg-Relay-ZY anti-scalper architecture):
+Core design (aligned with casino.soliumbra.com + Yunma-Kitchen anti-scalper architecture):
 1. Uses OAuth2 scope `identify guilds.members.read` to inspect `/users/@me/guilds/{guild_id}/member`
    directly with the user's Bearer token — verifying server membership, Membership Screening (`pending`),
    active mute/timeout (`communication_disabled_until`), required/blocked Role IDs, and automatic
