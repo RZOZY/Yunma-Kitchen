@@ -124,15 +124,17 @@ async def test_account_stats_per_model_cooldown():
     assert stats.is_available("gemini-2.5-flash")
 
     # 对 pro 模型限流
-    stats.record_rate_limited(model="gemini-2.5-pro")
+    stats.record_rate_limited(model="gemini-2.5-pro", message="daily")
     assert not stats.is_available("gemini-2.5-pro")
     # flash 模型依然可用！
     assert stats.is_available("gemini-2.5-flash")
     assert stats.get_cooldown_remaining("gemini-2.5-pro") > 0
     assert stats.get_cooldown_remaining("gemini-2.5-flash") == 0
 
-    # 成功请求清除偶发冷却
+    # An older successful request must not cancel a daily lock.
     stats.record_success(model="gemini-2.5-pro")
+    assert not stats.is_available("gemini-2.5-pro")
+    stats.clear_cooldown("gemini-2.5-pro")
     assert stats.is_available("gemini-2.5-pro")
 
 
@@ -152,10 +154,7 @@ async def test_account_stats_pacific_midnight_reset():
 async def test_account_stats_clear_cooldown_resets_counter():
     """测试手动清除冷却会重置 429 次数计数器，不会在下一次 429 时直接秒锁至午夜。"""
     stats = AccountStats(account_id="acc_1")
-    # 连续 3 次 429 触发当日锁定
-    stats.record_rate_limited(model="gemini-2.5-pro")
-    stats.record_rate_limited(model="gemini-2.5-pro")
-    stats.record_rate_limited(model="gemini-2.5-pro")
+    stats.record_rate_limited(model="gemini-2.5-pro", message="resets in 2 hours")
     assert not stats.is_available("gemini-2.5-pro")
     assert stats.get_cooldown_remaining("gemini-2.5-pro") > 60.0
 
@@ -165,10 +164,10 @@ async def test_account_stats_clear_cooldown_resets_counter():
     m_stats = stats.get_model_daily("gemini-2.5-pro")
     assert m_stats.rate_limited == 0
 
-    # 下一次遇到 429 应重新享有 60s 临时冷却，而不是直接锁到午夜
+    # A later transient 429 introduces no new lock.
     stats.record_rate_limited(model="gemini-2.5-pro")
     rem = stats.get_cooldown_remaining("gemini-2.5-pro")
-    assert 0 < rem <= 60.0
+    assert rem == 0
 
 
 @pytest.mark.asyncio
@@ -200,7 +199,7 @@ async def test_rotator_sticky_mode():
     assert next_acc.id == "acc_1"
 
     # acc1 在 pro 模型上发生 429
-    rotator.record_rate_limited("acc_1", model="gemini-2.5-pro")
+    rotator.record_rate_limited("acc_1", model="gemini-2.5-pro", message="daily")
 
     # 请求 flash 模型，acc1 依然可用，继续复用 acc1！
     next_acc = await rotator.get_next_account(
@@ -422,7 +421,7 @@ async def test_ensure_authorization_header_concurrency_and_fallback():
 async def test_try_switch_account_concurrent_403_avalanche_and_in_place_recovery(
     tmp_path, monkeypatch
 ):
-    """并发 403 只刷新一次真实会话，刷新后清除实际账号的认证处罚。"""
+    """并发 403 只刷新一次真实会话，刷新本身不视为认证成功。"""
     service, session, rotator, accounts = await _rotation_runtime(
         tmp_path, monkeypatch, account_count=1
     )
@@ -457,6 +456,8 @@ async def test_try_switch_account_concurrent_403_avalanche_and_in_place_recovery
         assert session.active_context is not None
         assert session.active_context.cookie_id == account.cookie_id
         assert stats.is_available("gemini-3.8-flash")
+        assert stats.auth_errors == 1
+        rotator.record_success(account.id, model="gemini-3.8-flash")
         assert stats.auth_errors == 0
     finally:
         finish.set()

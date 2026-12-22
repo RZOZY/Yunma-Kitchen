@@ -6,14 +6,24 @@ import contextlib
 import json
 from typing import TYPE_CHECKING
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Path as FastApiPath
+from fastapi import (
+    APIRouter,
+    Body,
+    Depends,
+    HTTPException,
+    Path as FastApiPath,
+    Request,
+)
 from pydantic import BaseModel, Field
 
 from aistudio_api.api.dependencies import (
     get_account_service,
     get_runtime_state,
 )
-from aistudio_api.infrastructure.account.account_store import AccountMeta
+from aistudio_api.infrastructure.account.account_store import (
+    AccountMeta,
+    is_primary_write_allowed,
+)
 from aistudio_api.infrastructure.account.cookie_parser import (
     load_cookies_from_auth_file,
     parse_cookie_string,
@@ -29,7 +39,16 @@ from aistudio_api.infrastructure.utils.logger import get_logger
 
 log = get_logger("accounts")
 
-router = APIRouter(prefix="/accounts")
+
+async def _guard_account_mutations(request: Request) -> None:
+    # Reload only reads files already replicated by the peer.
+    if request.method in {"GET", "HEAD", "OPTIONS"} or request.url.path.endswith("/accounts/reload"):
+        return
+    if not is_primary_write_allowed():
+        raise HTTPException(403, detail="Account changes require the active primary.")
+
+
+router = APIRouter(prefix="/accounts", dependencies=[Depends(_guard_account_mutations)])
 
 
 class AccountResponse(BaseModel):
@@ -169,14 +188,46 @@ class ImportBundleResponse(BaseModel):
     accounts: list[AccountResponse]
 
 
-@router.get("", response_model=list[AccountResponse])
-@router.get("/", response_model=list[AccountResponse])
+class AccountHealthResponse(AccountResponse):
+    health_state: str = "healthy"
+    session_expired: bool = False
+    verification_required: bool = False
+    verification_reason: str = ""
+    verification_required_at: float = 0.0
+    cooldown_remaining: int = 0
+    model_cooldowns: dict[str, dict[str, object]] = Field(default_factory=dict)
+
+
+class AccountListResponse(BaseModel):
+    accounts: list[AccountHealthResponse]
+    region_emergency_stop: bool = False
+    region_emergency_reason: str = ""
+    region_emergency_at: float = 0.0
+
+
+@router.get("")
+@router.get("/")
 async def list_accounts(
+    request: Request,
     account_service: AccountService = Depends(get_account_service),
-) -> list[AccountResponse]:
-    """列出所有账号。"""
-    accounts = account_service.list_accounts()
-    return [to_account_response(a) for a in accounts]
+    runtime_state: RuntimeState = Depends(get_runtime_state),
+) -> AccountListResponse | list[AccountResponse]:
+    accounts = [to_account_response(a) for a in account_service.list_accounts()]
+    # The existing admin relay merges its list with /rotation separately.
+    if (not request.url.path.rstrip("/").endswith("/api/accounts")
+            or request.headers.get("X-Relay-Source") == "yunma-kitchen"):
+        return accounts
+    rotator = runtime_state.rotator
+    rows = rotator.get_account_rows() if rotator else {}
+    result = []
+    for account in accounts:
+        row = rows.get(account.id, {})
+        fields = {key: value for key, value in row.items()
+                  if key in AccountHealthResponse.model_fields and key not in AccountResponse.model_fields}
+        if not account.enabled:
+            fields["health_state"] = "disabled"
+        result.append(AccountHealthResponse(**account.model_dump(), **fields))
+    return AccountListResponse(accounts=result, **(rotator.region_status() if rotator else {}))
 
 
 @router.get("/active", response_model=AccountResponse)
@@ -202,7 +253,7 @@ async def activate_account(
     if gateway_session is None:
         raise HTTPException(status_code=503, detail="服务未就绪")
 
-    account = await account_service.activate_account(account_id, gateway_session)
+    account = await account_service.activate_account(account_id, gateway_session, persist=True)
     if account is None:
         raise HTTPException(status_code=404, detail="账号不存在或切换失败")
     if runtime_state.rotator:
@@ -716,7 +767,7 @@ async def import_cookies(
     )
     if runtime_state.rotator:
         runtime_state.rotator.add_account(account.id)
-        runtime_state.rotator.clear_cooldown(account.id)
+        runtime_state.rotator.clear_cooldown(account.id, clear_auth_flags=True)
     gateway_session = runtime_state.client.session if runtime_state.client else None
     active_acc = account_service.get_active_account()
     if gateway_session is not None and (
@@ -821,10 +872,7 @@ async def reload_accounts(
     )
     from aistudio_api.infrastructure.waa.daemon import prune_orphan_waa_workers
 
-    prev_meta: dict[str, tuple[str | None, float]] = {
-        a.id: (a.cookie_id, float(a.last_rotated_at or 0.0))
-        for a in account_service.list_accounts()
-    }
+    prev_meta = {a.id: a.cookie_id for a in account_service.list_accounts()}
     res = account_service.reload_from_disk()
     accounts = account_service.list_accounts()
     current_ids = {a.id for a in accounts}
@@ -837,28 +885,23 @@ async def reload_accounts(
                 rotator.remove_account(stale_id)
         for acc in accounts:
             rotator.add_account(acc.id)
-            prev = prev_meta.get(acc.id)
-            cur_rot = float(acc.last_rotated_at or 0.0)
-            if (
-                prev is None
-                or acc.cookie_id != prev[0]
-                or (cur_rot > 0.0 and cur_rot > prev[1])
-            ):
-                rotator.clear_cooldown(acc.id)
+            if acc.id not in prev_meta or acc.cookie_id != prev_meta[acc.id]:
+                rotator.clear_cooldown(acc.id, clear_auth_flags=True)
                 revived_ids.append(acc.id)
                 continue
             st = rotator.get_account_stats(acc.id)
-            if acc.enabled and st is not None and st.session_expired:
+            if acc.enabled and st is not None and st.session_expired and not st.verification_required:
                 auth_path = account_service.get_account_auth_path(acc.id)
                 if auth_path is not None and auth_path.is_file():
                     with contextlib.suppress(Exception):
                         cdict = load_cookies_from_auth_file(auth_path)
                         if cdict:
-                            alive, _, _ = await verify_makersuite_auth(
+                            generation = acc.cookie_id
+                            alive, code, _ = await verify_makersuite_auth(
                                 cdict, auth_user=acc.auth_user or "0"
                             )
-                            if alive:
-                                rotator.clear_cooldown(acc.id)
+                            if alive and code == 200 and account_service.is_cookie_generation_current(acc.id, generation):
+                                rotator.clear_cooldown(acc.id, clear_auth_flags=True)
                                 revived_ids.append(acc.id)
     with contextlib.suppress(Exception):
         prune_orphan_waa_workers()
@@ -951,7 +994,7 @@ async def probe_and_import(
     if rotator:
         for meta in metas:
             rotator.add_account(meta.id)
-            rotator.clear_cooldown(meta.id)
+            rotator.clear_cooldown(meta.id, clear_auth_flags=True)
 
     client_obj = getattr(runtime_state, "client", None)
     imported_accounts = [to_account_response(account) for account in metas]
@@ -1111,7 +1154,7 @@ async def import_bundle(
         rotator = getattr(runtime_state, "rotator", None)
         if rotator:
             rotator.add_account(account.id)
-            rotator.clear_cooldown(account.id)
+            rotator.clear_cooldown(account.id, clear_auth_flags=True)
         imported_accounts.append(to_account_response(account))
     active_account = account_service.get_active_account()
     imported_ids = {account.id for account in imported_accounts}

@@ -20,7 +20,10 @@ import (
 
 const publicDiscoveryUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:152.0) Gecko/20100101 Firefox/152.0"
 
-var makerSuiteAPIKeyPattern = regexp.MustCompile(`"WIu0Nc":"([^"]+)"`)
+var makerSuiteAPIKeyPattern = regexp.MustCompile(`"WIu0Nc"\s*:\s*"([^"]+)"`)
+
+var pageAccountPattern = regexp.MustCompile(`"(oPEP7c|QrtxK)"\s*:\s*("(?:\\.|[^"\\])*"|[0-9]+)`)
+var termsRequiredPattern = regexp.MustCompile(`(?i)AcceptTerms|terms of service`)
 
 // RPCResponse 描述认证传输层返回的响应头和实时正文
 type RPCResponse struct {

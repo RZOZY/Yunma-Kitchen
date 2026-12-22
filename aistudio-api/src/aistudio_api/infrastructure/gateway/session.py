@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import itertools
 import time
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from aistudio_api.config import settings
 from aistudio_api.domain.errors import StaleSessionError
@@ -42,6 +44,10 @@ class SessionContext:
     cookie_id: str = ""
     context_id: int = field(default_factory=itertools.count(1).__next__)
     created_at: float = field(default_factory=time.time)
+    account_id: str = ""
+    pool_state: str = ""
+    signer_headers: dict[str, str] = field(default_factory=dict)
+    signing_mode: str = ""
 
     def is_usable(self) -> bool:
         return bool(self.auth_file or self.cookies)
@@ -83,25 +89,17 @@ class GatewaySession:
 
     @staticmethod
     def _context_header_key(ctx: SessionContext) -> str:
-        return ctx.auth_file or f"auth-user:{ctx.auth_user}"
+        return f"{ctx.account_id or ctx.auth_file or ctx.context_id}:{ctx.cookie_id}:{ctx.auth_user}"
 
     @property
     def last_signer_headers(self) -> dict[str, str]:
-        """Get dynamic protocol headers returned by the underlying signer."""
-        return self._signer.last_headers
+        return self.get_signer_headers()
 
     def get_signer_headers(self, ctx: SessionContext | None = None) -> dict[str, str]:
-        """Get dynamic protocol headers isolated to the given account context."""
-        if ctx is not None:
-            key = self._context_header_key(ctx)
-            if key in self._context_signer_headers:
-                return dict(self._context_signer_headers[key])
-            if not self._context_signer_headers:
-                raw = getattr(self._signer, "last_headers", None)
-                return dict(raw) if isinstance(raw, dict) else {}
+        ctx = ctx or self._active_context
+        if ctx is None:
             return {}
-        raw = getattr(self._signer, "last_headers", None)
-        return dict(raw) if isinstance(raw, dict) else {}
+        return dict(ctx.signer_headers or self._context_signer_headers.get(self._context_header_key(ctx), {}))
 
     def set_ready_context(self, context: SessionContext) -> None:
         """Set active ready context (used by transitions and test fixtures)."""
@@ -162,6 +160,7 @@ class GatewaySession:
             tier=target_tier,
             cookies=cookies,
             cookie_id=get_cookie_id_from_meta(auth_file),
+            account_id=(Path(auth_file).parent.name if auth_file else "") or f"u/{target_auth_user}",
         )
         self._active_context = new_context
         log.info(
@@ -216,36 +215,27 @@ class GatewaySession:
         auth_user = active_ctx.auth_user or "0"
         tier = active_ctx.tier or "Free"
 
+        options = {"contents": contents, "cookies": cookies, "auth_user": auth_user,
+                       "tier": tier, "model": model, "auth_file": active_ctx.auth_file}
         if force_recreate:
-            proof = await self._signer.generate_snapshot(
-                contents=contents,
-                cookies=cookies,
-                auth_user=auth_user,
-                tier=tier,
-                model=model,
-                force_recreate=True,
-                auth_file=active_ctx.auth_file,
-            )
+            options["force_recreate"] = True
+        override = "generate_snapshot" in getattr(self._signer, "__dict__", {})
+        generate = None if override else getattr(self._signer, "generate_snapshot_with_context", None)
+        if callable(generate) and (inspect.iscoroutinefunction(generate) or isinstance(self._signer, WaaSigner)):
+            result = await generate(**options)
+            proof = result.proof
+            headers, state, mode = dict(result.headers), result.pool_state, result.mode
         else:
-            proof = await self._signer.generate_snapshot(
-                contents=contents,
-                cookies=cookies,
-                auth_user=auth_user,
-                tier=tier,
-                model=model,
-                auth_file=active_ctx.auth_file,
-            )
-        dyn_headers = getattr(self._signer, "last_headers", None)
-        pool_state = getattr(self._signer, "last_pool_state", None)
-        if isinstance(dyn_headers, dict) and dyn_headers:
-            self._context_signer_headers[self._context_header_key(active_ctx)] = {
-                str(k): str(v) for k, v in dyn_headers.items()
-            }
-        self._sync_signer_cookies(
-            active_ctx,
-            dyn_headers=dyn_headers if isinstance(dyn_headers, dict) else None,
-            pool_state=str(pool_state) if pool_state is not None else None,
-        )
+            proof = await self._signer.generate_snapshot(**options)
+            raw_h = getattr(self._signer, "last_headers", None)
+            headers = {str(k): str(v) for k, v in raw_h.items()} if isinstance(raw_h, dict) or hasattr(raw_h, "items") else {}
+            state = str(getattr(self._signer, "last_pool_state", "") or "")
+            mode = ""
+        if not self.is_context_current(active_ctx):
+            raise StaleSessionError("Signing credentials changed")
+        active_ctx.signer_headers, active_ctx.pool_state, active_ctx.signing_mode = headers, state, mode
+        self._context_signer_headers[self._context_header_key(active_ctx)] = dict(headers)
+        self._sync_signer_cookies(active_ctx, dyn_headers=headers, pool_state=state)
         return proof
 
     def _sync_signer_cookies(
@@ -258,18 +248,10 @@ class GatewaySession:
         """仅当 WAA 签名服务冷启动 (cold) 访问官网产生新 SIDCC 时同步回本地；严禁热复用 (hot) 用旧 PSIDTS 反向覆盖。"""
         if not self.is_context_current(active_ctx):
             return
-        effective_pool = (
-            pool_state
-            if pool_state is not None
-            else getattr(self._signer, "last_pool_state", None)
-        )
+        effective_pool = pool_state
         if effective_pool == "hot":
             return
-        effective_headers = (
-            dyn_headers
-            if dyn_headers is not None
-            else getattr(self._signer, "last_headers", None)
-        )
+        effective_headers = dyn_headers
         if not isinstance(effective_headers, dict):
             return
         raw_cookie = effective_headers.get("Cookie") or effective_headers.get("cookie")
@@ -283,12 +265,12 @@ class GatewaySession:
             if effective_pool == "cold"
             else ROTATING_SESSION_COOKIE_NAMES
         )
-        changed = False
+        changed: dict[str, str] = {}
         for k in sync_names:
             val = parsed.get(k)
             if val and active_ctx.cookies.get(k) != val:
                 active_ctx.cookies[k] = val
-                changed = True
+                changed[k] = val
         if changed and active_ctx.auth_file:
             try:
                 from aistudio_api.infrastructure.account.account_store import (
@@ -297,7 +279,7 @@ class GatewaySession:
 
                 AccountStore().update_account_cookies(
                     auth_file=active_ctx.auth_file,
-                    new_cookies=active_ctx.cookies,
+                    new_cookies=changed,
                     expected_cookie_id=active_ctx.cookie_id,
                 )
             except Exception as e:
@@ -356,6 +338,8 @@ class GatewaySession:
             tier=active_ctx.tier,
             auth_file=active_ctx.auth_file,
             cookies=active_ctx.cookies,
+            account_id=active_ctx.account_id,
+            revision=active_ctx.cookie_id,
             expected_cookie_id=active_ctx.cookie_id,
         )
 
@@ -383,6 +367,8 @@ class GatewaySession:
                 tier=active_ctx.tier,
                 auth_file=active_ctx.auth_file,
                 cookies=active_ctx.cookies,
+                account_id=active_ctx.account_id,
+                revision=active_ctx.cookie_id,
                 expected_cookie_id=active_ctx.cookie_id,
             )
         ) as events:

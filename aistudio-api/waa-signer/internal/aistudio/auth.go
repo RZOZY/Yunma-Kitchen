@@ -30,7 +30,7 @@ type StateCookie struct {
 }
 
 // rotatingCookieNames 是 Google 每次响应都会轮换的 Cookie 名
-var rotatingCookieNames = map[string]bool{"SIDCC": true, "__Secure-1PSIDCC": true, "__Secure-3PSIDCC": true}
+var rotatingCookieNames = map[string]bool{"SIDCC": true, "__Secure-1PSIDCC": true, "__Secure-3PSIDCC": true, "__Secure-1PSIDTS": true, "__Secure-3PSIDTS": true}
 
 // rotatingCookieWriteInterval 是只有轮换 Cookie 变化时磁盘状态的最短写入间隔
 const rotatingCookieWriteInterval = 30 * time.Second
@@ -285,10 +285,14 @@ func (s *StorageState) MergeSetCookieHeaders(headers []string, sourceURL string,
 				break
 			}
 		}
+		clearing := incoming.MaxAge < 0 || !incoming.Expires.IsZero() && !incoming.Expires.After(now)
+		if isSigningCookie(incoming.Name) && (clearing || !validSigningValue(incoming.Value)) {
+			continue
+		}
 		if index >= 0 {
 			s.Cookies = append(s.Cookies[:index], s.Cookies[index+1:]...)
 		}
-		if incoming.MaxAge < 0 || !incoming.Expires.IsZero() && !incoming.Expires.After(now) {
+		if clearing {
 			continue
 		}
 		expires := float64(-1)

@@ -107,9 +107,11 @@ class _FakeClient:
         self.chunks = chunks or []
         self.stream_status = stream_status
         self.status = status
+        self.request_count = 0
         self.last_body: bytes = b""
 
     async def request(self, method, url, headers=None, content=None):
+        self.request_count += 1
         if content:
             self.last_body = content
         if self.delay:
@@ -524,7 +526,6 @@ class TestGatewayApi(unittest.TestCase):
 
     def setUp(self):
         log_store.clear()
-        gateway._MODEL_CIRCUIT.clear()
         self._orig_client = gateway._client
         self._orig_grace = gateway.GRACE
         self._orig_index = gateway._token_index_cached
@@ -728,7 +729,8 @@ class TestGatewayApi(unittest.TestCase):
     def test_stream_upstream_error_is_logged_not_raised(self):
         gateway._client = _FakeClient(chunks=[b'{"error":{"message":"boom"}}'], stream_status=500)
         r = self._post_chat(stream=True)
-        self.assertEqual(r.status_code, 200)  # SSE 已开流，错误以 data 帧下发
+        self.assertEqual(r.status_code, 500)
+        self.assertEqual(r.json()["error"]["code"], 500)
         rows = log_store.query()
         self.assertEqual(len(rows), 1, "上游报错也必须留一条日志")
         self.assertEqual(rows[0]["status"], 500)  # 真实上游状态码，不再硬编码 502
@@ -742,11 +744,10 @@ class TestGatewayApi(unittest.TestCase):
             stream_status=503,
         )
         r = self._post_chat(stream=True)
-        self.assertEqual(r.status_code, 200)
-        self.assertIn('"code": 503', r.text)
+        self.assertEqual(r.status_code, 503)
+        self.assertEqual(r.json()["error"]["code"], 503)
         self.assertIn("overloaded_error", r.text)
         self.assertIn("上游服务过载", r.text)  # 中文化说明已同步给下游
-        self.assertIn("data: [DONE]", r.text)
         row = log_store.query()[0]
         self.assertEqual(row["status"], 503)
         self.assertEqual(row["error_type"], "overloaded_error")
@@ -759,7 +760,8 @@ class TestGatewayApi(unittest.TestCase):
             stream_status=429,
         )
         r = self._post_chat(stream=True)
-        self.assertIn('"code": 429', r.text)
+        self.assertEqual(r.status_code, 429)
+        self.assertEqual(r.json()["error"]["code"], 429)
         row = log_store.query()[0]
         self.assertEqual(row["status"], 429)
         self.assertEqual(row["error_type"], "rate_limit_error")
@@ -1180,8 +1182,8 @@ class TestDeletedKeysFiltered(unittest.TestCase):
         self.assertEqual(d_resp.status_code, 200)
         self.assertEqual(len(gateway.token_store.list_all()), 0)
 
-    def test_model_consecutive_errors_trigger_cooldown(self):
-        gateway._MODEL_CIRCUIT.clear()
+    def test_model_consecutive_errors_do_not_block_later_requests(self):
+        self.assertFalse(hasattr(gateway, "_MODEL_CIRCUIT"))
         gateway.token_store.clear()
         gateway.token_store.seed_for_test(KEY.removeprefix("Bearer "), name="cd-friend")
         orig_client = gateway._client
@@ -1193,7 +1195,7 @@ class TestDeletedKeysFiltered(unittest.TestCase):
                 status=503,
             )
             client = TestClient(gateway.app, base_url=ADMIN_HOST)
-            for _ in range(gateway._MODEL_ERR_THRESHOLD):
+            for _ in range(5):
                 r = client.post(
                     "/v1/chat/completions",
                     headers={"Authorization": KEY},
@@ -1201,16 +1203,9 @@ class TestDeletedKeysFiltered(unittest.TestCase):
                 )
                 self.assertEqual(r.status_code, 503)
 
-            blocked = client.post(
-                "/v1/chat/completions",
-                headers={"Authorization": KEY},
-                json={"model": "gemini-3.8-flash", "messages": [{"role": "user", "content": "hi"}]},
-            )
-            self.assertEqual(blocked.status_code, 429)
-            self.assertIn("Retry-After", blocked.headers)
-            self.assertIn("秒后重试", blocked.json()["error"]["message"])
+                self.assertNotEqual(r.json()["error"]["type"], "model_cooldown")
+            self.assertEqual(gateway._client.request_count, 5)
 
-            # 下游可通过 /my 和 /__gateway/my-quota 查询自己密钥的额度与冷却状态
             my_page = client.get("/my")
             self.assertEqual(my_page.status_code, 200)
             self.assertIn("我的 API 额度查询", my_page.text)
@@ -1241,7 +1236,6 @@ class TestDeletedKeysFiltered(unittest.TestCase):
             self.assertEqual(q_st.status_code, 200)
             self.assertIn("cd-friend", q_st.text)
         finally:
-            gateway._MODEL_CIRCUIT.clear()
             gateway._client = orig_client
             gateway.quota_store.consume = orig_consume
 

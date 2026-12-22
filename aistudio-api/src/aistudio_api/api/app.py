@@ -275,135 +275,7 @@ async def lifespan(_app: FastAPI):
             upgraded_count,
         )
 
-    def _is_standby_peer_node() -> bool:
-        """热备副机严禁在后台主动刷 RotateCookies，防止双机异地并发重放同一 PSIDTS 链条导致全池掉线。"""
-        if os.getenv("AISTUDIO_STANDBY_NO_ROTATE", "").strip() in ("1", "true", "True"):
-            return True
-        node_id = os.getenv("GATEWAY_NODE_ID", "").strip()
-        peer_role = os.getenv("GATEWAY_PEER_ROLE", "").strip().lower()
-        peer_url = os.getenv("GATEWAY_PEER_URL", "").strip()
-        if not peer_url and peer_role != "secondary":
-            return False
-        try:
-            import sqlite3
-            from aistudio_api.config import resolve_data_dir
-
-            gw_db = resolve_data_dir().resolve().parent / "gateway" / "egg_relay.db"
-            if gw_db.is_file():
-                with sqlite3.connect(f"file:{gw_db}?mode=ro", uri=True, timeout=1.5) as conn:
-                    row = conn.execute(
-                        "SELECT value FROM system_settings WHERE key='cluster_primary_node' LIMIT 1"
-                    ).fetchone()
-                    primary = str(row[0] or "").strip() if row else ""
-                    if primary and node_id:
-                        return primary != node_id
-        except Exception:
-            pass
-        return peer_role == "secondary"
-
-    async def _cookie_rotation_loop() -> None:
-        """单主节点低频巡检与滚动凭据维护（热备节点自动跳过，防双机并发重放冲突）。"""
-        import httpx
-
-        from aistudio_api.infrastructure.account.cookie_parser import (
-            compute_session_anchor,
-            load_cookies_from_auth_file,
-            verify_makersuite_auth,
-        )
-
-        await asyncio.sleep(5.0)
-        while True:
-            try:
-                if _is_standby_peer_node():
-                    await asyncio.sleep(60.0)
-                    continue
-                now_ts = time.time()
-                seen_anchors: set[tuple[str, str]] = set()
-                accounts = account_store.list_accounts()
-                rotated = False
-                async with httpx.AsyncClient(
-                    timeout=15.0,
-                    proxy=settings.proxy_url,
-                    trust_env=not bool(settings.proxy_url),
-                    follow_redirects=False,
-                ) as rot_client:
-                    for acc in accounts:
-                        if not acc.enabled:
-                            continue
-                        st = rotator.get_account_stats(acc.id)
-                        if st and st.session_expired:
-                            continue
-                        cookie_id = acc.cookie_id or ""
-                        last_rot = acc.last_rotated_at or 0.0
-                        if last_rot and (now_ts - last_rot < 540.0):
-                            continue
-                        apath = account_store.get_auth_path(acc.id)
-                        cdict = load_cookies_from_auth_file(apath) if apath else {}
-                        if not cdict:
-                            logger.warning("账号 %s 缺少 Cookie，跳过本次轮换", acc.id)
-                            continue
-                        # 同源 Cookie 不同导入代际分别轮换，且在异步操作前保存代际。
-                        anchor = compute_session_anchor(cdict)
-                        if anchor:
-                            session_key = (anchor, cookie_id)
-                            if session_key in seen_anchors:
-                                continue
-                            seen_anchors.add(session_key)
-                        if rotated and "pytest" not in sys.modules:
-                            await asyncio.sleep(1.5)
-                        rotated = True
-                        rot_res = await account_service.rotate_account_cookies(
-                            acc.id, client.session, client=rot_client
-                        )
-                        if rot_res.get(
-                            "stale"
-                        ) is True or not account_service.is_cookie_generation_current(
-                            acc.id, cookie_id
-                        ):
-                            continue
-                        status_code = rot_res.get("status", 0)
-                        has_explicit_updated = "updated" in rot_res
-                        psidts_updated = bool(
-                            {"__Secure-1PSIDTS", "__Secure-3PSIDTS"}
-                            & set(rot_res.get("updated") or [])
-                        )
-                        need_verify = (
-                            status_code == 401
-                            or rot_res.get("skipped") == "missing_seed"
-                            or (has_explicit_updated and not psidts_updated)
-                        )
-                        if need_verify:
-                            latest_cookies = (
-                                rot_res["cookies"]
-                                if isinstance(rot_res.get("cookies"), dict)
-                                else cdict
-                            )
-                            alive, rpc_code, rpc_reason = await verify_makersuite_auth(
-                                latest_cookies,
-                                auth_user=acc.auth_user or "0",
-                                client=rot_client,
-                            )
-                            if not account_service.is_cookie_generation_current(
-                                acc.id, cookie_id
-                            ):
-                                continue
-                            if not alive and (status_code == 401 or rot_res.get("skipped") == "missing_seed" or rpc_code in (401, 403)):
-                                rotator.record_session_expired(acc.id)
-                                logger.warning(
-                                    "账号 %s 认证已过期 (rotate=%s, rpc=%s/%s)，标记需重新登录（保留账号不删除）",
-                                    acc.id,
-                                    status_code,
-                                    rpc_code,
-                                    rpc_reason,
-                                )
-            except asyncio.CancelledError:
-                break
-            except Exception as e:
-                logger.debug("后台 Cookie 轮换巡检异常: %s", e)
-            await asyncio.sleep(60.0)
-
     tier_task = asyncio.create_task(_auto_refresh_tiers())
-    rotate_task = asyncio.create_task(_cookie_rotation_loop())
 
     yield
     logger.info("正在关闭服务")
@@ -421,9 +293,8 @@ async def lifespan(_app: FastAPI):
         openai_compat.save_tool_cache(force=True)
     except Exception as exc:  # noqa: BLE001
         logger.warning("保存工具签名缓存失败: %s", exc)
-    for bg_task in (tier_task, rotate_task):
-        if bg_task and not bg_task.done():
-            bg_task.cancel()
+    if not tier_task.done():
+        tier_task.cancel()
     if client:
         try:
             await client.close()

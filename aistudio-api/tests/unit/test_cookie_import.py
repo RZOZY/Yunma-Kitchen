@@ -402,7 +402,7 @@ async def test_probe_import_activates_first_account_and_registers_in_rotator(
 
     assert response.imported_count == 1
     rotator.add_account.assert_called_once_with("acc_new")
-    rotator.clear_cooldown.assert_called_once_with("acc_new")
+    rotator.clear_cooldown.assert_called_once_with("acc_new", clear_auth_flags=True)
     account_service.activate_account.assert_awaited_once_with(
         "acc_new", gateway_session
     )
@@ -468,8 +468,17 @@ async def test_rotate_google_cookies_and_sibling_sync(tmp_path):
     assert res_skip.get("skipped") == "missing_seed"
 
     # 2. Mock RotateCookies endpoint & session probe
+    import json
+
+    posted = []
+
     def mock_handler(request: httpx.Request) -> httpx.Response:
-        if "RotateCookies" in str(request.url):
+        if request.url.path == "/RotateCookiesPage":
+            return httpx.Response(200, text=page)
+        if request.url.path == "/RotateCookies":
+            posted.append(request.content)
+            assert b"-1234567890" not in request.content
+            assert json.loads(request.content) == [None, "live_dyn_tok_19"]
             assert "LSID=lsid_shared" in request.headers.get("cookie", "")
             return httpx.Response(
                 200,
@@ -496,6 +505,15 @@ async def test_rotate_google_cookies_and_sibling_sync(tmp_path):
 
     mock_client = httpx.AsyncClient(transport=httpx.MockTransport(mock_handler))
     try:
+        for invalid_page in ("<html></html>", "init('-1234567890')"):
+            page = invalid_page
+            skipped = await rotate_google_cookies(
+                {"LSID": "lsid_shared", "SAPISID": "sap1"}, client=mock_client
+            )
+            assert skipped["skipped"] == "missing_dynamic_token"
+            assert not posted
+        page = "<script>init('live_dyn_tok_19')</script>"
+
         # Test session liveness probe
         alive_ok, reason_ok = await probe_aistudio_session(
             {"SID": "live_sid", "SAPISID": "sap1"}, client=mock_client
@@ -556,6 +574,7 @@ async def test_rotate_google_cookies_and_sibling_sync(tmp_path):
         rot_result = await svc.rotate_account_cookies(
             acc_u1.id, session=session, client=mock_client
         )
+        assert len(posted) == 1
         assert rot_result["ok"] is True
         updated_list = rot_result.get("updated")
         assert isinstance(updated_list, list) and "__Secure-1PSIDTS" in updated_list
@@ -573,3 +592,52 @@ async def test_rotate_google_cookies_and_sibling_sync(tmp_path):
         assert session.active_context.cookies["__Secure-1PSIDTS"] == "rotated_ts_999"
     finally:
         await mock_client.aclose()
+
+
+@pytest.mark.parametrize("bad", [
+    "", "deleted", "null", "new; Max-Age=0", "new; Expires=Thu, 01 Jan 1970 00:00:01 GMT",
+])
+def test_core_auth_cookies_survive_invalid_updates(tmp_path, bad):
+    from aistudio_api.infrastructure.account.account_store import AccountStore
+    from aistudio_api.infrastructure.account.cookie_parser import (
+        apply_set_cookies,
+        load_cookies_from_auth_file,
+        merge_cookie_records,
+    )
+
+    names = ("SAPISID", "1PAPISID", "__Secure-1PAPISID", "3PAPISID", "__Secure-3PAPISID")
+    original = {name: f"original-{name}" for name in names}
+    changes = dict.fromkeys(names, bad)
+    cookies = original.copy()
+    assert apply_set_cookies(cookies, [f"{k}={v}" for k, v in changes.items()]) == []
+    assert cookies == original
+
+    store = AccountStore(accounts_dir=tmp_path)
+    acc = store.save_account(name="guard", email=None, storage_state={
+        "cookies": [{"name": k, "value": v} for k, v in original.items()]
+    })
+    path = store.get_auth_path(acc.id)
+    merged = merge_cookie_records(path, changes)
+    assert {c["name"]: c["value"] for c in merged["cookies"]} == original
+    assert store.update_account_cookies(acc.id, new_cookies=changes) == []
+    assert load_cookies_from_auth_file(path) == original
+
+
+@pytest.mark.parametrize("prefix", ["", "__Secure-"])
+def test_three_part_sapisid_hash_and_tier_headers(monkeypatch, prefix):
+    import hashlib
+
+    from aistudio_api.infrastructure.account import cookie_parser
+
+    monkeypatch.setattr(cookie_parser.time, "time", lambda: 1700000000)
+    cookies = {"SAPISID": "base", prefix + "1PAPISID": "one", prefix + "3PAPISID": "three"}
+    expected = " ".join(
+        f"SAPISID{part}HASH 1700000000_" + hashlib.sha1(
+            f"1700000000 {value} https://aistudio.google.com".encode()
+        ).hexdigest()
+        for part, value in [("", "base"), ("1P", "one"), ("3P", "three")]
+    )
+    assert cookie_parser.calculate_sapisid_hash(cookies) == expected
+    assert "X-AIStudio-G1-Tier" not in build_makersuite_headers(cookies, tier="Free")
+    for tier, header in [("Pro", "TIER1"), ("Ultra", "TIER2")]:
+        assert build_makersuite_headers(cookies, tier=tier)["X-AIStudio-G1-Tier"] == header

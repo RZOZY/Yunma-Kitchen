@@ -240,31 +240,14 @@ async def test_background_rotation_401_marks_expired_only_on_rpc_401_and_never_d
         storage_state=_cookies_state("sid-deadbg"),
         cookie_id="c_bg",
     )
-    # Force rotation due immediately
-    store._registry.accounts[acc.id].last_rotated_at = 1.0
-    store._save_registry(store._registry)
-
     rotator = AccountRotator(store)
-    session = GatewaySession()
-    client = SimpleNamespace(session=session, switch_auth=AsyncMock(), close=AsyncMock())
-    monkeypatch.setattr(
-        service,
-        "rotate_account_cookies",
-        AsyncMock(return_value={"ok": False, "status": 401, "cookies": _cookies_state("sid-deadbg")}),
-    )
-    cycle_finished = asyncio.Event()
-    stay_idle = asyncio.Event()
-    tasks: list[asyncio.Task[object]] = []
-    original_create_task = asyncio.create_task
-
-    async def controlled_sleep(delay):
-        if delay == 5.0:
-            return
-        cycle_finished.set()
-        await stay_idle.wait()
+    client = SimpleNamespace(session=GatewaySession(), switch_auth=AsyncMock(), close=AsyncMock())
+    rotate = AsyncMock()
+    monkeypatch.setattr(service, "rotate_account_cookies", rotate)
+    tasks = []
 
     def capture_task(coro):
-        t = original_create_task(coro)
+        t = asyncio.create_task(coro)
         tasks.append(t)
         return t
 
@@ -283,7 +266,7 @@ async def test_background_rotation_401_marks_expired_only_on_rpc_401_and_never_d
         app_module,
         "asyncio",
         SimpleNamespace(
-            sleep=controlled_sleep,
+            sleep=asyncio.sleep,
             create_task=capture_task,
             Semaphore=asyncio.Semaphore,
             gather=asyncio.gather,
@@ -291,13 +274,14 @@ async def test_background_rotation_401_marks_expired_only_on_rpc_401_and_never_d
         ),
     )
 
-    try:
-        async with app_module.lifespan(app_module.app):
-            await asyncio.wait_for(cycle_finished.wait(), timeout=2.0)
-            # Account is RETAINED on disk & registry, only marked session_expired!
-            assert service.get_account(acc.id) is not None
-            assert rotator.get_account_stats(acc.id).session_expired is True
-    finally:
-        for t in tasks:
-            t.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+    monkeypatch.setattr(cookie_parser, "probe_account_benefit_tier", AsyncMock(return_value="Free"))
+    path = store.get_auth_path(acc.id)
+    before = path.read_bytes()
+    async with app_module.lifespan(app_module.app):
+        assert [task.get_coro().__name__ for task in tasks] == ["_auto_refresh_tiers"]
+        await asyncio.wait_for(tasks[0], timeout=2)
+        cookie_parser.verify_makersuite_auth.assert_awaited_once()
+        rotate.assert_not_awaited()
+        assert rotator.get_account_stats(acc.id).session_expired is True
+        assert service.get_account(acc.id).enabled
+        assert path.read_bytes() == before

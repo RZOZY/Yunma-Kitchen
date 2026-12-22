@@ -925,17 +925,23 @@ def test_round8_ultra_tier_protection_concurrency_slot_401_guard_and_hot_reload(
         u_st = rotator.get_account_stats(ultra.id)
         assert u_st is not None and u_st.session_expired is False
 
-        # 5. Auth403RetryManager stage 5 cools down persistent 403 no-permission account for 1h
+        # 5. Level 3 retries once with a fresh signer, then expires the failed account.
         pro2_ctx = await account_orchestrator.ensure_active_account(0, model="gemini-3.8-flash")
         assert pro2_ctx is not None
         _, target_403_id = gemini._request_account(pro2_ctx)
         assert target_403_id in {pro1.id, pro2.id}
         mgr = gemini.Auth403RetryManager()
         err_403 = AuthError("HTTP 403: The caller does not have permission")
-        for _ in range(5):
-            assert await mgr.handle_403(err_403, model="gemini-3.8-flash", client=client, request_ctx=pro2_ctx) is True
-        assert rotator.is_account_available(target_403_id, "gemini-3.8-flash") is False
-        rotator.clear_cooldown(target_403_id)
+        options = dict(model="gemini-3.8-flash", client=client, request_ctx=pro2_ctx)
+        assert await mgr.handle_403(err_403, **options) is True
+        assert mgr.force_recreate_signer and mgr.pinned_ctx is pro2_ctx
+        assert not rotator.get_account_stats(target_403_id).session_expired
+        assert await mgr.handle_403(err_403, **options) is True
+        assert not mgr.force_recreate_signer
+        assert rotator.get_account_stats(target_403_id).session_expired
+        assert svc.get_active_account().id != target_403_id
+        assert not rotator.is_account_available(target_403_id, "gemini-3.8-flash")
+        rotator.clear_cooldown(target_403_id, clear_auth_flags=True)
         assert rotator.is_account_available(target_403_id, "gemini-3.8-flash") is True
 
         # 6. reload_accounts revives stale session_expired account & prunes orphan waa_workers
@@ -1130,7 +1136,7 @@ def test_round9_v106_six_models_capacity_round_robin_and_geo_headers(
         r_accs = tc.get("/__zy/admin/accounts")
         assert r_accs.status_code == 200
         acc_item = r_accs.json()["accounts"][0]
-        assert acc_item["health_state"] == "verify_required"
+        assert acc_item["health_state"] == "verification_required"
         assert acc_item["in_flight"] == 1
 
         r_cap = tc.put("/__zy/admin/pool-capacity", json={"per_account_concurrency": 4, "resident_workers": 2, "max_workers": 4})
@@ -1152,6 +1158,8 @@ def test_round10_v107_anti_dbsc_dynamic_rotate_and_maintenance_close(
     assert "BoundSessionCredentialsKillSwitch" in ps1
     assert "DeviceBoundSessions," in ps1
     assert "Network.enableDeviceBoundSessions" in ps1
+    assert "Target.setDiscoverTargets" in ps1
+    assert "Target.setAutoAttach" in ps1
     assert "Firefox/152.0" in ps1
 
     # Verify dynamic 2-step RotateCookiesPage -> RotateCookies token extraction

@@ -201,54 +201,31 @@ async def test_auth_failure_is_attributed_to_its_request_context(monkeypatch):
     assert expired == [account_a.id]
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("rotation_status", [401, 200])
-async def test_old_background_probe_cannot_expire_new_generation(
-    monkeypatch, rotation_status
-):
+def _mock_startup_refresh(monkeypatch, accounts, probe):
     from aistudio_api.application import account_rotator, account_service
     from aistudio_api.infrastructure.account import account_store, cookie_parser
     from aistudio_api.infrastructure.waa import daemon
 
-    account = _account("acc_a", "cookie_old")
-    cookies = {"SID": "synthetic_sid", "__Secure-1PSIDTS": "synthetic_ts"}
+    cookies = {"SID": "synthetic_shared_sid", "__Secure-1PSIDTS": "synthetic_ts"}
     store = MagicMock()
-    store.list_accounts.return_value = [account]
+    store.list_accounts.return_value = accounts
     store.get_active_auth_path.return_value = None
-    store.get_auth_path.return_value = Path("virtual/acc_a/auth.json")
-    service = _service([account], account.id)
-    service.rotate_account_cookies.return_value = {
-        "ok": rotation_status == 200,
-        "status": rotation_status,
-        "cookies": cookies,
-    }
+    store.get_auth_path.side_effect = lambda account_id: (
+        Path("virtual") / account_id / "auth.json"
+    )
+    service = _service(accounts, "acc_a")
     rotator = MagicMock()
     rotator.get_account_stats.return_value = SimpleNamespace(session_expired=False)
     client = MagicMock()
     client.close = AsyncMock()
-    probe_started = asyncio.Event()
-    finish_probe = asyncio.Event()
-    cycle_finished = asyncio.Event()
-    stay_idle = asyncio.Event()
-    tasks: list[asyncio.Task[object]] = []
-    original_create_task = asyncio.create_task
-
-    async def probe(*_args, **_kwargs):
-        probe_started.set()
-        await finish_probe.wait()
-        return False, "signed_out"
-
-    async def controlled_sleep(delay):
-        if delay == 5.0:
-            return
-        cycle_finished.set()
-        await stay_idle.wait()
+    tasks = []
 
     def capture_task(coroutine):
-        task = original_create_task(coroutine)
+        task = asyncio.create_task(coroutine)
         tasks.append(task)
         return task
 
+    monkeypatch.setattr(cookie_parser, "verify_makersuite_auth", probe)
     monkeypatch.setattr(daemon, "ensure_signer_ready", AsyncMock())
     monkeypatch.setattr(daemon, "stop_signer_daemon", AsyncMock())
     monkeypatch.setattr(account_store, "AccountStore", lambda: store)
@@ -258,32 +235,44 @@ async def test_old_background_probe_cannot_expire_new_generation(
     monkeypatch.setattr(
         cookie_parser, "load_cookies_from_auth_file", lambda _path: dict(cookies)
     )
-    monkeypatch.setattr(cookie_parser, "probe_aistudio_session", probe)
-    # 只替换应用模块的引用，避免第三方模块在导入时捕获测试中的 sleep。
     monkeypatch.setattr(
         app_module,
         "asyncio",
         SimpleNamespace(
-            sleep=controlled_sleep,
+            sleep=asyncio.sleep,
             create_task=capture_task,
             Semaphore=asyncio.Semaphore,
             gather=asyncio.gather,
             CancelledError=asyncio.CancelledError,
         ),
     )
+    return tasks, service, rotator
 
-    try:
-        async with app_module.lifespan(app_module.app):
-            await asyncio.wait_for(probe_started.wait(), timeout=2.0)
-            # 旧探活尚未结束时模拟重新导入，确保结果携带旧代际。
-            account.cookie_id = "cookie_new"
-            finish_probe.set()
-            await asyncio.wait_for(cycle_finished.wait(), timeout=2.0)
-            rotator.record_session_expired.assert_not_called()
-    finally:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rpc_status", [401, 403])
+async def test_old_background_probe_cannot_expire_new_generation(monkeypatch, rpc_status):
+    account = _account("acc_a", "cookie_old")
+    probe_started = asyncio.Event()
+    finish_probe = asyncio.Event()
+
+    async def probe(*_args, **_kwargs):
+        probe_started.set()
+        await finish_probe.wait()
+        return False, rpc_status, "signed_out"
+
+    tasks, service, rotator = _mock_startup_refresh(monkeypatch, [account], probe)
+    async with app_module.lifespan(app_module.app):
+        assert [task.get_coro().__name__ for task in tasks] == ["_auto_refresh_tiers"]
+        await asyncio.wait_for(probe_started.wait(), timeout=2)
+        account.cookie_id = "cookie_new"
+        finish_probe.set()
+        await asyncio.wait_for(tasks[0], timeout=2)
+
+    service.is_cookie_generation_current.assert_called_once_with(account.id, "cookie_old")
+    service.rotate_account_cookies.assert_not_called()
+    rotator.record_session_expired.assert_not_called()
+    assert account.cookie_id == "cookie_new"
 
 
 @pytest.mark.asyncio
@@ -454,80 +443,21 @@ async def test_legacy_auth_handler_without_context_preserves_expiration_behavior
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "cookie_ids,expected_ids",
-    [
-        (("cookie_a", "cookie_b"), ["acc_a", "acc_b"]),
-        (("cookie_a", "cookie_a"), ["acc_a"]),
-    ],
-)
-async def test_background_rotation_respects_cookie_generation_groups(
-    monkeypatch, cookie_ids, expected_ids
-):
-    from aistudio_api.application import account_rotator, account_service
-    from aistudio_api.infrastructure.account import account_store, cookie_parser
-    from aistudio_api.infrastructure.waa import daemon
-
+@pytest.mark.parametrize("cookie_ids", [("cookie_a", "cookie_b"), ("cookie_a", "cookie_a")])
+async def test_background_rotation_respects_cookie_generation_groups(monkeypatch, cookie_ids):
     accounts = [_account("acc_a", cookie_ids[0]), _account("acc_b", cookie_ids[1])]
-    cookies = {"SID": "synthetic_shared_sid", "__Secure-1PSIDTS": "synthetic_ts"}
-    store = MagicMock()
-    store.list_accounts.return_value = accounts
-    store.get_active_auth_path.return_value = None
-    store.get_auth_path.side_effect = lambda account_id: (
-        Path("virtual") / account_id / "auth.json"
-    )
-    service = _service(accounts, "acc_a")
-    service.rotate_account_cookies.return_value = {"ok": False, "status": 0}
-    rotator = MagicMock()
-    rotator.get_account_stats.return_value = SimpleNamespace(session_expired=False)
-    client = MagicMock()
-    client.close = AsyncMock()
-    cycle_finished = asyncio.Event()
-    stay_idle = asyncio.Event()
-    tasks: list[asyncio.Task[object]] = []
-    original_create_task = asyncio.create_task
+    probe = AsyncMock(return_value=(True, 200, "ok"))
+    tasks, service, rotator = _mock_startup_refresh(monkeypatch, accounts, probe)
 
-    async def controlled_sleep(delay):
-        if delay == 5.0:
-            return
-        cycle_finished.set()
-        await stay_idle.wait()
+    async with app_module.lifespan(app_module.app):
+        assert [task.get_coro().__name__ for task in tasks] == ["_auto_refresh_tiers"]
+        await asyncio.wait_for(tasks[0], timeout=2)
 
-    def capture_task(coroutine):
-        task = original_create_task(coroutine)
-        tasks.append(task)
-        return task
-
-    monkeypatch.setattr(daemon, "ensure_signer_ready", AsyncMock())
-    monkeypatch.setattr(daemon, "stop_signer_daemon", AsyncMock())
-    monkeypatch.setattr(account_store, "AccountStore", lambda: store)
-    monkeypatch.setattr(account_service, "AccountService", lambda _store: service)
-    monkeypatch.setattr(account_rotator, "init_rotator", lambda _store: rotator)
-    monkeypatch.setattr(app_module, "AIStudioClient", lambda: client)
-    monkeypatch.setattr(
-        cookie_parser, "load_cookies_from_auth_file", lambda _path: dict(cookies)
-    )
-    monkeypatch.setattr(
-        app_module,
-        "asyncio",
-        SimpleNamespace(
-            sleep=controlled_sleep,
-            create_task=capture_task,
-            Semaphore=asyncio.Semaphore,
-            gather=asyncio.gather,
-            CancelledError=asyncio.CancelledError,
-        ),
-    )
-    try:
-        async with app_module.lifespan(app_module.app):
-            await asyncio.wait_for(cycle_finished.wait(), timeout=2.0)
-            called_ids = [
-                call.args[0] for call in service.rotate_account_cookies.await_args_list
-            ]
-            # 同源不同代际全部轮换，同源同代际只执行一次。
-            assert called_ids == expected_ids
-            rotator.record_session_expired.assert_not_called()
-    finally:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+    assert probe.await_count == 2
+    checks = service.is_cookie_generation_current.call_args_list
+    assert sorted(check.args for check in checks) == [
+        ("acc_a", cookie_ids[0]), ("acc_b", cookie_ids[1]),
+    ]
+    service.rotate_account_cookies.assert_not_called()
+    rotator.record_session_expired.assert_not_called()
+    assert tuple(account.cookie_id for account in accounts) == cookie_ids

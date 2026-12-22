@@ -213,7 +213,12 @@ class LocalSignerProcess:
             prune_orphan_waa_workers()
         state_dir = resolve_data_dir() / "waa_workers"
         state_dir.mkdir(parents=True, exist_ok=True)
-        cmd = [str(bin_path), "-state-dir", str(state_dir)]
+        from aistudio_api.infrastructure.gateway.model_defaults import (
+            get_pool_capacity_settings,
+        )
+
+        cmd = [str(bin_path), "-state-dir", str(state_dir),
+               "-max-workers", str(get_pool_capacity_settings()["max_workers"])]
 
         proxy = (
             settings.proxy_url
@@ -514,6 +519,10 @@ class SignerProcessPool:
             self.max_workers = max_workers
             self.startup_concurrency = max(1, startup_concurrency)
             self._condition.notify_all()
+
+        if self._shared.is_running:
+            with contextlib.suppress(Exception):
+                await self._shared.request("pool.resize", {"maxWorkers": max_workers}, timeout=5.0)
 
     async def _reserve(self, key: str, *, force_cold: bool = False) -> bool:
         async with self._condition:

@@ -65,6 +65,7 @@ def notify_capacity_change() -> None:
 async def acquire_account_generation_slot(account_id: str | None) -> AsyncIterator[None]:
     """Keep active leases counted across limit changes, including a live shrink."""
     global _queue_loop
+    check_region_emergency()
     if not account_id:
         yield
         return
@@ -83,6 +84,7 @@ async def acquire_account_generation_slot(account_id: str | None) -> AsyncIterat
             "message": "当前模型并发队列繁忙，请稍后重试。",
             "type": "rate_limit_exceeded",
         }) from exc
+    check_region_emergency()
     queue.active += 1
     rotator = runtime_state.rotator
     try:
@@ -149,6 +151,7 @@ async def _ensure_bound_account(
 ) -> bool:
     """持有切号锁时完成实际会话交接，并验证激活结果。"""
     global _last_switch_time
+    check_region_emergency()
     if not force_refresh and _is_session_bound_to_account(account_id):
         return True
     account_service = runtime_state.account_service
@@ -189,7 +192,17 @@ def _clone_active_session_context() -> SessionContext | None:
         tier=ctx.tier,
         cookies=dict(ctx.cookies),
         cookie_id=ctx.cookie_id,
+        account_id=ctx.account_id,
     )
+
+
+def check_region_emergency() -> None:
+    rotator = runtime_state.rotator
+    if getattr(rotator, "region_emergency_stop", False) is True:
+        raise HTTPException(503, detail={
+            "type": "region_blocked", "message": rotator.region_emergency_reason,
+            **rotator.region_status(),
+        })
 
 
 async def _try_switch_account_with_context(
@@ -198,10 +211,12 @@ async def _try_switch_account_with_context(
     required_tiers: tuple[str, ...] | list[str] | None = None,
     *,
     is_session_expired: bool = False,
+    immediate: bool = False,
     expected_cookie_id: str | None = None,
 ) -> tuple[bool, SessionContext | None]:
     """尝试切换到下一个对目标 model 可用的账号，并在锁内原子返回隔离的 SessionContext。"""
     global _last_switch_time
+    check_region_emergency()
     entry_time = time.time()
 
     if model and not required_tiers:
@@ -220,16 +235,12 @@ async def _try_switch_account_with_context(
     )
 
     async with _get_switch_lock():
+        check_region_emergency()
         rotator = runtime_state.rotator
         account_service = runtime_state.account_service
         client = runtime_state.client
 
-        if (
-            rotator is None
-            or account_service is None
-            or client is None
-            or client.session is None
-        ):
+        if rotator is None or account_service is None:
             _clear_gateway_context()
             return False, None
 
@@ -267,11 +278,14 @@ async def _try_switch_account_with_context(
         if failed_account_id and is_session_expired:
             rotator.record_session_expired(failed_account_id, model=model)
 
+        if client is None or client.session is None:
+            return False, None
+
         # 双重检查 1：如果已有并发协程在 entry_time 之后完成切号或在位自愈刷新，且当前账号对该模型可用，则直接复用
         if (
             _last_switch_time >= entry_time
             and current_id
-            and (not is_session_expired or current_id != failed_account_id)
+            and (not (immediate or is_session_expired) or current_id != failed_account_id)
             and (
                 not allowed_tier_keys
                 or (
@@ -311,7 +325,7 @@ async def _try_switch_account_with_context(
             )
             ok = await _ensure_bound_account(current_id)
             return ok, (_clone_active_session_context() if ok else None)
-        if not is_session_expired:
+        if not is_session_expired and not immediate:
             interval = float(get_pool_capacity_settings()["min_switch_interval_sec"])
             remaining = interval - (time.time() - _last_switch_time)
             if interval > 0 and remaining > 0:
@@ -323,6 +337,9 @@ async def _try_switch_account_with_context(
             required_tiers=required_tiers,
             is_session_expired=is_session_expired,
         )
+        check_region_emergency()
+        if immediate and next_account and next_account.id == failed_account_id:
+            return False, None
         if next_account is None:
             if is_session_expired:
                 logger.error(
@@ -345,7 +362,6 @@ async def _try_switch_account_with_context(
         ):
             activated = await _ensure_bound_account(next_account.id, force_refresh=True)
             if activated:
-                rotator.clear_cooldown(next_account.id, model=model)
                 _last_switch_time = time.time()
                 logger.info(
                     "切换账号: %s -> %s (tier=%s), model=%s",
@@ -371,7 +387,6 @@ async def _try_switch_account_with_context(
             )
             activated = await _ensure_bound_account(current_id, force_refresh=True)
             if activated:
-                rotator.clear_cooldown(current_id, model=model)
                 _last_switch_time = time.time()
             return activated, (_clone_active_session_context() if activated else None)
         if (
@@ -398,6 +413,7 @@ async def try_switch_account(
     required_tiers: tuple[str, ...] | list[str] | None = None,
     *,
     is_session_expired: bool = False,
+    immediate: bool = False,
     expected_cookie_id: str | None = None,
 ) -> bool:
     """尝试切换到下一个对目标 model 可用的账号。防止并发级联切号。"""
@@ -406,6 +422,7 @@ async def try_switch_account(
         failed_account_id=failed_account_id,
         required_tiers=required_tiers,
         is_session_expired=is_session_expired,
+        immediate=immediate,
         expected_cookie_id=expected_cookie_id,
     )
     return ok
@@ -448,8 +465,7 @@ async def ensure_active_account(
     attempt: int, model: str | None = None
 ) -> SessionContext | None:
     """每次尝试核对真实会话绑定并返回 SessionContext 快照，权益不足时抢切，无可用账号时立即拒绝。"""
-    from fastapi import HTTPException
-
+    check_region_emergency()
     account_svc = runtime_state.account_service
     rotator = runtime_state.rotator
     current = account_svc.get_active_account() if account_svc else None
@@ -459,7 +475,7 @@ async def ensure_active_account(
     if model:
         from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
 
-        if model_discovery.is_paid_model(model):
+        if model_discovery.get_required_tiers(model) or model_discovery.is_paid_model(model):
             req_tier = model_discovery.get_required_tier(model)
             req_tiers = model_discovery.get_required_tiers(model)
             from aistudio_api.infrastructure.account.cookie_parser import (
@@ -523,6 +539,7 @@ async def ensure_active_account(
     ):
         # 动态按模型选号（额度均衡 / 最少使用 / 分模型轮换）：取号、绑定与独立快照均在切号锁内原子完成
         async with _get_switch_lock():
+            check_region_emergency()
             latest = account_svc.get_active_account() if account_svc else None
             best = await rotator.get_next_account(
                 model=model,
@@ -550,6 +567,7 @@ async def ensure_active_account(
 
     if current is not None and rotator is not None:
         async with _get_switch_lock():
+            check_region_emergency()
             from aistudio_api.infrastructure.account.cookie_parser import (
                 normalize_benefit_tier,
             )

@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import json
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
@@ -309,8 +309,8 @@ async def test_case_insensitive_http2_headers_deduplicated_on_wire():
 
 
 @pytest.mark.asyncio
-async def test_403_manager_sets_force_recreate_on_stage3_and_5():
-    """Issue #16: Auth403RetryManager triggers force_recreate_signer on attempt 3 and 5."""
+async def test_403_manager_rebuilds_once_without_replay(monkeypatch):
+    monkeypatch.setattr(gemini.runtime_state, "account_service", None)
     manager = gemini.Auth403RetryManager()
     mock_client = MagicMock(spec=AIStudioClient)
     manager.current_prepared = PreparedRequest(
@@ -319,22 +319,12 @@ async def test_403_manager_sets_force_recreate_on_stage3_and_5():
     err = AuthError("Permission denied")
 
     assert await manager.handle_403(err, model="gemini-4-carbon", client=mock_client)
-    assert manager.force_recreate_signer is False
-    assert await manager.handle_403(err, model="gemini-4-carbon", client=mock_client)
-    assert manager.force_recreate_signer is False
-    assert await manager.handle_403(err, model="gemini-4-carbon", client=mock_client)
     assert manager.force_recreate_signer is True
-    assert await manager.handle_403(err, model="gemini-4-carbon", client=mock_client)
+    assert manager.current_prepared is None
+    with pytest.raises(gemini.HTTPException) as error:
+        await manager.handle_403(err, model="gemini-4-carbon", client=mock_client)
+    assert error.value.status_code == 403
     assert manager.force_recreate_signer is False
-    with patch(
-        "aistudio_api.application.api_service_gemini.try_switch_account",
-        new_callable=AsyncMock,
-        return_value=True,
-    ):
-        assert await manager.handle_403(
-            err, model="gemini-4-carbon", client=mock_client
-        )
-        assert manager.force_recreate_signer is True
 
 
 @pytest.mark.asyncio

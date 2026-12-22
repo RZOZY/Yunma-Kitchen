@@ -345,7 +345,7 @@ def test_list_models_includes_decision_and_quota_family_cooldowns(
         name="acc1", email="u1@test.com", storage_state={"cookies": []}
     )
     rotator = AccountRotator(store)
-    rotator.record_rate_limited(acc.id, model="gemini-3.8-flash")
+    rotator.record_rate_limited(acc.id, model="gemini-3.8-flash", message="daily quota")
 
     assert rotator.is_account_available(acc.id, model="gemini-3.8-flash") is False
     assert rotator.is_account_available(acc.id, model="gemini-flash-latest") is False

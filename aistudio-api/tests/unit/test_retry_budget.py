@@ -143,11 +143,11 @@ async def test_transport_failures_do_not_use_auth_retry_budget(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-async def test_auth_replays_do_not_consume_transport_budget(request_runtime, stream):
+async def test_auth_rebuild_does_not_consume_transport_budget(request_runtime, stream):
     output = ModelOutput(candidates=[Candidate(text="synthetic_ok", finish_reason=1)])
     _set_outcomes(
         request_runtime.client,
-        [AuthError("synthetic forbidden")] * 2
+        [AuthError("synthetic forbidden")]
         + [TransportError("synthetic ReadTimeout")] * (gemini.MAX_RETRIES - 1)
         + [output],
     )
@@ -161,7 +161,7 @@ async def test_auth_replays_do_not_consume_transport_budget(request_runtime, str
     else:
         assert isinstance(result, GeminiGenerateContentResponse)
         assert result.candidates[0].content.parts[0].text == "synthetic_ok"
-    assert _generation_calls(request_runtime.client, stream) == gemini.MAX_RETRIES + 2
+    assert _generation_calls(request_runtime.client, stream) == gemini.MAX_RETRIES + 1
     assert request_runtime.switch.await_count == gemini.MAX_RETRIES - 1
 
 
@@ -173,20 +173,14 @@ async def test_interleaved_auth_and_transport_exhaustion_keeps_transport_error(
     failure = TransportError("synthetic final ReadTimeout")
     _set_outcomes(
         request_runtime.client,
-        [
-            error
-            for _ in range(gemini.MAX_RETRIES)
-            for error in (AuthError("synthetic forbidden"), failure)
-        ],
+        [failure, AuthError("synthetic forbidden"), *([failure] * (gemini.MAX_RETRIES - 1))],
     )
 
     error = await _error(request_runtime, stream)
 
     assert error == {"code": 502, "message": str(failure), "status": "UNAVAILABLE"}
-    assert _generation_calls(request_runtime.client, stream) == 2 * gemini.MAX_RETRIES
-    # 当 403 累计满 5 次时切号一次，加上前 (MAX_RETRIES - 1) 次传输失败的切号。
-    auth_switches = 1 if gemini.MAX_RETRIES >= gemini.AUTH_403_MAX_RETRIES else 0
-    assert request_runtime.switch.await_count == (gemini.MAX_RETRIES - 1) + auth_switches
+    assert _generation_calls(request_runtime.client, stream) == gemini.MAX_RETRIES + 1
+    assert request_runtime.switch.await_count == gemini.MAX_RETRIES - 1
 
 
 @pytest.mark.asyncio
@@ -206,7 +200,8 @@ async def test_auth_only_exhaustion_keeps_permission_denied(request_runtime, str
         _generation_calls(request_runtime.client, stream)
         == gemini.AUTH_403_MAX_RETRIES + 1
     )
-    assert request_runtime.switch.await_count == 1
+    # No account binding exists, so never expire a different global account.
+    request_runtime.switch.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -228,7 +223,8 @@ async def test_other_retry_exhaustion_keeps_last_error(
     code, message, status = gemini.classify_gemini_error_payload(failure)
     assert error == {"code": code, "message": message, "status": status}
     assert code != 429
-    assert _generation_calls(request_runtime.client, stream) == gemini.MAX_RETRIES
+    expected = 1 if isinstance(failure, SessionExpiredError) else gemini.MAX_RETRIES
+    assert _generation_calls(request_runtime.client, stream) == expected
 
 
 @pytest.mark.asyncio

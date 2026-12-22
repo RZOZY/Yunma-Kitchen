@@ -58,9 +58,7 @@ func ParseCookieText(input string) (StorageState, error) {
 	}
 	state.Cookies = cookies
 	now := time.Now()
-	_, hasSAPISID := state.CookieValue("SAPISID", aiStudioOrigin+"/", now)
-	_, has3P := state.CookieValue("__Secure-3PAPISID", aiStudioOrigin+"/", now)
-	if !hasSAPISID && !has3P {
+	if state.SigningAnchor(now) == "" {
 		return StorageState{}, fmt.Errorf("%w SAPISID，请在已登录 AI Studio 的浏览器中导出", ErrLoginCookieMissing)
 	}
 	return state, state.Validate()

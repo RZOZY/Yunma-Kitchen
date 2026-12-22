@@ -1,0 +1,385 @@
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, Request
+
+from .. import routes
+from .context import RouteContext
+
+
+def register_routes(router: APIRouter, deps: RouteContext) -> None:
+    # ------------------------------------------------------------------ Built-in FlClash (Full 5-Module Suite)
+
+    @router.get("/__zy/admin/mihomo/services")
+    async def admin_services(request: Request) -> Any:
+        deny = deps.require_admin_api(request)
+        if deny is not None:
+            return deny
+        return {"ok": True, "services": routes.mihomo_mgr.get_flclash_services_status()}
+
+    @router.post("/__zy/admin/mihomo/services/probe")
+    async def admin_probe_services(request: Request) -> Any:
+        deny = deps.require_admin_api(request)
+        if deny is not None:
+            return deny
+        client = deps.get_http_client()
+        if client is None:
+            return routes.JSONResponse({"detail": "client not ready"}, status_code=503)
+        try:
+            body = await request.json() if await request.body() else {}
+            if not isinstance(body, dict):
+                raise ValueError("无效的探测参数")
+            services = await routes.mihomo_mgr.probe_flclash_services(client, targets=body.get("targets"))
+            return {"ok": True, "services": services}
+        except ValueError as exc:
+            return routes.JSONResponse({"detail": str(exc)}, status_code=400)
+
+    @router.get("/__zy/admin/mihomo/status")
+    async def admin_mihomo_status(request: Request) -> Any:
+        deny = deps.require_admin_api(request)
+        if deny is not None:
+            return deny
+        client = deps.get_http_client()
+        if client is None:
+            return routes.JSONResponse({"detail": "client not ready"}, status_code=503)
+        saved_url = routes.get_store().get_setting("mihomo_subscription_url", "").strip()
+        st = await routes.mihomo_mgr.get_mihomo_status(client, legacy_url_hint=saved_url)
+        st["has_saved_url"] = bool(saved_url or (st.get("profiles", {}).get("count", 0) > 0))
+        return st
+
+    @router.post("/__zy/admin/mihomo/mode")
+    async def admin_mihomo_set_mode(request: Request) -> Any:
+        deny = deps.require_admin_api(request)
+        if deny is not None:
+            return deny
+        client = deps.get_http_client()
+        if client is None:
+            return routes.JSONResponse({"detail": "client not ready"}, status_code=503)
+        body = await request.json()
+        mode = str((body or {}).get("mode") or "").strip().lower()
+        ok, msg = await routes.mihomo_mgr.set_outbound_mode(client, mode)
+        return routes.JSONResponse({"ok": ok, "mode": mode, "message": msg}, status_code=200 if ok else 400)
+
+    @router.get("/__zy/admin/mihomo/profiles")
+    async def admin_mihomo_list_profiles(request: Request) -> Any:
+        deny = deps.require_admin_api(request)
+        if deny is not None:
+            return deny
+        saved_url = routes.get_store().get_setting("mihomo_subscription_url", "").strip()
+        return {"ok": True, **routes.mihomo_mgr.list_profiles(legacy_url_hint=saved_url)}
+
+    @router.post("/__zy/admin/mihomo/profiles/url")
+    async def admin_mihomo_save_url_profile(request: Request) -> Any:
+        deny = deps.require_admin_api(request)
+        if deny is not None:
+            return deny
+        client = deps.get_http_client()
+        if client is None:
+            return routes.JSONResponse({"detail": "client not ready"}, status_code=503)
+        body = await request.json() if (await request.body()) else {}
+        url = str((body or {}).get("url") or "").strip()
+        name = str((body or {}).get("name") or "").strip()
+        pid = str((body or {}).get("id") or "").strip() or None
+        auto_min = int((body or {}).get("auto_update_minutes", 720) or 0)
+        activate = bool((body or {}).get("activate", True))
+        saved_url = routes.get_store().get_setting("mihomo_subscription_url", "").strip()
+        try:
+            res = await routes.mihomo_mgr.save_url_profile(
+                client,
+                url,
+                name=name,
+                profile_id=pid,
+                auto_update_minutes=auto_min,
+                activate=activate,
+                legacy_url_hint=saved_url,
+            )
+            if url.startswith(("http://", "https://")) and "..." not in url:
+                routes.get_store().set_settings({"mihomo_subscription_url": url})
+            return res
+        except Exception as exc:
+            return routes.JSONResponse({"detail": str(exc)}, status_code=400)
+
+    @router.post("/__zy/admin/mihomo/profiles/yaml")
+    async def admin_mihomo_save_yaml_profile(request: Request) -> Any:
+        deny = deps.require_admin_api(request)
+        if deny is not None:
+            return deny
+        client = deps.get_http_client()
+        if client is None:
+            return routes.JSONResponse({"detail": "client not ready"}, status_code=503)
+        body = await request.json()
+        yaml_text = str((body or {}).get("yaml") or "").strip()
+        name = str((body or {}).get("name") or (body or {}).get("title") or "FlClash 本地配置").strip()
+        pid = str((body or {}).get("id") or "").strip() or None
+        activate = bool((body or {}).get("activate", True))
+        saved_url = routes.get_store().get_setting("mihomo_subscription_url", "").strip()
+        try:
+            return await routes.mihomo_mgr.save_yaml_profile(
+                client,
+                yaml_text,
+                name=name,
+                profile_id=pid,
+                activate=activate,
+                legacy_url_hint=saved_url,
+            )
+        except Exception as exc:
+            return routes.JSONResponse({"detail": str(exc)}, status_code=400)
+
+    @router.post("/__zy/admin/mihomo/profiles/refresh-all")
+    async def admin_mihomo_refresh_all_profiles(request: Request) -> Any:
+        deny = deps.require_admin_api(request)
+        if deny is not None:
+            return deny
+        client = deps.get_http_client()
+        if client is None:
+            return routes.JSONResponse({"detail": "client not ready"}, status_code=503)
+        saved_url = routes.get_store().get_setting("mihomo_subscription_url", "").strip()
+        return await routes.mihomo_mgr.refresh_all_profiles(client, legacy_url_hint=saved_url)
+
+    @router.post("/__zy/admin/mihomo/profiles/{profile_id}/activate")
+    async def admin_mihomo_activate_profile(request: Request, profile_id: str) -> Any:
+        deny = deps.require_admin_api(request)
+        if deny is not None:
+            return deny
+        client = deps.get_http_client()
+        if client is None:
+            return routes.JSONResponse({"detail": "client not ready"}, status_code=503)
+        saved_url = routes.get_store().get_setting("mihomo_subscription_url", "").strip()
+        try:
+            return await routes.mihomo_mgr.activate_profile(client, profile_id, legacy_url_hint=saved_url)
+        except Exception as exc:
+            return routes.JSONResponse({"detail": str(exc)}, status_code=400)
+
+    @router.post("/__zy/admin/mihomo/profiles/{profile_id}/refresh")
+    async def admin_mihomo_refresh_single_profile(request: Request, profile_id: str) -> Any:
+        deny = deps.require_admin_api(request)
+        if deny is not None:
+            return deny
+        client = deps.get_http_client()
+        if client is None:
+            return routes.JSONResponse({"detail": "client not ready"}, status_code=503)
+        saved_url = routes.get_store().get_setting("mihomo_subscription_url", "").strip()
+        try:
+            return await routes.mihomo_mgr.refresh_profile(client, profile_id, legacy_url_hint=saved_url)
+        except Exception as exc:
+            return routes.JSONResponse({"detail": str(exc)}, status_code=400)
+
+    @router.patch("/__zy/admin/mihomo/profiles/{profile_id}")
+    async def admin_mihomo_patch_profile(request: Request, profile_id: str) -> Any:
+        deny = deps.require_admin_api(request)
+        if deny is not None:
+            return deny
+        body = await request.json()
+        try:
+            return await routes.mihomo_mgr.update_profile_metadata(
+                profile_id,
+                name=(body or {}).get("name"),
+                url=(body or {}).get("url"),
+                auto_update_minutes=(body or {}).get("auto_update_minutes"),
+            )
+        except Exception as exc:
+            return routes.JSONResponse({"detail": str(exc)}, status_code=400)
+
+    @router.get("/__zy/admin/mihomo/profiles/{profile_id}/yaml")
+    async def admin_mihomo_get_profile_yaml(request: Request, profile_id: str) -> Any:
+        deny = deps.require_admin_api(request)
+        if deny is not None:
+            return deny
+        saved_url = routes.get_store().get_setting("mihomo_subscription_url", "").strip()
+        try:
+            return {"ok": True, **routes.mihomo_mgr.get_profile_raw_yaml(profile_id, legacy_url_hint=saved_url)}
+        except Exception as exc:
+            return routes.JSONResponse({"detail": str(exc)}, status_code=404)
+
+    @router.delete("/__zy/admin/mihomo/profiles/{profile_id}")
+    async def admin_mihomo_delete_profile(request: Request, profile_id: str) -> Any:
+        deny = deps.require_admin_api(request)
+        if deny is not None:
+            return deny
+        client = deps.get_http_client()
+        if client is None:
+            return routes.JSONResponse({"detail": "client not ready"}, status_code=503)
+        try:
+            result = await routes.mihomo_mgr.delete_profile(client, profile_id)
+            if result.get("ok"):
+                routes.get_store().peer.deleted_file(f"mihomo/profiles/{profile_id}.yaml")
+            return result
+        except Exception as exc:
+            return routes.JSONResponse({"detail": str(exc)}, status_code=400)
+
+    @router.post("/__zy/admin/mihomo/override-rules")
+    async def admin_mihomo_save_override_rules(request: Request) -> Any:
+        deny = deps.require_admin_api(request)
+        if deny is not None:
+            return deny
+        client = deps.get_http_client()
+        if client is None:
+            return routes.JSONResponse({"detail": "client not ready"}, status_code=503)
+        body = await request.json()
+        raw_rules = (body or {}).get("rules")
+        if isinstance(raw_rules, str):
+            rules_list = [ln.strip() for ln in raw_rules.splitlines() if ln.strip()]
+        elif isinstance(raw_rules, list):
+            rules_list = [str(x).strip() for x in raw_rules if str(x).strip()]
+        else:
+            rules_list = []
+        saved_url = routes.get_store().get_setting("mihomo_subscription_url", "").strip()
+        try:
+            return await routes.mihomo_mgr.update_override_rules_and_reload(
+                client, rules_list, legacy_url_hint=saved_url
+            )
+        except Exception as exc:
+            return routes.JSONResponse({"detail": str(exc)}, status_code=400)
+
+    @router.post("/__zy/admin/mihomo/subscribe")
+    async def admin_mihomo_subscribe(request: Request) -> Any:
+        deny = deps.require_admin_api(request)
+        if deny is not None:
+            return deny
+        client = deps.get_http_client()
+        if client is None:
+            return routes.JSONResponse({"detail": "client not ready"}, status_code=503)
+        body = await request.json() if (await request.body()) else {}
+        url = str((body or {}).get("url") or "").strip()
+        name = str((body or {}).get("name") or "").strip()
+        pid = str((body or {}).get("id") or "").strip() or None
+        saved_url = routes.get_store().get_setting("mihomo_subscription_url", "").strip()
+        if not url or url.startswith("***"):
+            url = saved_url
+        if not url:
+            return routes.JSONResponse({"detail": "请先粘贴 FlClash 订阅链接"}, status_code=400)
+        try:
+            res = await routes.mihomo_mgr.save_url_profile(
+                client, url, name=name, profile_id=pid, activate=True, legacy_url_hint=saved_url
+            )
+            if "..." not in url:
+                routes.get_store().set_settings({"mihomo_subscription_url": url})
+            return res
+        except Exception as exc:
+            return routes.JSONResponse({"detail": str(exc)}, status_code=400)
+
+    @router.post("/__zy/admin/mihomo/import-yaml")
+    async def admin_mihomo_import_yaml(request: Request) -> Any:
+        deny = deps.require_admin_api(request)
+        if deny is not None:
+            return deny
+        client = deps.get_http_client()
+        if client is None:
+            return routes.JSONResponse({"detail": "client not ready"}, status_code=503)
+        body = await request.json()
+        yaml_text = str((body or {}).get("yaml") or "").strip()
+        title = str((body or {}).get("title") or (body or {}).get("name") or "FlClash 本地导入配置").strip()
+        pid = str((body or {}).get("id") or "").strip() or None
+        try:
+            return await routes.mihomo_mgr.save_yaml_profile(
+                client, yaml_text, name=title, profile_id=pid, activate=True
+            )
+        except Exception as exc:
+            return routes.JSONResponse({"detail": str(exc)}, status_code=400)
+
+    @router.post("/__zy/admin/mihomo/select")
+    async def admin_mihomo_select(request: Request) -> Any:
+        deny = deps.require_admin_api(request)
+        if deny is not None:
+            return deny
+        client = deps.get_http_client()
+        if client is None:
+            return routes.JSONResponse({"detail": "client not ready"}, status_code=503)
+        body = await request.json()
+        name = str((body or {}).get("name") or "").strip()
+        group = str((body or {}).get("group") or "").strip() or None
+        flush = bool((body or {}).get("flush_connections", False))
+        ok, msg = await routes.mihomo_mgr.select_mihomo_node(client, name, group_name=group)
+        if ok:
+            store = routes.get_store()
+            store.set_settings({"mihomo_selected_node": name})
+            store.peer.schedule_mihomo_action({"op": "select", "name": name, "group": group, "flush": flush})
+            if flush:
+                await routes.mihomo_mgr.close_all_connections(client)
+        return routes.JSONResponse({"ok": ok, "message": msg}, status_code=200 if ok else 400)
+
+    @router.get("/__zy/admin/mihomo/connections")
+    async def admin_mihomo_connections(request: Request, search: str = "") -> Any:
+        deny = deps.require_admin_api(request)
+        if deny is not None:
+            return deny
+        client = deps.get_http_client()
+        if client is None:
+            return routes.JSONResponse({"detail": "client not ready"}, status_code=503)
+        return await routes.mihomo_mgr.get_active_connections(client, search=search)
+
+    @router.delete("/__zy/admin/mihomo/connections/{conn_id}")
+    async def admin_mihomo_close_one_connection(request: Request, conn_id: str) -> Any:
+        deny = deps.require_admin_api(request)
+        if deny is not None:
+            return deny
+        client = deps.get_http_client()
+        if client is None:
+            return routes.JSONResponse({"detail": "client not ready"}, status_code=503)
+        ok, msg = await routes.mihomo_mgr.close_single_connection(client, conn_id)
+        return routes.JSONResponse({"ok": ok, "message": msg}, status_code=200 if ok else 400)
+
+    @router.post("/__zy/admin/mihomo/close-connections")
+    async def admin_mihomo_close_connections(request: Request) -> Any:
+        deny = deps.require_admin_api(request)
+        if deny is not None:
+            return deny
+        client = deps.get_http_client()
+        if client is None:
+            return routes.JSONResponse({"detail": "client not ready"}, status_code=503)
+        ok, msg = await routes.mihomo_mgr.close_all_connections(client)
+        return routes.JSONResponse({"ok": ok, "message": msg}, status_code=200 if ok else 400)
+
+    @router.post("/__zy/admin/mihomo/test-delay")
+    async def admin_mihomo_test_delay(request: Request) -> Any:
+        deny = deps.require_admin_api(request)
+        if deny is not None:
+            return deny
+        client = deps.get_http_client()
+        if client is None:
+            return routes.JSONResponse({"detail": "client not ready"}, status_code=503)
+        body = await request.json() if (await request.body()) else {}
+        target_nodes = (body or {}).get("nodes")
+        group = str((body or {}).get("group") or "").strip() or None
+        test_url = str((body or {}).get("test_url") or routes.mihomo_mgr.DEFAULT_TEST_URL).strip()
+        try:
+            timeout_ms = int((body or {}).get("timeout_ms", 2200))
+        except (ValueError, TypeError, OverflowError):
+            return routes.JSONResponse({"detail": "无效的测速超时"}, status_code=400)
+        node_list = [str(x) for x in target_nodes if str(x).strip()] if isinstance(target_nodes, list) else None
+        group_delays = {}
+        delays = await routes.mihomo_mgr.test_nodes_delay(
+            client,
+            node_names=node_list,
+            group_name=group,
+            test_url=test_url,
+            timeout_ms=timeout_ms,
+            group_delays=group_delays,
+        )
+        if delays:
+            routes.get_store().peer.schedule_mihomo_action({"op": "delays", "delays": delays})
+        return {"ok": True, "delays": delays, "group_delays": group_delays, "tested_count": len(delays)}
+
+    @router.get("/__zy/admin/mihomo/probe-targets")
+    async def admin_mihomo_probe_targets(request: Request) -> Any:
+        deny = deps.require_admin_api(request)
+        if deny is not None:
+            return deny
+        return await routes.mihomo_mgr.probe_ai_targets()
+
+    @router.get("/__zy/admin/mihomo/logs")
+    async def admin_mihomo_logs(
+        request: Request, level: str = "all", search: str = "", limit: int = 150
+    ) -> Any:
+        deny = deps.require_admin_api(request)
+        if deny is not None:
+            return deny
+        return routes.mihomo_mgr.get_mihomo_logs(level=level, search=search, limit=limit)
+
+    @router.post("/__zy/admin/mihomo/logs/clear")
+    async def admin_mihomo_clear_logs(request: Request) -> Any:
+        deny = deps.require_admin_api(request)
+        if deny is not None:
+            return deny
+        return routes.mihomo_mgr.clear_mihomo_logs()

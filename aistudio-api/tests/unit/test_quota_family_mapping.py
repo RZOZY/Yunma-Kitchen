@@ -30,7 +30,7 @@ def test_repeated_family_rows_preserve_every_members_cooldown(
         [_family("shared", "model-a"), _family("shared", "model-b")], monkeypatch
     )
     stats = AccountStats(account_id="acc_quota")
-    stats.record_rate_limited(model="model-a")
+    stats.record_rate_limited(model="model-a", message="daily quota")
 
     assert not stats.is_available("model-a")
     assert not stats.is_available("model-b")
@@ -56,7 +56,7 @@ def test_reassigned_member_does_not_link_unrelated_family_cooldowns(
         monkeypatch,
     )
     stats = AccountStats(account_id="acc_quota")
-    stats.record_rate_limited(model="model-b")
+    stats.record_rate_limited(model="model-b", message="daily quota")
 
     assert stats.is_available("model-a")
     assert not stats.is_available("model-b")
@@ -68,7 +68,7 @@ def test_reassigned_member_does_not_link_unrelated_family_cooldowns(
     assert not stats.is_available("model-b")
     assert not stats.is_available("model-c")
 
-    stats.record_rate_limited(model="model-a")
+    stats.record_rate_limited(model="model-a", message="daily quota")
     stats.clear_cooldown("model-c")
     assert not stats.is_available("model-a")
     assert stats.is_available("model-b")

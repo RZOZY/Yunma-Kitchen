@@ -6,8 +6,13 @@ using connection pooling and chunk streaming.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import hashlib
 import time
 from collections.abc import AsyncGenerator
+from dataclasses import dataclass
+from pathlib import Path
 
 import httpx
 
@@ -16,6 +21,7 @@ from aistudio_api.domain.errors import TransportError
 from aistudio_api.infrastructure.account.cookie_parser import (
     apply_set_cookies,
     calculate_sapisid_hash,
+    compute_session_anchor,
     filter_minimal_cookies,
     get_cookie_id_from_meta,
     get_tier_header_value,
@@ -32,6 +38,7 @@ logger = get_logger("transport")
 _DROPPED_HEADER_NAMES = frozenset(
     {
         "host",
+        "accept-encoding",
         "content-length",
         "authorization",
         "x-goog-authuser",
@@ -77,7 +84,10 @@ def _get_active_account_tier() -> str:
     return "Free"
 
 
-def _sync_response_cookies(
+_cookie_locks: dict[tuple[int, str], asyncio.Lock] = {}
+
+
+async def _sync_response_cookies(
     resp: httpx.Response,
     auth_file: str | None = None,
     cookies: dict[str, str] | None = None,
@@ -87,25 +97,28 @@ def _sync_response_cookies(
     set_cookies = resp.headers.get_list("set-cookie")
     if not set_cookies:
         return
-    target_map = (
-        cookies if cookies is not None else (_get_auth_cookies(auth_file) or {})
-    )
-    if not target_map:
-        return
-    updated = apply_set_cookies(target_map, set_cookies)
-    if not updated:
-        return
-    logger.debug("捕获上游 Set-Cookie 更新: %s", updated)
-    try:
-        from aistudio_api.infrastructure.account.account_store import AccountStore
-
-        AccountStore().update_account_cookies(
-            auth_file=auth_file,
-            new_cookies=target_map,
-            expected_cookie_id=expected_cookie_id,
+    key = str(Path(auth_file).resolve()) if auth_file else str(id(cookies))
+    loop_key = (id(asyncio.get_running_loop()), key)
+    async with _cookie_locks.setdefault(loop_key, asyncio.Lock()):
+        target_map = (
+            cookies if cookies is not None else (_get_auth_cookies(auth_file) or {})
         )
-    except Exception as e:
-        logger.debug("持久化 Set-Cookie 失败: %s", e)
+        updated = apply_set_cookies(target_map, set_cookies)
+        if not updated:
+            return
+        logger.debug("捕获上游 Set-Cookie 更新: %s", updated)
+        if not auth_file:
+            return
+        try:
+            from aistudio_api.infrastructure.account.account_store import AccountStore
+
+            AccountStore().update_account_cookies(
+                auth_file=auth_file,
+                new_cookies={k: target_map[k] for k in updated},
+                expected_cookie_id=expected_cookie_id,
+            )
+        except Exception as e:
+            logger.debug("持久化 Set-Cookie 失败: %s", e)
 
 
 async def _ensure_authorization_header(
@@ -157,6 +170,13 @@ async def _ensure_authorization_header(
     return clean_headers
 
 
+@dataclass
+class _Pool:
+    client: httpx.AsyncClient
+    in_flight: int = 0
+    retired: bool = False
+
+
 class HTTPStreamTransport:
     """Direct HTTP streaming and non-streaming transport layer."""
 
@@ -165,35 +185,59 @@ class HTTPStreamTransport:
         self.timeout = timeout
         self._client: httpx.AsyncClient | None = None
 
+        self._closing: set[asyncio.Task[None]] = set()
+        self._pools: dict[tuple[str, str | int, str | None], _Pool] = {}
+
     async def close(self) -> None:
+        pools = list(self._pools.values())
+        self._pools.clear()
+        for pool in pools:
+            pool.retired = True
+        if self._client is not None:
+            client, self._client = self._client, None
+            await client.aclose()
+        for pool in pools:
+            if not pool.in_flight:
+                await pool.client.aclose()
+
+    async def _acquire(
+        self, account: str, revision: str | int, proxy_url: str | None = None,
+    ) -> _Pool:
         if self._client is not None and not self._client.is_closed:
-            await self._client.aclose()
-            self._client = None
+            return _Pool(self._client, in_flight=1)
+        proxy = self.proxy_url if proxy_url is None else proxy_url
+        key = (account, revision, proxy)
+        pool = self._pools.get(key)
+        if pool is None:
+            from aistudio_api.infrastructure.gateway import h2_heartbeat
 
-    async def _get_client(self) -> httpx.AsyncClient:
-        if self._client is None or self._client.is_closed:
-            # 安装 HTTP/2 PING 心跳：上游对空闲连接有 ~125 秒超时，
-            # 工具包裹模式等待首字节正好踩线，PING 能让连接保持活跃。
-            try:
-                from aistudio_api.infrastructure.gateway import h2_heartbeat
-
+            with contextlib.suppress(Exception):
                 h2_heartbeat.install()
-            except Exception:  # noqa: BLE001
-                pass
-            self._client = httpx.AsyncClient(
-                timeout=httpx.Timeout(
-                    timeout=None,
-                    connect=20.0,
-                    read=self.timeout,
-                    write=60.0,
-                    pool=20.0,
-                ),
-                proxy=self.proxy_url,
-                trust_env=not bool(self.proxy_url),
+            client = httpx.AsyncClient(
+                timeout=httpx.Timeout(None, connect=20.0, read=self.timeout, write=60.0, pool=20.0),
+                proxy=proxy or None,
+                trust_env=not bool(proxy),
                 http2=True,
                 limits=httpx.Limits(max_keepalive_connections=20, max_connections=50),
             )
-        return self._client
+            client.headers.pop("accept-encoding", None)
+            for old_key in list(self._pools):
+                if old_key[0] == account:
+                    old = self._pools.pop(old_key)
+                    old.retired = True
+                    if not old.in_flight:
+                        task = asyncio.create_task(old.client.aclose())
+                        self._closing.add(task)
+                        task.add_done_callback(self._closing.discard)
+            pool = self._pools[key] = _Pool(client)
+        pool.in_flight += 1
+        return pool
+
+    @staticmethod
+    async def _release(pool: _Pool) -> None:
+        pool.in_flight -= 1
+        if pool.retired and not pool.in_flight:
+            await pool.client.aclose()
 
     async def send_request(
         self,
@@ -206,6 +250,8 @@ class HTTPStreamTransport:
         auth_file: str | None = None,
         cookies: dict[str, str] | None = None,
         expected_cookie_id: str | None = None,
+        account_id: str | None = None,
+        revision: str | int | None = None,
     ) -> tuple[int, bytes]:
         """Execute non-streaming HTTP request directly."""
         t0 = time.perf_counter()
@@ -232,12 +278,20 @@ class HTTPStreamTransport:
             auth_user,
         )
 
-        client = await self._get_client()
+        account = account_id or (
+            str(Path(auth_file).resolve()) if auth_file else hashlib.sha256(
+                (compute_session_anchor(request_cookies) or clean_headers.get("Authorization", "")).encode()
+            ).hexdigest() + "/" + auth_user
+        )
+        pool = await self._acquire(account, revision if revision is not None else cookie_id)
+        client = pool.client
         try:
-            resp = await client.post(
-                url, headers=clean_headers, content=body.encode("utf-8")
+            req = client.build_request(
+                "POST", url, headers=clean_headers, content=body.encode("utf-8")
             )
-            _sync_response_cookies(
+            req.headers.pop("accept-encoding", None)
+            resp = await client.send(req)
+            await _sync_response_cookies(
                 resp,
                 auth_file=auth_file,
                 cookies=request_cookies,
@@ -257,6 +311,8 @@ class HTTPStreamTransport:
             )
             logger.error("HTTP 请求失败: url=%s, error=%s", url, err_detail)
             raise TransportError(f"HTTP request failed: {err_detail}") from exc
+        finally:
+            await self._release(pool)
 
     async def send_streaming_request(
         self,
@@ -269,6 +325,8 @@ class HTTPStreamTransport:
         auth_file: str | None = None,
         cookies: dict[str, str] | None = None,
         expected_cookie_id: str | None = None,
+        account_id: str | None = None,
+        revision: str | int | None = None,
     ) -> AsyncGenerator[tuple[str, object], None]:
         """Stream HTTP response chunks directly."""
         # 必须在网络等待前捕获 Cookie 与代际，不能用响应到达后的新凭据回填。
@@ -289,15 +347,22 @@ class HTTPStreamTransport:
         )
         logger.debug("建立流式请求: url=%s, u/%s", url, auth_user)
 
-        client = await self._get_client()
+        account = account_id or (
+            str(Path(auth_file).resolve()) if auth_file else hashlib.sha256(
+                (compute_session_anchor(request_cookies) or clean_headers.get("Authorization", "")).encode()
+            ).hexdigest() + "/" + auth_user
+        )
+        pool = await self._acquire(account, revision if revision is not None else cookie_id)
+        client = pool.client
 
         resp = None
         try:
             req = client.build_request(
                 "POST", url, headers=clean_headers, content=body.encode("utf-8")
             )
+            req.headers.pop("accept-encoding", None)
             resp = await client.send(req, stream=True)
-            _sync_response_cookies(
+            await _sync_response_cookies(
                 resp,
                 auth_file=auth_file,
                 cookies=request_cookies,
@@ -321,5 +386,8 @@ class HTTPStreamTransport:
             logger.warning("流式传输异常: %s", err_detail)
             yield ("error", err_detail)
         finally:
-            if resp is not None:
-                await resp.aclose()
+            try:
+                if resp is not None:
+                    await resp.aclose()
+            finally:
+                await self._release(pool)

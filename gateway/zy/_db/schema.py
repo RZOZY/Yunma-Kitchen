@@ -1,0 +1,609 @@
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+
+from .. import db
+
+
+class SchemaMixin:
+    def _connect(self) -> sqlite3.Connection:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = db.sqlite3.connect(str(self.db_path), timeout=10.0, check_same_thread=False)
+        conn.row_factory = db.sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA busy_timeout=5000")
+        return conn
+
+    def _init_db(self) -> None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS vps_metrics_history (
+                        node_id TEXT NOT NULL, ts INTEGER NOT NULL,
+                        cpu_percent REAL NOT NULL DEFAULT 0, cpu_quota_percent INTEGER NOT NULL DEFAULT 100,
+                        mem_used_mb INTEGER NOT NULL DEFAULT 0, mem_total_mb INTEGER NOT NULL DEFAULT 0,
+                        mem_percent REAL NOT NULL DEFAULT 0, disk_used_gb REAL NOT NULL DEFAULT 0,
+                        disk_total_gb REAL NOT NULL DEFAULT 0, disk_percent REAL NOT NULL DEFAULT 0,
+                        net_rx_kbps REAL NOT NULL DEFAULT 0, net_tx_kbps REAL NOT NULL DEFAULT 0,
+                        req_ok INTEGER NOT NULL DEFAULT 0, req_err INTEGER NOT NULL DEFAULT 0,
+                        updated_at REAL NOT NULL DEFAULT 0, PRIMARY KEY (node_id, ts)
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_vps_metrics_ts ON vps_metrics_history(ts);
+                    CREATE TABLE IF NOT EXISTS admin_passkeys (
+                        id TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT 'Passkey',
+                        public_key_b64 TEXT NOT NULL, alg INTEGER NOT NULL DEFAULT -7,
+                        sign_count INTEGER NOT NULL DEFAULT 0, transports_json TEXT NOT NULL DEFAULT '[]',
+                        created_at REAL NOT NULL DEFAULT 0, last_used_at REAL NOT NULL DEFAULT 0,
+                        updated_at REAL NOT NULL DEFAULT 0
+                    );
+                    CREATE TABLE IF NOT EXISTS admin_auth_nonces (
+                        nonce TEXT PRIMARY KEY, expires_at REAL NOT NULL, updated_at REAL NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS peer_tombstones (
+                        entity_type TEXT NOT NULL, entity_key TEXT NOT NULL,
+                        deleted_at REAL NOT NULL, origin_node TEXT NOT NULL DEFAULT '',
+                        PRIMARY KEY(entity_type, entity_key)
+                    );
+                    CREATE TABLE IF NOT EXISTS peer_usage_shards (
+                        origin_node TEXT NOT NULL, shard_kind TEXT NOT NULL, natural_key TEXT NOT NULL,
+                        count_a INTEGER NOT NULL DEFAULT 0, count_b INTEGER NOT NULL DEFAULT 0,
+                        updated_at REAL NOT NULL DEFAULT 0, PRIMARY KEY(origin_node, shard_kind, natural_key)
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_peer_usage_key ON peer_usage_shards(shard_kind,natural_key);
+
+                    CREATE TABLE IF NOT EXISTS quota_tiers (
+                        id TEXT PRIMARY KEY,
+                        name TEXT NOT NULL,
+                        description TEXT NOT NULL DEFAULT '',
+                        daily_total_limit INTEGER NOT NULL DEFAULT -1,
+                        bucket_limits_json TEXT NOT NULL DEFAULT '{}',
+                        fallback_bucket_limit INTEGER NOT NULL DEFAULT 25,
+                        rpm_limit INTEGER NOT NULL DEFAULT 10,
+                        allowed_models_json TEXT NOT NULL DEFAULT '[]',
+                        allowed_account_tiers_json TEXT NOT NULL DEFAULT '[]',
+                        discord_role_id TEXT DEFAULT NULL,
+                        priority INTEGER NOT NULL DEFAULT 100,
+                        updated_at REAL NOT NULL DEFAULT 0
+                    );
+
+                    CREATE TABLE IF NOT EXISTS model_buckets (
+                        id TEXT PRIMARY KEY,
+                        display_name TEXT NOT NULL,
+                        match_patterns_json TEXT NOT NULL DEFAULT '[]',
+                        default_daily_limit INTEGER NOT NULL DEFAULT 25,
+                        enabled INTEGER NOT NULL DEFAULT 1,
+                        sort_order INTEGER NOT NULL DEFAULT 100,
+                        updated_at REAL NOT NULL DEFAULT 0
+                    );
+
+                    CREATE TABLE IF NOT EXISTS discord_users (
+                        discord_id TEXT PRIMARY KEY,
+                        username TEXT NOT NULL DEFAULT '',
+                        global_name TEXT NOT NULL DEFAULT '',
+                        avatar TEXT NOT NULL DEFAULT '',
+                        guild_id TEXT NOT NULL DEFAULT '',
+                        guild_verified_at REAL NOT NULL DEFAULT 0,
+                        tier_id TEXT NOT NULL DEFAULT 'default',
+                        roles_json TEXT NOT NULL DEFAULT '[]',
+                        custom_total_limit INTEGER DEFAULT NULL,
+                        custom_bucket_limits_json TEXT DEFAULT NULL,
+                        custom_rpm_limit INTEGER DEFAULT NULL,
+                        is_banned INTEGER NOT NULL DEFAULT 0,
+                        ban_reason TEXT NOT NULL DEFAULT '',
+                        note TEXT NOT NULL DEFAULT '',
+                        created_at REAL NOT NULL DEFAULT 0,
+                        updated_at REAL NOT NULL DEFAULT 0
+                    );
+
+                    CREATE TABLE IF NOT EXISTS api_keys (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        key_value TEXT NOT NULL UNIQUE,
+                        key_id TEXT NOT NULL UNIQUE,
+                        owner_type TEXT NOT NULL DEFAULT 'manual',
+                        discord_id TEXT DEFAULT NULL,
+                        name TEXT NOT NULL DEFAULT 'friend',
+                        enabled INTEGER NOT NULL DEFAULT 1,
+                        allow_web_search INTEGER NOT NULL DEFAULT 1,
+                        expires_at REAL DEFAULT NULL,
+                        total_limit INTEGER NOT NULL DEFAULT -1,
+                        total_used INTEGER NOT NULL DEFAULT 0,
+                        daily_total_override INTEGER DEFAULT NULL,
+                        bucket_limits_override_json TEXT DEFAULT NULL,
+                        rpm_override INTEGER DEFAULT NULL,
+                        allowed_models_json TEXT NOT NULL DEFAULT '[]',
+                        allowed_account_tiers_json TEXT NOT NULL DEFAULT '[]',
+                        save_payload INTEGER NOT NULL DEFAULT 0,
+                        created_at REAL NOT NULL DEFAULT 0,
+                        updated_at REAL NOT NULL DEFAULT 0
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_api_keys_discord ON api_keys(discord_id);
+
+                    CREATE TABLE IF NOT EXISTS daily_usage (
+                        subject_id TEXT NOT NULL,
+                        pt_date TEXT NOT NULL,
+                        bucket_id TEXT NOT NULL,
+                        success_count INTEGER NOT NULL DEFAULT 0,
+                        error_count INTEGER NOT NULL DEFAULT 0,
+                        updated_at REAL NOT NULL DEFAULT 0,
+                        PRIMARY KEY (subject_id, pt_date, bucket_id)
+                    );
+
+                    CREATE TABLE IF NOT EXISTS request_logs (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        ts REAL NOT NULL,
+                        pt_date TEXT NOT NULL,
+                        key_id TEXT NOT NULL DEFAULT '',
+                        key_name TEXT NOT NULL DEFAULT '',
+                        discord_id TEXT DEFAULT NULL,
+                        protocol TEXT NOT NULL DEFAULT 'openai',
+                        model TEXT NOT NULL DEFAULT '',
+                        bucket_id TEXT NOT NULL DEFAULT 'other',
+                        upstream_account TEXT NOT NULL DEFAULT '',
+                        status_code INTEGER NOT NULL DEFAULT 200,
+                        duration_ms REAL NOT NULL DEFAULT 0,
+                        is_stream INTEGER NOT NULL DEFAULT 0,
+                        is_cache INTEGER NOT NULL DEFAULT 0,
+                        prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                        completion_tokens INTEGER NOT NULL DEFAULT 0,
+                        total_tokens INTEGER NOT NULL DEFAULT 0,
+                        error_type TEXT NOT NULL DEFAULT '',
+                        error_message TEXT NOT NULL DEFAULT '',
+                        request_payload TEXT DEFAULT NULL,
+                        response_payload TEXT DEFAULT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_request_logs_ts ON request_logs(ts DESC);
+                    CREATE INDEX IF NOT EXISTS idx_request_logs_key ON request_logs(key_id, ts DESC);
+
+                    CREATE TABLE IF NOT EXISTS system_settings (
+                        key TEXT PRIMARY KEY,
+                        value TEXT NOT NULL DEFAULT '',
+                        updated_at REAL NOT NULL DEFAULT 0
+                    );
+
+                    CREATE TABLE IF NOT EXISTS observed_user_agents (
+                        user_agent TEXT PRIMARY KEY,
+                        request_count INTEGER NOT NULL DEFAULT 0,
+                        flagged_count INTEGER NOT NULL DEFAULT 0,
+                        last_seen REAL NOT NULL DEFAULT 0,
+                        sample_discord_ids_json TEXT NOT NULL DEFAULT '[]'
+                    );
+
+                    CREATE TABLE IF NOT EXISTS lottery_windows (
+                        pt_date TEXT NOT NULL,
+                        window_idx INTEGER NOT NULL,
+                        label_bjt TEXT NOT NULL DEFAULT '',
+                        start_ts REAL NOT NULL,
+                        end_ts REAL NOT NULL,
+                        is_bonus INTEGER NOT NULL DEFAULT 0,
+                        status TEXT NOT NULL DEFAULT 'pending',
+                        server_seed TEXT NOT NULL,
+                        seed_hash TEXT NOT NULL,
+                        summary_json TEXT NOT NULL DEFAULT '{}',
+                        settled_at REAL NOT NULL DEFAULT 0,
+                        created_at REAL NOT NULL DEFAULT 0,
+                        PRIMARY KEY (pt_date, window_idx)
+                    );
+
+                    CREATE TABLE IF NOT EXISTS lottery_arena_events (
+                        event_id TEXT PRIMARY KEY, pt_date TEXT NOT NULL, window_idx INTEGER NOT NULL,
+                        discord_id TEXT NOT NULL, kind TEXT NOT NULL, bucket_id TEXT NOT NULL DEFAULT '',
+                        from_bucket_id TEXT NOT NULL DEFAULT '', requested_quota INTEGER NOT NULL DEFAULT 0,
+                        prev_quota INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '',
+                        created_at REAL NOT NULL DEFAULT 0
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_arena_events_ts ON lottery_arena_events(created_at DESC);
+
+                    CREATE TABLE IF NOT EXISTS lottery_applications (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        pt_date TEXT NOT NULL,
+                        window_idx INTEGER NOT NULL,
+                        discord_id TEXT NOT NULL,
+                        bucket_id TEXT NOT NULL,
+                        requested_quota INTEGER NOT NULL,
+                        weight_preview REAL NOT NULL DEFAULT 1.0,
+                        final_weight REAL NOT NULL DEFAULT 0,
+                        draw_score REAL NOT NULL DEFAULT 0,
+                        status TEXT NOT NULL DEFAULT 'pending',
+                        granted_quota INTEGER NOT NULL DEFAULT 0,
+                        note TEXT NOT NULL DEFAULT '',
+                        created_at REAL NOT NULL DEFAULT 0,
+                        updated_at REAL NOT NULL DEFAULT 0,
+                        UNIQUE (pt_date, window_idx, discord_id)
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_lottery_apps_win
+                        ON lottery_applications(pt_date, window_idx, status);
+
+                    CREATE INDEX IF NOT EXISTS idx_arena_settled ON lottery_applications
+                        (discord_id,pt_date DESC,window_idx DESC,id DESC) WHERE status IN ('won','lost');
+
+                    CREATE TABLE IF NOT EXISTS quota_grants (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        pt_date TEXT NOT NULL,
+                        window_idx INTEGER NOT NULL,
+                        discord_id TEXT NOT NULL,
+                        bucket_id TEXT NOT NULL,
+                        granted_quota INTEGER NOT NULL,
+                        easter_egg_quota INTEGER NOT NULL DEFAULT 0,
+                        used_valid INTEGER NOT NULL DEFAULT 0,
+                        returned_quota INTEGER NOT NULL DEFAULT 0,
+                        returned_eligible INTEGER NOT NULL DEFAULT 0,
+                        junk_strikes INTEGER NOT NULL DEFAULT 0,
+                        status TEXT NOT NULL DEFAULT 'active',
+                        audit_status TEXT NOT NULL DEFAULT 'pending',
+                        waste_ratio REAL DEFAULT NULL,
+                        created_at REAL NOT NULL DEFAULT 0,
+                        updated_at REAL NOT NULL DEFAULT 0
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_quota_grants_user_day
+                        ON quota_grants(discord_id, pt_date, status);
+
+                    CREATE TABLE IF NOT EXISTS penalty_events (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        discord_id TEXT NOT NULL,
+                        pt_date TEXT NOT NULL,
+                        reason_code TEXT NOT NULL,
+                        delta_stacks INTEGER NOT NULL,
+                        stacks_after INTEGER NOT NULL,
+                        snapshot TEXT NOT NULL DEFAULT '',
+                        created_at REAL NOT NULL DEFAULT 0
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_penalty_events_user
+                        ON penalty_events(discord_id, created_at DESC);
+
+                    CREATE TABLE IF NOT EXISTS penalty_appeals (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        discord_id TEXT NOT NULL,
+                        stacks_at_submit INTEGER NOT NULL DEFAULT 0,
+                        frozen_at_submit INTEGER NOT NULL DEFAULT 0,
+                        user_reason TEXT NOT NULL,
+                        events_snapshot_json TEXT NOT NULL DEFAULT '[]',
+                        status TEXT NOT NULL DEFAULT 'pending',
+                        admin_reply TEXT NOT NULL DEFAULT '',
+                        resolved_at REAL NOT NULL DEFAULT 0,
+                        created_at REAL NOT NULL DEFAULT 0
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_penalty_appeals_status
+                        ON penalty_appeals(status, created_at DESC);
+                    """
+                )
+                now = db.time.time()
+
+                # Idempotent column migrations for existing deployments
+                self._ensure_columns(conn, "vps_metrics_history", [("cpu_quota_percent", "INTEGER NOT NULL DEFAULT 100")])
+                self._ensure_columns(conn, "quota_grants", [("easter_egg_quota", "INTEGER NOT NULL DEFAULT 0")])
+                self._ensure_columns(conn, "lottery_windows", [("manual_override", "INTEGER NOT NULL DEFAULT 0")])
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_logs_user_time ON request_logs(discord_id, ts DESC)")
+                self._ensure_columns(
+                    conn,
+                    "model_buckets",
+                    [
+                        ("min_claim", "INTEGER NOT NULL DEFAULT 30"),
+                        ("max_claim", "INTEGER NOT NULL DEFAULT 50"),
+                        ("daily_pool_override", "INTEGER NOT NULL DEFAULT -1"),
+                    ],
+                )
+                self._ensure_columns(
+                    conn,
+                    "discord_users",
+                    [
+                        ("guild_status", "TEXT NOT NULL DEFAULT 'active'"),
+                        ("revoke_reason", "TEXT NOT NULL DEFAULT ''"),
+                        ("session_ver", "INTEGER NOT NULL DEFAULT 1"),
+                        ("activated_at", "REAL NOT NULL DEFAULT 0"),
+                        ("activated_until", "REAL NOT NULL DEFAULT 0"),
+                        ("reverify_backoff_until", "REAL NOT NULL DEFAULT 0"),
+                        ("oauth_access_token_enc", "TEXT NOT NULL DEFAULT ''"),
+                        ("oauth_refresh_token_enc", "TEXT NOT NULL DEFAULT ''"),
+                        ("oauth_token_expires_at", "REAL NOT NULL DEFAULT 0"),
+                        ("recent_uas_json", "TEXT NOT NULL DEFAULT '[]'"),
+                        ("ua_flag_count", "INTEGER NOT NULL DEFAULT 0"),
+                        ("last_flagged_ua", "TEXT NOT NULL DEFAULT ''"),
+                        ("penalty_stacks", "INTEGER NOT NULL DEFAULT 0"),
+                        ("application_frozen", "INTEGER NOT NULL DEFAULT 0"),
+                        ("freeze_reason", "TEXT NOT NULL DEFAULT ''"),
+                        ("loss_streak_date", "TEXT NOT NULL DEFAULT ''"),
+                        ("daily_loss_streak", "INTEGER NOT NULL DEFAULT 0"),
+                    ],
+                )
+                self._ensure_columns(
+                    conn,
+                    "request_logs",
+                    [
+                        ("client_ua", "TEXT NOT NULL DEFAULT ''"),
+                        ("client_ip", "TEXT NOT NULL DEFAULT ''"),
+                        ("ua_flagged", "INTEGER NOT NULL DEFAULT 0"),
+                    ],
+                )
+                # Grant existing pre-migration Discord users an initial 7-day activation lease
+                conn.execute(
+                    "UPDATE discord_users SET activated_at = ?, activated_until = ? WHERE activated_until <= 0",
+                    (now, now + 7 * 86400.0),
+                )
+                # Clean up retired/removed buckets (Argon/4A, Pro, Flash, Veo, Image, Gemma)
+                for retired_id in ("Argon", "Pro", "Flash", "Veo", "Image", "Gemma"):
+                    conn.execute("DELETE FROM model_buckets WHERE id = ?", (retired_id,))
+
+                # Seamlessly migrate legacy 7-series buckets & live user records to GGGateway 1:1 pg-* model entries
+                for legacy_low, pg_id in db.LEGACY_BUCKET_TO_PG_ID.items():
+                    old_rows = conn.execute(
+                        "SELECT * FROM model_buckets WHERE LOWER(id) = ?", (legacy_low,)
+                    ).fetchall()
+                    for orow in old_rows:
+                        old_id = str(orow["id"])
+                        if old_id == pg_id:
+                            continue
+                        # Preserve admin custom pool override if set on the legacy row
+                        ov_val = int(orow["daily_pool_override"] if "daily_pool_override" in orow.keys() else -1)
+                        target_spec = next((b for b in db.DEFAULT_MODEL_BUCKETS if b["id"] == pg_id), None)
+                        if target_spec is not None:
+                            conn.execute(
+                                """
+                                INSERT OR IGNORE INTO model_buckets
+                                (id, display_name, match_patterns_json, default_daily_limit, min_claim, max_claim,
+                                 daily_pool_override, enabled, sort_order, updated_at)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    pg_id,
+                                    target_spec["display_name"],
+                                    db._json_dumps(target_spec["match_patterns"]),
+                                    int(orow["default_daily_limit"] or target_spec["default_daily_limit"]),
+                                    int(target_spec["min_claim"]),
+                                    int(target_spec["max_claim"]),
+                                    ov_val,
+                                    int(orow["enabled"]),
+                                    int(target_spec["sort_order"]),
+                                    now,
+                                ),
+                            )
+                        conn.execute("DELETE FROM model_buckets WHERE id = ?", (old_id,))
+                        conn.execute("UPDATE quota_grants SET bucket_id = ? WHERE bucket_id = ?", (pg_id, old_id))
+                        conn.execute("UPDATE lottery_applications SET bucket_id = ? WHERE bucket_id = ?", (pg_id, old_id))
+                        conn.execute(
+                            "UPDATE OR IGNORE daily_usage SET bucket_id = ? WHERE bucket_id = ?",
+                            (pg_id, old_id),
+                        )
+                        conn.execute("DELETE FROM daily_usage WHERE bucket_id = ?", (old_id,))
+                        conn.execute("UPDATE request_logs SET bucket_id = ? WHERE bucket_id = ?", (pg_id, old_id))
+
+                # Include grants whose bucket was already deleted on another node.
+                historical_ids = conn.execute(
+                    "SELECT id FROM model_buckets UNION SELECT DISTINCT bucket_id FROM quota_grants"
+                ).fetchall()
+                for (bid,) in historical_ids:
+                    if str(bid).lower() != "flash-lite" and not db.is_retired_ai_studio_model(bid):
+                        continue
+                    conn.execute(
+                        """UPDATE quota_grants SET audit_status='exempt_retired', updated_at=?,
+                           status=CASE WHEN status='active' THEN 'expired' ELSE status END
+                           WHERE bucket_id=? AND audit_status != 'exempt_retired'""",
+                        (now, bid),
+                    )
+                    conn.execute("DELETE FROM model_buckets WHERE id=?", (bid,))
+
+                for b in db.DEFAULT_MODEL_BUCKETS:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO model_buckets
+                        (id, display_name, match_patterns_json, default_daily_limit, min_claim, max_claim,
+                         daily_pool_override, enabled, sort_order, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            b["id"],
+                            b["display_name"],
+                            db._json_dumps(b["match_patterns"]),
+                            int(b["default_daily_limit"]),
+                            int(b.get("min_claim", 30)),
+                            int(b.get("max_claim", 50)),
+                            int(b.get("daily_pool_override", -1)),
+                            1 if b.get("enabled", True) else 0,
+                            int(b.get("sort_order", 100)),
+                            now,
+                        ),
+                    )
+                    conn.execute(
+                        "UPDATE model_buckets SET sort_order = ?, match_patterns_json = ? WHERE id = ?",
+                        (int(b.get("sort_order", 100)), db._json_dumps(b["match_patterns"]), b["id"]),
+                    )
+                # Seed default Discord charity tier
+                tier_description = "社区服务器成员默认每日配额（北京时间 15:00 或 16:00 自动刷新）"
+                default_bucket_map = {
+                    b["id"]: int(b["default_daily_limit"]) for b in db.DEFAULT_MODEL_BUCKETS
+                }
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO quota_tiers
+                    (id, name, description, daily_total_limit, bucket_limits_json, fallback_bucket_limit,
+                     rpm_limit, allowed_models_json, allowed_account_tiers_json, discord_role_id, priority, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        "default",
+                        "公益默认档",
+                        tier_description,
+                        db.UNLIMITED,
+                        db._json_dumps(default_bucket_map),
+                        25,
+                        10,
+                        "[]",
+                        "[]",
+                        None,
+                        100,
+                        now,
+                    ),
+                )
+                # Sync standardized pg-* model entries into default tier and remove legacy keys
+                trow = conn.execute(
+                    "SELECT bucket_limits_json FROM quota_tiers WHERE id = 'default'"
+                ).fetchone()
+                if trow is not None:
+                    cur_bmap = db._json_loads(trow["bucket_limits_json"], {})
+                    changed_bmap = False
+                    for bk in ("Image", "Gemma", "4C", "4N", "4He", "4H", "3.1-Pro", "3.8-Flash", "Flash-Lite"):
+                        if bk in cur_bmap:
+                            old_v = cur_bmap.pop(bk, None)
+                            mapped_pg = db.LEGACY_BUCKET_TO_PG_ID.get(bk.lower())
+                            if mapped_pg and mapped_pg not in cur_bmap and isinstance(old_v, int):
+                                cur_bmap[mapped_pg] = old_v
+                            changed_bmap = True
+                    for bk, bv in default_bucket_map.items():
+                        if bk not in cur_bmap:
+                            cur_bmap[bk] = bv
+                            changed_bmap = True
+                    if changed_bmap:
+                        conn.execute(
+                            "UPDATE quota_tiers SET bucket_limits_json=?, updated_at=? WHERE id='default'",
+                            (db._json_dumps(cur_bmap), now),
+                        )
+                default_settings = {
+                    "site_title": "雲妈小锅饭",
+                    "gate_subtitle": "",
+                    "site_announcement": "欢迎来到雲妈小锅饭！请通过 Discord 验证目标服务器成员身份领取专属 Key，每日北京时间 15:00 或 16:00 自动刷新。",
+                    "site_maintenance_closed": db.os.getenv("SITE_MAINTENANCE_CLOSED", "0"),
+                    "site_maintenance_message": "雲妈小锅饭当前处于技术性闭站维护与号池调优中，期间暂停摇号与社区调用（已中签未用额度自动豁免违规审计），整备完成后重新开锅！",
+                    "discord_client_id": db.os.getenv("DISCORD_CLIENT_ID", ""),
+                    "discord_client_secret": db.os.getenv("DISCORD_CLIENT_SECRET", ""),
+                    "discord_redirect_uri": db.os.getenv("DISCORD_REDIRECT_URI", "").strip(),
+                    "discord_allowed_guild_ids": db.os.getenv("DISCORD_ALLOWED_GUILD_IDS", "1134557553011998840"),
+                    "discord_required_role_ids": db.os.getenv("DISCORD_REQUIRED_ROLE_IDS", ""),
+                    "discord_blocked_role_ids": db.os.getenv("DISCORD_BLOCKED_ROLE_IDS", ""),
+                    "discord_guild_name": db.os.getenv("DISCORD_GUILD_NAME", "类脑ΟΔΥΣΣΕΙΑ"),
+                    "discord_guild_invite_url": "",
+                    "discord_auth_mode": "oauth_guild",  # oauth_guild (zero-Bot guilds.members.read) | bot_role
+                    "discord_bot_token": "",  # optional Bot token
+                    "portal_activation_days": db.os.getenv("PORTAL_ACTIVATION_DAYS", "7"),
+                    "discord_reverify_hours": db.os.getenv("DISCORD_REVERIFY_HOURS", "24"),
+                    "lottery_mode_enabled": db.os.getenv("LOTTERY_MODE_ENABLED", "1"),
+                    "lottery_window_times_bjt": db.os.getenv("LOTTERY_WINDOW_TIMES_BJT", db.DEFAULT_WINDOW_TIMES_BJT),
+                    "lottery_window_minutes": db.os.getenv("LOTTERY_WINDOW_MINUTES", str(db.DEFAULT_WINDOW_MINUTES)),
+                    "lottery_pool_safety_ratio": db.os.getenv("LOTTERY_POOL_SAFETY_RATIO", str(db.DEFAULT_POOL_SAFETY_RATIO)),
+                    "lottery_weight_alpha": db.os.getenv("LOTTERY_WEIGHT_ALPHA", str(db.DEFAULT_WEIGHT_ALPHA)),
+                    "lottery_pity_multiplier": db.os.getenv("LOTTERY_PITY_MULTIPLIER", str(db.DEFAULT_PITY_MULTIPLIER)),
+                    "lottery_penalty_factor": db.os.getenv("LOTTERY_PENALTY_FACTOR", str(db.DEFAULT_PENALTY_FACTOR)),
+                    "upstream_bucket_caps_json": "",
+                    "ua_filter_mode": db.os.getenv("UA_FILTER_MODE", "audit"),
+                    "ua_denylist_patterns": db.serialize_ua_patterns(db.DEFAULT_UA_DENYLIST),
+                    "ua_allowlist_patterns": db.serialize_ua_patterns(db.DEFAULT_UA_ALLOWLIST),
+                    "global_save_payload": "0",  # privacy-first default OFF
+                    "mihomo_subscription_url": "",
+                    "mihomo_proxy_enabled": "1",
+                    "mihomo_selected_node": "",
+                    "mihomo_auto_url_test": "0",
+                    "public_base_url": db.os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/"),
+                    "tunnel_mode": "quick",  # quick | named
+                    "tunnel_token": "",
+                    "admin_password_hash": "", "admin_discord_id": "", "admin_discord_username": "",
+                    "admin_totp_secret_enc": "", "admin_totp_pending_enc": "",
+                    "admin_totp_last_step": "0", "admin_sessions_ver": "1",
+                }
+                for k, v in default_settings.items():
+                    conn.execute(
+                        "INSERT OR IGNORE INTO system_settings (key, value, updated_at) VALUES (?, ?, ?)",
+                        (k, str(v), 0 if self.peer.enabled or k.startswith("admin_") else now),
+                    )
+                migrated = conn.execute("""
+                    INSERT OR IGNORE INTO system_settings (key, value, updated_at)
+                    VALUES ('migration_pool_safety_ratio_100_v1', '1', 0)
+                """).rowcount
+                env_ratio = db.os.getenv("LOTTERY_POOL_SAFETY_RATIO", "").strip()
+                if migrated and (not env_ratio or db.re.fullmatch(r"1(?:[.]0*)?", env_ratio)):
+                    conn.execute("""
+                        UPDATE system_settings SET value='1.0', updated_at=?
+                        WHERE key='lottery_pool_safety_ratio' AND TRIM(value) IN ('0.85','0.850')
+                    """, (now,))
+                # Migrate only the verbatim shipped defaults. Preserve customized copy.
+                conn.execute("UPDATE quota_tiers SET description=? WHERE id='default' AND description=?",
+                             (tier_description, "社区服务器成员默认每日配额（太平洋时间 00:00 自动刷新）"))
+                conn.execute("UPDATE system_settings SET value=? WHERE key='site_announcement' AND value=?",
+                             (default_settings["site_announcement"],
+                              "欢迎来到雲妈小锅饭！请通过 Discord 验证目标服务器成员身份领取专属 Key，每日太平洋时间 00:00 自动刷新。"))
+                # Promote bootstrap settings on migration without replacing an operator's domain.
+                for key in ("public_base_url", "discord_redirect_uri"):
+                    configured = default_settings[key]
+                    if not configured:
+                        continue
+                    current = conn.execute("SELECT value FROM system_settings WHERE key=?", (key,)).fetchone()[0]
+                    try:
+                        hostname = db.urlsplit(current.strip()).hostname or ""
+                    except ValueError:
+                        continue
+                    if not current.strip() or hostname.rstrip(".").endswith(".trycloudflare.com"):
+                        conn.execute("UPDATE system_settings SET value=?, updated_at=? WHERE key=?",
+                                     (configured, now, key))
+                if db.os.getenv("CLOUDFLARE_TUNNEL_TOKEN", "").strip():
+                    conn.execute(
+                        "UPDATE system_settings SET value='named', updated_at=? "
+                        "WHERE key='tunnel_mode' AND LOWER(TRIM(value)) IN ('', 'quick')", (now,),
+                    )
+                # Only migrate historical default titles. Preserve custom site names.
+                conn.execute(
+                    "UPDATE system_settings SET value = ?, updated_at = ? WHERE key = 'site_title' AND value IN ('Egg-Relay-ZY 公益发鸡蛋站', 'Egg-Relay-ZY 公益站', 'Egg-Relay-ZY')",
+                    ("雲妈小锅饭", now),
+                )
+                conn.execute(
+                    "UPDATE system_settings SET value = ?, updated_at = ? WHERE key = 'site_announcement' AND value LIKE '欢迎来到公益站！%'",
+                    (default_settings["site_announcement"], now),
+                )
+                # Backfill official Odysseia (类脑ΟΔΥΣΣΕΙΑ) guild ID & name when blank; strictly purge invite links & default gate subtitle
+                conn.execute(
+                    "UPDATE system_settings SET value = ?, updated_at = ? WHERE key = 'discord_allowed_guild_ids' AND TRIM(value) = ''",
+                    ("1134557553011998840", now),
+                )
+                conn.execute(
+                    "UPDATE system_settings SET value = '', updated_at = ? WHERE key = 'discord_guild_invite_url' AND value != ''",
+                    (now,),
+                )
+                conn.execute(
+                    "UPDATE system_settings SET value = '', updated_at = ? WHERE key = 'gate_subtitle' AND value = '类脑社区专属公益酒馆反代 · 验证成员身份后即可开饭'",
+                    (now,),
+                )
+                conn.execute(
+                    "UPDATE system_settings SET value = ?, updated_at = ? WHERE key = 'discord_guild_name' AND value IN ('', '类脑服务器', '类脑')",
+                    ("类脑ΟΔΥΣΣΕΙΑ", now),
+                )
+                for table in ("penalty_events", "penalty_appeals"):
+                    self._ensure_columns(conn, table, [("uid", "TEXT")])
+                    for row in conn.execute(f"SELECT * FROM {table} WHERE uid IS NULL OR uid=''").fetchall():
+                        identity = [table, row["discord_id"], row["created_at"], row["id"]]
+                        uid = db.hashlib.sha256(db._json_dumps(identity).encode()).hexdigest()
+                        conn.execute(f"UPDATE {table} SET uid=? WHERE id=?", (uid, row["id"]))
+                    conn.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS idx_{table}_uid ON {table}(uid)")
+                self.peer.seed(conn)
+                conn.commit()
+            finally:
+                conn.close()
+
+    @staticmethod
+    def _ensure_columns(
+        conn: sqlite3.Connection,
+        table: str,
+        columns: list[tuple[str, str]],
+    ) -> None:
+        existing = {
+            str(row["name"])
+            for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
+        }
+        for col_name, col_def in columns:
+            if col_name not in existing:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
+
+    # ------------------------------------------------------------------ Hot Backup for Painless VPS Migration
+
+    def hot_backup(self, dest_file: str | Path) -> Path:
+        """Perform an online consistent SQLite backup safe under active traffic."""
+        dst = db.Path(dest_file)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            src_conn = self._connect()
+            dst_conn = db.sqlite3.connect(str(dst))
+            try:
+                src_conn.backup(dst_conn)
+            finally:
+                dst_conn.close()
+                src_conn.close()
+        return dst

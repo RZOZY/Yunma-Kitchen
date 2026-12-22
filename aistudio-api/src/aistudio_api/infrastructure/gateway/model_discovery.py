@@ -12,8 +12,10 @@ if TYPE_CHECKING:
 
 from aistudio_api.infrastructure.account.cookie_parser import (
     build_makersuite_headers,
+    get_cookie_id_from_meta,
     load_cookies_from_auth_file,
 )
+from aistudio_api.infrastructure.gateway.transport import _sync_response_cookies
 from aistudio_api.infrastructure.utils.logger import get_logger
 
 logger = get_logger("model_discovery")
@@ -150,6 +152,8 @@ class ModelDiscoveryService:
         force_refresh: bool = False,
         cookies: dict[str, str] | None = None,
         auth_user: str = "0",
+        auth_file: str | None = None,
+        expected_cookie_id: str | None = None,
         session: GatewaySession | None = None,
     ) -> list[dict[str, object]]:
         """获取可用模型列表。"""
@@ -174,12 +178,8 @@ class ModelDiscoveryService:
             effective_cookies = cookies
             effective_auth_user = auth_user
             effective_tier = "Free"
+            auth_file = auth_file or getattr(session, "_auth_file", None)
             if not effective_cookies:
-                auth_file = (
-                    getattr(session, "_auth_file", None)
-                    if session is not None
-                    else None
-                )
                 if not auth_file:
                     try:
                         from aistudio_api.infrastructure.account.account_store import (
@@ -207,11 +207,15 @@ class ModelDiscoveryService:
                         effective_tier = session.get_current_tier()
 
             if effective_cookies:
+                if expected_cookie_id is None:
+                    expected_cookie_id = get_cookie_id_from_meta(auth_file)
                 try:
                     models = await self._fetch_via_http(
                         effective_cookies,
                         effective_auth_user,
                         tier=effective_tier,
+                        auth_file=auth_file,
+                        expected_cookie_id=expected_cookie_id,
                     )
                     if models:
                         self._cached_models = models
@@ -222,6 +226,8 @@ class ModelDiscoveryService:
                                 effective_cookies,
                                 effective_auth_user,
                                 tier=effective_tier,
+                                auth_file=auth_file,
+                                expected_cookie_id=expected_cookie_id,
                             )
                         except Exception as qe:
                             logger.debug("拉取配额分组列表失败: %s", qe)
@@ -424,10 +430,14 @@ class ModelDiscoveryService:
         auth_user: str,
         *,
         tier: str = "Free",
+        auth_file: str | None = None,
+        expected_cookie_id: str | None = None,
     ) -> list[dict[str, object]]:
         """通过 HTTP 客户端携带 SAPISIDHASH 拉取。"""
         import httpx
 
+        if expected_cookie_id is None:
+            expected_cookie_id = get_cookie_id_from_meta(auth_file)
         headers = build_makersuite_headers(
             cookies,
             auth_user=auth_user or "0",
@@ -443,6 +453,7 @@ class ModelDiscoveryService:
             trust_env=not bool(settings.proxy_url),
         ) as client:
             resp = await client.post(url, headers=headers, content="[]")
+            await _sync_response_cookies(resp, auth_file, cookies, expected_cookie_id)
             if resp.status_code == 200:
                 return self._parse_raw_models(resp.json())
         return []
@@ -453,10 +464,14 @@ class ModelDiscoveryService:
         auth_user: str,
         *,
         tier: str = "Free",
+        auth_file: str | None = None,
+        expected_cookie_id: str | None = None,
     ) -> dict[str, str]:
         """通过 ListQuotaModels RPC 拉取上游共享配额桶映射。"""
         import httpx
 
+        if expected_cookie_id is None:
+            expected_cookie_id = get_cookie_id_from_meta(auth_file)
         headers = build_makersuite_headers(
             cookies,
             auth_user=auth_user or "0",
@@ -472,6 +487,7 @@ class ModelDiscoveryService:
             trust_env=not bool(settings.proxy_url),
         ) as client:
             resp = await client.post(url, headers=headers, content="[]")
+            await _sync_response_cookies(resp, auth_file, cookies, expected_cookie_id)
             if resp.status_code == 200:
                 return self._parse_quota_models(resp.json())
         return {}

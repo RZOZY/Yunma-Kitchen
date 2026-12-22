@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import re
 import time
 import uuid
+from datetime import UTC
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -34,10 +37,10 @@ BENEFIT_TIER_TO_NAME: dict[int, str] = {
 }
 
 BENEFIT_TIER_TO_HEADER: dict[str, str] = {
+    "Plus": "TIER0",
     "Pro": "TIER1",
     "Ultra": "TIER2",
     "Ultra_20X": "TIER2",
-    "Plus": "TIER0",
 }
 
 _CANONICAL_TIERS: dict[str, str] = {
@@ -129,6 +132,8 @@ MINIMAL_COOKIE_WHITELIST: frozenset[str] = frozenset(
         "SSID",
         "APISID",
         "SAPISID",
+        "1PAPISID",
+        "3PAPISID",
         "__Secure-1PSID",
         "__Secure-3PSID",
         "__Secure-1PAPISID",
@@ -171,11 +176,49 @@ def compute_session_anchor(cookies: dict[str, str]) -> str:
     return (
         cookies.get("SAPISID")
         or cookies.get("__Secure-3PAPISID")
+        or cookies.get("3PAPISID")
         or cookies.get("__Secure-1PAPISID")
+        or cookies.get("1PAPISID")
         or cookies.get("SID")
         or cookies.get("__Secure-3PSID")
         or ""
     )
+
+
+CORE_AUTH_COOKIES = frozenset({
+    "SAPISID", "1PAPISID", "__Secure-1PAPISID", "3PAPISID", "__Secure-3PAPISID",
+    "SID", "HSID", "SSID", "APISID", "__Secure-1PSID", "__Secure-3PSID",
+    "OSID", "__Secure-OSID",
+})
+
+
+def valid_cookie_update(name: str, value: object) -> bool:
+    if name not in CORE_AUTH_COOKIES:
+        return True
+    return (
+        isinstance(value, str)
+        and value.strip('"').lower() not in {"", "deleted", "null", "none", "undefined", "expired"}
+        and not re.search(r"[\s\x00-\x1f\x7f-\x9f;]", value)
+    )
+
+
+def _expired_cookie(attrs: list[str]) -> bool:
+    for attr in attrs:
+        key, _, value = attr.partition("=")
+        key = key.strip().lower()
+        value = value.strip().strip('"')
+        try:
+            if key == "max-age" and int(value) <= 0:
+                return True
+            if key == "expires":
+                dt = parsedate_to_datetime(value)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=UTC)
+                if dt.timestamp() <= time.time():
+                    return True
+        except (ValueError, TypeError, OverflowError, OSError):
+            continue
+    return False
 
 
 def apply_set_cookies(
@@ -189,7 +232,7 @@ def apply_set_cookies(
     for raw in set_cookie_headers:
         if not raw or not isinstance(raw, str):
             continue
-        parts = [s.strip() for s in raw.split(";")]
+        parts = raw.split(";")
         if not parts or not parts[0]:
             continue
         nv, attrs = parts[0], parts[1:]
@@ -197,17 +240,17 @@ def apply_set_cookies(
         if eq <= 0:
             continue
         name = nv[:eq].strip()
+        if not valid_cookie_update(name, nv[eq + 1 :]):
+            continue
         val = nv[eq + 1 :].strip()
         if not name or not val or val == "deleted":
             continue
-        if name not in ROTATE_COOKIE_WHITELIST:
+        if name not in ROTATE_COOKIE_WHITELIST and name not in CORE_AUTH_COOKIES:
             continue
         attr_str = "; ".join(attrs)
         if re.search(r"domain=[^;]*gstatic\.com", attr_str, re.IGNORECASE):
             continue
-        if re.search(r"expires=[^;]*19[789]\d", attr_str, re.IGNORECASE):
-            continue
-        if re.search(r"max-age\s*=\s*(?:0|-\d+)", attr_str, re.IGNORECASE):
+        if _expired_cookie(attrs):
             continue
         if cookies.get(name) != val:
             cookies[name] = val
@@ -333,6 +376,9 @@ def calculate_sapisid_hash(
     sapisid = (
         cookies.get("SAPISID")
         or cookies.get("__Secure-3PAPISID")
+        or cookies.get("3PAPISID")
+        or cookies.get("__Secure-1PAPISID")
+        or cookies.get("1PAPISID")
         or cookies.get("APISID")
         or ""
     )
@@ -345,11 +391,53 @@ def calculate_sapisid_hash(
         return hashlib.sha1(f"{ts} {val} {origin}".encode()).hexdigest()
 
     parts = [f"SAPISIDHASH {ts}_{calc_hash(sapisid)}"]
-    one = cookies.get("__Secure-1PAPISID") or sapisid
+    one = cookies.get("__Secure-1PAPISID") or cookies.get("1PAPISID") or sapisid
     parts.append(f"SAPISID1PHASH {ts}_{calc_hash(one)}")
-    three = cookies.get("__Secure-3PAPISID") or sapisid
+    three = cookies.get("__Secure-3PAPISID") or cookies.get("3PAPISID") or sapisid
     parts.append(f"SAPISID3PHASH {ts}_{calc_hash(three)}")
     return " ".join(parts)
+
+
+def parse_wiz_global_data(html_text: str) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for match in re.finditer(r"""["'](WIu0Nc|oPEP7c|QrtxK)["']\s*:\s*""", html_text):
+        try:
+            value, _ = json.JSONDecoder().raw_decode(html_text, match.end())
+        except ValueError:
+            continue
+        if isinstance(value, (str, int)):
+            result[match[1]] = str(value)
+    return result
+
+
+def encode_logging_context_bin(raw_json: object) -> str:
+    """Encode positional protobuf JSON fields using their 1-based field numbers."""
+    def varint(n: int) -> bytes:
+        n &= (1 << 64) - 1
+        out = bytearray()
+        while n >= 128:
+            out.append((n & 127) | 128)
+            n >>= 7
+        out.append(n)
+        return bytes(out)
+
+    def encode(fields: list[object]) -> bytes:
+        out = bytearray()
+        for index, value in enumerate(fields, 1):
+            if isinstance(value, bool):
+                out.extend(varint(index << 3) + varint(1 if value else 0))
+            elif isinstance(value, int):
+                out.extend(varint(index << 3) + varint(value))
+            elif isinstance(value, (str, list)):
+                data = encode(value) if isinstance(value, list) else value.encode()
+                out.extend(varint((index << 3) | 2) + varint(len(data)) + data)
+        return bytes(out)
+
+    if not isinstance(raw_json, list):
+        return ""
+    if len(raw_json) == 1 and isinstance(raw_json[0], list):
+        raw_json = raw_json[0]
+    return base64.b64encode(encode(raw_json)).decode("ascii")
 
 
 def build_makersuite_headers(
@@ -496,6 +584,9 @@ def merge_cookie_records(
     updated_cookies: dict[str, str],
 ) -> dict[str, object]:
     """合并更新 Cookie 值，同时完整保留原有 auth.json 中的 OSID 与 domain/httpOnly/expirationDate 元数据。"""
+    updated_cookies = {
+        k: v for k, v in updated_cookies.items() if valid_cookie_update(k, v)
+    }
     existing_list: list[dict[str, object]] = []
     if auth_file:
         p = Path(auth_file)
@@ -1007,7 +1098,9 @@ async def rotate_google_cookies(
 
         latest_map = filter_minimal_cookies(cookies, include_account_host=True)
         latest_cookie_hdr = "; ".join(f"{k}={v}" for k, v in latest_map.items()) or cookie_header
-        body = json.dumps([None, tok19]) if tok19 else '[null,"-1234567890",0]'
+        if not tok19 or tok19 == str(-1_234_567_890):
+            return {"ok": False, "status": 0, "updated": [], "skipped": "missing_dynamic_token"}
+        body = json.dumps([None, tok19])
         headers = {
             "Cookie": latest_cookie_hdr,
             "User-Agent": effective_ua,

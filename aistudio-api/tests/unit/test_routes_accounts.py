@@ -84,7 +84,10 @@ async def test_api_accounts_endpoint_headers():
             assert "application/json" in resp.headers.get("Content-Type", "")
             assert "Accept" in resp.headers.get("Vary", "")
             assert "no-store" in resp.headers.get("Cache-Control", "")
-            data = resp.json()
+            payload = resp.json()
+            assert payload["region_emergency_stop"] is False
+            data = payload["accounts"]
+            assert data[0]["health_state"] == "healthy"
             assert isinstance(data, list)
             assert len(data) == 1
             assert data[0]["id"] == "acc_1"
@@ -92,7 +95,7 @@ async def test_api_accounts_endpoint_headers():
 
 @pytest.mark.asyncio
 async def test_api_accounts_and_legacy_accounts_parity():
-    """Verify that /api/accounts and /accounts return identical payload for JSON clients."""
+    """Verify that /api/accounts and /accounts share account metadata for JSON clients."""
     async with _client() as client:
         resp_legacy = await client.get(
             "/accounts", headers={"Accept": "application/json"}
@@ -102,7 +105,10 @@ async def test_api_accounts_and_legacy_accounts_parity():
         )
         assert resp_legacy.status_code == 200
         assert resp_api.status_code == 200
-        assert resp_legacy.json() == resp_api.json()
+        legacy = resp_legacy.json()
+        rows = resp_api.json()["accounts"]
+        assert len(legacy) == len(rows) == 1
+        assert legacy[0].items() <= rows[0].items()
 
 
 @pytest.mark.asyncio
