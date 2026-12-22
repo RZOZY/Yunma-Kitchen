@@ -1,1 +1,1 @@
-"""Egg-Relay-ZY modular extensions for gateway."""
+"""Yunma-Kitchen modular extensions for gateway."""

@@ -35,6 +35,17 @@ cloudflared/*.json
 cloudflared/*.log
 cloudflared/current-url.txt
 
+# Local agent governance & ops temp files
+.agents/
+.claude/
+.codex/
+tmp/
+pids/
+*.tmp
+*.bak
+*.pid
+*.ppk
+
 # Python & Node build artifacts
 __pycache__/
 *.py[cod]
@@ -50,8 +61,12 @@ build/
 *.err
 
 # Versioned fixtures and project configuration
-!/aistudio-api/tests/fixtures/*.json
-!/aistudio-api/waa-signer/internal/camoufoxnative/*.json
+!/aistudio-api/tests/fixtures/test_image_input.json
+!/aistudio-api/tests/fixtures/test_image_output.json
+!/aistudio-api/tests/fixtures/test_output.json
+!/aistudio-api/waa-signer/internal/camoufoxnative/windows_fonts.json
+!/aistudio-api/waa-signer/internal/camoufoxnative/windows_profile.json
+!/aistudio-api/waa-signer/internal/camoufoxnative/windows_webgl.json
 !/aistudio-api/web/package*.json
 !/aistudio-api/web/tsconfig*.json
 !/extension/edge-cookie-sync/manifest.json

@@ -9,7 +9,7 @@ PY="$ROOT_DIR/.venv/bin/python"
 cmd="${1:-}"
 case "$cmd" in
   export)
-    OUT="${2:-$ROOT_DIR/egg-relay-zy-migration-$(date +%Y%m%d-%H%M%S).tar.gz}"
+    OUT="${2:-$ROOT_DIR/yunma-kitchen-migration-$(date +%Y%m%d-%H%M%S).tar.gz}"
     "$PY" -c "
 import sys; sys.path.insert(0, '$ROOT_DIR')
 from pathlib import Path

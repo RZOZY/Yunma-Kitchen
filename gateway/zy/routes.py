@@ -1,4 +1,4 @@
-"""FastAPI router wiring Egg-Relay-ZY Community Portal, Discord OAuth2, and Admin APIs."""
+"""FastAPI router wiring Yunma-Kitchen Community Portal, Discord OAuth2, and Admin APIs."""
 
 from __future__ import annotations
 
@@ -200,7 +200,7 @@ def build_zy_router(
         client = get_http_client()
         if client is None:
             return None
-        hdrs: dict[str, str] = {"X-Relay-Source": "egg-relay-zy"}
+        hdrs: dict[str, str] = {"X-Relay-Source": "yunma-kitchen"}
         tok = get_upstream_admin_token()
         if tok:
             hdrs["Authorization"] = f"Bearer {tok}"
@@ -679,7 +679,7 @@ def build_zy_router(
         return resp
 
     # ==================================================================
-    # 2. Unified Egg-Relay-ZY Admin Console & APIs
+    # 2. Unified Yunma-Kitchen Admin Console & APIs
     # ==================================================================
 
     @router.get("/admin/zy", response_class=HTMLResponse)
@@ -776,7 +776,7 @@ def build_zy_router(
         if client is None:
             return JSONResponse({"detail": "client not ready"}, status_code=503)
         body = await request.json()
-        hdrs: dict[str, str] = {"X-Relay-Source": "egg-relay-zy"}
+        hdrs: dict[str, str] = {"X-Relay-Source": "yunma-kitchen"}
         tok = get_upstream_admin_token()
         if tok:
             hdrs["Authorization"] = f"Bearer {tok}"
@@ -1232,7 +1232,7 @@ def build_zy_router(
                     "client_id": cid,
                     "client_secret": csec,
                     "grant_type": "authorization_code",
-                    "code": "egg_relay_config_probe",
+                    "code": "yunma_kitchen_config_probe",
                     "redirect_uri": _redirect_uri(request),
                 },
                 headers={"Content-Type": "application/x-www-form-urlencoded"},
@@ -1655,7 +1655,7 @@ def build_zy_router(
     # ------------------------------------------------------------------ Native Upstream Account Pool
 
     def _up_headers() -> dict[str, str]:
-        hdrs: dict[str, str] = {"X-Relay-Source": "egg-relay-zy"}
+        hdrs: dict[str, str] = {"X-Relay-Source": "yunma-kitchen"}
         tok = get_upstream_admin_token()
         if tok:
             hdrs["Authorization"] = f"Bearer {tok}"
@@ -1839,7 +1839,7 @@ def build_zy_router(
             content=bat_content.encode("utf-8"),
             media_type="application/octet-stream",
             headers={
-                "Content-Disposition": 'attachment; filename="egg-relay-local-login.bat"',
+                "Content-Disposition": 'attachment; filename="yunma-kitchen-local-login.bat"',
                 "Cache-Control": "no-store",
             },
         )
@@ -2087,7 +2087,7 @@ def build_zy_router(
         if deny is not None:
             return deny
         data = backup_mgr.export_migration_tar_bytes(get_store())
-        fname = f"egg-relay-zy-migration-{time.strftime('%Y%m%d-%H%M%S')}.tar.gz"
+        fname = f"yunma-kitchen-migration-{time.strftime('%Y%m%d-%H%M%S')}.tar.gz"
         return Response(
             content=data,
             media_type="application/gzip",

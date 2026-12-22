@@ -39,7 +39,7 @@ services:
       - AISTUDIO_REQUEST_LOG_PERSIST=${AISTUDIO_REQUEST_LOG_PERSIST:-1}
       - GATEWAY_PORT=${GATEWAY_PORT:-3001}
 
-  # 3. Egg-Relay-ZY 核心网关（OpenAI /v1 + Gemini /v1beta + Discord 公益门户 + 统一管理后台）
+  # 3. Yunma-Kitchen 核心网关（OpenAI /v1 + Gemini /v1beta + Discord 公益门户 + 统一管理后台）
   gateway:
     build:
       context: .

@@ -4,7 +4,7 @@ Runs the user's real local Chrome or Edge on Windows inside a clean ephemeral pr
 (full YubiKey / Passkey support, 0ms latency, trusted local fingerprint & IP, zero cross-account residue),
 captures the full GGGateway AccountCookieJar credential set (including OSID / __Secure-OSID / LSID /
 __Host-1/3PLSID / SAPISID / __Secure-1/3PAPISID / __Secure-1/3PSID / __Secure-1/3PSIDTS / SIDCC /
-__Secure-1/3PSIDCC) plus live DOM email & /u/ authUser index via CDP, and pushes them to the Egg-Relay-ZY
+__Secure-1/3PSIDCC) plus live DOM email & /u/ authUser index via CDP, and pushes them to the Yunma-Kitchen
 gateway using a stateless HMAC-SHA256 signed Sync Token reusable across unlimited accounts within its 2h TTL.
 """
 
@@ -449,7 +449,7 @@ $totalImported = 0
 
 while ($true) {{
     $CdpPort = Get-FreeCdpPort
-    $TempProfile = Join-Path $env:TEMP ("EggRelayZY_Login_" + $PID + "_" + $round + "_" + (Get-Random -Minimum 1000 -Maximum 9999))
+    $TempProfile = Join-Path $env:TEMP ("YunmaKitchen_Login_" + $PID + "_" + $round + "_" + (Get-Random -Minimum 1000 -Maximum 9999))
     New-Item -ItemType Directory -Force -Path $TempProfile | Out-Null
 
     Write-Host ''
@@ -621,10 +621,10 @@ def render_windows_bat(*, gateway_url: str, sync_token: str, name_prefix: str = 
         "@echo off",
         "setlocal",
         "chcp 65001 >nul",
-        "title Egg-Relay-ZY AI Studio Local Login",
+        "title Yunma-Kitchen AI Studio Local Login",
         'set "RND=%RANDOM%%RANDOM%"',
-        'set "B64F=%TEMP%\\egg_relay_login_%RND%.b64"',
-        'set "PS1F=%TEMP%\\egg_relay_login_%RND%.ps1"',
+        'set "B64F=%TEMP%\\yunma_kitchen_login_%RND%.b64"',
+        'set "PS1F=%TEMP%\\yunma_kitchen_login_%RND%.ps1"',
         'findstr /b "::B64:" "%~f0" > "%B64F%"',
         "if errorlevel 1 (",
         "  echo [ERROR] Failed to extract embedded script payload.",

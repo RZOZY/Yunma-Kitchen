@@ -1,4 +1,4 @@
-"""Genuine Built-in FlClash (Clash Meta / Mihomo core) Engine & Telemetry Suite for Egg-Relay-ZY.
+"""Genuine Built-in FlClash (Clash Meta / Mihomo core) Engine & Telemetry Suite for Yunma-Kitchen.
 
 Replicates desktop FlClash (``chen08209/FlClash``) capabilities on the VPS backend:
 1. **Profiles Repository (多订阅 / 多配置内置仓库)**:
