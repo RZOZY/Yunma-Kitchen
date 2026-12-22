@@ -355,8 +355,8 @@ class SchemaMixin:
                     AND discord_id IN (SELECT discord_id FROM discord_users WHERE is_banned=1)""", (now,))
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_users_lease ON discord_users(is_banned, activated_until)")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_users_ban ON discord_users(is_banned, ban_expires_at)")
-                # Clean up retired/removed buckets (Argon/4A, Pro, Flash, Veo, Image, Gemma)
-                for retired_id in ("Argon", "Pro", "Flash", "Veo", "Image", "Gemma"):
+                retired_bucket_ids = ("Argon", "Pro", "Flash", "Veo", "Image", "Gemma", "pg-general")
+                for retired_id in retired_bucket_ids:
                     conn.execute("DELETE FROM model_buckets WHERE id = ?", (retired_id,))
 
                 # Seamlessly migrate legacy 7-series buckets & live user records to GGGateway 1:1 pg-* model entries
@@ -408,7 +408,7 @@ class SchemaMixin:
                        UNION SELECT bucket_id FROM lottery_applications WHERE status='pending'"""
                 ).fetchall()
                 for (bid,) in historical_ids:
-                    if not db.is_retired_ai_studio_model(bid) and bid not in ("Argon", "Pro", "Flash", "Veo", "Image", "Gemma"):
+                    if not db.is_retired_ai_studio_model(bid) and bid not in retired_bucket_ids:
                         continue
                     conn.execute(
                         """UPDATE quota_grants SET audit_status='exempt_retired', updated_at=?, status='expired'
