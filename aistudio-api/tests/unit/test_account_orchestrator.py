@@ -61,7 +61,7 @@ async def test_ensure_active_account_early_switch(tmp_path, monkeypatch, attempt
     service, session, rotator, first, second = await _prepare_drifting_account_runtime(
         tmp_path, monkeypatch
     )
-    rotator.record_rate_limited(first.id, model="gemini-2.5-flash")
+    rotator.record_rate_limited(first.id, model="gemini-2.5-flash", message="daily quota")
 
     await ensure_active_account(attempt=attempt, model="gemini-2.5-flash")
 
@@ -193,30 +193,19 @@ def test_account_stats_session_expired_permanent_isolation():
     stats._check_date_reset("2099-01-01")
     assert stats.session_expired is True
 
-    # 仅手动清除冷却/重新导入时恢复
     stats.clear_cooldown()
+    assert stats.session_expired
+    stats.clear_cooldown(clear_auth_flags=True)
     assert stats.session_expired is False
     assert stats.is_available("gemini-3.8-flash")
 
 
-def test_account_stats_short_cooldown_sync():
-    """Verify short 60s cooldown is tracked accurately for monitoring."""
+def test_repeated_rpm_never_escalates_to_daily_quota():
     stats = AccountStats(account_id="acc_test")
-    stats.record_rate_limited(model="gemini-2.5-flash")
-
-    assert not stats.is_available("gemini-2.5-flash")
-    rem = stats.get_cooldown_remaining("gemini-2.5-flash")
-    assert 0 < rem <= 60.0
-
-    stats.record_rate_limited(model="gemini-2.5-flash")
-    assert not stats.is_available("gemini-2.5-flash")
-    rem2 = stats.get_cooldown_remaining("gemini-2.5-flash")
-    assert 0 < rem2 <= 60.0
-
-    stats.record_rate_limited(model="gemini-2.5-flash")
-    assert not stats.is_available("gemini-2.5-flash")
-    rem3 = stats.get_cooldown_remaining("gemini-2.5-flash")
-    assert rem3 > 60.0
+    for _ in range(5):
+        stats.record_rate_limited(model="gemini-2.5-flash", message="RPM")
+        assert stats.is_available("gemini-2.5-flash")
+        assert stats.get_cooldown_remaining("gemini-2.5-flash") == 0
 
 
 def test_safe_account_dir_path_traversal_rejection(tmp_path):
@@ -331,78 +320,27 @@ async def test_newly_imported_account_manual_activation_stays_sticky_on_first_re
 
 
 @pytest.mark.asyncio
-async def test_auth_403_five_stage_retry_mechanism():
-    """验证 403 阶梯重试机制：前 2 次重放，后 2 次重签，最后 1 次切号。"""
-    from unittest.mock import AsyncMock, patch
-
-    from fastapi import HTTPException
-
+async def test_auth_403_never_replays_a_rejected_proof(tmp_path, monkeypatch):
     from aistudio_api.application.api_service_gemini import Auth403RetryManager
     from aistudio_api.domain.errors import AuthError
     from aistudio_api.infrastructure.gateway.client import PreparedRequest
 
+    service, session, rotator, first, second = await _prepare_drifting_account_runtime(
+        tmp_path, monkeypatch
+    )
+    ctx = session.active_context
     manager = Auth403RetryManager()
-    mock_client = MagicMock(spec=AIStudioClient)
-    mock_prep = PreparedRequest(
-        url="https://test",
-        headers={"User-Agent": "test"},
-        body="{}",
-        model="models/gemini-3.8-flash",
-    )
-    manager.current_prepared = mock_prep
-
+    manager.current_prepared = PreparedRequest(url="https://test", headers={}, body="{}", ctx=ctx)
     err = AuthError("Permission denied")
-
-    # 尝试 1 (第 1 次 403): 重放 1
-    should_retry = await manager.handle_403(
-        err, model="gemini-3.8-flash", client=mock_client
+    assert await manager.handle_403(err, model="gemini-3.8-flash", client=runtime_state.client)
+    assert manager.count == 1 and manager.current_prepared is None
+    assert manager.force_recreate_signer and manager.pinned_ctx is ctx
+    assert await manager.handle_403(
+        err, model="gemini-3.8-flash", client=runtime_state.client, request_ctx=ctx
     )
-    assert should_retry is True
-    assert manager.count == 1
-    assert manager.current_prepared is mock_prep
-
-    # 尝试 2 (第 2 次 403): 重放 2
-    should_retry = await manager.handle_403(
-        err, model="gemini-3.8-flash", client=mock_client
-    )
-    assert should_retry is True
-    assert manager.count == 2
-    assert manager.current_prepared is mock_prep
-
-    # 尝试 3 (第 3 次 403): 重新签名 1 (current_prepared 置为 None 重新签名)
-    should_retry = await manager.handle_403(
-        err, model="gemini-3.8-flash", client=mock_client
-    )
-    assert should_retry is True
-    assert manager.count == 3
-    assert manager.current_prepared is None
-
-    # 尝试 4 (第 4 次 403): 重新签名 2
-    should_retry = await manager.handle_403(
-        err, model="gemini-3.8-flash", client=mock_client
-    )
-    assert should_retry is True
-    assert manager.count == 4
-    assert manager.current_prepared is None
-
-    # 尝试 5 (第 5 次 403): 切号
-    with patch(
-        "aistudio_api.application.api_service_gemini.try_switch_account",
-        new_callable=AsyncMock,
-    ) as mock_switch:
-        mock_switch.return_value = True
-        should_retry = await manager.handle_403(
-            err, model="gemini-3.8-flash", client=mock_client
-        )
-        assert should_retry is True
-        assert manager.count == 5
-        assert manager.current_prepared is None
-        mock_switch.assert_awaited_once()
-
-    # 尝试 6 (超过 5 次): 抛出 403 HTTPException
-    with pytest.raises(HTTPException) as exc_info:
-        await manager.handle_403(err, model="gemini-3.8-flash", client=mock_client)
-    assert exc_info.value.status_code == 403
+    assert not manager.force_recreate_signer and manager.pinned_ctx is None
+    assert rotator.get_account_stats(first.id).session_expired
+    assert service.get_active_account().id == second.id
 
 
 async def _prepare_drifting_account_runtime(tmp_path, monkeypatch):

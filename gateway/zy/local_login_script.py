@@ -260,6 +260,8 @@ function Disable-DbscOnPages([int]$CdpPort) {{
     try {{
         $ver = Invoke-RestMethod -Uri "http://127.0.0.1:$CdpPort/json/version" -TimeoutSec 2
         if ($ver -and $ver.webSocketDebuggerUrl) {{
+            Invoke-CdpCommand $ver.webSocketDebuggerUrl 'Target.setDiscoverTargets' '{{"discover":true}}' | Out-Null
+            Invoke-CdpCommand $ver.webSocketDebuggerUrl 'Target.setAutoAttach' '{{"autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true}}' | Out-Null
             Invoke-CdpCommand $ver.webSocketDebuggerUrl 'Network.enableDeviceBoundSessions' '{{"enable":false}}' | Out-Null
         }}
         $pages = Invoke-RestMethod -Uri "http://127.0.0.1:$CdpPort/json/list" -TimeoutSec 2
@@ -277,7 +279,8 @@ function Disable-DbscOnPages([int]$CdpPort) {{
             }}
         }} -Depth 5 -Compress
         foreach ($p in $pages) {{
-            if ($p.type -eq 'page' -and $p.webSocketDebuggerUrl) {{
+            if (($p.type -in @('page', 'popup', 'other', 'iframe')) -and $p.webSocketDebuggerUrl) {{
+                Invoke-CdpCommand $p.webSocketDebuggerUrl 'Target.setAutoAttach' '{{"autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true}}' | Out-Null
                 Invoke-CdpCommand $p.webSocketDebuggerUrl 'Network.enable' '{{}}' | Out-Null
                 Invoke-CdpCommand $p.webSocketDebuggerUrl 'Network.enableDeviceBoundSessions' '{{"enable":false}}' | Out-Null
                 Invoke-CdpCommand $p.webSocketDebuggerUrl 'Emulation.setUserAgentOverride' $uaOverride | Out-Null
@@ -514,6 +517,7 @@ while ($true) {{
             break
         }}
         try {{
+            Disable-DbscOnPages $CdpPort
             $pages = Invoke-RestMethod -Uri "http://127.0.0.1:$CdpPort/json/list" -TimeoutSec 2
             $onLoggedInApp = $false
             foreach ($p in $pages) {{

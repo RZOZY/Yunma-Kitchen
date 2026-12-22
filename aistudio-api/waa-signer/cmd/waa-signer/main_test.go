@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -155,21 +156,15 @@ func cookieFixtureValue(t *testing.T, state aistudio.StorageState, name string) 
 	return value
 }
 
-func TestWorkerPoolNewShortCookieRebuildsSameEntry(t *testing.T) {
+func TestWorkerPoolPSIDTSRotationRemainsHot(t *testing.T) {
 	pool, factory := newOfflinePool()
 	first := acquireOffline(t, pool, offlineCookies)
 	oldWorker := first.worker.(*fakePoolWorker)
 	first.Release()
 	updated := strings.Replace(offlineCookies, "fixture-old-ts", "fixture-new-ts", 1)
 	second := acquireOffline(t, pool, updated)
-	if second.poolState != "cold" || second.worker == oldWorker {
-		t.Fatal("new short-lived cookie reused the stale worker")
-	}
-	if factory.calls() != 2 || oldWorker.closeCount() != 1 || offlineEntryCount(pool) != 1 {
-		t.Fatal("replacement must close once and keep the stable account entry")
-	}
-	if got := cookieFixtureValue(t, factory.input(1), "__Secure-1PSIDTS"); got != "fixture-new-ts" {
-		t.Fatal("replacement did not receive new synthetic credentials")
+	if second.poolState != "hot" || second.worker != oldWorker || factory.calls() != 1 || oldWorker.closeCount() != 0 {
+		t.Fatal("PSIDTS rotation replaced the worker")
 	}
 }
 
@@ -292,16 +287,13 @@ func TestWorkerPoolInitializationFailureDoesNotPublish(t *testing.T) {
 	first := acquireOffline(t, pool, offlineCookies)
 	oldWorker := first.worker.(*fakePoolWorker)
 	first.Release()
-	updated := strings.Replace(offlineCookies, "fixture-old-ts", "fixture-failed-ts", 1)
+	updated := strings.Replace(offlineCookies, "fixture-login", "fixture-failed-ts", 1)
 	factory.failOnce()
 	lease, err := pool.AcquireWorker(context.Background(), updated, 0, defaultModel, "")
 	if err == nil || lease != nil {
 		t.Fatal("failed initialization published a usable lease")
 	}
-	entry := pool.getEntry(accountKeyFromState(offlineState(t, updated), 0))
-	entry.mu.Lock()
-	published := entry.workerSnapshot() != nil || entry.inputFingerprint != "" || len(entry.inputCookies) != 0
-	entry.mu.Unlock()
+	published := offlineEntryCount(pool) != 0
 	if published || oldWorker.closeCount() != 1 {
 		t.Fatal("failed replacement published credentials or left the stale worker live")
 	}
@@ -335,7 +327,7 @@ func TestWorkerLeaseProtectsHeadersAndStream(t *testing.T) {
 	defer cancel()
 	go func() {
 		close(started)
-		lease, err := pool.AcquireWorker(ctx, strings.Replace(offlineCookies, "fixture-old-ts", "fixture-new-ts", 1), 0, defaultModel, "")
+		lease, err := pool.AcquireWorker(ctx, strings.Replace(offlineCookies, "fixture-login", "fixture-new-ts", 1), 0, defaultModel, "")
 		finished <- acquireResult{lease: lease, err: err}
 	}()
 	<-started
@@ -391,7 +383,7 @@ func TestWorkerPoolActiveCountConcurrentReplacement(t *testing.T) {
 		}
 	}()
 	for index := range 30 {
-		input := strings.Replace(offlineCookies, "fixture-old-ts", fmt.Sprintf("fixture-race-%d", index), 1)
+		input := strings.Replace(offlineCookies, "fixture-login", fmt.Sprintf("fixture-race-%d", index), 1)
 		lease := acquireOffline(t, pool, input)
 		lease.Release()
 	}
@@ -616,5 +608,130 @@ func TestServeIPCHealthMintLargePayloadAndEOFShutdown(t *testing.T) {
 	}
 	if factory.calls() != 1 || pool.ActiveCount() != 0 {
 		t.Fatalf("expected clean worker shutdown after EOF, active=%d", pool.ActiveCount())
+	}
+}
+
+func TestWorkerPoolMaxWorkersLRUEviction(t *testing.T) {
+	for _, holdOldest := range []bool{false, true} {
+		t.Run(fmt.Sprintf("leased=%t", holdOldest), func(t *testing.T) {
+			pool, factory := newOfflinePool()
+			pool.maxWorkers = 2
+			t.Cleanup(pool.CloseAll)
+			a := acquireOffline(t, pool, offlineCookies)
+			b := acquireOffline(t, pool, strings.Replace(offlineCookies, "fixture-anchor", "account-b", 1))
+			if !holdOldest {
+				a.Release()
+			}
+			b.Release()
+			// Make B older despite being released last. In the leased case A is oldest.
+			a.entry.lastUsed = time.Unix(2, 0)
+			b.entry.lastUsed = time.Unix(1, 0)
+			if holdOldest {
+				a.entry.lastUsed = time.Unix(0, 0)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			c, err := pool.AcquireWorker(ctx, strings.Replace(offlineCookies, "fixture-anchor", "account-c", 1), 0, defaultModel, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Release()
+			if c.poolState != "cold" || factory.calls() != 3 || pool.ActiveCount() != 2 ||
+				a.worker.(*fakePoolWorker).closeCount() != 0 || b.worker.(*fakePoolWorker).closeCount() != 1 {
+				t.Fatal("expected only idle B to be evicted")
+			}
+			if holdOldest {
+				wait, stop := context.WithTimeout(context.Background(), 50*time.Millisecond)
+				defer stop()
+				lease, err := pool.AcquireWorker(wait, strings.Replace(offlineCookies, "fixture-anchor", "account-d", 1), 0, defaultModel, "")
+				if lease != nil {
+					lease.Release()
+				}
+				if !errors.Is(err, context.DeadlineExceeded) || factory.calls() != 3 {
+					t.Fatalf("saturated pool failed to wait for a lease: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestWorkerPoolResizeIPC(t *testing.T) {
+	pool, _ := newOfflinePool()
+	pool.maxWorkers = 3
+	var workers []*fakePoolWorker
+	for i := range 3 {
+		cookies := strings.Replace(offlineCookies, "fixture-anchor", fmt.Sprintf("account-%d", i), 1)
+		lease := acquireOffline(t, pool, cookies)
+		workers = append(workers, lease.worker.(*fakePoolWorker))
+		lease.Release()
+		lease.entry.lastUsed = time.Unix(int64(i), 0)
+	}
+
+	in, writer := io.Pipe()
+	out, responses := io.Pipe()
+	defer writer.Close()
+	defer out.Close()
+	done := make(chan error, 1)
+	go func() {
+		done <- serveIPC(context.Background(), in, responses, pool)
+		_ = responses.Close()
+	}()
+	decoder := json.NewDecoder(out)
+	var ready, reply ipcResponse
+	if err := decoder.Decode(&ready); err != nil || ready.Event != "ready" {
+		t.Fatalf("ready: %+v, %v", ready, err)
+	}
+	if _, err := fmt.Fprintln(writer, `{"id":7,"method":"pool.resize","params":{"maxWorkers":1}}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := decoder.Decode(&reply); err != nil || !reply.OK || reply.ID != 7 {
+		t.Fatalf("resize: %+v, %v", reply, err)
+	}
+	// Inspect before EOF so CloseAll cannot satisfy the eviction assertions.
+	pool.mu.RLock()
+	limit := pool.maxWorkers
+	pool.mu.RUnlock()
+	if limit != 1 || pool.ActiveCount() != 1 || workers[0].closeCount() != 1 ||
+		workers[1].closeCount() != 1 || workers[2].closeCount() != 0 {
+		t.Fatalf("resize did not immediately retain only the newest worker, limit=%d", limit)
+	}
+	_ = writer.Close()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestExtractPromptsFromWireMultimodalAndNormalize(t *testing.T) {
+	wire := json.RawMessage(`[
+		[[[null,"before"]],"user"],
+		[[[true,"thought"],[null,null,["image/png","-__7__v_-__7__v_-_8",null,{"extra":1}]],
+		  [null,null,null,null,null,["files/42",null,17]],[null,"now"]],"user"]
+	]`)
+	binding, page := extractPromptsFromWire(wire, "")
+	// Python extract_content_digest includes thoughts in the digest, unlike the page prompt.
+	const want = "before thought +//7//v/+//7//v/+/8= files/42 now"
+	const digest = "15d0b24809c3f5465e98f25721c6b6d5980cb68857a5fec43dd73f867933a6db"
+	if binding != want || fmt.Sprintf("%x", sha256.Sum256([]byte(binding))) != digest || page != "now" {
+		t.Fatalf("binding=%q page=%q", binding, page)
+	}
+}
+
+func TestBuildSessionHeadersFreeOmitsTierHeader(t *testing.T) {
+	worker := &fakePoolWorker{storage: offlineState(t, offlineCookies)}
+	proto := http.Header{"x-aistudio-g1-tier": {"TIER2"}}
+	for tier, want := range map[string]string{"": "", "Free": "", "Pro": "TIER1", "Ultra": "TIER2", "Ultra_20X": "TIER2", "Plus": "TIER0"} {
+		headers := buildSessionHeaders(context.Background(), worker, proto, tier)
+		count := 0
+		for key, value := range headers {
+			if strings.EqualFold(key, "X-AIStudio-G1-Tier") {
+				count++
+				if want == "" || value != want {
+					t.Errorf("tier %q returned %s=%q", tier, key, value)
+				}
+			}
+		}
+		if want != "" && count != 1 {
+			t.Errorf("tier %q returned %d tier headers", tier, count)
+		}
 	}
 }

@@ -112,9 +112,7 @@ def stats_response() -> StatsResponse:
                                 configured_token_quota=token_quota,
                                 quota_used_percent=used_pct,
                                 token_quota_used_percent=tok_pct,
-                                is_available=acc.enabled
-                                and cd_rem == 0
-                                and not st.session_expired,
+                                is_available=rotator.is_account_available(acc.id, clean_m),
                                 cooldown_remaining=cd_rem,
                             )
                         )
@@ -185,11 +183,11 @@ async def stats_quotas(
     runtime_state: RuntimeState = Depends(get_runtime_state),
 ) -> dict[str, object]:
     """汇总当前所有启用账号下，每个模型的每日总额度与剩余额度（次数与 Token）。"""
+    from aistudio_api.application import model_filter
     from aistudio_api.application.account_rotator import (
         get_pacific_date_key,
         next_quota_reset_at,
     )
-    from aistudio_api.application import model_filter
     from aistudio_api.infrastructure.gateway.model_defaults import (
         resolve_tier_quota_limits,
     )
@@ -236,7 +234,7 @@ async def stats_quotas(
             u_req = int(m_daily.requests) if m_daily else 0
             u_tok = int(m_daily.total_tokens) if m_daily else 0
             in_cd = bool(m_daily and m_daily.cooldown_until > now_ts)
-            sess_bad = bool(st and st.session_expired)
+            sess_bad = bool(rotator and (rotator.region_emergency_stop or (st and not st.is_available(clean_m))))
             tok_limit = limits.daily_token_limit
             exhausted = (
                 in_cd
@@ -288,6 +286,8 @@ async def stats_quotas(
 
 
 class ClearCooldownRequest(BaseModel):
+    clear_auth_flags: bool = False
+    clear_emergency_stop: bool = False
     account_id: str | None = None
     model: str | None = None
 
@@ -297,7 +297,9 @@ async def get_rotation_capacity(
     runtime_state: RuntimeState = Depends(get_runtime_state),
 ) -> dict[str, object]:
     from aistudio_api.application.account_orchestrator import account_concurrency_limit
-    from aistudio_api.infrastructure.gateway.model_defaults import get_pool_capacity_settings
+    from aistudio_api.infrastructure.gateway.model_defaults import (
+        get_pool_capacity_settings,
+    )
     from aistudio_api.infrastructure.waa.daemon import (
         get_active_worker_count,
         resolve_proxy_geo_profile,
@@ -306,12 +308,11 @@ async def get_rotation_capacity(
     capacity = get_pool_capacity_settings()
     geo_tz, geo_loc, _ = resolve_proxy_geo_profile()
     rotator = runtime_state.rotator
-    stats = rotator.get_all_stats() if rotator else {}
+    stats = rotator.get_account_rows() if rotator else {}
     if not stats and runtime_state.account_service:
         stats = {acc.id: {"enabled": acc.enabled} for acc in runtime_state.account_service.list_accounts()}
     active = sum(
-        bool(row.get("enabled", True) and not row.get("session_expired")
-             and not row.get("restricted_remaining") and not row.get("cooldown_remaining"))
+        bool(row.get("is_available", row.get("enabled", True)))
         for row in stats.values()
     )
     return {
@@ -335,7 +336,9 @@ async def put_rotation_capacity(
     runtime_state: RuntimeState = Depends(get_runtime_state),
 ) -> dict[str, object]:
     from aistudio_api.application.account_orchestrator import notify_capacity_change
-    from aistudio_api.infrastructure.gateway.model_defaults import update_pool_capacity_settings
+    from aistudio_api.infrastructure.gateway.model_defaults import (
+        update_pool_capacity_settings,
+    )
     from aistudio_api.infrastructure.waa.daemon import apply_worker_pool_limits
 
     changes = body.get("capacity", body)
@@ -353,6 +356,7 @@ async def put_rotation_capacity(
 
 
 
+@protected_router.get("/api/rotation")
 @protected_router.get("/rotation")
 async def get_rotation_status(
     runtime_state: RuntimeState = Depends(get_runtime_state),
@@ -363,24 +367,27 @@ async def get_rotation_status(
         return {
             "enabled": False,
             "mode": "sticky",
+            "region_emergency_stop": False,
+            "region_emergency_reason": "",
+            "region_emergency_at": 0.0,
             "message": "调度器未初始化",
             "accounts": {},
         }
-
-    from aistudio_api.infrastructure.gateway.model_defaults import (
-        get_configured_rotator_settings,
-    )
 
     from aistudio_api.application.account_rotator import (
         get_seconds_until_pacific_midnight,
         next_quota_reset_at,
         quota_reset_hour,
     )
+    from aistudio_api.infrastructure.gateway.model_defaults import (
+        get_configured_rotator_settings,
+    )
 
     return {
         "enabled": True,
         "mode": str(get_configured_rotator_settings().get("strategy") or "per_model_round_robin"),
-        "accounts": rotator.get_all_stats(),
+        "accounts": rotator.get_account_rows(),
+        **rotator.region_status(),
         # 每个模型各自的号池指针（下次该用哪个号）
         "model_cursors": rotator.get_all_model_cursors(),
         "pool": [a.id for a in sorted(
@@ -389,7 +396,7 @@ async def get_rotation_status(
             else [],
             key=lambda x: x.id,
         )],
-        # 配额重置：默认每天本地 16:00
+        "quota_reset_timezone": "America/Los_Angeles",
         "quota_reset_hour": quota_reset_hour(),
         "quota_reset_in_seconds": int(round(get_seconds_until_pacific_midnight())),
         "quota_next_reset_at": next_quota_reset_at().strftime("%Y-%m-%d %H:%M:%S"),
@@ -407,6 +414,7 @@ def _h2_heartbeat_stats() -> dict[str, object]:
         return {"installed": False, "enabled": False, "interval": 0, "pings_sent": 0}
 
 
+@protected_router.post("/api/rotation/clear-cooldown")
 @protected_router.post("/rotation/clear-cooldown")
 async def clear_cooldown(
     req: ClearCooldownRequest,
@@ -417,17 +425,18 @@ async def clear_cooldown(
     if rotator is None:
         raise HTTPException(503, detail="调度器未初始化")
 
+    options = req.model_dump(include={"clear_auth_flags", "clear_emergency_stop"}, exclude_defaults=True)
     if req.account_id:
-        rotator.clear_cooldown(req.account_id, model=req.model)
+        rotator.clear_cooldown(req.account_id, model=req.model, **options)
     else:
-        rotator.clear_all_cooldowns()
+        rotator.clear_all_cooldowns(**options)
     logger.info(
         "已清除冷却状态: 账号=%s, 模型=%s",
         req.account_id or "全部",
         req.model or "全部",
     )
 
-    return {"ok": True, "accounts": rotator.get_all_stats()}
+    return {"ok": True, "accounts": rotator.get_account_rows(), **rotator.region_status()}
 
 
 @protected_router.post("/rotation/cleanup-ghosts")
@@ -444,7 +453,7 @@ async def cleanup_ghosts(
         "ok": True,
         "cleaned_count": len(cleaned_ids),
         "cleaned_ids": cleaned_ids,
-        "accounts": rotator.get_all_stats(),
+        "accounts": rotator.get_account_rows(),
     }
 
 
@@ -457,7 +466,7 @@ async def get_rotation_accounts(
     if rotator is None:
         raise HTTPException(503, detail="调度器未初始化")
 
-    return rotator.get_all_stats()
+    return rotator.get_account_rows()
 
 
 @protected_router.get("/rotation/matrix")
@@ -498,6 +507,12 @@ async def force_next_account(
     if rotator is None:
         raise HTTPException(503, detail="调度器未初始化")
 
+    from aistudio_api.infrastructure.account.account_store import (
+        is_primary_write_allowed,
+    )
+
+    if not is_primary_write_allowed():
+        raise HTTPException(403, detail="Account changes require the active primary.")
     next_account = await rotator.get_next_account()
     if next_account is None:
         raise HTTPException(404, detail="没有可用的账号")
@@ -511,6 +526,7 @@ async def force_next_account(
     result = await account_service.activate_account(
         next_account.id,
         client.session,
+        persist=True,
     )
 
     if result is None:

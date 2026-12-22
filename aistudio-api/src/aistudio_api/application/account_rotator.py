@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
+import math
 import re
 import time
 from dataclasses import asdict, dataclass, field
@@ -25,35 +25,36 @@ from aistudio_api.infrastructure.utils.logger import get_logger
 
 logger = get_logger("rotator")
 
-# 分模型号池指针在 rotator_state.json 里的保留键（不会和 acc_* 账号 id 冲突）
-CURSOR_STATE_KEY = "__model_cursor__"
+PACIFIC = ZoneInfo("America/Los_Angeles")
 
 
 def quota_reset_hour() -> int:
-    """每日配额重置的小时（本地时区）。
-
-    ``AISTUDIO_QUOTA_RESET_HOUR`` 配置，默认 **16（下午 4 点）**。
-    取 0~23 的整数；非法值回退到 16。
-    """
-    raw = os.getenv("AISTUDIO_QUOTA_RESET_HOUR")
-    if raw is None or not raw.strip():
-        return 16
-    try:
-        hour = int(raw.strip())
-    except ValueError:
-        return 16
-    return hour if 0 <= hour <= 23 else 16
+    return 0
 
 
 def _quota_day_start(ts: float | None = None) -> datetime:
-    """当前「配额日」的起点（本地时区，重置小时之前算前一天）。"""
-    now_dt = datetime.fromtimestamp(ts or time.time()).astimezone()
-    start = now_dt.replace(
-        hour=quota_reset_hour(), minute=0, second=0, microsecond=0
-    )
-    if now_dt < start:
-        start -= timedelta(days=1)
-    return start
+    now = datetime.fromtimestamp(time.time() if ts is None else ts, PACIFIC)
+    return now.replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def parse_resets_at(message: str | None) -> float | None:
+    """Read absolute reset metadata even when embedded in an RPC diagnostic."""
+    text = str(message or "").replace('\\"', '"')
+    for raw in re.findall(r"""(?i)["']?\bresetsAt["']?\s*[:=]\s*["']?([\d.TZtz:+-]+)""", text):
+        try:
+            if re.fullmatch(r"\d+(?:\.\d+)?", raw):
+                stamp = float(raw)
+                datetime.fromtimestamp(stamp, UTC)
+                return stamp
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            return (dt if dt.tzinfo else dt.replace(tzinfo=UTC)).timestamp()
+        except (ValueError, OverflowError, OSError):
+            continue
+    return None
+
+
+def is_daily_quota_message(message: str | None) -> bool:
+    return bool(re.search(r"daily|per[ _-]?day|(?<![a-z])rpd(?![a-z])|日配额|每日", message or "", re.I))
 
 
 def parse_quota_reset_seconds(message: str | None) -> int | None:
@@ -64,13 +65,16 @@ def parse_quota_reset_seconds(message: str | None) -> int | None:
         You've reached your usage limit for this model
         (resets in 11 hours, 56 minutes).
 
-    只有解析到明确时间才返回，否则 None（沿用配置里的短冷却）。
+    只有解析到明确时间才返回，否则 None。
     """
     if not message:
         return None
+    deadline = parse_resets_at(message)
+    if deadline is not None:
+        return max(0, math.ceil(deadline - time.time()))
     text = str(message)
     # 只取 "resets in ..." 之后的那一小段，避免误伤其他数字
-    match = re.search(r"resets?\s+in\s+([^).\n]{1,80})", text, re.IGNORECASE)
+    match = re.search(r"resets?\s+in\s+([^)\n]{1,80})", text, re.IGNORECASE)
     if not match:
         return None
     segment = match.group(1).lower()
@@ -95,39 +99,20 @@ def parse_quota_reset_seconds(message: str | None) -> int | None:
     if not found:
         return None
     seconds = int(total)
-    # 太短的（<2 分钟）当瞬时限流处理，交给配置里的短冷却
-    if seconds < 120:
-        return None
-    return seconds
+    return seconds if seconds > 0 else None
 
 
 def get_pacific_date_key(ts: float | None = None) -> str:
-    """获取「配额日」键值 YYYY-MM-DD。
+    return _quota_day_start(ts).date().isoformat()
 
-    历史名字里带 pacific，但现在按 ``AISTUDIO_QUOTA_RESET_HOUR``（默认 16:00 本地时间）
-    划分配额日：16:00 之后算新的一天，16:00 之前仍算前一天。
-    """
-    return _quota_day_start(ts).strftime("%Y-%m-%d")
+
+def next_quota_reset_at(ts: float | None = None) -> datetime:
+    return _quota_day_start(ts) + timedelta(days=1)
 
 
 def get_seconds_until_pacific_midnight() -> float:
-    """距离下一次配额重置（默认本地 16:00）的秒数。
-
-    名字保留兼容，语义已改为「距下一次重置」。
-    """
-    try:
-        next_reset = next_quota_reset_at()
-        return max(0.0, (next_reset - datetime.now().astimezone()).total_seconds())
-    except Exception:
-        # 保底：按 24 小时内的余数估算
-        now = time.time()
-        return float(86400 - (int(now) % 86400))
-
-
-def next_quota_reset_at() -> datetime:
-    """下一次配额重置的精确时刻（本地时区，默认明天 16:00:00）。"""
-    start = _quota_day_start()
-    return start + timedelta(days=1)
+    now = time.time()
+    return next_quota_reset_at(now).timestamp() - now
 
 
 def normalize_model_key(model: str | None) -> str | None:
@@ -204,9 +189,11 @@ class AccountStats:
     last_rate_limited: float = 0.0
     last_auth_error: float = 0.0
     session_expired: bool = False
+    verification_required: bool = False
+    verification_reason: str = ""
+    verification_required_at: float = 0.0
     last_session_expired: float = 0.0
-    # 账号级「服务受限」冷却：Google 返回 ServiceRestricted / 地区不支持时设置。
-    # 不永久禁用账号（地区限制换节点就好），到期自动恢复。
+    # Only ServiceRestricted has a timed account-wide lock.
     restricted_until: float = 0.0
     restricted_reason: str = ""
     daily_date_la: str = ""
@@ -251,7 +238,13 @@ class AccountStats:
             self.daily_date_la = current_la
             return
         if self.daily_date_la < current_la:
-            self.daily_models.clear()
+            # An explicit upstream reset can extend beyond the local quota day.
+            now = time.time()
+            self.daily_models = {
+                key: AccountModelDailyStats(cooldown_until=row.cooldown_until, drip_mode=True)
+                for key, row in self.daily_models.items()
+                if row.drip_mode and row.cooldown_until > now
+            }
             self.daily_date_la = current_la
 
     def get_model_daily(self, model: str | None) -> AccountModelDailyStats:
@@ -284,7 +277,7 @@ class AccountStats:
     def is_available(self, model: str | None = None) -> bool:
         """检查账号在指定模型下是否可用（软限额超标不禁用，仅上游真 429 冷却与登录态失效不可用）。"""
         now = time.time()
-        if self.session_expired:
+        if self.session_expired or self.verification_required:
             return False
         if self.restricted_until > now:
             return False
@@ -325,8 +318,9 @@ class AccountStats:
         m_stats.requests += 1
         m_stats.success += 1
         m_stats.last_used = now
-        m_stats.cooldown_until = 0.0
-        if not m_stats.drip_mode:
+        if m_stats.cooldown_until <= now:
+            m_stats.cooldown_until = 0.0
+            m_stats.drip_mode = False
             m_stats.rate_limited = 0
 
         if usage:
@@ -355,53 +349,25 @@ class AccountStats:
         self.total_requests += 1
         self.total_rate_limited += 1
         self.last_rate_limited = now
-        cooldown_seconds = get_seconds_until_pacific_midnight()
 
         m_stats = self.get_model_daily(model)
         m_stats.requests += 1
         m_stats.rate_limited += 1
         m_stats.last_used = now
-        from aistudio_api.infrastructure.gateway.model_defaults import (
-            get_configured_rotator_settings,
-        )
-
-        rot_cfg = get_configured_rotator_settings()
-        cooldowns = rot_cfg["cooldowns"]
-        if not isinstance(cooldowns, dict):
-            raise RuntimeError("rotator 配置缺少 cooldowns 配置块")
-        cd_short = float(str(cooldowns["rate_limited_short"]))
-        cd_drip = float(str(cooldowns["rate_limited_drip"]))
-        cd_drip_ext = float(str(cooldowns["rate_limited_drip_extended"]))
-
-        # 上游明确给了「多久后恢复」就用它 —— 否则 Google 说 12 小时、
-        # 我们 10 分钟后又把号派进去，只会反复 429，白耗往返。
-        upstream_reset = reset_seconds
-        if upstream_reset is None:
-            upstream_reset = parse_quota_reset_seconds(message)
-
-        if upstream_reset:
-            effective_cooldown = float(upstream_reset)
+        deadline = parse_resets_at(message)
+        if deadline is None:
+            seconds = reset_seconds if reset_seconds is not None else parse_quota_reset_seconds(message)
+            if seconds and seconds > 0:
+                deadline = now + seconds
+            elif is_daily_quota_message(message):
+                deadline = next_quota_reset_at(now).timestamp()
+        # RPM failures never introduce a cooldown or undo an in-flight RPD lock.
+        if deadline is not None and deadline > now:
+            m_stats.cooldown_until = deadline
             m_stats.drip_mode = True
-            logger.info(
-                "按上游配额重置时间冷却: model=%s, %d 秒（%.1f 小时）",
-                model,
-                int(effective_cooldown),
-                effective_cooldown / 3600,
-            )
-        else:
-            is_drip = m_stats.drip_mode
-            limit_count = m_stats.rate_limited
-            if is_drip:
-                cooldown_duration = cd_drip if limit_count <= 4 else cd_drip_ext
-            elif limit_count <= 2:
-                cooldown_duration = cd_short
-            else:
-                m_stats.drip_mode = True
-                cooldown_duration = cd_drip
-
-            effective_cooldown = min(cooldown_duration, max(60.0, cooldown_seconds))
-
-        m_stats.cooldown_until = now + effective_cooldown
+        elif m_stats.cooldown_until <= now:
+            m_stats.cooldown_until = 0.0
+            m_stats.drip_mode = False
 
     def record_error(self, model: str | None = None) -> None:
         self.total_requests += 1
@@ -415,11 +381,7 @@ class AccountStats:
     def record_restricted(
         self, model: str | None = None, *, reason: str = "", hours: float = 2.0
     ) -> None:
-        """记录「账号服务受限」（ServiceRestricted / 地区不支持）。
-
-        不永久禁用账号——地区限制换个代理节点就恢复，所以只设账号级冷却，
-        到期自动重新参与轮换。
-        """
+        """Apply a temporary account restriction for ServiceRestricted."""
         now = time.time()
         self.total_errors += 1
         self.auth_errors += 1
@@ -456,11 +418,14 @@ class AccountStats:
         m_stats.requests += 1
         m_stats.errors += 1
 
-    def clear_cooldown(self, model: str | None = None) -> None:
-        """清除冷却与 429/403/失效锁定。"""
-        self.auth_errors = 0
-        self.session_expired = False
-        self.last_session_expired = 0.0
+    def clear_cooldown(self, model: str | None = None, *, clear_auth_flags: bool = False) -> None:
+        if clear_auth_flags:
+            self.auth_errors = 0
+            self.session_expired = False
+            self.last_session_expired = 0.0
+            self.verification_required = False
+            self.verification_reason = ""
+            self.verification_required_at = 0.0
         if model:
             for key in self._quota_siblings(model):
                 if key in self.daily_models:
@@ -488,6 +453,9 @@ class AccountStats:
             "last_rate_limited": self.last_rate_limited,
             "last_auth_error": self.last_auth_error,
             "session_expired": self.session_expired,
+            "verification_required": self.verification_required,
+            "verification_reason": self.verification_reason,
+            "verification_required_at": self.verification_required_at,
             "restricted_until": self.restricted_until,
             "restricted_reason": self.restricted_reason,
             "last_session_expired": self.last_session_expired,
@@ -569,6 +537,9 @@ class AccountStats:
             last_rate_limited=_as_float(data.get("last_rate_limited")),
             last_auth_error=_as_float(data.get("last_auth_error")),
             session_expired=bool(data.get("session_expired")),
+            verification_required=bool(data.get("verification_required")),
+            verification_reason=str(data.get("verification_reason") or ""),
+            verification_required_at=_as_float(data.get("verification_required_at")),
             restricted_until=_as_float(data.get("restricted_until")),
             restricted_reason=str(data.get("restricted_reason") or ""),
             last_session_expired=_as_float(data.get("last_session_expired")),
@@ -588,6 +559,9 @@ class AccountRotator:
 
     def __init__(self, account_store: AccountStore) -> None:
         self._store = account_store
+        self.region_emergency_stop = False
+        self.region_emergency_reason = ""
+        self.region_emergency_at = 0.0
         self._stats: dict[str, AccountStats] = {}
         # 分模型号池指针：{模型名: 下次该使用的账号 id}
         # 每个模型各自独立，A 模型用了 1 号会指向 2 号，但 B 模型完全不受影响。
@@ -617,13 +591,12 @@ class AccountRotator:
             data = json.loads(raw)
             if isinstance(data, dict):
                 for acc_id, item in data.items():
-                    if acc_id == CURSOR_STATE_KEY:
-                        if isinstance(item, dict):
-                            self._model_cursor = {
-                                str(k): str(v)
-                                for k, v in item.items()
-                                if isinstance(v, str) and v
-                            }
+                    if acc_id == "__model_cursor__":
+                        continue
+                    if acc_id == "__region__" and isinstance(item, dict):
+                        self.region_emergency_stop = bool(item.get("region_emergency_stop"))
+                        self.region_emergency_reason = str(item.get("region_emergency_reason") or "")
+                        self.region_emergency_at = float(item.get("region_emergency_at") or 0)
                         continue
                     if isinstance(item, dict):
                         self._stats[str(acc_id)] = AccountStats.from_dict(item)
@@ -644,8 +617,8 @@ class AccountRotator:
             payload: dict[str, object] = {
                 acc_id: stats.to_dict() for acc_id, stats in self._stats.items()
             }
-            # 分模型指针单独存一个保留键，避免和账号 id 混淆
-            payload[CURSOR_STATE_KEY] = dict(self._model_cursor)
+            if self.region_emergency_stop:
+                payload["__region__"] = self.region_status()
             atomic_write_json(state_file, payload)
             self._last_saved_time = time.time()
         except Exception as e:
@@ -738,7 +711,9 @@ class AccountRotator:
     def is_account_available(self, account_id: str, model: str | None = None) -> bool:
         """检查指定账号在特定模型下是否可用（遵循使能开关、ACL、登录态与真 429 冷却）。"""
         account = self._store.get_account(account_id)
-        if not account or not account.enabled:
+        if self.region_emergency_stop or not account or not account.enabled:
+            return False
+        if model and not self._tier_allowed(model, account.tier):
             return False
         stats = self.get_account_stats(account_id)
         if not (stats and stats.is_available(model)):
@@ -765,7 +740,44 @@ class AccountRotator:
                 pass
         return True
 
-    def get_all_stats(self) -> dict[str, dict[str, object]]:
+    @staticmethod
+    def _tier_allowed(model: str, tier: str) -> bool:
+        from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
+
+        return model_discovery.is_model_allowed_for_tier(model, tier)
+
+    def region_status(self) -> dict[str, object]:
+        return {
+            "region_emergency_stop": self.region_emergency_stop,
+            "region_emergency_reason": self.region_emergency_reason,
+            "region_emergency_at": self.region_emergency_at,
+        }
+
+    def trigger_region_emergency_stop(self, reason: str) -> None:
+        if not self.region_emergency_stop:
+            self.region_emergency_stop = True
+            self.region_emergency_reason = reason[:300]
+            self.region_emergency_at = time.time()
+            logger.error("Region emergency stop: %s", self.region_emergency_reason)
+            self.save_state()
+
+    def _reset_region(self) -> None:
+        self.region_emergency_stop = False
+        self.region_emergency_reason = ""
+        self.region_emergency_at = 0.0
+
+    def record_verification_required(self, account_id: str, reason: str = "") -> None:
+        stats = self._stats.setdefault(account_id, AccountStats(account_id))
+        stats.verification_required = True
+        stats.verification_reason = reason[:300]
+        stats.verification_required_at = time.time()
+        self.save_state()
+
+    def get_all_stats(self) -> dict[str, object]:
+        # Keep the historical direct account-id lookup.
+        return {**self.get_account_rows(), **self.region_status()}
+
+    def get_account_rows(self) -> dict[str, dict[str, object]]:
         """获取所有账号的运行透视与配额状态。"""
         from aistudio_api.infrastructure.gateway.model_defaults import (
             resolve_tier_quota_limits,
@@ -780,7 +792,9 @@ class AccountRotator:
             tier_str = getattr(account, "tier", "Free") or "Free"
 
             today_models_data: dict[str, dict[str, object]] = {}
-            model_cooldowns_dict: dict[str, int] = {}
+            model_cooldowns_dict: dict[str, dict[str, object]] = {}
+            now = time.time()
+            remaining = max(0.0, stats.restricted_until - now)
             today_total_requests = 0
             today_total_tokens = 0
 
@@ -797,13 +811,15 @@ class AccountRotator:
                     else 0.0
                 )
                 used_pct = max(req_pct, tok_pct)
-                rem_cd = (
-                    max(0, int(m_stats.cooldown_until - time.time()))
-                    if m_stats.cooldown_until > time.time()
-                    else 0
-                )
-                if rem_cd > 0:
-                    model_cooldowns_dict[m_key] = rem_cd
+                rem_cd = max(0, math.ceil(m_stats.cooldown_until - now))
+                if rem_cd:
+                    remaining = max(remaining, rem_cd)
+                    model_cooldowns_dict[m_key] = {
+                        "cooldown_remaining": rem_cd,
+                        "cooldown_until": m_stats.cooldown_until,
+                        "resets_at": datetime.fromtimestamp(m_stats.cooldown_until, UTC).isoformat(),
+                        "drip_mode": m_stats.drip_mode,
+                    }
 
                 today_models_data[m_key] = {
                     "requests": m_stats.requests,
@@ -821,9 +837,27 @@ class AccountRotator:
                     "token_quota_used_percent": tok_pct,
                     "cooldown_remaining": rem_cd,
                     "drip_mode": m_stats.drip_mode,
-                    "is_available": rem_cd == 0,
+                    "is_available": account.enabled and not self.region_emergency_stop
+                    and stats.is_available(m_key) and self._tier_allowed(m_key, tier_str),
                 }
+            health = "healthy"
+            if not account.enabled:
+                health = "disabled"
+            elif self.region_emergency_stop:
+                health = "region_blocked"
+            elif stats.verification_required:
+                health = "verification_required"
+            elif stats.session_expired:
+                health = "session_expired"
+            elif stats.restricted_until > now:
+                health = "restricted"
+            elif model_cooldowns_dict:
+                health = "cooldown"
             result[account.id] = {
+                "health_state": health,
+                "verification_required": stats.verification_required,
+                "verification_reason": stats.verification_reason,
+                "verification_required_at": stats.verification_required_at,
                 "in_flight": self.get_in_flight(account.id),
                 "name": account.name,
                 "email": account.email,
@@ -852,10 +886,10 @@ class AccountRotator:
                     if stats.last_rate_limited
                     else None
                 ),
-                "is_available": account.enabled and stats.is_available(),
+                "is_available": account.enabled and not self.region_emergency_stop and stats.is_available(),
                 "session_expired": stats.session_expired,
                 "auth_errors": stats.auth_errors,
-                "cooldown_remaining": int(stats.get_cooldown_remaining()),
+                "cooldown_remaining": math.ceil(remaining),
                 "model_cooldowns": model_cooldowns_dict,
                 "today_models": today_models_data,
                 # 保持前端现有组件向下读取容错
@@ -878,6 +912,8 @@ class AccountRotator:
         active_groups: tuple[str, ...] | list[str] | None = None,
     ) -> list[tuple[AccountMeta, AccountStats]]:
         """过滤可用账号候选（使能开关、登录态、分组、订阅准入、429 冷却）。"""
+        if self.region_emergency_stop:
+            return []
         accounts = self._store.list_accounts()
         candidates: list[tuple[AccountMeta, AccountStats]] = []
 
@@ -892,7 +928,7 @@ class AccountRotator:
         )
         for account in accounts:
             # 1. 主开关门禁
-            if not account.enabled:
+            if not account.enabled or (model and not self._tier_allowed(model, account.tier)):
                 continue
             # 2. 业务分组过滤
             if active_groups and account.group not in active_groups:
@@ -935,25 +971,6 @@ class AccountRotator:
                                 _base,
                             )
             except Exception:  # noqa: BLE001
-                pass
-
-        # 5. 上游模型能力要求过滤 (如果未传 required_tiers，按模型自身 accessModes 过滤)
-        if model and candidates and not required_tiers:
-            try:
-                from aistudio_api.infrastructure.gateway.model_discovery import (
-                    model_discovery,
-                )
-
-                tier_matched = [
-                    (acc, st)
-                    for acc, st in candidates
-                    if model_discovery.is_model_allowed_for_tier(
-                        model, getattr(acc, "tier", "Free")
-                    )
-                ]
-                if tier_matched:
-                    return tier_matched
-            except Exception:
                 pass
 
         return candidates
@@ -1216,7 +1233,6 @@ class AccountRotator:
                     chosen.id,
                     next_id,
                 )
-                self._schedule_debounced_save()
                 return chosen
 
             # 多维软打分选优
@@ -1239,9 +1255,7 @@ class AccountRotator:
     def advance_model_cursor(self, model: str | None, account_id: str) -> None:
         """把「该模型」的号池指针移到下一个账号（只影响这一个模型）。
 
-        由 record_success 在真实交付成功后调用，因此：
-          - 失败/重试不会推进指针，同一个模型下次仍从原指针开始；
-          - 其它模型各自的指针完全不受影响。
+        派号时已经自动推进。仅供显式调整内存指针，不持久化。
 
         池顺序优先取 `_model_pool`（get_next_account 本次实际使用的、已按
         tier/分组过滤的池），避免用全量账号池推进导致指针落到该模型不可用的号上。
@@ -1385,8 +1399,8 @@ class AccountRotator:
                 acc_avail = bool(
                     supported
                     and acc.enabled
-                    and not st.session_expired
-                    and st.restricted_until <= now
+                    and not self.region_emergency_stop
+                    and st.is_available(norm_m)
                     and cd_rem == 0
                 )
                 cells[m] = {
@@ -1403,14 +1417,14 @@ class AccountRotator:
                     "drip_mode": bool(m_st.drip_mode) if m_st else False,
                     "available": acc_avail,
                 }
-                if supported and acc.enabled and not st.session_expired:
+                if supported and acc.enabled and not self.region_emergency_stop and st.is_available():
                     pt = pool_totals[m]
                     pt["used"] = int(pt["used"]) + used
                     pt["limit"] = int(pt["limit"]) + daily_lim
                     pt["remaining"] = int(pt["remaining"]) + (rem if cd_rem == 0 else 0)
                     pt["tokens_used"] = int(pt["tokens_used"]) + tok_used
                     pt["token_limit"] = int(pt["token_limit"]) + tok_lim
-                    if cd_rem == 0 and st.restricted_until <= now:
+                    if acc_avail:
                         pt["available_accounts"] = int(pt["available_accounts"]) + 1
                     else:
                         pt["cooling_accounts"] = int(pt["cooling_accounts"]) + 1
@@ -1519,7 +1533,18 @@ class AccountRotator:
         reason: str = "",
         hours: float = 2.0,
     ) -> None:
-        """账号服务受限：设账号级冷却（不永久禁用，到期自动恢复）。"""
+        """Only service restrictions use a timed account-wide lock."""
+        from aistudio_api.domain.errors import (
+            is_account_verification_required_payload,
+            is_region_restricted_payload,
+        )
+
+        if is_region_restricted_payload(reason):
+            self.trigger_region_emergency_stop(reason)
+            return
+        if is_account_verification_required_payload(reason):
+            self.record_verification_required(account_id, reason)
+            return
         if account_id not in self._stats:
             self._stats[account_id] = AccountStats(account_id=account_id)
         self._stats[account_id].record_restricted(reason=reason, hours=hours)
@@ -1536,19 +1561,23 @@ class AccountRotator:
         return True
 
 
-    def clear_cooldown(self, account_id: str, model: str | None = None) -> None:
-        """清除指定账号的 429 锁定。"""
-        if account_id not in self._stats:
-            self._stats[account_id] = AccountStats(account_id=account_id)
-        self._stats[account_id].clear_cooldown(model)
-        logger.info("清除账号冷却: account=%s, model=%s", account_id, model)
+    def clear_cooldown(
+        self, account_id: str, model: str | None = None, *,
+        clear_auth_flags: bool = False, clear_emergency_stop: bool = False,
+    ) -> None:
+        stats = self._stats.setdefault(account_id, AccountStats(account_id))
+        stats.clear_cooldown(model, clear_auth_flags=clear_auth_flags)
+        if clear_emergency_stop:
+            self._reset_region()
         self.save_state()
 
-    def clear_all_cooldowns(self) -> None:
-        """清除全部账号的所有模型 429 锁定。"""
+    def clear_all_cooldowns(
+        self, *, clear_auth_flags: bool = False, clear_emergency_stop: bool = False,
+    ) -> None:
         for stats in self._stats.values():
-            stats.clear_cooldown()
-        logger.info("已清除全部账号冷却状态")
+            stats.clear_cooldown(clear_auth_flags=clear_auth_flags)
+        if clear_emergency_stop:
+            self._reset_region()
         self.save_state()
 
     def add_account(self, account_id: str) -> None:

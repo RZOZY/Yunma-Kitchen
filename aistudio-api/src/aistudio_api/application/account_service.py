@@ -59,6 +59,8 @@ class AccountService:
         self,
         account_id: str,
         session: GatewaySession,
+        *,
+        persist: bool = False,
     ) -> AccountMeta | None:
         """切换到指定账号。"""
         account = self._store.get_account(account_id)
@@ -70,7 +72,7 @@ class AccountService:
             logger.error("账号目录不存在: %s", account_id)
             return None
 
-        self._store.set_active_account(account_id)
+        self._store.set_active_account(account_id, persist=persist)
         await session.switch_auth(str(auth_path))
         await session.ensure_ready()
         logger.debug("激活账号会话: %s (%s)", account_id, account.name)
@@ -118,12 +120,17 @@ class AccountService:
         """调用 Google RotateCookies 刷新指定账号的滚动 Cookie，并同步更新同源子账号与内存会话。"""
         import time
 
+        from aistudio_api.infrastructure.account.account_store import (
+            is_primary_write_allowed,
+        )
         from aistudio_api.infrastructure.account.cookie_parser import (
             compute_session_anchor,
             load_cookies_from_auth_file,
             rotate_google_cookies,
         )
 
+        if not is_primary_write_allowed():
+            return {"ok": False, "status": 0, "updated": [], "skipped": "standby"}
         auth_path = self._store.get_auth_path(account_id)
         if not auth_path:
             return {"ok": False, "status": 0, "updated": []}
@@ -139,7 +146,7 @@ class AccountService:
         result = await rotate_google_cookies(cookies, client=client)
         if not self.is_cookie_generation_current(account_id, expected_cookie_id):
             return {**result, "ok": False, "stale": True, "updated": []}
-        if not result.get("ok"):
+        if result.get("skipped") == "missing_seed":
             # 若当前子账号缺少最新滚动种子，尝试合并同会话兄弟账号的 Cookie 重试
             anchor = compute_session_anchor(cookies)
             target_acc = self._store.get_account(account_id)
@@ -169,6 +176,8 @@ class AccountService:
                     cookies = merged_sib
                     result = sib_res
                     break
+                if sib_res.get("skipped") != "missing_seed":
+                    return sib_res
 
         if result.get("ok"):
             now_ts = time.time()

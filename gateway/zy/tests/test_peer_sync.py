@@ -259,3 +259,55 @@ def test_cross_node_oauth_state_handoff_and_replay_rejection(monkeypatch):
     # Replay on the same node is strictly rejected
     ok2, _ = discord_auth.consume_oauth_state(state)
     assert ok2 is False
+
+
+def test_primary_ignores_newer_standby_accounts_and_tombstones(nodes):
+    active, standby = nodes
+    folder = "aistudio/accounts/acc_demo"
+    files = [f"{folder}/auth.json", f"{folder}/meta.json", "aistudio/accounts/registry.json"]
+    for node, payload in ((active, b'{"version":"active"}'), (standby, b'{"version":"standby"}')):
+        (node.peer.root / folder).mkdir(parents=True)
+        for name in files:
+            path = node.peer.root / name
+            path.write_bytes(payload)
+            if node is active:
+                peer_sync.os.utime(path, (100, 100))
+    extra = "aistudio/accounts/acc_new/auth.json"
+    (standby.peer.root / extra).parent.mkdir()
+    (standby.peer.root / extra).write_bytes(b"{}")
+    pull(active)
+    assert not (active.peer.root / extra).exists()
+    for name in files:
+        assert (active.peer.root / name).read_bytes() == b'{"version":"active"}'
+
+    # A legacy peer can still advertise file and directory tombstones.
+    names = [*files, folder, "aistudio/accounts"]
+    gone = dict.fromkeys(names, 9999999999)
+    snapshot = {"peer_tombstones": [
+        {"entity_type": "file", "entity_key": name, "deleted_at": ts, "origin_node": "node-hk"}
+        for name, ts in gone.items()
+    ]}
+    assert not active.peer.merge(snapshot)
+    assert not query(active, "SELECT * FROM peer_tombstones WHERE entity_type='file'")
+    asyncio.run(active.peer._sync_files(active.peer.client, [], gone))
+    pull(standby)
+    for name in files:
+        for node in nodes:
+            assert (node.peer.root / name).read_bytes() == b'{"version":"active"}'
+
+
+def test_promotion_during_account_download_prevents_replica_write(nodes, monkeypatch):
+    active, standby = nodes
+    name = "aistudio/accounts/registry.json"
+    path = active.peer.root / name
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"{}")
+    entry = peer_sync._manifest(active.peer.root)[name]
+
+    async def promote(*_args):
+        monkeypatch.setattr(standby.peer, "is_draw_primary", lambda: True)
+        return httpx.Response(200, content=b"{}")
+
+    monkeypatch.setattr(standby.peer, "_get", promote)
+    asyncio.run(standby.peer._sync_files(standby.peer.client, [entry], {}))
+    assert not (standby.peer.root / name).exists()

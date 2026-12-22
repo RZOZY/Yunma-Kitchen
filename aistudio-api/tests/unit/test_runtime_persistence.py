@@ -68,8 +68,8 @@ def test_account_rotator_state_persistence(tmp_path, monkeypatch):
     rotator1.record_rate_limited("acc_test1", "gemini-3.7-flash")
     rotator1.record_rate_limited("acc_test1", "gemini-3.7-flash")
     rotator1.record_rate_limited(
-        "acc_test1", "gemini-3.7-flash"
-    )  # triggers 3rd 429 -> locks to midnight
+        "acc_test1", "gemini-3.7-flash", message="daily quota"
+    )
     rotator1.record_auth_error("acc_test2", "gemini-3.7-flash")
 
     assert rotator_file.is_file()

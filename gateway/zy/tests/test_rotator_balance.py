@@ -99,7 +99,7 @@ tier_quotas:
 
     # Cool down Neon on acc_pro -> Neon must go exclusively to acc_ultra,
     # while Hydrogen on acc_pro MUST remain fully available!
-    rotator.record_rate_limited("acc_pro", model="gemini-4-neon")
+    rotator.record_rate_limited("acc_pro", model="gemini-4-neon", message="daily quota exhausted")
     for _ in range(3):
         picked_neon = asyncio.run(rotator.get_next_account(model="gemini-4-neon"))
         assert picked_neon is not None and picked_neon.id == "acc_ultra"

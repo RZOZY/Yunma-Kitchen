@@ -46,6 +46,8 @@ type workerRuntime interface {
 
 // waaInterpreterHashes 记录本进程已执行过的解释器版本
 var waaInterpreterHashes sync.Map
+var waaInterpreterCache sync.Map
+var interpreterLoads sync.Map
 
 // goWAARuntime 以 SpiderMonkey BotGuard VM 与账户固定出口 HTTP 承担官网页面的 WAA 职责
 type goWAARuntime struct {
@@ -58,6 +60,11 @@ type goWAARuntime struct {
 	pageLoaded     time.Time
 	headers        http.Header
 	cacheDirectory string
+	oPEP7c         string
+	qrtxK          string
+	needsTerms     bool
+	termsOnce      sync.Once
+	termsErr       error
 
 	storageMu sync.Mutex
 	storage   StorageState
@@ -204,6 +211,11 @@ func newGoWAARuntime(ctx context.Context, options camoufoxnative.Options) (*goWA
 	if err != nil {
 		return nil, err
 	}
+	if runtime.needsTerms {
+		if err := runtime.acceptTerms(ctx, apiKey, visitID); err != nil {
+			return nil, err
+		}
+	}
 	reportGoStartup(options, camoufoxnative.StartupLocatingWAA)
 	type loggingContext struct {
 		extension string
@@ -222,6 +234,9 @@ func newGoWAARuntime(ctx context.Context, options camoufoxnative.Options) (*goWA
 	challenge, err := runtime.createChallenge(ctx, nil)
 	logging := <-loggingDone
 	<-pageDone
+	if runtime.termsErr != nil {
+		return nil, runtime.termsErr
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -248,6 +263,10 @@ func newGoWAARuntime(ctx context.Context, options camoufoxnative.Options) (*goWA
 	<-followupDone
 	if err != nil {
 		return nil, err
+	}
+	if runtime.termsErr != nil {
+		vm.Close()
+		return nil, runtime.termsErr
 	}
 	if err := vm.FillPrompt(ctx, options.BootstrapPrompt, true); err != nil {
 		vm.Close()
@@ -497,6 +516,19 @@ func (runtime *goWAARuntime) loadPage(ctx context.Context) (string, error) {
 			}
 			return "", fmt.Errorf("AI Studio 页面缺少 WIu0Nc (url=%s)", target)
 		}
+		for _, field := range pageAccountPattern.FindAllSubmatch(body, -1) {
+			value := string(field[2])
+			if decoded, err := strconv.Unquote(value); err == nil {
+				value = decoded
+			}
+			switch string(field[1]) {
+			case "oPEP7c":
+				runtime.oPEP7c = value
+			case "QrtxK":
+				runtime.qrtxK = value
+			}
+		}
+		runtime.needsTerms = termsRequiredPattern.Match(body)
 		runtime.pageLoaded = time.Now()
 		runtime.profile.Globals = pageGlobals(body)
 		runtime.profile.NavigationStart = navigationStart
@@ -540,24 +572,62 @@ func (runtime *goWAARuntime) rpcHeaders(apiKey string) (http.Header, error) {
 	return headers, nil
 }
 
+func (runtime *goWAARuntime) acceptTerms(ctx context.Context, apiKey, visitID string) error {
+	runtime.termsOnce.Do(func() {
+		headers, err := runtime.rpcHeaders(apiKey)
+		if err != nil {
+			runtime.termsErr = err
+			return
+		}
+		headers.Set("X-AIStudio-Visit-Id", visitID)
+		resp, err := runtime.do(ctx, http.MethodPost, makerSuiteRPCURL+"AcceptTerms", []byte("[true]"), headers)
+		if err != nil {
+			runtime.termsErr = err
+			return
+		}
+		defer resp.Body.Close()
+		_, _ = io.Copy(io.Discard, resp.Body)
+		if resp.StatusCode/100 != 2 {
+			runtime.termsErr = fmt.Errorf("AcceptTerms HTTP %d", resp.StatusCode)
+		}
+	})
+	return runtime.termsErr
+}
+
+func (runtime *goWAARuntime) pageRequest(ctx context.Context, apiKey, visitID string, rpc pageRPC) ([]byte, error) {
+	for attempt := 0; ; attempt++ {
+		headers, err := runtime.rpcHeaders(apiKey)
+		if err != nil {
+			return nil, err
+		}
+		headers.Set("X-AIStudio-Visit-Id", visitID)
+		resp, err := runtime.do(ctx, http.MethodPost, makerSuiteRPCURL+rpc.method, []byte(rpc.body), headers)
+		if err != nil {
+			return nil, err
+		}
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		if attempt == 0 && termsRequiredPattern.Match(body) {
+			if err := runtime.acceptTerms(ctx, apiKey, visitID); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			return nil, DecodeRPCError(rpc.method, resp.StatusCode, body)
+		}
+		return body, nil
+	}
+}
+
 // loggingContextHeader 以官网页面的 visit ID 调用 GetLoggingContext 并编码为官网的 X-Goog-Ext-519733851-Bin
 func (runtime *goWAARuntime) loggingContextHeader(ctx context.Context, apiKey string, visitID string) (string, error) {
-	headers, err := runtime.rpcHeaders(apiKey)
+	body, err := runtime.pageRequest(ctx, apiKey, visitID, pageRPC{"GetLoggingContext", "[]"})
 	if err != nil {
 		return "", err
-	}
-	headers.Set("X-AIStudio-Visit-Id", visitID)
-	response, err := runtime.do(ctx, http.MethodPost, loggingContextURL, []byte("[]"), headers)
-	if err != nil {
-		return "", fmt.Errorf("读取官网日志上下文: %w", err)
-	}
-	defer response.Body.Close()
-	body, err := io.ReadAll(response.Body)
-	if err != nil {
-		return "", err
-	}
-	if response.StatusCode != http.StatusOK {
-		return "", DecodeRPCError("GetLoggingContext", response.StatusCode, body)
 	}
 	encoded, err := encodeJSPBFields(body)
 	if err != nil {
@@ -571,12 +641,7 @@ func (runtime *goWAARuntime) sendPageRPCs(ctx context.Context, apiKey string, vi
 	var group sync.WaitGroup
 	for _, rpc := range rpcs {
 		group.Go(func() {
-			headers, err := runtime.rpcHeaders(apiKey)
-			if err != nil {
-				return
-			}
-			headers.Set("X-AIStudio-Visit-Id", visitID)
-			runtime.drain(runtime.do(ctx, http.MethodPost, makerSuiteRPCURL+rpc.method, []byte(rpc.body), headers))
+			_, _ = runtime.pageRequest(ctx, apiKey, visitID, rpc)
 		})
 	}
 	group.Wait()
@@ -666,6 +731,34 @@ func (runtime *goWAARuntime) createChallenge(ctx context.Context, refresh []stri
 
 // loadInterpreter 按 challenge 指定的 hash 读取缓存或下载解释器并校验摘要
 func (runtime *goWAARuntime) loadInterpreter(ctx context.Context, challenge waa.Challenge) (string, error) {
+	hash := challenge.InterpreterHash
+	for {
+		if cached, ok := waaInterpreterCache.Load(hash); ok {
+			return cached.(string), nil
+		}
+		done := make(chan struct{})
+		if pending, loaded := interpreterLoads.LoadOrStore(hash, done); loaded {
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-pending.(chan struct{}):
+				continue
+			}
+		}
+		defer close(done)
+		defer interpreterLoads.Delete(hash)
+		if cached, ok := waaInterpreterCache.Load(hash); ok {
+			return cached.(string), nil
+		}
+		source, err := runtime.readInterpreter(ctx, challenge)
+		if err == nil {
+			waaInterpreterCache.Store(hash, source)
+		}
+		return source, err
+	}
+}
+
+func (runtime *goWAARuntime) readInterpreter(ctx context.Context, challenge waa.Challenge) (string, error) {
 	if challenge.InterpreterJavaScript != "" {
 		if hash := waa.InterpreterHash([]byte(challenge.InterpreterJavaScript)); hash != challenge.InterpreterHash {
 			return "", fmt.Errorf("WAA 解释器摘要不一致 expected=%s actual=%s", challenge.InterpreterHash, hash)
@@ -855,11 +948,21 @@ func (runtime *goWAARuntime) StorageCookies(ctx context.Context) ([]byte, error)
 
 // State 返回 SpiderMonkey runtime 的页面与协议状态
 func (runtime *goWAARuntime) State() camoufoxnative.State {
+	headers := runtime.headers.Clone()
+	if headers == nil {
+		headers = make(http.Header)
+	}
+	if runtime.oPEP7c != "" {
+		headers.Set("oPEP7c", runtime.oPEP7c)
+	}
+	if runtime.qrtxK != "" {
+		headers.Set("QrtxK", runtime.qrtxK)
+	}
 	return camoufoxnative.State{
 		PID:       os.Getpid(),
 		PageURL:   runtime.pageURL,
 		UserAgent: runtime.userAgent,
-		Headers:   runtime.headers.Clone(),
+		Headers:   headers,
 	}
 }
 

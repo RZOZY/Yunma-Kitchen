@@ -1,4 +1,4 @@
-"""验证账号身份验证拦截与服务受限诊断的自动禁用和故障转移。"""
+"""验证账号身份验证拦截与服务受限诊断的隔离和故障转移。"""
 
 from __future__ import annotations
 
@@ -52,7 +52,7 @@ def test_classify_error_detects_verification_required_and_restricted() -> None:
     ],
     ids=["verification-required", "service-restricted"],
 )
-async def test_verification_and_restriction_auto_disable_and_failover(
+async def test_verification_and_restriction_suspend_and_failover(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
     stream: bool,
@@ -138,11 +138,17 @@ async def test_verification_and_restriction_auto_disable_and_failover(
         assert isinstance(result, GeminiGenerateContentResponse)
         assert result.candidates[0].content.parts[0].text == "healthy_ok"
 
-    # acc1 must be permanently disabled without wasting 4 replay/resign retries
+    # Suspend only the affected account, preserving its administrative enabled flag.
     assert calls == 2
     reloaded_1 = service.get_account(acc1.id)
     reloaded_2 = service.get_account(acc2.id)
-    assert reloaded_1 is not None and reloaded_1.enabled is False
+    assert reloaded_1 is not None and reloaded_1.enabled is True
+    stats = rotator.get_account_stats(acc1.id)
+    assert not stats.is_available()
+    if isinstance(failure_factory(), AccountVerificationRequiredError):
+        assert stats.verification_required and stats.restricted_until == 0
+    else:
+        assert not stats.verification_required and stats.restricted_until > 0
     assert reloaded_2 is not None and reloaded_2.enabled is True
     active = service.get_active_account()
     assert active is not None and active.id == acc2.id
@@ -219,4 +225,5 @@ async def test_verification_required_no_backup_raises_403(
         )
     assert exc_info.value.status_code == 403
     reloaded = service.get_account(acc.id)
-    assert reloaded is not None and reloaded.enabled is False
+    assert reloaded is not None and reloaded.enabled is True
+    assert gemini.runtime_state.rotator.get_account_stats(acc.id).verification_required

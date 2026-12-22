@@ -15,6 +15,7 @@ from aistudio_api.domain.errors import (
     is_login_redirect_payload,
 )
 from aistudio_api.domain.models import ModelOutput
+from aistudio_api.infrastructure.account.cookie_parser import get_tier_header_value
 from aistudio_api.infrastructure.gateway.headers import (
     merge_header_case_insensitive,
 )
@@ -51,6 +52,8 @@ class PreparedRequest:
     model: str = ""
     snapshot: str = ""
     ctx: SessionContext | None = None
+    pool_state: str = ""
+    signing_mode: str = ""
 
 
 class AIStudioClient:
@@ -144,6 +147,8 @@ class AIStudioClient:
             model=model,
             snapshot=snapshot,
             ctx=active_ctx,
+            pool_state=active_ctx.pool_state,
+            signing_mode=active_ctx.signing_mode,
         )
         logger.debug(
             "请求签名完成: model=%s, proof_len=%d, body_len=%d",
@@ -251,18 +256,17 @@ class AIStudioClient:
 
     def _build_upstream_headers(self, ctx: SessionContext) -> dict[str, str]:
         headers = dict(DEFAULT_UPSTREAM_HEADERS)
-        dyn_headers: object = None
+        dyn_headers = ctx.signer_headers
         get_ctx_headers = getattr(self._session, "get_signer_headers", None)
-        if callable(get_ctx_headers):
-            cand = get_ctx_headers(ctx)
-            if isinstance(cand, dict):
-                dyn_headers = cand
-        if dyn_headers is None:
-            dyn_headers = getattr(self._session, "last_signer_headers", None)
+        if not dyn_headers and callable(get_ctx_headers):
+            dyn_headers = get_ctx_headers(ctx)
         if isinstance(dyn_headers, dict):
             for k, v in dyn_headers.items():
-                if k.lower() not in ("cookie", "authorization"):
+                if k.lower() not in ("cookie", "authorization", "x-aistudio-g1-tier"):
                     merge_header_case_insensitive(headers, str(k), str(v))
+        tier = get_tier_header_value(ctx.tier)
+        if tier:
+            merge_header_case_insensitive(headers, "X-AIStudio-G1-Tier", tier)
         merge_header_case_insensitive(headers, "X-Goog-AuthUser", ctx.auth_user)
         return headers
 
@@ -308,6 +312,8 @@ class AIStudioClient:
             model=model,
             snapshot=snapshot,
             ctx=active_ctx,
+            pool_state=active_ctx.pool_state,
+            signing_mode=active_ctx.signing_mode,
         )
         self.last_prepared_request = prepared
         return prepared

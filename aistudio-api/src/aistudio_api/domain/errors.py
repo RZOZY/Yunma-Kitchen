@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 
 class AistudioError(Exception):
@@ -11,6 +12,10 @@ class AistudioError(Exception):
 
 class AuthError(AistudioError):
     pass
+
+
+class ModelLockedError(AuthError):
+    """The selected model requires a higher subscription tier."""
 
 
 class SessionExpiredError(AuthError):
@@ -30,7 +35,9 @@ class StaleSessionError(AistudioError):
 
 
 class UsageLimitExceeded(AistudioError):
-    pass
+    def __init__(self, message: str = "", *, quota_detail: str = "") -> None:
+        super().__init__(message)
+        self.quota_detail = quota_detail or message
 
 
 class RequestError(AistudioError):
@@ -133,7 +140,9 @@ def is_account_verification_required_payload(text: str) -> bool:
         return False
     lower = text.lower()
     return (
-        "must be verified" in lower
+        "verificationrequired" in lower
+        or "verification_required" in lower
+        or "must be verified" in lower
         or "aistudio.google.com/verify-account" in lower
         or "docs/verification#verify-account" in lower
     )
@@ -145,6 +154,9 @@ _REGION_RESTRICTED_MARKERS = (
     "available-regions",
     "region not supported",
     "unsupported region",
+    "unsupportedregion",
+    "unsupported_region",
+    "user location is not supported",
     "不支持当前出口地区或账户",
 )
 
@@ -171,29 +183,46 @@ def is_account_restricted_payload(text: str) -> bool:
     )
 
 
+def is_model_unlocked_error_payload(text: str) -> bool:
+    message = (text or "").lower().replace("_", " ").replace("-", " ")
+    return bool(re.search(
+        r"未解锁.{0,12}模型|模型.{0,12}(?:未解锁|尚未解锁|需要解锁|未开放)"
+        r"|(?:需要|请|需).{0,8}升级.{0,12}(?:付费|订阅|计划|方案)|需要付费计划"
+        r"|model.{0,40}(?:not (?:yet )?unlocked|is locked|requires? (?:a )?(?:paid|pro|ultra))"
+        r"|(?:haven't|hasn't|have not|has not) unlocked.{0,24}model"
+        r"|(?:upgrade|subscribe).{0,60}(?:paid plan|subscription|unlock|access this model)"
+        r"|(?:paid plan|paid subscription) (?:is )?required|unlock (?:this|the) model",
+        message,
+    ))
+
+
 def classify_error(
     status: int, body: str, content_type: str = ""
 ) -> AistudioError | TransportError:
+    if is_region_restricted_payload(body):
+        return AccountRestrictedError("unsupportedRegion: current upstream region is unavailable")
+    if is_account_verification_required_payload(body):
+        return AccountVerificationRequiredError(body[:500])
     if is_login_redirect_payload(body):
         return SessionExpiredError("登录态已失效: 被重定向至 Google 登录页")
     grpc_code, msg = parse_upstream_grpc_error(body)
     clean_msg = msg or body[:200]
     if grpc_code == 8 or status == 429:
-        return UsageLimitExceeded(f"配额耗尽: {clean_msg}")
-    if grpc_code == 16 or status == 401:
+        return UsageLimitExceeded(f"配额耗尽: {clean_msg}", quota_detail=body)
+    if grpc_code == 16 or status == 401 or re.search(
+        r"""(?i)["'](?:reason|type)["']\s*:\s*["']authentication["']""", body
+    ):
         return SessionExpiredError(f"认证失效 (HTTP 401): {clean_msg}")
+    if is_model_unlocked_error_payload(msg) or is_model_unlocked_error_payload(body):
+        return ModelLockedError(f"Model not unlocked (HTTP 403): {clean_msg}")
     if grpc_code == 7 or status == 403:
-        if is_account_verification_required_payload(
-            clean_msg
-        ) or is_account_verification_required_payload(body):
-            return AccountVerificationRequiredError(
-                f"账号需要身份验证 (HTTP 403): {clean_msg}"
-            )
         if is_account_restricted_payload(clean_msg) or is_account_restricted_payload(
             body
         ):
             return AccountRestrictedError(f"账号服务受限 (HTTP 403): {clean_msg}")
         return AuthError(f"权限被拒绝 (HTTP 403): {clean_msg}")
+    if status == 503:
+        return RequestError(503, clean_msg)
     if is_html_payload(body, content_type):
         return TransportError(f"上游返回 HTML 错误页 (HTTP {status})")
     effective_status = GRPC_CODE_TO_HTTP.get(grpc_code, status) if grpc_code else status

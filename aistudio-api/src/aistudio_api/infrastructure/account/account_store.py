@@ -16,7 +16,19 @@ from typing import ClassVar
 from aistudio_api.infrastructure.utils.common import atomic_write_json
 
 
+def is_primary_write_allowed() -> bool:
+    """Peer pulls write the replica directly, outside AccountStore."""
+    role = os.getenv("EGG_PEER_ROLE") or os.getenv("PEER_ROLE") or os.getenv("GATEWAY_PEER_ROLE", "")
+    return role.strip().lower() not in {"standby", "secondary"}
+
+
+def _require_primary() -> None:
+    if not is_primary_write_allowed():
+        raise PermissionError("Standby account data is read-only. Write to the active primary.")
+
+
 def _atomic_write_json(path: Path, data: object) -> None:
+    _require_primary()
     atomic_write_json(path, data, compact=True, mode=0o600)
 
 
@@ -237,8 +249,11 @@ class AccountStore:
         self._registry: Registry | None = None
         self._presets: dict[str, AccountPreset] | None = None
         self._lock = threading.Lock()
-        self._ensure_dirs()
-        self._ensure_default_presets()
+        self._cookie_locks: dict[Path, threading.Lock] = {}
+        self._runtime_active_id: str | None = None
+        if is_primary_write_allowed():
+            self._ensure_dirs()
+            self._ensure_default_presets()
         self._initialized = True
 
     def _ensure_dirs(self) -> None:
@@ -276,9 +291,9 @@ class AccountStore:
                                     reconciled = True
                         except Exception:
                             pass
-                if self._sync_sibling_cookies_locked(self._registry):
+                if is_primary_write_allowed() and self._sync_sibling_cookies_locked(self._registry):
                     reconciled = True
-                if reconciled:
+                if reconciled and is_primary_write_allowed():
                     _atomic_write_json(self._registry_path, self._registry.to_dict())
             except Exception:
                 self._registry = Registry(accounts={})
@@ -347,6 +362,7 @@ class AccountStore:
 
     def _save_registry(self, registry: Registry) -> None:
         """保存注册表（线程安全+原子写入）。"""
+        _require_primary()
         with self._lock:
             self._registry = registry
             _atomic_write_json(self._registry_path, registry.to_dict())
@@ -376,6 +392,11 @@ class AccountStore:
     def get_active_account(self) -> AccountMeta | None:
         """获取当前活跃账号，若未设置或已被禁用则回退到首个可用账号。"""
         registry = self._load_registry()
+        if self._runtime_active_id:
+            active = registry.accounts.get(self._runtime_active_id)
+            if active and active.enabled:
+                return active
+            self._runtime_active_id = None
         if (
             registry.active_account_id
             and registry.active_account_id in registry.accounts
@@ -389,8 +410,7 @@ class AccountStore:
                 None,
             )
             if first_enabled is not None:
-                registry.active_account_id = first_enabled.id
-                self._save_registry(registry)
+                self._runtime_active_id = first_enabled.id
                 return first_enabled
         return None
 
@@ -401,12 +421,17 @@ class AccountStore:
             return None
         return self._accounts_dir / account.id / "auth.json"
 
-    def set_active_account(self, account_id: str) -> AccountMeta | None:
+    def set_active_account(self, account_id: str, *, persist: bool = True) -> AccountMeta | None:
         """设置活跃账号，返回账号元数据或 None（如果不存在）。"""
         registry = self._load_registry()
         acc = self._find_registered_account(registry, account_id)
         if acc is None:
             return None
+        if not persist:
+            self._runtime_active_id = acc.id
+            return acc
+        _require_primary()
+        self._runtime_active_id = None
         changed = registry.active_account_id != acc.id
         registry.active_account_id = acc.id
         now = datetime.now(UTC).isoformat()
@@ -429,6 +454,7 @@ class AccountStore:
         notes: str = "",
     ) -> AccountMeta:
         """保存新账号。"""
+        _require_primary()
         registry = self._load_registry()
         now = datetime.now(UTC).isoformat()
         created_at = now
@@ -516,6 +542,7 @@ class AccountStore:
 
     def delete_account(self, account_id: str) -> bool:
         """删除账号，返回是否成功。"""
+        _require_primary()
         registry = self._load_registry()
         acc = self._find_registered_account(registry, account_id)
         if acc is None:
@@ -527,6 +554,8 @@ class AccountStore:
             shutil.rmtree(account_dir, ignore_errors=True)
         # 从注册表移除
         del registry.accounts[safe_id]
+        if self._runtime_active_id == safe_id:
+            self._runtime_active_id = None
         if registry.active_account_id == safe_id:
             registry.active_account_id = next(
                 (a.id for a in registry.accounts.values() if a.enabled),
@@ -537,6 +566,7 @@ class AccountStore:
 
     def update_account(self, account_id: str, name: str) -> AccountMeta | None:
         """更新账号名称。"""
+        _require_primary()
         registry = self._load_registry()
         acc = self._find_registered_account(registry, account_id)
         if acc is None:
@@ -552,6 +582,7 @@ class AccountStore:
 
     def update_account_email(self, account_id: str, email: str) -> bool:
         """更新账号的登录邮箱，并持久化 meta.json 与 registry.json。"""
+        _require_primary()
         registry = self._load_registry()
         acc = self._find_registered_account(registry, account_id)
         if acc is None or acc.email == email:
@@ -568,6 +599,7 @@ class AccountStore:
         self, account_id: str, tier: str, checked_at: float | None = None
     ) -> bool:
         """更新账号的订阅权益等级 (Free / Pro / Ultra / Ultra_20X / Plus)，并持久化 meta.json 与 registry.json。"""
+        _require_primary()
         from aistudio_api.infrastructure.account.cookie_parser import (
             normalize_benefit_tier,
         )
@@ -687,11 +719,14 @@ class AccountStore:
         expected_cookie_id: str | None = None,
     ) -> list[str]:
         """将更新后的 Cookie 写回目标账号及其同源多登兄弟账号 (u/0..u/N) 的 auth.json。"""
+        _require_primary()
         from aistudio_api.infrastructure.account.cookie_parser import (
             compute_session_anchor,
             load_cookies_from_auth_file,
+            valid_cookie_update,
         )
 
+        new_cookies = {k: v for k, v in new_cookies.items() if valid_cookie_update(k, v)}
         if not new_cookies:
             return []
 
@@ -704,20 +739,23 @@ class AccountStore:
                 if cand_id in registry.accounts:
                     target_id = cand_id
                 elif p.is_file():
-                    if expected_cookie_id is not None:
-                        from aistudio_api.infrastructure.account.cookie_parser import (
-                            get_cookie_id_from_meta,
-                        )
+                    with self._cookie_locks.setdefault(p, threading.Lock()):
+                        if expected_cookie_id is not None:
+                            from aistudio_api.infrastructure.account.cookie_parser import (
+                                get_cookie_id_from_meta,
+                            )
 
-                        if get_cookie_id_from_meta(p) != expected_cookie_id:
-                            return []
-                    cur = load_cookies_from_auth_file(p)
-                    merged = {**cur, **{k: v for k, v in new_cookies.items() if v}}
-                    if merged != cur:
-                        from aistudio_api.infrastructure.account.cookie_parser import merge_cookie_records
+                            if get_cookie_id_from_meta(p) != expected_cookie_id:
+                                return []
+                        cur = load_cookies_from_auth_file(p)
+                        merged = {**cur, **{k: v for k, v in new_cookies.items() if v}}
+                        if merged != cur:
+                            from aistudio_api.infrastructure.account.cookie_parser import (
+                                merge_cookie_records,
+                            )
 
-                        _atomic_write_json(p, merge_cookie_records(p, merged))
-                    return []
+                            _atomic_write_json(p, merge_cookie_records(p, merged))
+                        return []
             except Exception:
                 pass
 
@@ -743,40 +781,43 @@ class AccountStore:
                 continue
             if not apath.is_file():
                 continue
-            cur_cookies = load_cookies_from_auth_file(apath)
-            cur_anchor = compute_session_anchor(cur_cookies)
+            with self._cookie_locks.setdefault(apath, threading.Lock()):
+                cur_cookies = load_cookies_from_auth_file(apath)
+                cur_anchor = compute_session_anchor(cur_cookies)
 
-            is_target = bool(target_id and acc_id == target_id)
-            is_same_cid = bool(target_cid and acc.cookie_id == target_cid)
-            is_same_anchor = bool(anchor and cur_anchor == anchor)
-            if not (is_target or is_same_cid or is_same_anchor):
-                continue
-            # 带代际的异步回写仅同步同一导入批次，不能覆盖单独重导的兄弟账号。
-            if (
-                expected_cookie_id is not None
-                and (acc.cookie_id or "") != expected_cookie_id
-            ):
-                continue
+                is_target = bool(target_id and acc_id == target_id)
+                is_same_cid = bool(target_cid and acc.cookie_id == target_cid)
+                is_same_anchor = bool(anchor and cur_anchor == anchor)
+                if not (is_target or is_same_cid or is_same_anchor):
+                    continue
+                # 带代际的异步回写仅同步同一导入批次，不能覆盖单独重导的兄弟账号。
+                if (
+                    expected_cookie_id is not None
+                    and (acc.cookie_id or "") != expected_cookie_id
+                ):
+                    continue
 
-            merged = dict(cur_cookies)
-            cookie_changed = False
-            for k, v in new_cookies.items():
-                if v and merged.get(k) != v:
-                    merged[k] = v
-                    cookie_changed = True
+                merged = dict(cur_cookies)
+                cookie_changed = False
+                for k, v in new_cookies.items():
+                    if v and merged.get(k) != v:
+                        merged[k] = v
+                        cookie_changed = True
 
-            if cookie_changed:
-                from aistudio_api.infrastructure.account.cookie_parser import merge_cookie_records
+                if cookie_changed:
+                    from aistudio_api.infrastructure.account.cookie_parser import (
+                        merge_cookie_records,
+                    )
 
-                _atomic_write_json(apath, merge_cookie_records(apath, merged))
-                updated_ids.append(acc_id)
+                    _atomic_write_json(apath, merge_cookie_records(apath, merged))
+                    updated_ids.append(acc_id)
 
-            if rotated_at is not None and acc.last_rotated_at != rotated_at:
-                acc.last_rotated_at = rotated_at
-                meta_path = apath.parent / "meta.json"
-                if meta_path.exists():
-                    _atomic_write_json(meta_path, acc.to_dict())
-                meta_changed = True
+                if rotated_at is not None and acc.last_rotated_at != rotated_at:
+                    acc.last_rotated_at = rotated_at
+                    meta_path = apath.parent / "meta.json"
+                    if meta_path.exists():
+                        _atomic_write_json(meta_path, acc.to_dict())
+                    meta_changed = True
 
         if meta_changed:
             self._save_registry(registry)
@@ -803,6 +844,7 @@ class AccountStore:
         self, account_id: str, enabled: bool | None = None
     ) -> AccountMeta | None:
         """切换账号的启用/禁用状态。若未指定 enabled 则取反。"""
+        _require_primary()
         registry = self._load_registry()
         acc = self._find_registered_account(registry, account_id)
         if acc is None:
@@ -817,6 +859,7 @@ class AccountStore:
 
     def update_account_group(self, account_id: str, group: str) -> AccountMeta | None:
         """更新账号所属业务分组。"""
+        _require_primary()
         registry = self._load_registry()
         acc = self._find_registered_account(registry, account_id)
         if acc is None:
@@ -832,6 +875,7 @@ class AccountStore:
 
     def update_account_notes(self, account_id: str, notes: str) -> AccountMeta | None:
         """更新账号运维备注信息。"""
+        _require_primary()
         registry = self._load_registry()
         acc = self._find_registered_account(registry, account_id)
         if acc is None:
@@ -854,6 +898,7 @@ class AccountStore:
 
     def batch_toggle_group(self, group: str, enabled: bool) -> list[AccountMeta]:
         """按分组批量启用或禁用账号。"""
+        _require_primary()
         registry = self._load_registry()
         modified: list[AccountMeta] = []
         for acc in registry.accounts.values():
@@ -899,8 +944,8 @@ class AccountStore:
             sys_presets = _load_system_presets_from_config()
             if not self._presets_path.exists():
                 defaults = {p.id: p for p in sys_presets}
-                if defaults:
-                    self._save_presets(defaults)
+                if defaults and is_primary_write_allowed():
+                    _atomic_write_json(self._presets_path, {k: v.to_dict() for k, v in defaults.items()})
                 self._presets = defaults
                 return self._presets
             try:
@@ -910,6 +955,7 @@ class AccountStore:
             return self._presets
 
     def _save_presets(self, presets: dict[str, AccountPreset]) -> None:
+        _require_primary()
         with self._lock:
             self._presets = presets
             payload = {pid: p.to_dict() for pid, p in presets.items()}
@@ -927,6 +973,7 @@ class AccountStore:
 
     def save_preset(self, preset: AccountPreset) -> AccountPreset:
         """创建或更新预设方案。"""
+        _require_primary()
         presets = self._load_presets()
         now = datetime.now(UTC).isoformat()
         if not preset.created_at:
@@ -938,6 +985,7 @@ class AccountStore:
 
     def delete_preset(self, preset_id: str) -> bool:
         """删除自定义预设方案（内置方案不可删除）。"""
+        _require_primary()
         presets = self._load_presets()
         if preset_id not in presets:
             return False
@@ -949,6 +997,7 @@ class AccountStore:
 
     def create_snapshot_preset(self, name: str, description: str = "") -> AccountPreset:
         """保存当前所有已启用账号的 ID 列表为预设方案。"""
+        _require_primary()
         import secrets
 
         registry = self._load_registry()
@@ -971,6 +1020,7 @@ class AccountStore:
         self, preset_id: str
     ) -> tuple[AccountPreset, list[str], list[str]]:
         """应用预设：根据规则或快照批量更新账号 enabled 状态。"""
+        _require_primary()
         preset = self.get_preset(preset_id)
         if preset is None:
             raise ValueError(f"预设方案不存在: {preset_id}")

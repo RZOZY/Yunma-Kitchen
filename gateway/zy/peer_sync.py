@@ -144,12 +144,16 @@ def _manifest(root):
     return result
 
 
+def _account_path(name):
+    return name == "aistudio/accounts" or name.startswith("aistudio/accounts/")
+
+
 def _write_file(root, entry, data):
     if len(data) != entry["size"] or hashlib.sha256(data).hexdigest() != entry["sha256"]:
         raise ValueError("Peer file integrity error")
     path = safe_file(root, entry["path"])
     path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists() and path.stat().st_mtime >= entry["mtime"]:
+    if not _account_path(entry["path"]) and path.exists() and path.stat().st_mtime >= entry["mtime"]:
         return False
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".peer-", delete=False) as tmp:
         temp = Path(tmp.name)
@@ -450,7 +454,7 @@ class PeerSync:
                          ("key:"+new, len(old)+5, ts, "key:"+old+"|%"))
 
     def deleted_file(self, name):
-        if not self.enabled:
+        if not self.enabled or (_account_path(name) and not self.is_draw_primary()):
             return
         safe_file(self.root, name, deleting=True)
         with self.store._lock, closing(self.store._connect()) as conn, conn:
@@ -491,6 +495,8 @@ class PeerSync:
         return result
 
     def merge(self, snapshot):
+        source = snapshot.get("node_id")
+        accept_accounts = not self.is_draw_primary() and source == self.designated_primary()
         dirty = set()
         with self.store._lock, closing(self.store._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -504,6 +510,8 @@ class PeerSync:
             if snapshot.get("vps_metrics_history"):
                 self.store.merge_vps_rows(conn, snapshot["vps_metrics_history"])
             for t in snapshot.get("peer_tombstones", []):
+                if not accept_accounts and t["entity_type"] == "file" and _account_path(t["entity_key"]):
+                    continue
                 conn.execute("""INSERT INTO peer_tombstones VALUES(?,?,?,?)
                     ON CONFLICT(entity_type,entity_key) DO UPDATE SET deleted_at=excluded.deleted_at,
                     origin_node=excluded.origin_node WHERE deleted_at<excluded.deleted_at""",
@@ -621,7 +629,8 @@ class PeerSync:
                     dirty.add((kind, natural))
             for kind, natural in dirty:
                 _materialize(conn, kind, natural)
-        return {key: stamp for (kind, key), stamp in gone.items() if kind == "file"}
+        return {key: stamp for (kind, key), stamp in gone.items()
+                if kind == "file" and (accept_accounts or not _account_path(key))}
 
     async def sync_admin(self, *, notify=False):
         """Ask the other node to pull committed changes. Only the normal pull path returns data."""
@@ -736,40 +745,47 @@ class PeerSync:
             raise ValueError("Unexpected remote log")
         return data
 
+    def _install_peer_file(self, entry, data):
+        if not _account_path(entry["path"]):
+            return _write_file(self.root, entry, data)
+        # Recheck after download, in the same critical section as the replacement.
+        with self.store._lock:
+            if self.is_draw_primary():
+                return False
+            return _write_file(self.root, entry, data)
+
     async def _sync_files(self, client, entries, gone):
         local = await asyncio.to_thread(_manifest, self.root)
         changed = set()
         accounts = self.root / "aistudio" / "accounts"
-        for name, ts in gone.items():
-            if name not in local and not name.endswith("/auth.json"):
-                continue
-            path = safe_file(self.root, name, deleting=True)
-            if path.is_file() and path.stat().st_mtime <= ts:
-                path.unlink()
-                changed.add(name)
-                if path.parent.parent == accounts:
-                    with suppress(OSError):
-                        path.parent.rmdir()
+        with self.store._lock:
+            primary = self.is_draw_primary()
+            for name, ts in gone.items():
+                if primary and _account_path(name):
+                    continue
+                if name not in local and not name.endswith("/auth.json"):
+                    continue
+                path = safe_file(self.root, name, deleting=True)
+                if path.is_file() and path.stat().st_mtime <= ts:
+                    path.unlink()
+                    changed.add(name)
+                    if path.parent.parent == accounts:
+                        with suppress(OSError):
+                            path.parent.rmdir()
         registry = "aistudio/accounts/registry.json"
-        entries_by_path = {e["path"]: e for e in entries}
-        is_primary = self.is_draw_primary()
         for entry in sorted(entries, key=lambda e: (e["path"] == registry, e["path"])):
             name = entry["path"]
+            account_file = _account_path(name)
+            if account_file and primary:
+                continue
             safe_file(self.root, name)
             old = local.get(name)
             if (entry["mtime"] <= gone.get(name, -1) or entry["size"] > _MAX_FILE
-                    or old and (entry["mtime"] <= old["mtime"] or entry["sha256"] == old["sha256"])):
+                    or old and (entry["sha256"] == old["sha256"]
+                                or not account_file and entry["mtime"] <= old["mtime"])):
                 continue
-            # Active primary owns live rolling cookie state; never let standby overwrite an existing auth.json
-            # unless standby imported a brand-new account generation (accompanied by a newer meta.json).
-            if is_primary and old and name.startswith("aistudio/accounts/") and name.endswith("/auth.json"):
-                meta_rel = name[:-len("auth.json")] + "meta.json"
-                rem_meta = entries_by_path.get(meta_rel)
-                loc_meta = local.get(meta_rel)
-                if not rem_meta or (loc_meta and (rem_meta["mtime"] <= loc_meta["mtime"] or rem_meta["sha256"] == loc_meta["sha256"])):
-                    continue
             resp = await self._get(client, "/__zy/peer/file?" + urlencode({"path": name}))
-            if await asyncio.to_thread(_write_file, self.root, entry, resp.content):
+            if await asyncio.to_thread(self._install_peer_file, entry, resp.content):
                 changed.add(name)
         if changed and self.on_files:
             await self.on_files(changed)
@@ -792,6 +808,8 @@ class PeerSync:
             raise ValueError("Peer identity mismatch")
         if not self._last_primary:
             self.evaluate_tunnel()
+        # A peer cannot change its own authority and install credentials in one snapshot.
+        account_source = not self.is_draw_primary() and data["node_id"] == self.designated_primary()
         gone = await asyncio.to_thread(self.merge, data)
         self._cache_telemetry(data["node_id"], data.get("telemetry"))
         remote = data.get("telemetry") or {}
@@ -799,7 +817,11 @@ class PeerSync:
                  and remote.get("tunnel_state", "active") == "active")
         self.evaluate_tunnel(True if ready else None)
         if not quick:
-            await self._sync_files(client, data["files"], gone)
+            entries = data["files"]
+            if not account_source or data["node_id"] != self.designated_primary():
+                entries = [entry for entry in entries if not _account_path(entry["path"])]
+                gone = {name: ts for name, ts in gone.items() if not _account_path(name)}
+            await self._sync_files(client, entries, gone)
         self.last_peer_node_id = data["node_id"]
         self._since = max(0.0, float(data["ts"]) - 120)
         self.last_pull_ok_at = time.time()

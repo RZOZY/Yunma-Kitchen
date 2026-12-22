@@ -128,7 +128,6 @@ async def test_decision_403_does_not_consume_ordinary_retry_budget(
 ) -> None:
     ready_client.create_decision.side_effect = [
         AuthError("permission denied"),
-        AuthError("permission denied"),
         *[
             TransportError("temporary connection failure")
             for _ in range(gemini.MAX_RETRIES - 1)
@@ -139,7 +138,7 @@ async def test_decision_403_does_not_consume_ordinary_retry_budget(
     response = await gemini.handle_gemini_decisions(_decision_request(), ready_client)
 
     assert response.answers["damaged"]["noul"] == 0.9
-    assert ready_client.create_decision.await_count == gemini.MAX_RETRIES + 2
+    assert ready_client.create_decision.await_count == gemini.MAX_RETRIES + 1
     assert (
         cast(AsyncMock, gemini.try_switch_account).await_count == gemini.MAX_RETRIES - 1
     )
@@ -158,7 +157,8 @@ async def test_decision_ordinary_failures_stop_at_ordinary_budget(
     with pytest.raises(HTTPException) as raised:
         await gemini.handle_gemini_decisions(_decision_request(), ready_client)
 
-    assert ready_client.create_decision.await_count == gemini.MAX_RETRIES
+    expected = 1 if isinstance(error, SessionExpiredError) else gemini.MAX_RETRIES
+    assert ready_client.create_decision.await_count == expected
     assert raised.value.status_code == gemini.classify_gemini_error_payload(error)[0]
 
 
@@ -167,19 +167,16 @@ async def test_decision_interleaved_retry_exhaustion_preserves_transport_error(
     ready_client: MagicMock,
 ) -> None:
     ready_client.create_decision.side_effect = [
-        error
-        for _ in range(gemini.MAX_RETRIES)
-        for error in (
-            AuthError("permission denied"),
-            TransportError("final connection failure"),
-        )
+        TransportError("temporary connection failure"),
+        AuthError("permission denied"),
+        *[TransportError("final connection failure") for _ in range(gemini.MAX_RETRIES - 1)],
     ]
 
     with pytest.raises(HTTPException) as raised:
         await gemini.handle_gemini_decisions(_decision_request(), ready_client)
 
     assert raised.value.status_code == 502
-    assert ready_client.create_decision.await_count == 2 * gemini.MAX_RETRIES
+    assert ready_client.create_decision.await_count == gemini.MAX_RETRIES + 1
 
 
 @pytest.mark.asyncio
@@ -194,7 +191,8 @@ async def test_count_tokens_retry_exhaustion_preserves_last_failure(
     with pytest.raises(HTTPException) as raised:
         await _invoke("count_tokens", ready_client)
 
-    assert ready_client.count_tokens.await_count == gemini.MAX_RETRIES
+    expected = 1 if isinstance(failure, SessionExpiredError) else gemini.MAX_RETRIES
+    assert ready_client.count_tokens.await_count == expected
     assert raised.value.status_code == gemini.classify_gemini_error_payload(failure)[0]
 
 
@@ -273,9 +271,13 @@ async def test_decision_replay_revalidates_cached_account_context(
 
 
 @pytest.mark.asyncio
-async def test_decision_current_cached_request_is_replayed(
+async def test_decision_rebuilds_rejected_proof_once(
     ready_client: MagicMock,
 ) -> None:
+    from dataclasses import replace
+
+    prepared = ready_client.prepare_decision_request.return_value
+    ready_client.prepare_decision_request.side_effect = [prepared, replace(prepared, body="new")]
     ready_client.create_decision.side_effect = [
         AuthError("permission denied"),
         _decision_success(),
@@ -284,9 +286,10 @@ async def test_decision_current_cached_request_is_replayed(
     response = await gemini.handle_gemini_decisions(_decision_request(), ready_client)
 
     assert response.answers["damaged"]["noul"] == 0.9
-    assert ready_client.prepare_decision_request.await_count == 1
+    assert ready_client.prepare_decision_request.await_count == 2
+    assert ready_client.prepare_decision_request.await_args.kwargs["force_recreate_signer"]
     first, second = ready_client.create_decision.await_args_list
-    assert first.kwargs["prepared"] is second.kwargs["prepared"]
+    assert first.kwargs["prepared"] is not second.kwargs["prepared"]
 
 
 async def _invoke(kind: str, client: AIStudioClient) -> object:
@@ -332,20 +335,17 @@ async def test_count_tokens_error_uses_pre_request_account_snapshot(
         await _invoke("count_tokens", ready_client)
 
     switch_args = cast(AsyncMock, gemini.try_switch_account).await_args
-    if isinstance(failure, SessionExpiredError):
+    if isinstance(failure, AuthError):
         assert switch_args is not None
         assert switch_args.kwargs["failed_account_id"] == first.id
         assert switch_args.kwargs["expected_cookie_id"] == first.cookie_id
-    elif isinstance(failure, AuthError):
-        rotator.record_auth_error.assert_called_once_with(
-            first.id, model="models/gemini-3.8-flash"
-        )
+        assert switch_args.kwargs["is_session_expired"] is True
     else:
         assert switch_args is not None
         assert switch_args.kwargs["failed_account_id"] == first.id
         if isinstance(failure, UsageLimitExceeded):
             rotator.record_rate_limited.assert_called_once_with(
-                first.id, model="models/gemini-3.8-flash"
+                first.id, model="models/gemini-3.8-flash", message=str(failure)
             )
         else:
             rotator.record_error.assert_called_once_with(
@@ -538,7 +538,7 @@ async def test_completed_account_a_never_clears_account_b_penalties(
     )
     rotator.record_auth_error(second.id, model=model)
     rotator.record_auth_error(second.id, model=model)
-    rotator.record_rate_limited(second.id, model=model)
+    rotator.record_rate_limited(second.id, model=model, message="daily quota")
     before = rotator.get_account_stats(second.id)
     assert before is not None
     assert before.auth_errors == 2
@@ -735,7 +735,7 @@ async def test_preparation_failure_keeps_original_account_snapshot(
         if isinstance(failure, SessionExpiredError):
             assert switch.await_args.kwargs["expected_cookie_id"] == first.cookie_id
         elif isinstance(failure, UsageLimitExceeded):
-            rotator.record_rate_limited.assert_called_once_with(first.id, model=model)
+            rotator.record_rate_limited.assert_called_once_with(first.id, model=model, message=str(failure))
         else:
             rotator.record_error.assert_called_once_with(first.id, model=model)
         rotator.record_success.assert_not_called()

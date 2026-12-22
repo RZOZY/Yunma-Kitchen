@@ -712,7 +712,7 @@ def test_round4_admin_accounts_matrix_tier_reference_and_retired_endpoints(pair,
         d_acc = r_acc.json()
         assert d_acc["matrix"]["strategy"] == "quota_balanced"
         states = {a["id"]: a["health_state"] for a in d_acc["accounts"]}
-        assert states == {"acc_1": "healthy", "acc_2": "cooldown", "acc_3": "login_required"}
+        assert states == {"acc_1": "healthy", "acc_2": "cooldown", "acc_3": "session_expired"}
 
         r_tr = c.get(ROOT + "tier-reference")
         assert r_tr.status_code == 200

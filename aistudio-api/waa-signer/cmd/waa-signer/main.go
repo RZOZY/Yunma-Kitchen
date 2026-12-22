@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -36,7 +37,7 @@ const (
 
 // maxWorkerAge 限定热 Worker 的最长复用时长：常驻数十小时后，官网构建号与 visitId 会老化，
 // 继续复用只会签出必定 403 的旧快照，因此超龄后回收并重新冷启动加载最新页面与 VM。
-const maxWorkerAge = 6 * time.Hour
+const maxWorkerAge = 24 * time.Hour
 
 // poolWorker 只暴露池和请求处理需要的操作，离线测试可使用内存 Worker。
 type poolWorker interface {
@@ -78,7 +79,10 @@ func (entry *workerEntry) setWorker(worker poolWorker) {
 
 type WorkerPool struct {
 	mu       sync.RWMutex
-	entries  map[string]*workerEntry
+	entries    map[string]*workerEntry
+	maxWorkers int
+	changed    chan struct{}
+	closed     bool
 	stateDir string
 	proxy    string
 	locale   string
@@ -88,7 +92,9 @@ type WorkerPool struct {
 
 func NewWorkerPool(stateDir, proxy, locale, timezone string) *WorkerPool {
 	return &WorkerPool{
-		entries:  make(map[string]*workerEntry),
+		entries:    make(map[string]*workerEntry),
+		maxWorkers: defaultMaxWorkers(),
+		changed:    make(chan struct{}),
 		stateDir: stateDir,
 		proxy:    proxy,
 		locale:   locale,
@@ -118,6 +124,8 @@ func (p *WorkerPool) CloseAll() {
 	for _, entry := range p.entries {
 		entries = append(entries, entry)
 	}
+	p.closed = true
+	p.notifyLocked()
 	p.entries = make(map[string]*workerEntry)
 	p.mu.Unlock()
 
@@ -154,10 +162,7 @@ func (p *WorkerPool) ActiveCount() int {
 
 func accountKeyFromState(state aistudio.StorageState, authUser int) string {
 	now := time.Now()
-	seed, ok := state.CookieValue("SAPISID", "https://aistudio.google.com/", now)
-	if !ok || seed == "" {
-		seed, _ = state.CookieValue("__Secure-3PAPISID", "https://aistudio.google.com/", now)
-	}
+	seed := state.SigningAnchor(now)
 	if seed == "" {
 		seed, _ = state.CookieValue("SID", "https://aistudio.google.com/", now)
 	}
@@ -257,6 +262,8 @@ var perResponseRollingCookieNames = map[string]bool{
 	"SIDCC":            true,
 	"__Secure-1PSIDCC": true,
 	"__Secure-3PSIDCC": true,
+	"__Secure-1PSIDTS": true,
+	"__Secure-3PSIDTS": true,
 }
 
 // matchesCurrentCredentials 比较真实凭据；只有明确改变的导出标志才约束当前 Worker 元数据。
@@ -326,15 +333,92 @@ func retainUnsentCookieInputs(previous, input map[cookieIdentity][]fingerprintCo
 	return next
 }
 
-func (p *WorkerPool) getEntry(key string) *workerEntry {
+func defaultMaxWorkers() int {
+	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv("WAA_MAX_WORKERS"))); err == nil && n > 0 {
+		return n
+	}
+	return 4
+}
+
+func (p *WorkerPool) notifyLocked() {
+	close(p.changed)
+	p.changed = make(chan struct{})
+}
+
+// Only idle entries can be locked while holding p.mu. Never wait on a lease here.
+func (p *WorkerPool) evictLocked() bool {
+	var oldest *workerEntry
+	var victim string
+	for key, entry := range p.entries {
+		if !entry.mu.TryLock() {
+			continue
+		}
+		if oldest == nil || entry.lastUsed.Before(oldest.lastUsed) {
+			if oldest != nil {
+				oldest.mu.Unlock()
+			}
+			oldest, victim = entry, key
+		} else {
+			entry.mu.Unlock()
+		}
+	}
+	if oldest == nil {
+		return false
+	}
+	delete(p.entries, victim)
+	if worker := oldest.workerSnapshot(); worker != nil {
+		_ = worker.Close()
+		oldest.setWorker(nil)
+	}
+	oldest.mu.Unlock()
+	return true
+}
+
+func (p *WorkerPool) trimLocked() {
+	for len(p.entries) > p.maxWorkers && p.evictLocked() {
+	}
+}
+
+func (p *WorkerPool) Resize(limit int) error {
+	if limit < 1 {
+		return errors.New("maxWorkers must be positive")
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	entry, ok := p.entries[key]
-	if !ok {
-		entry = &workerEntry{}
-		p.entries[key] = entry
+	p.maxWorkers = limit
+	p.trimLocked()
+	p.notifyLocked()
+	return nil
+}
+
+func (p *WorkerPool) reserve(ctx context.Context, key string) (*workerEntry, error) {
+	for {
+		p.mu.Lock()
+		if err := ctx.Err(); err != nil {
+			p.mu.Unlock()
+			return nil, err
+		}
+		if p.closed {
+			p.mu.Unlock()
+			return nil, errors.New("worker pool closed")
+		}
+		entry := p.entries[key]
+		if entry == nil && (len(p.entries) < p.maxWorkers || p.evictLocked()) {
+			entry = &workerEntry{}
+			p.entries[key] = entry
+		}
+		if entry != nil && entry.mu.TryLock() {
+			p.mu.Unlock()
+			return entry, nil
+		}
+		changed := p.changed
+		p.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-changed:
+		}
 	}
-	return entry
 }
 
 // workerLease 将获取、签名、取头和响应流放在同一账户租约内，避免中途关闭 Worker。
@@ -351,7 +435,18 @@ type workerLease struct {
 }
 
 func (lease *workerLease) Release() {
-	lease.releaseOnce.Do(func() { lease.entry.mu.Unlock() })
+	lease.releaseOnce.Do(func() {
+		p := lease.pool
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		lease.entry.lastUsed = time.Now()
+		if lease.entry.workerSnapshot() == nil && p.entries[lease.key] == lease.entry {
+			delete(p.entries, lease.key)
+		}
+		lease.entry.mu.Unlock()
+		p.trimLocked()
+		p.notifyLocked()
+	})
 }
 
 // Recreate 只能在持有租约时调用；当前 Worker 状态优先，保留其已轮换的凭据。
@@ -421,10 +516,8 @@ func (p *WorkerPool) AcquireWorker(ctx context.Context, rawCookies string, authU
 		return nil, fmt.Errorf("规范化 Cookie 失败: %w", err)
 	}
 	key := accountKeyFromState(state, authUser)
-	entry := p.getEntry(key)
-	entry.mu.Lock()
-	if err := ctx.Err(); err != nil {
-		entry.mu.Unlock()
+	entry, err := p.reserve(ctx, key)
+	if err != nil {
 		return nil, err
 	}
 
@@ -474,7 +567,7 @@ func (p *WorkerPool) AcquireWorker(ctx context.Context, rawCookies string, authU
 	}
 	worker, err := p.initializeWorker(ctx, entry, key, lease.options, state, inputFingerprint)
 	if err != nil {
-		entry.mu.Unlock()
+		lease.Release()
 		return nil, err
 	}
 	lease.worker, lease.poolState = worker, "cold"
@@ -529,6 +622,22 @@ func normalizeTierHeader(tier string) string {
 	default:
 		return ""
 	}
+}
+
+func normalizeStandardBase64(value string) string {
+	clean := strings.Join(strings.Fields(value), "")
+	if len(clean) < 16 {
+		return value
+	}
+	if !strings.ContainsAny(clean, "-_") {
+		return clean
+	}
+	standard := strings.NewReplacer("-", "+", "_", "/").Replace(clean)
+	standard += strings.Repeat("=", (4-len(standard)%4)%4)
+	if _, err := base64.StdEncoding.DecodeString(standard); err != nil {
+		return value
+	}
+	return standard
 }
 
 // extractPromptsFromWire 从 wireContents ([[parts, role], ...]) 提取 bindingPrompt 与最后一轮文本 pagePrompt
@@ -591,17 +700,19 @@ func extractPromptsFromWire(wireContents json.RawMessage, fallbackPrompt string)
 			}
 			// InlineData at index 2 ([mime, base64])
 			if len(part) > 2 && len(part[2]) > 0 && string(part[2]) != "null" {
-				var inline []string
-				if err := json.Unmarshal(part[2], &inline); err == nil && len(inline) >= 2 {
-					bindingParts = append(bindingParts, inline[1])
+				var inline []json.RawMessage
+				var data string
+				if err := json.Unmarshal(part[2], &inline); err == nil && len(inline) >= 2 && string(inline[1]) != "null" && json.Unmarshal(inline[1], &data) == nil {
+					bindingParts = append(bindingParts, normalizeStandardBase64(data))
 					continue
 				}
 			}
 			// FileData at index 5 ([file_id])
 			if len(part) > 5 && len(part[5]) > 0 && string(part[5]) != "null" {
-				var fileData []string
-				if err := json.Unmarshal(part[5], &fileData); err == nil && len(fileData) >= 1 {
-					bindingParts = append(bindingParts, fileData[0])
+				var fileData []json.RawMessage
+				var data string
+				if err := json.Unmarshal(part[5], &fileData); err == nil && len(fileData) >= 1 && string(fileData[0]) != "null" && json.Unmarshal(fileData[0], &data) == nil {
+					bindingParts = append(bindingParts, data)
 					continue
 				}
 			}
@@ -619,6 +730,9 @@ func extractPromptsFromWire(wireContents json.RawMessage, fallbackPrompt string)
 func buildSessionHeaders(ctx context.Context, worker poolWorker, protoHeaders http.Header, g1Tier string) map[string]string {
 	out := make(map[string]string)
 	for k, vals := range protoHeaders {
+		if strings.EqualFold(k, "X-AIStudio-G1-Tier") {
+			continue
+		}
 		if len(vals) > 0 && vals[0] != "" {
 			out[http.CanonicalHeaderKey(k)] = vals[0]
 		}
@@ -767,6 +881,19 @@ func serveIPC(ctx context.Context, in io.Reader, out io.Writer, pool *WorkerPool
 					OK:    false,
 					Error: "invalid IPC JSON request: " + unmarshalErr.Error(),
 				})
+			} else if req.Method == "pool.resize" {
+				var params struct {
+					MaxWorkers int `json:"maxWorkers"`
+				}
+				err := json.Unmarshal(req.Params, &params)
+				if err == nil {
+					err = pool.Resize(params.MaxWorkers)
+				}
+				resp := ipcResponse{ID: req.ID, OK: err == nil, Workers: pool.ActiveCount()}
+				if err != nil {
+					resp.Error = err.Error()
+				}
+				_ = writeLine(resp)
 			} else if req.Method == "shutdown" {
 				_ = writeLine(ipcResponse{
 					ID:     req.ID,
@@ -866,6 +993,7 @@ func main() {
 		defaultTZ = "America/Los_Angeles"
 	}
 
+	maxWorkers := flag.Int("max-workers", defaultMaxWorkers(), "Maximum concurrent workers")
 	checkMode := flag.Bool("check", false, "Verify runtime binary and exit")
 	proxyURL := flag.String("proxy", discoverProxy(), "Upstream HTTP/HTTPS/SOCKS5 proxy URL")
 	stateDir := flag.String("state-dir", defaultStateDir, "Directory for worker fingerprints and interpreter cache")
@@ -884,6 +1012,10 @@ func main() {
 
 	pool := NewWorkerPool(*stateDir, *proxyURL, *locale, *timezone)
 	defer pool.CloseAll()
+	if err := pool.Resize(*maxWorkers); err != nil {
+		slog.Error(err.Error())
+		os.Exit(2)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

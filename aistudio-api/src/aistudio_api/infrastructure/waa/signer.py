@@ -5,20 +5,27 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import time
+from collections.abc import Mapping
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
+from types import MappingProxyType
 from typing import Any
 
 from aistudio_api.config import settings
 from aistudio_api.domain.errors import (
     AccountRestrictedError,
     AistudioError,
+    ModelLockedError,
     SessionExpiredError,
     TransportError,
     is_account_restricted_payload,
+    is_account_verification_required_payload,
     is_login_redirect_payload,
+    is_model_unlocked_error_payload,
+    is_region_restricted_payload,
 )
 from aistudio_api.infrastructure.account.cookie_parser import (
     build_signer_cookie_payload,
-    filter_minimal_cookies,
     get_tier_header_value,
 )
 from aistudio_api.infrastructure.gateway.wire_types import (
@@ -32,6 +39,7 @@ from aistudio_api.infrastructure.waa.daemon import (
     account_worker_key,
     get_signer_process,
 )
+from aistudio_api.infrastructure.waa.web_fallback import WebPageFallbackSigner
 
 logger = get_logger("waa.signer")
 
@@ -89,7 +97,60 @@ def _is_transient_waa_error(message: str) -> bool:
     return any(marker in text for marker in _TRANSIENT_WAA_MARKERS)
 
 
-class LocalIpcProofSigner:
+@dataclass(frozen=True, slots=True)
+class WaaSigningResult:
+    proof: str
+    headers: Mapping[str, str]
+    pool_state: str
+    digest: str
+    account_key: str
+    mode: str = "local_ipc"
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "headers", MappingProxyType(dict(self.headers)))
+
+
+class _Snapshots:
+    def __init__(self) -> None:
+        self._snapshots: dict[str, WaaSigningResult] = {}
+        self._latest: ContextVar[WaaSigningResult | None] = ContextVar("waa_latest", default=None)
+
+    def _remember(self, result: WaaSigningResult) -> WaaSigningResult:
+        self._snapshots[result.account_key] = result
+        self._latest.set(result)
+        return result
+
+    @property
+    def snapshots(self) -> Mapping[str, WaaSigningResult]:
+        return MappingProxyType(self._snapshots.copy())
+
+    @property
+    def last_headers(self) -> Mapping[str, str]:
+        result = self._latest.get()
+        return result.headers if result else MappingProxyType({})
+
+    @property
+    def last_pool_state(self) -> str:
+        result = self._latest.get()
+        return result.pool_state if result else ""
+
+    # Legacy tests can seed task-local state without publishing shared snapshots.
+    @last_headers.setter
+    def last_headers(self, headers: Mapping[str, str]) -> None:
+        current = self._latest.get() or WaaSigningResult("", {}, "", "", "")
+        self._latest.set(replace(current, headers=headers))
+
+    @last_pool_state.setter
+    def last_pool_state(self, state: str) -> None:
+        current = self._latest.get() or WaaSigningResult("", {}, "", "", "")
+        self._latest.set(replace(current, pool_state=state))
+
+    async def close(self) -> None:
+        self._snapshots.clear()
+        self._latest.set(None)
+
+
+class LocalIpcProofSigner(_Snapshots):
     """Signs requests via the local SpiderMonkey 152 waa-signer stdio IPC child."""
 
     def __init__(
@@ -97,16 +158,14 @@ class LocalIpcProofSigner:
         process: LocalSignerProcess | None = None,
         timeout: float = 95.0,
     ) -> None:
+        super().__init__()
         self._process = process or get_signer_process()
         self.timeout = timeout
-        self.last_headers: dict[str, str] = {}
-        self.last_pool_state: str = ""
 
-    async def close(self) -> None:
-        """Close local IPC signer resources if owned exclusively."""
-        self.last_headers = {}
+    async def mint_proof(self, **kwargs: Any) -> str:
+        return (await self.mint_proof_with_context(**kwargs)).proof
 
-    async def mint_proof(
+    async def mint_proof_with_context(
         self,
         *,
         cookies: dict[str, str],
@@ -117,13 +176,14 @@ class LocalIpcProofSigner:
         wire_contents: list[Any] | None = None,
         force_recreate: bool = False,
         auth_file: str | None = None,
-    ) -> str:
+    ) -> WaaSigningResult:
         """Request WAA proof from local waa-signer over stdio IPC."""
         cookie_payload = build_signer_cookie_payload(cookies, auth_file=auth_file)
         if not cookie_payload:
             raise ValueError("Cannot mint proof: cookies are empty")
 
-        g1_tier = get_tier_header_value(tier) or "TIER0"
+        key = account_worker_key(cookies, auth_user)
+        g1_tier = get_tier_header_value(tier) or ""
         # Align with GGGateway / Playground Executor: bootstrap WAA on universal gemini-3.8-flash
         bootstrap_model = "models/gemini-3.8-flash"
 
@@ -150,7 +210,7 @@ class LocalIpcProofSigner:
                 if isinstance(self._process, SignerProcessPool):
                     data = await self._process.request(
                         "proof.mint", payload, timeout=self.timeout,
-                        account_key=account_worker_key(cookies, auth_user),
+                        account_key=key,
                     )
                 else:
                     data = await self._process.request("proof.mint", payload, timeout=self.timeout)
@@ -164,6 +224,8 @@ class LocalIpcProofSigner:
                         or is_login_redirect_payload(err_msg)
                     ):
                         raise SessionExpiredError(f"WAA 签名检测登录态失效: {err_msg}")
+                    if is_model_unlocked_error_payload(err_msg):
+                        raise ModelLockedError(err_msg)
                     if is_account_restricted_payload(err_msg):
                         raise AccountRestrictedError(
                             f"AI Studio 账号服务受限: {err_msg}"
@@ -173,19 +235,20 @@ class LocalIpcProofSigner:
                 proof = str(data["proof"])
                 raw_headers = data.get("headers")
                 if isinstance(raw_headers, dict):
-                    self.last_headers = {str(k): str(v) for k, v in raw_headers.items()}
+                    headers = {str(k): str(v) for k, v in raw_headers.items()}
                 else:
-                    self.last_headers = {}
+                    headers = {}
                 pool_state = str(data.get("poolState") or "unknown")
-                self.last_pool_state = pool_state
                 logger.debug(
                     "本地 IPC 生成 WAA 签名成功: pool=%s, len=%d, headers=%d, 耗时=%.1fms",
                     pool_state,
                     len(proof),
-                    len(self.last_headers),
+                    len(headers),
                     elapsed_ms,
                 )
-                return proof
+                return self._remember(WaaSigningResult(
+                    proof, headers, pool_state, hashlib.sha256(prompt.encode()).hexdigest(), key
+                ))
             except (SessionExpiredError, AccountRestrictedError):
                 raise
             except TransportError as exc:
@@ -225,25 +288,17 @@ class LocalIpcProofSigner:
         )
 
 
-class WaaSigner:
-    """Unified WAA signing facade backed by LocalIpcProofSigner."""
-
-    def __init__(self, process: LocalSignerProcess | None = None) -> None:
+class WaaSigner(_Snapshots):
+    def __init__(self, process: LocalSignerProcess | None = None, *,
+                 web_fallback: Any = None, fallback_signer: Any = None) -> None:
+        super().__init__()
         self._ipc_signer = LocalIpcProofSigner(process=process)
+        self._latest = self._ipc_signer._latest
+        self._web_fallback = web_fallback or fallback_signer or WebPageFallbackSigner.from_env()
 
     async def close(self) -> None:
-        """Close underlying local IPC signer resources."""
+        await super().close()
         await self._ipc_signer.close()
-
-    @property
-    def last_headers(self) -> dict[str, str]:
-        """Get dynamic protocol headers returned by the last successful proof minting."""
-        return self._ipc_signer.last_headers
-
-    @property
-    def last_pool_state(self) -> str:
-        """Get worker pool state ('cold' or 'hot') from the last proof minting."""
-        return self._ipc_signer.last_pool_state
 
     async def generate_snapshot_with_headers(
         self,
@@ -256,7 +311,7 @@ class WaaSigner:
         auth_file: str | None = None,
     ) -> tuple[str, dict[str, str]]:
         """Generate fresh WAA proof token along with dynamic session headers."""
-        proof = await self.generate_snapshot(
+        result = await self.generate_snapshot_with_context(
             contents=contents,
             cookies=cookies,
             auth_user=auth_user,
@@ -265,9 +320,12 @@ class WaaSigner:
             force_recreate=force_recreate,
             auth_file=auth_file,
         )
-        return proof, dict(self._ipc_signer.last_headers)
+        return result.proof, dict(result.headers)
 
-    async def generate_snapshot(
+    async def generate_snapshot(self, *args: Any, **kwargs: Any) -> str:
+        return (await self.generate_snapshot_with_context(*args, **kwargs)).proof
+
+    async def generate_snapshot_with_context(
         self,
         contents: list[AistudioContent],
         cookies: dict[str, str],
@@ -276,7 +334,7 @@ class WaaSigner:
         model: str = "models/gemini-3.8-flash",
         force_recreate: bool = False,
         auth_file: str | None = None,
-    ) -> str:
+    ) -> WaaSigningResult:
         """Compute content hash and generate fresh WAA proof token."""
         prompt, content_hash = extract_content_digest(contents)
         wire_contents = [c.to_wire() for c in contents]
@@ -287,13 +345,40 @@ class WaaSigner:
             auth_user,
         )
 
-        return await self._ipc_signer.mint_proof(
-            cookies=cookies,
-            auth_user=auth_user,
-            tier=tier,
-            model=model,
-            prompt=prompt,
-            wire_contents=wire_contents,
-            force_recreate=force_recreate,
-            auth_file=auth_file,
-        )
+        params = {
+            "cookies": cookies,
+            "auth_user": auth_user,
+            "tier": tier,
+            "model": model,
+            "prompt": prompt,
+            "wire_contents": wire_contents,
+            "force_recreate": force_recreate,
+            "auth_file": auth_file,
+        }
+        try:
+            result = await self._ipc_signer.mint_proof_with_context(**params)
+        except (TransportError, TimeoutError, OSError) as exc:
+            message = str(exc)
+            if (self._web_fallback is None or is_login_redirect_payload(message)
+                    or is_account_restricted_payload(message)
+                    or is_account_verification_required_payload(message)
+                    or is_region_restricted_payload(message)
+                    or is_model_unlocked_error_payload(message)
+                    or any(s in message.lower() for s in (
+                        "401", "403", "429", "unauthorized", "forbidden", "permission denied",
+                        "unauthenticated", "accounts.google.com", "登录态", "地区限制",
+                    ))):
+                raise
+            recoverable = (
+                isinstance(exc, OSError)
+                or _is_transient_waa_error(message)
+                or any(marker in message.lower() for marker in (
+                    "waabridge", "vm failure", "vm error", "vm failed", "spidermonkey",
+                    "ipc", "timeout", "timed out", "transport", "worker exited",
+                ))
+            )
+            if not recoverable:
+                raise
+            result = await self._web_fallback.mint_proof_with_context(**params)
+            result = replace(result, mode="web_fallback")
+        return self._remember(result)
