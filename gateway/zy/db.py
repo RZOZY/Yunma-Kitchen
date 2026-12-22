@@ -66,9 +66,11 @@ from .token_crypto import decrypt_secret, encrypt_secret
 from .ua_security import (
     DEFAULT_UA_ALLOWLIST,
     DEFAULT_UA_DENYLIST,
+    RiskInspectionResult,
     UAVerdict,
     VALID_UA_MODES,
     evaluate_user_agent,
+    inspect_coding_and_client_risk,
     normalize_ua,
     parse_ua_patterns,
     serialize_ua_patterns,
@@ -79,6 +81,7 @@ from ._db.schema import SchemaMixin as _SchemaMixin
 from ._db.logs_vps import LogsVpsMixin as _LogsVpsMixin
 from ._db.admin_settings import AdminSettingsMixin as _AdminSettingsMixin
 from ._db.catalog import CatalogMixin as _CatalogMixin
+from ._db.standing import compute_user_state as compute_user_state
 from ._db.users_keys import UsersKeysMixin as _UsersKeysMixin
 from ._db.quota import QuotaMixin as _QuotaMixin
 from ._db.lottery import LotteryMixin as _LotteryMixin

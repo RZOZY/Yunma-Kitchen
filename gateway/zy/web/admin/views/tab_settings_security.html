@@ -15,7 +15,7 @@
           <button type="button" role="switch" class="g-switch" id="set_site_maintenance_closed_sw" aria-checked="false" aria-label="切换技术性闭站" onclick="toggleMaintClosedSwitch()"></button>
         </div>
       </div>
-      <div class="maint-sub">开启后暂停社区 Discord 登录、摇号与社区 Key 调用；管理员后台与手动自用 Key 不受影响，闭站期间未用中签额度自动豁免违规审计。</div>
+      <div class="maint-sub">开启后暂停社区 Discord 登录、摇号与社区 Key 调用；管理员后台与绑定管理员的 Discord Key 不受影响，闭站期间未用中签额度自动豁免违规审计。</div>
       <div>
         <label class="fld" for="set_site_maintenance_message">闭站维护公告</label>
         <textarea id="set_site_maintenance_message" rows="2" placeholder="雲妈小锅饭当前处于技术性闭站维护与号池调优中，期间暂停摇号与社区调用（已中签未用额度自动豁免违规审计），整备完成后重新开锅！"></textarea>
@@ -53,13 +53,6 @@
           <input id="set_discord_redirect_uri" />
         </div>
         <div>
-          <label class="fld">Discord 核验模式 <span class="tip" tabindex="0" data-tip="默认纯 OAuth2 核验，无需 Bot">?</span></label>
-          <select id="set_discord_auth_mode">
-            <option value="oauth_guild">纯 OAuth2 服务器成员核验（推荐）</option>
-            <option value="bot_role">Bot 身份组分档（预留）</option>
-          </select>
-        </div>
-        <div>
           <label class="fld">全局隐私正文开关 <span class="tip" tabindex="0" data-tip="建议保持 0，仅排障时临时开启">?</span></label>
           <select id="set_global_save_payload">
             <option value="0">0 — 严格隐私隔离（推荐）</option>
@@ -74,28 +67,6 @@
       <div style="margin-top:14px;">
         <label class="fld">未登录大门副标题文案</label>
         <input id="set_gate_subtitle" placeholder="类脑社区专属公益酒馆反代 · 验证成员身份后即可开饭" />
-      </div>
-      <hr class="g-div" />
-      <h3 style="margin-top:4px;">
-        <span class="h-title">身份组与周期 <span class="tip" tabindex="0" data-tip="留空仅核验在群，命中禁入组即拒绝">?</span></span>
-      </h3>
-      <div class="grid-2">
-        <div>
-          <label class="fld">必选身份组 Role ID（逗号或换行分隔，满足其一放行）</label>
-          <textarea id="set_discord_required_role_ids" rows="2" class="mono" placeholder="留空表示仅核验在群且过筛查"></textarea>
-        </div>
-        <div>
-          <label class="fld">禁入身份组 Role ID（逗号或换行分隔，命中任意拒绝）</label>
-          <textarea id="set_discord_blocked_role_ids" rows="2" class="mono" placeholder="例如违规/受限身份组 ID"></textarea>
-        </div>
-        <div>
-          <label class="fld">饭票周期续期天数 <span class="tip" tabindex="0" data-tip="每 N 天续期一次，0 为无需续期">?</span></label>
-          <input id="set_portal_activation_days" type="number" min="0" placeholder="7" />
-        </div>
-        <div>
-          <label class="fld">后台静默复核间隔（小时） <span class="tip" tabindex="0" data-tip="定时静默复核身份，0 为仅登录时">?</span></label>
-          <input id="set_discord_reverify_hours" type="number" min="0" placeholder="24" />
-        </div>
       </div>
     </div>
   </section>

@@ -1,5 +1,6 @@
 from pathlib import Path
 
+from aistudio_api.application.gggateway_catalog import built_in_quota_cap
 from aistudio_api.infrastructure.gateway.model_defaults import (
     invalidate_config_cache,
     resolve_model_defaults,
@@ -226,9 +227,9 @@ def test_resolve_tier_quota_limits_supports_token_limits_and_overrides(tmp_path)
         """
 tier_quotas:
   Free:
-    hydrogen_models:
+    neon_models:
       match:
-        contains: [hydrogen]
+        contains: [neon]
       daily_limit: 50
       daily_token_limit: 10000000
     flash_models:
@@ -238,9 +239,9 @@ tier_quotas:
       daily_token_limit: 5000000
     default_limit: 20
   Pro:
-    argon_models:
+    neon_models:
       match:
-        contains: [argon]
+        contains: [neon]
       daily_limit: 50
       daily_token_limit: 15000000
     pro_models:
@@ -250,30 +251,30 @@ tier_quotas:
       daily_token_limit: 13000000
     default_limit: 50
   overrides:
-    gemini-3.8-flash:
+    gemini-4-carbon:
       daily_limit: 120
       daily_token_limit: 8000000
     gemini-legacy: 33
 """
     )
 
-    h_free = resolve_tier_quota_limits("Free", "gemini-4-hydrogen", config_path=config_path)
-    assert h_free.daily_limit == 50
-    assert h_free.daily_token_limit == 10_000_000
+    neon_free = resolve_tier_quota_limits("Free", "gemini-4-neon", config_path=config_path)
+    assert neon_free.daily_limit == 50
+    assert neon_free.daily_token_limit == 10_000_000
 
     f_free = resolve_tier_quota_limits("Free", "gemini-3.6-flash", config_path=config_path)
     assert f_free.daily_limit == 50
     assert f_free.daily_token_limit == 5_000_000
 
-    a_pro = resolve_tier_quota_limits("Pro", "gemini-4-argon", config_path=config_path)
-    assert a_pro.daily_limit == 50
-    assert a_pro.daily_token_limit == 15_000_000
+    neon_pro = resolve_tier_quota_limits("Pro", "gemini-4-neon", config_path=config_path)
+    assert neon_pro.daily_limit == 50
+    assert neon_pro.daily_token_limit == 15_000_000
 
     p_pro = resolve_tier_quota_limits("Pro", "gemini-3.1-pro-preview", config_path=config_path)
     assert p_pro.daily_limit == 50
     assert p_pro.daily_token_limit == 13_000_000
 
-    ov_obj = resolve_tier_quota_limits("Free", "models/gemini-3.8-flash", config_path=config_path)
+    ov_obj = resolve_tier_quota_limits("Free", "models/gemini-4-carbon", config_path=config_path)
     assert ov_obj.daily_limit == 120
     assert ov_obj.daily_token_limit == 8_000_000
 
@@ -288,43 +289,29 @@ def test_repo_config_matches_playground_quotas_and_paid_tiers(monkeypatch):
 
     invalidate_config_cache()
 
-    assert resolve_tier_quota_limits("Free", "gemini-4-hydrogen", config_path=repo_config) == (
-        resolve_tier_quota_limits("Free", "models/gemini-4-hydrogen", config_path=repo_config)
-    )
-    assert resolve_tier_quota_limits("Free", "gemini-4-hydrogen", config_path=repo_config).daily_limit == 50
-    assert resolve_tier_quota_limits("Free", "gemini-4-hydrogen", config_path=repo_config).daily_token_limit == 10_000_000
-    assert resolve_tier_quota_limits("Pro", "gemini-4-hydrogen", config_path=repo_config).daily_limit == 100
-    assert resolve_tier_quota_limits("Pro", "gemini-4-hydrogen", config_path=repo_config).daily_token_limit == 25_000_000
-    assert resolve_tier_quota_limits("Ultra", "gemini-4-carbon", config_path=repo_config).daily_limit == 150
-    assert resolve_tier_quota_limits("Ultra", "gemini-4-carbon", config_path=repo_config).daily_token_limit == 20_000_000
-    assert resolve_tier_quota_limits("Ultra_20X", "gemini-4-carbon", config_path=repo_config).daily_limit == 150
-    assert resolve_tier_quota_limits("Pro", "gemini-4-neon", config_path=repo_config).daily_limit == 50
-    assert resolve_tier_quota_limits("Pro", "gemini-4-neon", config_path=repo_config).daily_token_limit == 15_000_000
-    assert resolve_tier_quota_limits("Ultra", "gemini-4-neon", config_path=repo_config).daily_limit == 100
-    assert resolve_tier_quota_limits("Ultra", "gemini-4-hydrogen", config_path=repo_config).daily_limit == 150
-    assert resolve_tier_quota_limits("Ultra", "gemini-4-hydrogen", config_path=repo_config).daily_token_limit == 35_000_000
-    assert resolve_tier_quota_limits("Ultra", "gemini-3.1-pro-preview", config_path=repo_config).daily_limit == 100
-    assert resolve_tier_quota_limits("Ultra", "gemini-3.1-pro-preview", config_path=repo_config).daily_token_limit == 16_000_000
-    assert resolve_tier_quota_limits("Free", "gemini-3.5-flash-lite", config_path=repo_config).daily_limit == 100
-    assert resolve_tier_quota_limits("Free", "gemini-3.5-flash-lite", config_path=repo_config).daily_token_limit == 11_000_000
-    assert resolve_tier_quota_limits("Free", "gemini-3.1-flash-lite", config_path=repo_config).daily_limit == 100
-    assert resolve_tier_quota_limits("Free", "gemini-3.1-flash-lite", config_path=repo_config).daily_token_limit == 5_000_000
-    assert resolve_tier_quota_limits("Pro", "gemini-3.8-flash", config_path=repo_config).daily_limit == 100
-    assert resolve_tier_quota_limits("Pro", "gemini-3.8-flash", config_path=repo_config).daily_token_limit == 25_000_000
-    assert resolve_tier_quota_limits("Pro", "gemini-3-flash-preview", config_path=repo_config).daily_token_limit == 11_000_000
-
     svc = ModelDiscoveryService()
-    assert svc.is_paid_model("gemini-4-hydrogen") is False
-    assert svc.is_model_allowed_for_tier("gemini-4-hydrogen", "Free") is True
-    assert svc.is_paid_model("gemini-4-argon") is True
-    assert svc.is_model_allowed_for_tier("gemini-4-argon", "Free") is False
-    assert svc.is_model_allowed_for_tier("gemini-4-argon", "Pro") is True
-    assert svc.is_paid_model("gemini-4-carbon") is True
-    assert svc.is_model_allowed_for_tier("gemini-4-carbon", "Pro") is False
-    assert svc.is_model_allowed_for_tier("gemini-4-carbon", "Ultra") is True
-    assert svc.is_paid_model("gemini-3.1-pro-preview") is True
-    assert svc.is_model_allowed_for_tier("gemini-3.1-pro-preview", "Free") is False
-    assert svc.is_model_allowed_for_tier("gemini-3.1-pro-preview", "Pro") is True
+    caps = {
+        "gemini-4-carbon": {"Ultra": (150, 20_000_000)},
+        "gemini-4-neon": {"Pro": (50, 15_000_000), "Ultra": (100, 15_000_000)},
+        "gemini-3.1-pro-preview": {"Pro": (50, 13_000_000), "Ultra": (100, 16_000_000)},
+    }
+    for model, tiers in caps.items():
+        assert svc.is_paid_model(model)
+        for tier in ("Free", "Pro", "Ultra", "Ultra_20X"):
+            base_tier = "Ultra" if tier == "Ultra_20X" else tier
+            expected = tiers.get(base_tier, (0, 0))
+            assert svc.is_model_allowed_for_tier(model, tier) == (base_tier in tiers)
+            assert built_in_quota_cap(model, tier) == expected
+            if base_tier not in tiers:
+                continue
+            limits = resolve_tier_quota_limits(tier, model, config_path=repo_config)
+            assert limits == resolve_tier_quota_limits(tier, f"models/{model}", config_path=repo_config)
+            assert limits.daily_limit == expected[0]
+            # Ultra Neon has a 20M YAML soft limit and a 15M built-in cap.
+            if model == "gemini-4-neon" and base_tier == "Ultra":
+                assert limits.daily_token_limit == 20_000_000
+            else:
+                assert limits.daily_token_limit == expected[1]
 
 
 def test_validate_config_sections_rejects_invalid_quota_and_rotator():
@@ -337,7 +324,7 @@ def test_validate_config_sections_rejects_invalid_quota_and_rotator():
                     "flash_models": {"match": {"contains": ["flash"]}, "daily_limit": 50, "daily_token_limit": 5000000},
                     "default_limit": 20,
                 },
-                "overrides": {"gemini-3.8-flash": {"daily_limit": 60, "daily_token_limit": None}},
+                "overrides": {"gemini-4-neon": {"daily_limit": 60, "daily_token_limit": None}},
             },
             "paid_model_rules": {
                 "ultra_required": {"contains": ["carbon"], "required_tiers": ["Ultra", "Ultra_20X"]}

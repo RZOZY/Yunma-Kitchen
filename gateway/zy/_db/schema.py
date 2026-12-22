@@ -80,6 +80,17 @@ class SchemaMixin:
                         updated_at REAL NOT NULL DEFAULT 0
                     );
 
+                    CREATE TABLE IF NOT EXISTS user_standing_ledger (
+                        discord_id TEXT PRIMARY KEY, username TEXT, global_name TEXT,
+                        penalty_stacks INTEGER NOT NULL DEFAULT 0,
+                        application_frozen INTEGER NOT NULL DEFAULT 0,
+                        freeze_reason TEXT NOT NULL DEFAULT '',
+                        ban_count INTEGER NOT NULL DEFAULT 0,
+                        permanent_banned INTEGER NOT NULL DEFAULT 0,
+                        last_ban_reason TEXT NOT NULL DEFAULT '',
+                        updated_at REAL NOT NULL DEFAULT 0
+                    );
+
                     CREATE TABLE IF NOT EXISTS discord_users (
                         discord_id TEXT PRIMARY KEY,
                         username TEXT NOT NULL DEFAULT '',
@@ -272,7 +283,13 @@ class SchemaMixin:
                 )
                 now = db.time.time()
 
-                # Idempotent column migrations for existing deployments
+                self._ensure_columns(conn, "penalty_appeals", [
+                    ("appeal_type", "TEXT DEFAULT 'penalty'"),
+                    ("ban_reason_snapshot", "TEXT DEFAULT ''"),
+                ])
+                legacy_lease = "activated_until" not in {
+                    col[1] for col in conn.execute("PRAGMA table_info(discord_users)")
+                }
                 self._ensure_columns(conn, "vps_metrics_history", [("cpu_quota_percent", "INTEGER NOT NULL DEFAULT 100")])
                 self._ensure_columns(conn, "quota_grants", [("easter_egg_quota", "INTEGER NOT NULL DEFAULT 0")])
                 self._ensure_columns(conn, "lottery_windows", [("manual_override", "INTEGER NOT NULL DEFAULT 0")])
@@ -293,6 +310,11 @@ class SchemaMixin:
                         ("guild_status", "TEXT NOT NULL DEFAULT 'active'"),
                         ("revoke_reason", "TEXT NOT NULL DEFAULT ''"),
                         ("session_ver", "INTEGER NOT NULL DEFAULT 1"),
+                        ("banned_at", "REAL DEFAULT 0"),
+                        ("ban_expires_at", "REAL DEFAULT 0"),
+                        ("code_strike_count", "INTEGER DEFAULT 0"),
+                        ("last_code_strike_at", "REAL DEFAULT 0"),
+                        ("last_risk_reason", "TEXT DEFAULT ''"),
                         ("activated_at", "REAL NOT NULL DEFAULT 0"),
                         ("activated_until", "REAL NOT NULL DEFAULT 0"),
                         ("reverify_backoff_until", "REAL NOT NULL DEFAULT 0"),
@@ -318,11 +340,21 @@ class SchemaMixin:
                         ("ua_flagged", "INTEGER NOT NULL DEFAULT 0"),
                     ],
                 )
-                # Grant existing pre-migration Discord users an initial 7-day activation lease
-                conn.execute(
-                    "UPDATE discord_users SET activated_at = ?, activated_until = ? WHERE activated_until <= 0",
-                    (now, now + 7 * 86400.0),
-                )
+                if legacy_lease:
+                    conn.execute("UPDATE discord_users SET activated_at=?, activated_until=?", (now, now + 7*86400))
+                conn.execute("""UPDATE discord_users SET banned_at=?, ban_expires_at=?, updated_at=?
+                                WHERE is_banned=1 AND COALESCE(ban_expires_at,0)=0""", (now, now+7*86400, now))
+                conn.execute("""INSERT OR IGNORE INTO user_standing_ledger
+                    (discord_id,username,global_name,penalty_stacks,application_frozen,freeze_reason,updated_at)
+                    SELECT discord_id,username,global_name,penalty_stacks,application_frozen,freeze_reason,updated_at
+                    FROM discord_users""")
+                conn.execute("""DELETE FROM api_keys WHERE owner_type!='discord' OR discord_id IS NULL
+                    OR TRIM(discord_id)='' OR NOT EXISTS
+                    (SELECT 1 FROM discord_users u WHERE u.discord_id=api_keys.discord_id)""")
+                conn.execute("""UPDATE api_keys SET enabled=0,updated_at=? WHERE enabled=1
+                    AND discord_id IN (SELECT discord_id FROM discord_users WHERE is_banned=1)""", (now,))
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_users_lease ON discord_users(is_banned, activated_until)")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_users_ban ON discord_users(is_banned, ban_expires_at)")
                 # Clean up retired/removed buckets (Argon/4A, Pro, Flash, Veo, Image, Gemma)
                 for retired_id in ("Argon", "Pro", "Flash", "Veo", "Image", "Gemma"):
                     conn.execute("DELETE FROM model_buckets WHERE id = ?", (retired_id,))
@@ -372,17 +404,19 @@ class SchemaMixin:
 
                 # Include grants whose bucket was already deleted on another node.
                 historical_ids = conn.execute(
-                    "SELECT id FROM model_buckets UNION SELECT DISTINCT bucket_id FROM quota_grants"
+                    """SELECT id FROM model_buckets UNION SELECT bucket_id FROM quota_grants
+                       UNION SELECT bucket_id FROM lottery_applications WHERE status='pending'"""
                 ).fetchall()
                 for (bid,) in historical_ids:
-                    if str(bid).lower() != "flash-lite" and not db.is_retired_ai_studio_model(bid):
+                    if not db.is_retired_ai_studio_model(bid) and bid not in ("Argon", "Pro", "Flash", "Veo", "Image", "Gemma"):
                         continue
                     conn.execute(
-                        """UPDATE quota_grants SET audit_status='exempt_retired', updated_at=?,
-                           status=CASE WHEN status='active' THEN 'expired' ELSE status END
-                           WHERE bucket_id=? AND audit_status != 'exempt_retired'""",
+                        """UPDATE quota_grants SET audit_status='exempt_retired', updated_at=?, status='expired'
+                           WHERE bucket_id=? AND (status IN ('active','pending') OR audit_status='pending')""",
                         (now, bid),
                     )
+                    conn.execute("""UPDATE lottery_applications SET status='cancelled',updated_at=?
+                                    WHERE bucket_id=? AND status='pending'""", (now, bid))
                     conn.execute("DELETE FROM model_buckets WHERE id=?", (bid,))
 
                 for b in db.DEFAULT_MODEL_BUCKETS:
@@ -451,6 +485,10 @@ class SchemaMixin:
                             if mapped_pg and mapped_pg not in cur_bmap and isinstance(old_v, int):
                                 cur_bmap[mapped_pg] = old_v
                             changed_bmap = True
+                    for bk in list(cur_bmap):
+                        if db.is_retired_ai_studio_model(bk):
+                            del cur_bmap[bk]
+                            changed_bmap = True
                     for bk, bv in default_bucket_map.items():
                         if bk not in cur_bmap:
                             cur_bmap[bk] = bv
@@ -476,6 +514,7 @@ class SchemaMixin:
                     "discord_guild_invite_url": "",
                     "discord_auth_mode": "oauth_guild",  # oauth_guild (zero-Bot guilds.members.read) | bot_role
                     "discord_bot_token": "",  # optional Bot token
+                    "discord_primary_roles_json": "[]",
                     "portal_activation_days": db.os.getenv("PORTAL_ACTIVATION_DAYS", "7"),
                     "discord_reverify_hours": db.os.getenv("DISCORD_REVERIFY_HOURS", "24"),
                     "lottery_mode_enabled": db.os.getenv("LOTTERY_MODE_ENABLED", "1"),
@@ -493,6 +532,10 @@ class SchemaMixin:
                     "mihomo_subscription_url": "",
                     "mihomo_proxy_enabled": "1",
                     "mihomo_selected_node": "",
+                    "mihomo_region_allow_keywords": "TW|台湾",
+                    "mihomo_auto_failover": "1",
+                    "mihomo_last_failover_at": "0",
+                    "mihomo_last_failover_reason": "",
                     "mihomo_auto_url_test": "0",
                     "public_base_url": db.os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/"),
                     "tunnel_mode": "quick",  # quick | named

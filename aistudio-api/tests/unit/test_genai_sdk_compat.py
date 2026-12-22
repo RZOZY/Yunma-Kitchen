@@ -69,7 +69,7 @@ async def test_genai_sdk_aio_non_streaming(mock_client: MagicMock) -> None:
             aio_client._api_client._async_httpx_client = custom_client
 
             response = await aio_client.models.generate_content(
-                model="gemini-3.8-flash",
+                model="gemini-4-neon",
                 contents="Hi",
             )
 
@@ -128,7 +128,7 @@ async def test_genai_sdk_aio_streaming(mock_client: MagicMock) -> None:
 
             chunks = []
             async for chunk in await aio_client.models.generate_content_stream(
-                model="gemini-3.8-flash",
+                model="gemini-4-neon",
                 contents="Hi",
             ):
                 chunks.append(chunk)
@@ -221,7 +221,7 @@ async def test_genai_sdk_function_calling_and_response_flow(
 
             # Turn 1: user asks question, model returns function call
             turn1_resp = await aio_client.models.generate_content(
-                model="gemini-3.8-flash",
+                model="gemini-4-neon",
                 contents="What is the weather in San Francisco?",
             )
             assert turn1_resp.function_calls is not None
@@ -259,7 +259,7 @@ async def test_genai_sdk_function_calling_and_response_flow(
                 ),
             ]
             turn2_resp = await aio_client.models.generate_content(
-                model="gemini-3.8-flash",
+                model="gemini-4-neon",
                 contents=turn2_contents,
             )
             assert (
@@ -295,7 +295,7 @@ async def test_genai_sdk_standard_api_error_parsing(mock_client: MagicMock) -> N
             aio_client._api_client._async_httpx_client = custom_client
             with pytest.raises(errors.APIError) as exc_info:
                 await aio_client.models.generate_content(
-                    model="gemini-3.8-flash",
+                    model="gemini-4-neon",
                     contents="Hello",
                 )
             err = exc_info.value
@@ -332,7 +332,7 @@ async def test_genai_sdk_tool_config_forwarding(mock_client: MagicMock) -> None:
             )
             aio_client._api_client._async_httpx_client = custom_client
             await aio_client.models.generate_content(
-                model="gemini-3.8-flash",
+                model="gemini-4-neon",
                 contents="What is the weather?",
                 config=types.GenerateContentConfig(
                     tools=[

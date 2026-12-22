@@ -95,7 +95,7 @@ class RouteContext:
             await store.peer.pull(quick=True)
             user = store.get_discord_user(did)
         if not user:
-            return None, self.gate_401(store, clear_cookie=True)
+            return None, self.gate_401(store, reason=store.signout_reason(did), clear_cookie=True)
         if sv is not None and int(user.get("session_ver", 1)) != int(sv):
             return None, self.gate_401(
                 store,
@@ -103,27 +103,37 @@ class RouteContext:
                 message="你的门户登录态已更新或已失效，请重新使用 Discord 登录。",
                 clear_cookie=True,
             )
-        if user.get("is_banned"):
-            reason_txt = f"（{user['ban_reason']}）" if user.get("ban_reason") else ""
-            return None, self.gate_401(
-                store,
-                reason="account_banned",
-                message=f"你的社区账号已被管理员限制使用公益站{reason_txt}。",
-                clear_cookie=True,
-            )
-        if user.get("guild_status") != "active":
-            reason_txt = f"（{user['revoke_reason']}）" if user.get("revoke_reason") else ""
-            return None, self.gate_401(
-                store,
-                reason="guild_revoked",
-                message=f"你的社区成员或验证身份组状态已失效{reason_txt}，请重新使用 Discord 登录核验。",
-                clear_cookie=True,
-            )
-        routes.discord_auth.maybe_schedule_background_reverify(
-            client=self.get_http_client(),
-            store=store,
-            discord_id=did,
-        )
+        user["is_admin"] = store.is_admin_discord(did)
+        if user["is_banned"]:
+            info = store.ban_info(user)
+            if routes.time.time() >= info["ban_expires_at"] and not info["active_appeal"]:
+                store.tick_lottery_and_audits()
+                return None, self.gate_401(store, reason="account_banned", clear_cookie=True)
+            if (request.method, request.url.path) not in {
+                ("GET", "/api/portal/me"), ("POST", "/api/portal/appeals"),
+                ("GET", "/auth/discord/logout"), ("POST", "/auth/discord/logout"),
+            }:
+                return None, routes.JSONResponse({"ok": False, "error": "account_banned"}, status_code=403)
+            user["ban_info"] = info
+            return user, None
+        if user["is_admin"]:
+            return user, None
+        if user["guild_status"] != "active" or routes.time.time() >= user["activated_until"]:
+            reason = "guild_revoked" if user["guild_status"] != "active" else "lease_expired"
+            store.kick_delete(did, reason=reason, session_ver=user["session_ver"])
+            return None, self.gate_401(store, reason=reason, clear_cookie=True,
+                                       message="社区资格或七天租约已失效，请重新登录 Discord。")
+        if store.is_maintenance_closed():
+            return None, routes.JSONResponse({"ok": False, "error": "site_maintenance",
+                                               "message": store.get_maintenance_message()}, status_code=503)
+        client = self.get_http_client()
+        if client is not None:
+            rev = await routes.discord_auth.reverify_discord_user(client=client, store=store, discord_id=did)
+            if rev.user and rev.active:
+                user = dict(rev.user, is_admin=False)
+            if not rev.active and not rev.transient_error:
+                reason = "lease_expired" if rev.reason_code == "lease_expired" else "guild_revoked"
+                return None, self.gate_401(store, reason=reason, clear_cookie=True, message=rev.message)
         return user, None
 
     def request_origin(self, request: Request) -> str:

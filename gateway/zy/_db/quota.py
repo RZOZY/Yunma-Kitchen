@@ -35,78 +35,50 @@ class QuotaMixin:
         return "key:" + str(key_row["key_id"] if self.peer.enabled else key_row["id"])
 
     def resolve_effective_policy(self, key_row: dict[str, Any], *, now: float | None = None) -> dict[str, Any]:
-        """Resolve effective policy: Tier defaults -> Discord user overrides -> Key overrides."""
+        """Only today's grant contributes quota. Tier metadata is for legacy displays."""
         ts = db.time.time() if now is None else float(now)
+        did = str(key_row.get("discord_id") or "")
+        user = self.get_discord_user(did) or {}
+        bound = bool(user and key_row.get("owner_type") == "discord")
+        admin = bound and self.is_admin_discord(did)
         buckets = self.list_buckets()
-        default_bucket_map = {b["id"]: int(b["default_daily_limit"]) for b in buckets if b.get("enabled", True)}
-
-        is_discord_key = key_row.get("owner_type") == "discord" and bool(key_row.get("discord_id"))
-        discord_user: dict[str, Any] | None = None
-        if key_row.get("discord_id"):
-            discord_user = self.get_discord_user(str(key_row["discord_id"]))
-        tier_id = (discord_user or {}).get("tier_id") or "default"
-        tier = self.get_tier(tier_id)
-
-        bucket_limits: dict[str, int] = dict(default_bucket_map)
-        for bid, val in (tier.get("bucket_limits") or {}).items():
-            bucket_limits[str(bid)] = int(val)
-        daily_total_limit = int(tier.get("daily_total_limit", db.UNLIMITED))
-        fallback_bucket_limit = int(tier.get("fallback_bucket_limit", 25))
-        rpm_limit = int(tier.get("rpm_limit", 10))
-        allowed_models = list(tier.get("allowed_models") or [])
-        allowed_account_tiers = list(tier.get("allowed_account_tiers") or [])
-
-        if discord_user is not None:
-            if discord_user.get("custom_total_limit") is not None:
-                daily_total_limit = int(discord_user["custom_total_limit"])
-            if isinstance(discord_user.get("custom_bucket_limits"), dict):
-                for bid, val in discord_user["custom_bucket_limits"].items():
-                    bucket_limits[str(bid)] = int(val)
-            if discord_user.get("custom_rpm_limit") is not None:
-                rpm_limit = int(discord_user["custom_rpm_limit"])
-
-        if key_row.get("daily_total_override") is not None:
-            daily_total_limit = int(key_row["daily_total_override"])
-        if isinstance(key_row.get("bucket_limits_override"), dict):
-            for bid, val in key_row["bucket_limits_override"].items():
-                bucket_limits[db.canonicalize_bucket_id(str(bid))] = int(val)
-        if key_row.get("rpm_override") is not None:
-            rpm_limit = int(key_row["rpm_override"])
-        if key_row.get("allowed_models"):
-            allowed_models = list(key_row["allowed_models"])
-        if key_row.get("allowed_account_tiers"):
-            allowed_account_tiers = list(key_row["allowed_account_tiers"])
-
-        global_save = self.get_setting("global_save_payload", "0") == "1"
-        save_payload = bool(global_save and key_row.get("save_payload", False))
-
-        cycle_days = self.get_activation_cycle_days()
-        # Manual keys are exempt from Discord guild revocation and periodic portal activation lease
-        guild_status = str((discord_user or {}).get("guild_status") or "active") if is_discord_key else "active"
-        revoke_reason = str((discord_user or {}).get("revoke_reason") or "") if is_discord_key else ""
-        lease_required = bool(is_discord_key and cycle_days > 0)
-        act_until = float((discord_user or {}).get("activated_until") or 0.0)
-        lease_active = True if not lease_required else (act_until > ts)
-
+        default = db.UNLIMITED if admin else 0
+        limits = {b["id"]: default for b in buckets}
+        grant = None
+        if user and not admin:
+            with db.closing(self._connect()) as conn:
+                grant = conn.execute("""SELECT * FROM quota_grants WHERE discord_id=? AND pt_date=?
+                    AND status='active' AND granted_quota>returned_quota+used_valid
+                    ORDER BY id DESC LIMIT 1""", (did, db.pt_date_key(ts))).fetchone()
+        total = default
+        if grant:
+            total = grant["granted_quota"] - grant["returned_quota"]
+            limits[grant["bucket_id"]] = total
+        rpm = key_row.get("rpm_override")
+        if rpm is None:
+            rpm = user.get("custom_rpm_limit")
+        until = float(user.get("activated_until") or 0)
         return {
             "subject_id": self._subject_id_for_key(key_row),
-            "tier_id": tier_id,
-            "tier_name": tier.get("name", tier_id),
-            "is_banned": bool((discord_user or {}).get("is_banned", False)),
-            "ban_reason": (discord_user or {}).get("ban_reason", ""),
-            "guild_status": guild_status,
-            "revoke_reason": revoke_reason,
-            "lease_required": lease_required,
-            "lease_active": lease_active,
-            "activated_until": act_until,
-            "cycle_days": cycle_days,
-            "daily_total_limit": daily_total_limit,
-            "bucket_limits": bucket_limits,
-            "fallback_bucket_limit": fallback_bucket_limit,
-            "rpm_limit": rpm_limit,
-            "allowed_models": allowed_models,
-            "allowed_account_tiers": allowed_account_tiers,
-            "save_payload": save_payload,
+            "is_admin": admin,
+            "bound": bound,
+            "has_claim": grant is not None,
+            "tier_id": user.get("tier_id", "default"),
+            "tier_name": "管理员" if admin else "社区成员",
+            "is_banned": user.get("is_banned", False),
+            "ban_reason": user.get("ban_reason", ""),
+            "guild_status": user.get("guild_status", "active"),
+            "lease_required": not admin,
+            "lease_active": admin or until > ts,
+            "activated_until": until,
+            "cycle_days": self.get_activation_cycle_days(),
+            "daily_total_limit": total,
+            "bucket_limits": limits,
+            "fallback_bucket_limit": default,
+            "rpm_limit": db.UNLIMITED if admin else int(10 if rpm is None else rpm),
+            "allowed_models": [] if admin else list(key_row.get("allowed_models") or []),
+            "allowed_account_tiers": [] if admin else list(key_row.get("allowed_account_tiers") or []),
+            "save_payload": self.get_setting("global_save_payload", "0") == "1" and bool(key_row.get("save_payload")),
             "buckets": buckets,
         }
 
@@ -120,43 +92,31 @@ class QuotaMixin:
     ) -> tuple[bool, int, str, str, dict[str, Any]]:
         """Validate key status, ban, guild membership, activation lease, and UA for non-generation endpoints (e.g. /v1/models)."""
         ts = db.time.time() if now is None else float(now)
-        if key_row.get("owner_type") == "discord" and self.is_maintenance_closed():
-            return False, 503, "site_maintenance", self.get_maintenance_message(), {}
-        if not key_row.get("enabled", True):
-            return False, 403, "key_disabled", "该 API 密钥已被停用。", {}
-        if key_row.get("expires_at") is not None and ts >= float(key_row["expires_at"]):
-            return False, 403, "key_expired", "该 API 密钥已过期。", {}
         policy = self.resolve_effective_policy(key_row, now=ts)
-        if policy.get("is_banned"):
-            reason = f"（{policy['ban_reason']}）" if policy.get("ban_reason") else ""
-            return False, 403, "account_banned", f"你的社区账号已被限制使用公益站{reason}。", policy
-        if policy.get("guild_status") != "active":
-            reason = f"（{policy['revoke_reason']}）" if policy.get("revoke_reason") else ""
-            return (
-                False,
-                403,
-                "guild_revoked",
-                f"你的社区成员或验证身份组状态已失效{reason}，请回门户重新通过 Discord 登录核验。",
-                policy,
-            )
-        if not policy.get("lease_active", True):
-            return (
-                False,
-                403,
-                "activation_expired",
-                f"你的小锅饭饭票已满 {policy['cycle_days']} 天未续期，请回公益门户登录一键续期（API Key 无需更换）。",
-                policy,
-            )
-        if client_ua is not None:
-            ua_v = self.check_and_record_client_ua(key_row, client_ua, client_ip=client_ip, now=ts)
-            if not ua_v.allowed:
-                return (
-                    False,
-                    403,
-                    "client_ua_blocked",
-                    "当前客户端被防贩子/防脚本安全策略拦截，请使用 SillyTavern 酒馆客户端直连调用，禁止接入二次转发聚合器或批跑脚本。",
-                    policy,
-                )
+        if not policy["bound"]:
+            return False, 401, "authentication_error", "密钥未绑定有效的 Discord 账号。", policy
+        if policy["is_banned"]:
+            return False, 403, "account_banned", "账号已封禁，请前往门户查看申诉信息。", policy
+        if not policy["is_admin"]:
+            if policy["guild_status"] != "active" or not policy["lease_active"]:
+                reason = "guild_revoked" if policy["guild_status"] != "active" else "lease_expired"
+                self.kick_delete(key_row["discord_id"], reason=reason, now=ts)
+                return False, 401, reason, "社区资格或七天租约已失效，请重新登录 Discord。", policy
+            if self.is_maintenance_closed():
+                return False, 503, "site_maintenance", self.get_maintenance_message(), policy
+        if not key_row.get("enabled", True):
+            return False, 403, "key_disabled", "该 API 密钥已被停用。", policy
+        if key_row.get("expires_at") is not None and ts >= float(key_row["expires_at"]):
+            return False, 403, "key_expired", "该 API 密钥已过期。", policy
+        if policy["is_admin"]:
+            return True, 200, "", "", policy
+        if not policy["has_claim"]:
+            return False, 403, "no_active_claim", "今日尚无有效饭票，请前往门户申请抽签。", policy
+        if client_ua is not None and not policy["is_admin"]:
+            risk = self.evaluate_and_record_coding_risk(key_row, client_ua=client_ua, client_ip=client_ip, now=ts)
+            if risk["blocked"]:
+                policy["ua_flagged"] = True
+                return False, 403, risk["reason_code"], risk["message"], policy
         return True, 200, "", "", policy
 
     def acquire_quota_slot(
@@ -173,83 +133,33 @@ class QuotaMixin:
     ) -> AccessDecision:
         """Validate Key, permissions, guild status, lease, UA, lottery grant, anti-junk, RPM, and reserve 1 slot."""
         ts = db.time.time() if now is None else float(now)
-        self.tick_lottery_and_audits(now=ts)
         norm_ua_for_log = db.normalize_ua(client_ua) if client_ua is not None else ""
         key_row = self.get_key_by_value(api_key)
         if key_row is None:
-            return db.AccessDecision(
-                allowed=False,
-                status_code=401,
-                error_type="authentication_error",
-                message="无效的 API 密钥，请先前往公益门户通过 Discord 登录领取。",
-            )
-        if not key_row.get("enabled", True):
-            return db.AccessDecision(
-                allowed=False,
-                status_code=403,
-                error_type="key_disabled",
-                message="该 API 密钥已被管理员停用。",
-                key_row=key_row,
-            )
-        if key_row.get("expires_at") is not None and ts >= float(key_row["expires_at"]):
-            return db.AccessDecision(
-                allowed=False,
-                status_code=403,
-                error_type="key_expired",
-                message="该 API 密钥已过期。",
-                key_row=key_row,
-            )
-        if key_row.get("owner_type") == "discord" and self.is_maintenance_closed():
-            return db.AccessDecision(
-                allowed=False,
-                status_code=503,
-                error_type="site_maintenance",
-                message=self.get_maintenance_message(),
-                key_row=key_row,
-            )
-
-        policy = self.resolve_effective_policy(key_row, now=ts)
-        if policy["is_banned"]:
-            reason = f"（{policy['ban_reason']}）" if policy["ban_reason"] else ""
-            return db.AccessDecision(
-                allowed=False,
-                status_code=403,
-                error_type="account_banned",
-                message=f"你的社区账号已被限制使用公益站{reason}。",
-                key_row=key_row,
-                policy=policy,
-            )
-        if policy.get("guild_status") != "active":
-            reason = f"（{policy['revoke_reason']}）" if policy.get("revoke_reason") else ""
-            return db.AccessDecision(
-                allowed=False,
-                status_code=403,
-                error_type="guild_revoked",
-                message=f"你的社区成员或验证身份组状态已失效{reason}，请回门户重新通过 Discord 登录核验。",
-                key_row=key_row,
-                policy=policy,
-            )
-        if not policy.get("lease_active", True):
-            return db.AccessDecision(
-                allowed=False,
-                status_code=403,
-                error_type="activation_expired",
-                message=f"你的小锅饭饭票已满 {policy['cycle_days']} 天未续期，请回公益门户登录点击「一键续期」后继续使用（API Key 无需更换）。",
-                key_row=key_row,
-                policy=policy,
-            )
+            reason, message = self.invalid_key_error(api_key)
+            return db.AccessDecision(False, 401, reason, message)
+        if db.is_retired_ai_studio_model(model):
+            return db.AccessDecision(False, 400, "model_retired", db.MODEL_RETIRED_MESSAGE, key_row=key_row)
+        ok, code, error, message, policy = self.check_non_gen_key_access(key_row, now=ts)
+        if not ok and error != "no_active_claim":
+            return db.AccessDecision(False, code, error, message, key_row=key_row, policy=policy)
+        self.tick_lottery_and_audits(now=ts)
+        if not ok:
+            policy = self.resolve_effective_policy(key_row, now=ts)
+            if not policy["has_claim"]:
+                return db.AccessDecision(False, code, error, message, key_row=key_row, policy=policy)
 
         ua_flagged = False
-        if client_ua is not None:
-            ua_v = self.check_and_record_client_ua(key_row, client_ua, client_ip=client_ip, now=ts)
-            ua_flagged = ua_v.flagged
-            norm_ua_for_log = ua_v.normalized_ua
-            if not ua_v.allowed:
+        if not policy["is_admin"] and (client_ua is not None or request_body):
+            risk = self.evaluate_and_record_coding_risk(
+                key_row, client_ua=client_ua, client_ip=client_ip,
+                request_body=request_body, protocol=protocol, now=ts)
+            if risk["blocked"]:
                 return db.AccessDecision(
                     allowed=False,
                     status_code=403,
-                    error_type="client_ua_blocked",
-                    message="当前客户端被防贩子/防脚本安全策略拦截，请使用 SillyTavern 酒馆客户端直连调用，禁止接入二次转发聚合器或批跑脚本。",
+                    error_type=risk["reason_code"],
+                    message=risk["message"],
                     ua_flagged=True,
                     key_row=key_row,
                     policy=policy,
@@ -275,7 +185,7 @@ class QuotaMixin:
 
         subject_id = policy["subject_id"]
 
-        if check_rpm:
+        if check_rpm and not policy["is_admin"]:
             rpm_ok, _rem, retry_after = self.rpm_limiter.check_and_hit(
                 subject_id, policy["rpm_limit"], now=ts
             )
@@ -292,16 +202,12 @@ class QuotaMixin:
                 )
 
         pt_day = db.pt_date_key(ts)
-        is_external_non_google = (bucket_id == "other" and not db.is_google_family_model(model))
-        is_discord_lottery = (
-            key_row.get("owner_type") == "discord"
-            and bool(key_row.get("discord_id"))
-            and self.is_lottery_mode_enabled()
-            and not is_external_non_google
-        )
+        if bucket_id == "other":
+            # A direct ticket for one external upstream cannot authorize a different one.
+            bucket_id = model
         reserved_grant_id: int | None = None
 
-        if is_discord_lottery:
+        if not policy["is_admin"]:
             did = str(key_row["discord_id"])
             junk_res = (
                 db.inspect_request_for_junk(
@@ -320,7 +226,7 @@ class QuotaMixin:
                     g_row = conn.execute(
                         """
                         SELECT * FROM quota_grants
-                        WHERE discord_id=? AND pt_date=? AND status='active'
+                        WHERE discord_id=? AND pt_date=? AND status='active' AND granted_quota>returned_quota+used_valid
                         ORDER BY id DESC LIMIT 1
                         """,
                         (did, pt_day),
@@ -430,90 +336,13 @@ class QuotaMixin:
                 finally:
                     conn.close()
         else:
+            used_bucket = 0
+            bucket_limit = db.UNLIMITED
             with self._lock:
-                conn = self._connect()
-                try:
-                    # 1. Lifetime total limit (typically for manual keys)
-                    total_limit = int(key_row.get("total_limit", db.UNLIMITED))
-                    if total_limit != db.UNLIMITED:
-                        fresh_row = conn.execute(
-                            "SELECT total_used FROM api_keys WHERE id = ?", (key_row["id"],)
-                        ).fetchone()
-                        lifetime_used = int(fresh_row["total_used"]) if fresh_row else int(key_row["total_used"])
-                        in_flight_life = self._inflight_lifetime.get(key_row["id"], 0)
-                        if lifetime_used + in_flight_life >= total_limit:
-                            return db.AccessDecision(
-                                allowed=False,
-                                status_code=429,
-                                error_type="total_quota_exceeded",
-                                message=f"该密钥总调用次数已用完（{lifetime_used} / {total_limit}）。",
-                                bucket_id=bucket_id,
-                                used=lifetime_used,
-                                limit=total_limit,
-                                key_row=key_row,
-                                policy=policy,
-                            )
-
-                    # 2. Daily total limit (PT day)
-                    daily_total_limit = int(policy["daily_total_limit"])
-                    if daily_total_limit != db.UNLIMITED:
-                        trow = conn.execute(
-                            "SELECT success_count FROM daily_usage WHERE subject_id=? AND pt_date=? AND bucket_id='__total__'",
-                            (subject_id, pt_day),
-                        ).fetchone()
-                        used_total = int(trow["success_count"]) if trow else 0
-                        inflight_total = self._inflight_total.get((subject_id, pt_day), 0)
-                        if used_total + inflight_total >= daily_total_limit:
-                            sec_left = db.seconds_until_pt_midnight(ts)
-                            return db.AccessDecision(
-                                allowed=False,
-                                status_code=429,
-                                error_type="daily_total_quota_exceeded",
-                                message=f"今日总调用次数已用完（{used_total} / {daily_total_limit}），将于北京时间 {db.next_reset_bjt_hm(ts)} 自动刷新。",
-                                retry_after=sec_left,
-                                bucket_id=bucket_id,
-                                used=used_total,
-                                limit=daily_total_limit,
-                                key_row=key_row,
-                                policy=policy,
-                            )
-
-                    # 3. Per-model-bucket daily limit (PT day)
-                    bucket_limits = policy["bucket_limits"]
-                    bucket_limit = int(
-                        bucket_limits.get(bucket_id, policy["fallback_bucket_limit"])
-                    )
-                    brow = conn.execute(
-                        "SELECT success_count FROM daily_usage WHERE subject_id=? AND pt_date=? AND bucket_id=?",
-                        (subject_id, pt_day, bucket_id),
-                    ).fetchone()
-                    used_bucket = int(brow["success_count"]) if brow else 0
-                    inflight_bucket = self._inflight.get((subject_id, pt_day, bucket_id), 0)
-                    if bucket_limit != db.UNLIMITED and (used_bucket + inflight_bucket >= bucket_limit):
-                        sec_left = db.seconds_until_pt_midnight(ts)
-                        return db.AccessDecision(
-                            allowed=False,
-                            status_code=429,
-                            error_type="bucket_quota_exceeded",
-                            message=f"模型档位「{bucket_id}」今日配额已用完（{used_bucket} / {bucket_limit}），将于北京时间 {db.next_reset_bjt_hm(ts)} 自动刷新。",
-                            retry_after=sec_left,
-                            bucket_id=bucket_id,
-                            used=used_bucket,
-                            limit=bucket_limit,
-                            key_row=key_row,
-                            policy=policy,
-                        )
-
-                    # Reserve in-flight counters atomically
-                    self._inflight[(subject_id, pt_day, bucket_id)] = inflight_bucket + 1
-                    self._inflight_total[(subject_id, pt_day)] = (
-                        self._inflight_total.get((subject_id, pt_day), 0) + 1
-                    )
-                    self._inflight_lifetime[key_row["id"]] = (
-                        self._inflight_lifetime.get(key_row["id"], 0) + 1
-                    )
-                finally:
-                    conn.close()
+                k = (subject_id, pt_day, bucket_id)
+                self._inflight[k] = self._inflight.get(k, 0) + 1
+                self._inflight_total[k[:2]] = self._inflight_total.get(k[:2], 0) + 1
+                self._inflight_lifetime[key_row["id"]] = self._inflight_lifetime.get(key_row["id"], 0) + 1
 
         reservation = db.QuotaReservation(
             subject_id=subject_id,
@@ -609,13 +438,15 @@ class QuotaMixin:
                         """
                         UPDATE quota_grants
                         SET used_valid = used_valid + 1,
+                            returned_quota = CASE WHEN status='released' THEN MAX(0,returned_quota-1) ELSE returned_quota END,
+                            returned_eligible = CASE WHEN status='released' THEN MAX(0,returned_eligible-1) ELSE returned_eligible END,
                             status = CASE
                                 WHEN status = 'active' AND (used_valid + 1) >= (granted_quota - returned_quota)
                                 THEN 'exhausted'
                                 ELSE status
                             END,
                             updated_at = ?
-                        WHERE id = ? AND (? OR used_valid < granted_quota - returned_quota)
+                        WHERE id = ? AND (? OR status='released' OR used_valid < granted_quota - returned_quota)
                         """,
                         # A peer may have charged a call since this successful request was reserved.
                         (now, res.grant_id, self.peer.enabled),
@@ -663,13 +494,9 @@ class QuotaMixin:
     def get_quota_snapshot_for_key(self, key_row: dict[str, Any], *, now: float | None = None) -> dict[str, Any]:
         ts = db.time.time() if now is None else float(now)
         pt_day = db.pt_date_key(ts)
-        policy = self.resolve_effective_policy(key_row)
+        policy = self.resolve_effective_policy(key_row, now=ts)
         subject_id = policy["subject_id"]
-        is_discord_lottery = (
-            key_row.get("owner_type") == "discord"
-            and bool(key_row.get("discord_id"))
-            and self.is_lottery_mode_enabled()
-        )
+        is_discord_lottery = not policy["is_admin"]
         active_grant_row = None
         with self._lock:
             conn = self._connect()
@@ -681,7 +508,7 @@ class QuotaMixin:
                 used_map = {str(r["bucket_id"]): int(r["success_count"]) for r in rows}
                 if is_discord_lottery:
                     active_grant_row = conn.execute(
-                        "SELECT * FROM quota_grants WHERE discord_id=? AND pt_date=? AND status='active' ORDER BY id DESC LIMIT 1",
+                        "SELECT * FROM quota_grants WHERE discord_id=? AND pt_date=? AND status='active' AND granted_quota>returned_quota+used_valid ORDER BY id DESC LIMIT 1",
                         (str(key_row["discord_id"]), pt_day),
                     ).fetchone()
             finally:
@@ -726,10 +553,10 @@ class QuotaMixin:
             "daily_total_remaining": (
                 db.UNLIMITED
                 if total_limit_today == db.UNLIMITED
-                else max(0, total_limit_today - total_used_today)
+                else max(0, total_limit_today - (active_grant_row["used_valid"] if active_grant_row else 0))
             ),
             "buckets": bucket_items,
-            "lifetime_total_limit": int(key_row.get("total_limit", db.UNLIMITED)),
+            "lifetime_total_limit": db.UNLIMITED,
             "lifetime_total_used": int(key_row.get("total_used", 0)),
             "expires_at": key_row.get("expires_at"),
             "status": self._compute_key_status_label(key_row, now=ts),

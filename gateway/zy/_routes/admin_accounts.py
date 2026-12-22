@@ -87,6 +87,9 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
                               "restricted_remaining", "in_flight"):
                     a[field] = int(st.get(field) or 0)
                 a["session_expired"] = bool(st.get("session_expired"))
+                a["session_expired_reason"] = str(st.get("session_expired_reason") or "")
+                a["last_auth_verified_at"] = float(st.get("last_auth_verified_at") or 0)
+                a["last_success_ts"] = float(st.get("last_success_ts") or 0)
                 reason = a["restricted_reason"] = str(st.get("restricted_reason") or "")
                 verify = "verify-account" in reason.lower() or "身份验证" in reason
                 a["verification_required"] = bool(st.get("verification_required", verify and a["restricted_remaining"] > 0))
@@ -143,6 +146,27 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         except Exception as exc:
             return routes.JSONResponse({"detail": f"导入探测失败: {exc}"}, status_code=502)
 
+    @router.post("/__zy/admin/accounts/probe-pong")
+    async def admin_probe_pong(request: Request) -> Response:
+        deny = deps.require_admin_api(request)
+        if deny is not None:
+            return deny
+        client = deps.get_http_client()
+        if client is None:
+            return routes.JSONResponse({"detail": "client not ready"}, status_code=503)
+        try:
+            body = await request.json() if await request.body() else {}
+        except ValueError:
+            return routes.JSONResponse({"detail": "无效的 JSON 请求"}, status_code=400)
+        base = deps.get_upstream_url().rstrip("/")
+        try:
+            response = await client.post(
+                f"{base}/api/accounts/probe-pong", headers=_up_headers(), json=body, timeout=90.0,
+            )
+            return routes.JSONResponse(response.json(), status_code=response.status_code)
+        except (routes.httpx.HTTPError, ValueError, TimeoutError):
+            return routes.JSONResponse({"detail": "上游批量测活失败"}, status_code=502)
+
     @router.post("/__zy/admin/accounts/{account_id}/action")
     async def admin_account_action(request: Request, account_id: str) -> Any:
         deny = deps.require_admin_api(request)
@@ -157,6 +181,10 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         try:
             if action == "toggle":
                 r = await client.post(f"{base}/api/accounts/{account_id}/toggle", headers=_up_headers(), timeout=10.0)
+            elif action == "probe_pong":
+                r = await client.post(
+                    f"{base}/api/accounts/{account_id}/probe-pong", headers=_up_headers(), timeout=45.0,
+                )
             elif action == "detect_tier":
                 r = await client.post(f"{base}/api/accounts/{account_id}/detect-tier", headers=_up_headers(), timeout=20.0)
             elif action == "rotate_cookies":
@@ -300,9 +328,6 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             {"model_id": "pg-gemini-4-carbon", "upstream_id": "gemini-4-carbon", "family": "pg-gemini-4-carbon", "thinking_levels": "low / medium / high", "min_tier": "Ultra (付费)", "free": "—", "plus": "—", "pro": "—", "ultra": "150 次 / 20M tok"},
             {"model_id": "pg-gemini-4-neon", "upstream_id": "gemini-4-neon", "family": "pg-gemini-4-neon", "thinking_levels": "low / medium / high / xhigh", "min_tier": "Pro+ (付费)", "free": "—", "plus": "—", "pro": "50 次 / 15M tok", "ultra": "100 次 / 15M tok"},
             {"model_id": "pg-gemini-3.1-pro-preview", "upstream_id": "gemini-3.1-pro-preview", "family": "pg-gemini-3.1-pro-preview", "thinking_levels": "low / medium / high", "min_tier": "Pro+", "free": "—", "plus": "—", "pro": "50 次 / 13M tok", "ultra": "100 次 / 16M tok"},
-            {"model_id": "pg-gemini-4-hydrogen", "upstream_id": "gemini-4-hydrogen", "family": "pg-gemini-4-hydrogen", "thinking_levels": "low / medium / high / xhigh", "min_tier": "Free+", "free": "50 次 / 10M tok", "plus": "50 次 / 10M tok", "pro": "100 次 / 25M tok", "ultra": "150 次 / 35M tok"},
-            {"model_id": "pg-gemini-helium", "upstream_id": "gemini-helium", "family": "pg-gemini-helium", "thinking_levels": "minimal / low / medium / high / xhigh", "min_tier": "Free+", "free": "50 次 / 10M tok", "plus": "50 次 / 10M tok", "pro": "100 次 / 25M tok", "ultra": "150 次 / 35M tok"},
-            {"model_id": "pg-gemini-3.8-flash", "upstream_id": "gemini-3.8-flash", "family": "pg-gemini-3.8-flash", "thinking_levels": "low / medium / high", "min_tier": "Free+", "free": "50 次 / 5M tok", "plus": "50 次 / 5M tok", "pro": "100 次 / 25M tok", "ultra": "150 次 / 30M tok"},
         ]
         # Probe live discovered models from upstream /v1beta/models to mark live availability
         live_ids: set[str] = set()

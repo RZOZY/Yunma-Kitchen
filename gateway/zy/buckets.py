@@ -46,46 +46,14 @@ DEFAULT_MODEL_BUCKETS: list[dict[str, Any]] = [
         "enabled": True,
         "sort_order": 30,
     },
-    {
-        "id": "pg-gemini-4-hydrogen",
-        "display_name": "pg-gemini-4-hydrogen",
-        "match_patterns": ["gemini-4-hydrogen", "pg-gemini-4-hydrogen"],
-        "default_daily_limit": 40,
-        "min_claim": 30,
-        "max_claim": 50,
-        "daily_pool_override": -1,
-        "enabled": True,
-        "sort_order": 40,
-    },
-    {
-        "id": "pg-gemini-helium",
-        "display_name": "pg-gemini-helium",
-        "match_patterns": ["gemini-helium", "pg-gemini-helium", "gemini-4-helium", "pg-gemini-4-helium"],
-        "default_daily_limit": 40,
-        "min_claim": 30,
-        "max_claim": 50,
-        "daily_pool_override": -1,
-        "enabled": True,
-        "sort_order": 45,
-    },
-    {
-        "id": "pg-gemini-3.8-flash",
-        "display_name": "pg-gemini-3.8-flash",
-        "match_patterns": ["gemini-3.8-flash", "pg-gemini-3.8-flash"],
-        "default_daily_limit": 50,
-        "min_claim": 30,
-        "max_claim": 50,
-        "daily_pool_override": -1,
-        "enabled": True,
-        "sort_order": 50,
-    },
 ]
 
 APPROVED_GOOGLE_MODELS = frozenset(b["id"].removeprefix("pg-") for b in DEFAULT_MODEL_BUCKETS)
 RETIRED_GOOGLE_MODELS = frozenset({
+    "gemini-4-hydrogen", "gemini-helium", "gemini-4-helium", "gemini-3.8-flash",
     "gemini-3.6-flash", "gemini-3-flash-preview", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite",
 })
-MODEL_RETIRED_MESSAGE = "该小模型已下架，请切换至 pg-gemini-3.8-flash 及以上主力模型。"
+MODEL_RETIRED_MESSAGE = "该模型已下架，请切换至 pg-gemini-3.1-pro-preview 及以上主力模型。"
 
 # Legacy 7-series IDs -> GGGateway standardized 1:1 pg- IDs for seamless DB & API migration
 LEGACY_BUCKET_TO_PG_ID: dict[str, str] = {
@@ -140,6 +108,7 @@ def normalize_base_model(model: str | None) -> str:
     text = _THINKING_SUFFIX_RE.sub("", text).strip().lower()
     while text.startswith("pg-"):
         text = text[3:].strip()
+    text = LEGACY_BUCKET_TO_PG_ID.get(text, text).removeprefix("pg-")
     return LEGACY_UPSTREAM_ALIASES.get(text, text)
 
 

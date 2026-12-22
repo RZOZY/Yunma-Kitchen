@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
 from aistudio_api.config import resolve_rotator_state_file, settings
+from aistudio_api.infrastructure.account import account_store as _account_store_mod
 from aistudio_api.infrastructure.utils.common import atomic_write_json
 
 if TYPE_CHECKING:
@@ -188,7 +189,10 @@ class AccountStats:
     last_used: float = 0.0
     last_rate_limited: float = 0.0
     last_auth_error: float = 0.0
+    last_auth_verified_at: float = 0.0
+    last_success_ts: float = 0.0
     session_expired: bool = False
+    session_expired_reason: str = ""
     verification_required: bool = False
     verification_reason: str = ""
     verification_required_at: float = 0.0
@@ -312,6 +316,8 @@ class AccountStats:
         self.total_requests += 1
         self.total_success += 1
         self.last_used = now
+        self.last_success_ts = now
+        self.last_auth_verified_at = max(self.last_auth_verified_at, now)
         self.auth_errors = 0
 
         m_stats = self.get_model_daily(model)
@@ -405,12 +411,13 @@ class AccountStats:
         m_stats.requests += 1
         m_stats.errors += 1
 
-    def record_session_expired(self, model: str | None = None) -> None:
+    def record_session_expired(self, model: str | None = None, *, reason: str = "") -> None:
         now = time.time()
         self.total_requests += 1
         self.total_errors += 1
         self.auth_errors += 1
         self.session_expired = True
+        self.session_expired_reason = reason[:300]
         self.last_session_expired = now
         self.last_auth_error = now
         self.last_used = now
@@ -422,6 +429,7 @@ class AccountStats:
         if clear_auth_flags:
             self.auth_errors = 0
             self.session_expired = False
+            self.session_expired_reason = ""
             self.last_session_expired = 0.0
             self.verification_required = False
             self.verification_reason = ""
@@ -452,7 +460,10 @@ class AccountStats:
             "last_used": self.last_used,
             "last_rate_limited": self.last_rate_limited,
             "last_auth_error": self.last_auth_error,
+            "last_auth_verified_at": self.last_auth_verified_at,
+            "last_success_ts": self.last_success_ts,
             "session_expired": self.session_expired,
+            "session_expired_reason": self.session_expired_reason,
             "verification_required": self.verification_required,
             "verification_reason": self.verification_reason,
             "verification_required_at": self.verification_required_at,
@@ -536,7 +547,10 @@ class AccountStats:
             last_used=_as_float(data.get("last_used")),
             last_rate_limited=_as_float(data.get("last_rate_limited")),
             last_auth_error=_as_float(data.get("last_auth_error")),
+            last_auth_verified_at=_as_float(data.get("last_auth_verified_at")),
+            last_success_ts=_as_float(data.get("last_success_ts")),
             session_expired=bool(data.get("session_expired")),
+            session_expired_reason=str(data.get("session_expired_reason") or ""),
             verification_required=bool(data.get("verification_required")),
             verification_reason=str(data.get("verification_reason") or ""),
             verification_required_at=_as_float(data.get("verification_required_at")),
@@ -610,7 +624,7 @@ class AccountRotator:
 
     def save_state(self) -> None:
         """持久化保存账号调度与统计状态。"""
-        if not settings.persist_rotator:
+        if not settings.persist_rotator or not _account_store_mod.is_primary_write_allowed():
             return
         state_file = resolve_rotator_state_file()
         try:
@@ -777,6 +791,9 @@ class AccountRotator:
         # Keep the historical direct account-id lookup.
         return {**self.get_account_rows(), **self.region_status()}
 
+    def get_rotation_snapshot(self) -> dict[str, object]:
+        return {"accounts": self.get_account_rows(), **self.region_status()}
+
     def get_account_rows(self) -> dict[str, dict[str, object]]:
         """获取所有账号的运行透视与配额状态。"""
         from aistudio_api.infrastructure.gateway.model_defaults import (
@@ -888,6 +905,9 @@ class AccountRotator:
                 ),
                 "is_available": account.enabled and not self.region_emergency_stop and stats.is_available(),
                 "session_expired": stats.session_expired,
+                "session_expired_reason": stats.session_expired_reason,
+                "last_auth_verified_at": stats.last_auth_verified_at,
+                "last_success_ts": stats.last_success_ts,
                 "auth_errors": stats.auth_errors,
                 "cooldown_remaining": math.ceil(remaining),
                 "model_cooldowns": model_cooldowns_dict,
@@ -1460,12 +1480,24 @@ class AccountRotator:
             "tier_quotas": tier_ref,
         }
 
+    def mark_auth_verified(self, account_id: str, ts: float | None = None) -> None:
+        """记录已确认的鉴权时间，不计入推理请求数。"""
+        if not _account_store_mod.is_primary_write_allowed():
+            return
+        verified_at = time.time() if ts is None else ts
+        stats = self.get_account_stats(account_id)
+        if stats and math.isfinite(verified_at) and verified_at > stats.last_auth_verified_at:
+            stats.last_auth_verified_at = verified_at
+            self._schedule_debounced_save()
+
     def record_success(
         self,
         account_id: str,
         model: str | None = None,
         usage: dict[str, object] | None = None,
     ) -> None:
+        if not _account_store_mod.is_primary_write_allowed():
+            return
         if account_id not in self._stats:
             self._stats[account_id] = AccountStats(account_id=account_id)
         self._stats[account_id].record_success(model, usage=usage)
@@ -1519,10 +1551,14 @@ class AccountRotator:
         self,
         account_id: str,
         model: str | None = None,
+        *,
+        reason: str = "",
     ) -> None:
+        if not _account_store_mod.is_primary_write_allowed():
+            return
         if account_id not in self._stats:
             self._stats[account_id] = AccountStats(account_id=account_id)
-        self._stats[account_id].record_session_expired(model)
+        self._stats[account_id].record_session_expired(model, reason=reason)
         logger.error("账号 %s 登录态失效，已隔离", account_id)
         self.save_state()
 

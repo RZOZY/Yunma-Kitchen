@@ -89,23 +89,25 @@ async def proxy(request: Request, path: str) -> Response:
 
     api_key = gw()._api_key(request)
     _zkey: dict[str, Any] | None = None
-    _verified_tok: dict[str, Any] | None = None
     if method != "OPTIONS" and is_api_route:
-        _zkey, _verified_tok = await gw()._verify_any_key(api_key)
-        if _zkey is None and _verified_tok is None:
-            return gw()._oa_error(401, "无效或已禁用的 API 密钥", "authentication_error")
+        _zkey, _ = await gw()._verify_any_key(api_key)
+        if _zkey is None:
+            reason, message = gw().zy_db.get_store().invalid_key_error(api_key)
+            return gw()._oa_error(401, message, reason)
 
-    _allow_search = (
-        bool(_zkey.get("allow_web_search", True))
-        if _zkey is not None
-        else (bool(_verified_tok.get("allow_web_search", True)) if _verified_tok is not None else True)
-    )
+    _allow_search = bool((_zkey or {}).get("allow_web_search", True))
     if is_gen_call and body and not _allow_search:
         body = gw()._strip_search_tools_from_body(body)
 
     headers = gw()._upstream_headers(headers)
     model = (gw()._model_of(body) if is_chat else gemini_model.strip()) if is_gen_call else ""
-    if gw().zy_normalize_base_model(model) in gw().RETIRED_GOOGLE_MODELS or (
+    if _zkey is not None:
+        headers["X-Egg-Discord-Id"] = str(_zkey["discord_id"])
+        if gw().zy_db.get_store().is_admin_discord(_zkey["discord_id"]):
+            headers["X-Egg-Is-Admin"] = "1"
+        if is_gen_call and not model:
+            return gw()._oa_error(400, "请指定模型。", "invalid_request_error")
+    if gw().is_retired_ai_studio_model(model) or (
         _zkey is not None
         and gw().is_google_family_model(model)
         and gw().zy_resolve_bucket(model, gw().zy_db.get_store().list_buckets()) == "other"
@@ -116,7 +118,7 @@ async def proxy(request: Request, path: str) -> Response:
     # ---------- 非对话生成路径（如 GET /v1beta/models 等）：纯透传 ----------
     _req_client_ua = request.headers.get("user-agent", "")
     _req_client_ip = gw()._client_ip(request)
-    if not is_gen_call:
+    if not is_gen_call or (is_chat and model == "查询额度"):
         if _zkey is not None:
             _ok_acc, _acc_code, _acc_type, _acc_msg, _zp = gw().zy_db.get_store().check_non_gen_key_access(
                 _zkey,
@@ -130,6 +132,7 @@ async def proxy(request: Request, path: str) -> Response:
                 store=gw().zy_db.get_store(),
                 discord_id=_zkey.get("discord_id"),
             )
+    if not is_gen_call:
         gw()._stats["passthrough"] += 1
         try:
             resp = await gw()._client.request(method, url, headers=headers, content=body)
@@ -150,7 +153,7 @@ async def proxy(request: Request, path: str) -> Response:
 
     # ---------- 虚拟模型：查询额度（不消耗配额，不打上游） ----------
     if is_chat and model == "查询额度":
-        q_resp = await gw()._serve_quota_query_model(api_key, _verified_tok or _zkey, wants_stream)
+        q_resp = await gw()._serve_quota_query_model(api_key, _zkey, wants_stream)
         gw().log_store.record(
             key_id=_kid, key_name=_kname, model=model,
             status=200, duration_ms=(gw().time.time() - _t0) * 1000,
@@ -158,37 +161,6 @@ async def proxy(request: Request, path: str) -> Response:
         )
         return q_resp
 
-    # ---------- 虚拟缓存模型：<model>-缓存 直接回放，不打上游 ----------
-    if is_chat and model:
-        base = gw()._cache_base_model(model)
-        if base is not None:
-            cached_resp = await gw()._serve_cached_model(api_key, base, model, wants_stream)
-            gw().log_store.record(
-                key_id=_kid, key_name=_kname, model=model,
-                status=cached_resp.status_code,
-                duration_ms=(gw().time.time() - _t0) * 1000,
-                is_cache=True, is_stream=wants_stream,
-                error_type="" if cached_resp.status_code == 200 else "invalid_request_error",
-            )
-            return cached_resp
-
-    # ---------- 缓存重放（显式 arm，一次性；不占配额，必须在配额检查之前） ----------
-    if is_chat and not wants_stream:
-        replay = gw().cache_store.take(api_key, model)
-        if replay:
-            gw()._stats["cache_replay"] += 1
-            gw().log_store.record(
-                key_id=_kid, key_name=_kname, model=model,
-                status=200, duration_ms=(gw().time.time() - _t0) * 1000,
-                is_cache=True, is_stream=False,
-            )
-            return gw()._cache_replay_response(model, replay)
-
-    # ---------- Yunma-Kitchen 分 Key 权限 / 饭票续期 / UA 安全 / RPM / 模型桶配额并发预占 ----------
-    if _verified_tok is not None or (_zkey is not None and _zkey.get("owner_type") == "manual"):
-        headers["X-Egg-Is-Admin"] = "1"
-    if _zkey is not None and _zkey.get("discord_id"):
-        headers["X-Egg-Discord-Id"] = str(_zkey["discord_id"])
     zy_res: zy_db.QuotaReservation | None = None
     if _zkey is not None and is_gen_call and model:
         dec = gw().zy_db.get_store().acquire_quota_slot(
@@ -236,23 +208,33 @@ async def proxy(request: Request, path: str) -> Response:
                 store=gw().zy_db.get_store(),
                 discord_id=_zkey.get("discord_id"),
             )
-    elif is_gen_call and model:
-        # 兼容旧版 token_store 配额检查
-        allowed, used, quota = gw().quota_store.check(api_key, model)
-        if not allowed:
+    # ---------- 虚拟缓存模型：<model>-缓存 直接回放，不打上游 ----------
+    if is_chat and model:
+        base = gw()._cache_base_model(model)
+        if base is not None:
+            gw().zy_db.get_store().release_quota_slot(zy_res)
+            cached_resp = await gw()._serve_cached_model(api_key, base, model, wants_stream)
             gw().log_store.record(
                 key_id=_kid, key_name=_kname, model=model,
-                status=429, duration_ms=(gw().time.time() - _t0) * 1000,
-                error_type="rate_limit_error",
-                error_message=f"已用 {used} / 上限 {quota}",
-                quota_used=used, quota_limit=quota,
+                status=cached_resp.status_code,
+                duration_ms=(gw().time.time() - _t0) * 1000,
+                is_cache=True, is_stream=wants_stream,
+                error_type="" if cached_resp.status_code == 200 else "invalid_request_error",
             )
-            return gw()._oa_error(
-                429,
-                f"模型「{model}」的调用次数已用完（已用 {used} / 上限 {quota}）。",
-                "rate_limit_error",
-                extra_headers={"X-Gateway-Quota-Used": str(used), "X-Gateway-Quota-Limit": str(quota)},
+            return cached_resp
+
+    # ---------- 缓存重放（显式 arm，一次性；校验饭票后释放预占） ----------
+    if is_chat and not wants_stream:
+        replay = gw().cache_store.take(api_key, model)
+        if replay:
+            gw().zy_db.get_store().release_quota_slot(zy_res)
+            gw()._stats["cache_replay"] += 1
+            gw().log_store.record(
+                key_id=_kid, key_name=_kname, model=model,
+                status=200, duration_ms=(gw().time.time() - _t0) * 1000,
+                is_cache=True, is_stream=False,
             )
+            return gw()._cache_replay_response(model, replay)
 
     # ---------- 流式：透传 + SSE 注释心跳 + 收集正文 ----------
     handed_off = False
@@ -696,8 +678,6 @@ async def _sse_with_ping(
                     response_payload=bytes(collected).decode("utf-8", "ignore") if zy_res.save_payload else None,
                     client_ua=zy_res.client_ua, client_ip=zy_res.client_ip, ua_flagged=zy_res.ua_flagged,
                 )
-            elif outcome["kind"] == "ok":
-                gw().quota_store.consume(api_key, model)
             if outcome["kind"] == "ok":
                 allow_cache = True if zy_res is None else bool(zy_res.save_payload)
                 if outcome["text"] and allow_cache:

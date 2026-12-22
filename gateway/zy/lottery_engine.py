@@ -52,9 +52,6 @@ DEFAULT_FALLBACK_DAILY_POOLS: dict[str, int] = {
     "pg-gemini-4-carbon": 120,
     "pg-gemini-4-neon": 120,
     "pg-gemini-3.1-pro-preview": 120,
-    "pg-gemini-4-hydrogen": 200,
-    "pg-gemini-helium": 200,
-    "pg-gemini-3.8-flash": 200,
 }
 
 

@@ -210,14 +210,29 @@ def test_batch_controls_and_partial_failure(pair, monkeypatch):
                   headers={"X-CSRF-Token": "bad"}).status_code == 403
     for ids in (None, [], [2], [" "], "42", [str(i) for i in range(201)]):
         assert c.post(path, json={"action": "ban", "discord_ids": ids}).status_code == 400
-    for action in ("bogus", "set_tier"):
-        assert c.post(path, json={"action": action, "discord_ids": ["42"]}).status_code == 400
-
-    for action in ("ban", "unban", "extend", "set_tier", "clear_ua_flags", "reset_key"):
-        data = c.post(path, json={"action": action, "tier_id": "default", "discord_ids": ["42", "42", "43"]}).json()
+    assert c.post(path, json={"action": "bogus", "discord_ids": ["42"]}).status_code == 400
+    for action in ("ban", "unban", "clear_risk", "clear_penalties", "reset_key", "kick_delete"):
+        if action == "clear_risk":
+            with closing(a._connect()) as conn, conn:
+                conn.execute("UPDATE discord_users SET ua_flag_count=2 WHERE discord_id='42'")
+        if action == "clear_penalties":
+            a.update_discord_user("42", {"penalty_stacks": 3})
+        data = c.post(path, json={"action": action, "discord_ids": ["42", "42", "43"]}).json()
         assert (data["processed"], data["succeeded"], data["failed"]) == (2, 1, 1)
         assert data["results"][0]["discord_id"] == "42" and "sk-egg-" not in str(data)
         user = a.get_discord_user("42")
+        if action == "kick_delete":
+            assert asyncio.run(b.peer.pull())
+            for node in pair:
+                assert node.get_discord_user("42") is None and node.get_discord_key("42") is None
+            continue
+        if action == "clear_risk":
+            assert user["ua_flag_count"] == 0
+        if action == "clear_penalties":
+            assert user["penalty_stacks"] == 0 and not user["application_frozen"]
+        if action == "reset_key":
+            assert asyncio.run(b.peer.pull())
+            assert b.get_discord_key("42")["key_value"] == a.get_discord_key("42")["key_value"] != key["key_value"]
         assert user["is_banned"] == (action == "ban")
         assert user["ban_reason"] == ("管理员批量封禁" if action == "ban" else "")
     assert asyncio.run(b.peer.pull())
@@ -243,7 +258,6 @@ def test_rule_mode_version_and_bounded_leaf_delays(pair, monkeypatch):
     cfg, _ = mihomo_mgr.build_safe_mihomo_config(
         "mode: global\nproxies: [{name: leaf, type: http, server: example.org, port: 443}]\n")
     assert cfg["mode"] == "rule"
-    monkeypatch.setattr(mihomo_mgr, "ensure_log_collector_started", lambda: None)
     active = peak = 0
     calls = []
     async def controller(request):
@@ -295,11 +309,19 @@ def test_beijing_clock_and_blacklist(pair):
         if did != "101":
             a.update_discord_user(did, {"is_banned": True, "ban_reason": "spam" if did != "104" else "other"})
     c = admin()
-    for endpoint in ("model-security", "keys-overview"):
-        data = c.get(ROOT+endpoint).json()
-        assert data["ban_reason_counts"] == {"spam": 2, "other": 1}
-        assert {u["discord_id"] for u in data["banned_users"]} == {"102", "103", "104"}
-        assert "sk-egg-" not in str(data["banned_users"])
+    data = c.get(ROOT+"model-security").json()
+    assert data["ban_reason_counts"] == {"spam": 2, "other": 1}
+    assert {u["discord_id"] for u in data["banned_users"]} == {"102", "103", "104"}
+    assert "sk-egg-" not in str(data["banned_users"])
+    overview = c.get(ROOT+"keys-overview").json()
+    assert overview["counts"] == {"all": 4, "normal": 1, "risk": 0, "banned": 3}
+    assert overview["primary_roles"] == a.primary_roles()
+    assert len(overview["discord_users"]) == 4
+    for user in overview["discord_users"]:
+        assert user["key_preview"].startswith("sk-egg-****") and a.get_discord_key(user["discord_id"])["key_value"] not in str(overview)
+    for user in overview["discord_users"]:
+        assert {"user_state", "primary_role", "avatar_url"} <= user.keys()
+        assert user["user_state"] == ("normal" if user["discord_id"] == "101" else "banned")
     a.update_discord_user("103", {"is_banned": False})
     assert a.get_model_security_overview()["ban_reason_counts"] == {"spam": 1, "other": 1}
     portal = TestClient(gw.app, base_url="https://charity.example.org")
@@ -317,7 +339,6 @@ def test_beijing_clock_and_blacklist(pair):
 def test_mihomo_discovery_order_cache_and_nested_delay(pair, monkeypatch):
     import os
     m = mihomo_mgr
-    monkeypatch.setattr(m, "ensure_log_collector_started", lambda: None)
     monkeypatch.setattr(m, "_DELAY_CACHE", {})
     path = m.mihomo_config_path()
     path.write_text("proxy-groups:\n- name: inner\n- name: main\n", encoding="utf-8")
@@ -526,13 +547,18 @@ def test_arena_roster_simulation_feed_and_titles(pair, monkeypatch):
     assert data["simulation"]["win_prob_pct"] == 100
     pool = next(p for p in data["pools"] if p["id"] == bid)
     assert pool["applicants_count"] == 2 and pool["requested_sum"] == 16
-    assert pool["applicants"][0]["is_me"] and pool["applicants"][1]["display_name"] == "群友乙"
-    assert data["leaderboards"]["lucky"][0]["title_badge"]["label"] == "欧皇 · 3连中"
-    assert data["leaderboards"]["unlucky"][0]["title_badge"]["label"] == "非酋 · 3连黑"
-    assert [u["highlight_tag"] for u in data["latest_settlement"]["participants"]] == ["神抽", "翻车"]
+    assert {"live_feed", "events", "latest_settlement", "leaderboards"}.isdisjoint(data)
+    assert "applicants" not in pool
+    band = data["peer_band"]
+    assert band["active"] and band["bucket_id"] == bid and not band["hidden_by_crowd"]
+    rival, = band["rivals"]
+    assert rival["display_name"] == "群友乙" and "discord_id" not in rival
+    assert abs(rival["win_probability"] - band["my_win_probability"]) <= 10.0
     assert all(value not in resp.text for value in (first, other, "discord_id", key["key_value"], "sk-egg-"))
-    image = pool["applicants"][0]["avatar_url"]
+    portal.cookies.set(discord_auth.PORTAL_COOKIE_NAME, discord_auth.issue_portal_session(other))
+    image = portal.get(endpoint).json()["peer_band"]["rivals"][0]["avatar_url"]
     assert image.startswith(endpoint+"/avatar/")
+    portal.cookies.set(discord_auth.PORTAL_COOKIE_NAME, discord_auth.issue_portal_session(first))
     async def serve_image(request):
         assert request.url.host == "cdn.discordapp.com" and first in request.url.path
         return httpx.Response(200, content=b"image", headers={"Content-Type": "image/png"})
@@ -540,20 +566,88 @@ def test_arena_roster_simulation_feed_and_titles(pair, monkeypatch):
     monkeypatch.setattr(gw, "_client", client)
     assert portal.get(image).content == b"image"
     asyncio.run(client.aclose())
-    a.submit_or_update_lottery_application(other, bid, 7)
+    monkeypatch.setattr(gw, "_client", None)
     a.submit_or_update_lottery_application(other, second, 7)
-    a.submit_or_update_lottery_application(other, bid, 7)
+    assert portal.get(endpoint).json()["peer_band"]["rivals"] == []
     a.cancel_lottery_application(other)
-    data = portal.get(endpoint).json()
-    assert data["my_state"]["win_prob_pct"] == 100
-    assert {e["kind"] for e in data["live_feed"]} == {"apply", "update", "switch", "cancel"}
-    assert len(data["live_feed"]) == 6
-    assert next(e for e in data["live_feed"] if e["kind"] == "update")["prev_quota"] == 8
-    snap = a.peer.snapshot()
-    assert not a.peer.snapshot(since=snap["ts"])["lottery_arena_events"]
-    b.peer.merge(snap)
-    b.peer.merge(snap)
-    assert b.get_lottery_arena(first)["live_feed"] == data["live_feed"]
+    assert portal.get(endpoint).json()["my_state"]["win_prob_pct"] == 100
+    for i in range(26):
+        did = str(50000 + i)
+        a.issue_or_get_discord_key(discord_id=did, username=f"peer{i}")
+        a.submit_or_update_lottery_application(did, bid, 8)
+    band = portal.get(endpoint).json()["peer_band"]
+    assert band["total_in_band"] > 25 and band["hidden_by_crowd"] is True and band["rivals"] == []
+    a.grant_direct_ticket(first, bid, 8, window_idx=1)
+    notice = portal.get("/api/portal/lottery").json()["my_status"]["latest_win_notice"]
+    assert notice["bucket_id"] == bid and notice["granted_quota"] == 8
+    portal.cookies.set(discord_auth.PORTAL_COOKIE_NAME, discord_auth.issue_portal_session(other))
+    assert portal.get("/api/portal/lottery").json()["my_status"]["latest_win_notice"] is None
+
+
+def test_primary_roles_and_keys_filters(pair):
+    a, _ = pair
+    c = admin()
+    roles = [dict(role_id=str(i), name=f"role{i}", priority=i, access="normal") for i in (1, 2)]
+    path = ROOT+"primary-roles"
+    assert c.put(path, json={"roles": roles[::-1]}).json()["roles"] == roles
+    assert c.get(path).json()["roles"] == roles
+    for did, name, ids in (("101", "Alice", ["99", "2", "1"]), ("102", "Bob", ["2"]), ("103", "Carol", ["99"])):
+        a.issue_or_get_discord_key(discord_id=did, username=name, roles=ids)
+    a.update_discord_user("102", {"penalty_stacks": 1})
+    a.update_discord_user("103", {"is_banned": True})
+
+    def users(**params):
+        rows = c.get(ROOT+"keys-overview", params=params).json()["discord_users"]
+        return {u["discord_id"]: u["primary_role"] for u in rows}
+
+    assert users() == {"101": {"role_id": "1", "name": "role1"},
+                       "102": {"role_id": "2", "name": "role2"}, "103": None}
+    assert set(users(role_id="2")) == {"102"} and not users(role_id="99")
+    assert set(users(state="risk")) == {"102"}
+    assert set(users(state="banned")) == {"103"}
+    assert set(users(q="LIC")) == {"101"}
+    assert set(users(state="normal", role_id="1", q="101")) == {"101"}
+    assert not users(state="risk", role_id="1", q="Alice")
+
+
+def test_seven_day_ban_appeals_and_permanent_oauth_denial(pair):
+    a, _ = pair
+    c = admin()
+    did = "77001"
+    origin = "https://charity.example.org"
+    portal = TestClient(gw.app, base_url=origin, headers={"Origin": origin})
+    for count, decision in enumerate(("unban", "reject", "reject", "reject")):
+        user, key = a.issue_or_get_discord_key(discord_id=did, username="member")
+        session = discord_auth.issue_portal_session(did, session_ver=user["session_ver"])
+        portal.cookies.set(discord_auth.PORTAL_COOKIE_NAME, session)
+        banned = a.update_discord_user(did, {"is_banned": True, "ban_reason": "spam"})
+        assert banned["ban_expires_at"] - banned["banned_at"] == 7 * 86400
+        assert not a.get_discord_key(did)["enabled"]
+        appeal = portal.post("/api/portal/appeals", json={"reason": "请复核本次封禁记录"}).json()
+        assert appeal["appeal_type"] == "ban"
+        path = ROOT + f"appeals/{appeal['appeal_id']}/resolve"
+        assert c.post(path, json={"decision": decision}).status_code == 200
+        if decision == "unban":
+            restored = a.get_discord_key(did)
+            assert not a.get_discord_user(did)["is_banned"]
+            assert restored["enabled"] and restored["key_value"] == key["key_value"]
+        else:
+            assert a.get_discord_user(did) is None and a.get_discord_key(did) is None
+        standing = a.get_standing(did)
+        assert standing["ban_count"] == count and standing["permanent_banned"] == int(count == 3)
+
+    a.set_settings({"discord_client_id": "test-id", "discord_client_secret": "test-secret"})
+
+    async def login():
+        def discord(req):
+            return httpx.Response(200, json={"access_token": "mock"} if req.method == "POST" else {"id": did})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(discord)) as client:
+            return await discord_auth.complete_discord_oauth_detailed(
+                client=client, store=a, code="mock", redirect_uri=origin+"/auth/discord/callback")
+
+    result = asyncio.run(login())
+    assert not result.ok and result.reason_code == "permanent_banned"
+    assert a.get_discord_user(did) is None and a.get_discord_key(did) is None
 
 
 def test_cluster_health_and_manual_handoff(pair, monkeypatch):
@@ -722,7 +816,7 @@ def test_round4_admin_accounts_matrix_tier_reference_and_retired_endpoints(pair,
         assert by_id["pg-gemini-4-neon"]["tiers"]["Free"]["available"] is False
         assert by_id["pg-gemini-4-neon"]["tiers"]["Pro"]["available"] is True
         assert "pg-gemma-4-31b-it" not in by_id
-        assert len(by_id) == 6
+        assert len(by_id) == 3
 
         assert c.get(ROOT + "extension/download").status_code == 410
         assert c.get(ROOT + "weblogin/status").status_code == 410

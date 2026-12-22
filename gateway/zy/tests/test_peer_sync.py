@@ -86,7 +86,7 @@ def test_disabled_and_validation(monkeypatch, tmp_path):
 
 def test_bidirectional_identity_and_deletion(nodes):
     a, b = nodes
-    b.create_manual_key(name="other")
+    _, other = b.issue_or_get_discord_key(discord_id="41", username="other")
     a.set_settings({"site_title": "primary title", "tunnel_token": "local-a", "tunnel_mode": "named"})
     b.set_settings({"tunnel_token": "local-b", "tunnel_mode": "quick"})
     _, key = a.issue_or_get_discord_key(discord_id="42", username="user", access_token="fixture",
@@ -102,11 +102,40 @@ def test_bidirectional_identity_and_deletion(nodes):
     assert a.get_setting("site_title") == "secondary title"
     assert a.get_setting("tunnel_token") == "local-a"
     assert a.get_key_by_value(key["key_value"]) is None
-    assert a.delete_key(a.get_key_by_value(new["key_value"])["id"])
+    assert a.get_key_by_value(new["key_value"])["discord_id"] == "42"
+    assert a.get_key_by_value(other["key_value"])["discord_id"] == "41"
+    assert a.kick_delete("42")
+    assert b.kick_delete("41")
     pull(b)
     pull(a)
-    assert not b.get_key_by_value(new["key_value"])
-    assert [k["name"] for k in a.list_keys()] == ["other"]
+    for node in (a, b):
+        tombstones = {(r["entity_type"], r["entity_key"]) for r in
+                      query(node, "SELECT entity_type, entity_key FROM peer_tombstones")}
+        for did, removed in (("42", new), ("41", other)):
+            assert node.get_discord_user(did) is None
+            assert node.get_key_by_value(removed["key_value"]) is None
+            assert ("discord_user", did) in tombstones
+            assert ("api_key", removed["key_id"]) in tombstones
+
+
+def test_permanent_ban_survives_cross_node_deletion(nodes):
+    a, b = nodes
+    a.issue_or_get_discord_key(discord_id="44", username="member")
+    with closing(a._connect()) as conn, conn:
+        conn.execute("UPDATE user_standing_ledger SET ban_count=2 WHERE discord_id='44'")
+    pull(b)
+    assert b.get_standing("44")["ban_count"] == 2
+    assert not b.get_standing("44")["permanent_banned"]
+
+    b.update_discord_user("44", {"is_banned": True, "ban_reason": "third ban"})
+    expires = b.get_discord_user("44")["ban_expires_at"]
+    b.tick_lottery_and_audits(now=expires + 1)
+    pull(a)
+    for node in (a, b):
+        assert node.get_discord_user("44") is None
+        standing = node.get_standing("44")
+        assert standing["ban_count"] == 3
+        assert standing["permanent_banned"] == 1
 
 
 def consume(store, key, count):
@@ -138,7 +167,9 @@ def test_active_active_shards_and_restart(nodes):
 def test_preexisting_usage_is_seeded_once(nodes, tmp_path):
     a, b = nodes
     legacy = db.ZyStore(tmp_path/"old.db", peer_config=peer_sync.PeerConfig("old","primary","",""))
-    key = legacy.create_manual_key()["key_value"]
+    _, row = legacy.issue_or_get_discord_key(discord_id="43", username="legacy")
+    legacy.grant_direct_ticket("43", BUCKET, 10)
+    key = row["key_value"]
     consume(legacy, key, 2)
     for _ in range(2):
         old = db.ZyStore(legacy.db_path, peer_config=a.peer.config, data_dir=a.peer.root)
@@ -234,7 +265,7 @@ def test_nested_account_metadata_and_deletion(nodes, monkeypatch):
 def test_key_and_portal_miss(nodes, monkeypatch):
     a, b = nodes
     monkeypatch.setattr(db, "_GLOBAL_STORE", b)
-    key = a.create_manual_key()
+    _, key = a.issue_or_get_discord_key(discord_id="16", username="key-miss")
     found, _ = asyncio.run(gw._verify_any_key(key["key_value"]))
     assert found["key_id"] == key["key_id"]
     asyncio.run(gw._verify_any_key("sk-not-a-key"))

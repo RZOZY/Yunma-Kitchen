@@ -45,7 +45,7 @@ def _replay_model_turn(
             ]
         }
     )
-    normalized = normalize_gemini_request(request, "gemini-4-argon")
+    normalized = normalize_gemini_request(request, "gemini-4-neon")
     body = json.loads(
         encode_request_body(
             model=normalized.model,
@@ -207,7 +207,7 @@ async def test_streaming_tool_and_tail_signature_survive_full_history(
         transport=httpx.ASGITransport(app=app), base_url="http://testserver"
     ) as http_client:
         response = await http_client.post(
-            "/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse",
+            "/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse",
             json={"contents": [{"role": "user", "parts": [{"text": "查询天气。"}]}]},
         )
 

@@ -32,6 +32,7 @@ _TABLES = {
     "admin_auth_nonces": ("nonce",),
     "quota_tiers": ("id",),
     "model_buckets": ("id",),
+    "user_standing_ledger": ("discord_id",),
     "discord_users": ("discord_id",),
     "api_keys": ("key_id",),
     "lottery_windows": ("pt_date", "window_idx"),
@@ -39,10 +40,9 @@ _TABLES = {
     "quota_grants": ("pt_date", "window_idx", "discord_id", "bucket_id"),
     "penalty_events": ("uid",),
     "penalty_appeals": ("uid",),
-    "observed_user_agents": ("user_agent",),
 }
-_CLOCKS = {"lottery_windows": "MAX(created_at,settled_at)", "penalty_events": "created_at",
-           "penalty_appeals": "MAX(created_at,resolved_at)", "observed_user_agents": "last_seen",
+_CLOCKS = {"user_standing_ledger": "updated_at", "lottery_windows": "MAX(created_at,settled_at)", "penalty_events": "created_at",
+           "penalty_appeals": "MAX(created_at,resolved_at)",
            "peer_tombstones": "deleted_at"}
 _COUNTERS = {
     "daily_usage": ("daily_usage", ("subject_id", "pt_date", "bucket_id"), "success_count", "error_count"),
@@ -362,12 +362,18 @@ class PeerSync:
         if self._notify_task is not None and not self._notify_task.done():
             return
 
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            # Synchronous workers rely on the route notification or periodic pull.
+            return
+
         async def drain():
             while self._notify_pending:
                 self._notify_pending = False
                 await self.notify_peer_changed()
 
-        task = self._notify_task = asyncio.create_task(drain(), name="peer-change")
+        task = self._notify_task = loop.create_task(drain(), name="peer-change")
         self._action_tasks.add(task)
         task.add_done_callback(self._action_tasks.discard)
 
@@ -478,9 +484,6 @@ class PeerSync:
                   "telemetry": vps_monitor.local_telemetry(self.store)}
         with closing(self.store._connect()) as conn:
             conn.execute("BEGIN")
-            result["lottery_arena_events"] = [dict(r) for r in conn.execute(
-                "SELECT * FROM lottery_arena_events WHERE created_at>? ORDER BY created_at",
-                (max(since, result["ts"] - 7*86400),))]
             result["vps_metrics_history"] = [dict(row) for row in conn.execute(
                 "SELECT * FROM vps_metrics_history WHERE updated_at>?", (since if metrics_since is None else metrics_since,))]
             for table in (*_TABLES, "peer_tombstones", "peer_usage_shards"):
@@ -500,13 +503,6 @@ class PeerSync:
         dirty = set()
         with self.store._lock, closing(self.store._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
-            if "lottery_arena_events" in snapshot:
-                conn.executemany("""INSERT OR IGNORE INTO lottery_arena_events
-                    (event_id,pt_date,window_idx,discord_id,kind,bucket_id,from_bucket_id,
-                     requested_quota,prev_quota,note,created_at) VALUES
-                    (:event_id,:pt_date,:window_idx,:discord_id,:kind,:bucket_id,:from_bucket_id,
-                     :requested_quota,:prev_quota,:note,:created_at)""", snapshot["lottery_arena_events"])
-                conn.execute("DELETE FROM lottery_arena_events WHERE created_at<?", (time.time()-7*86400,))
             if snapshot.get("vps_metrics_history"):
                 self.store.merge_vps_rows(conn, snapshot["vps_metrics_history"])
             for t in snapshot.get("peer_tombstones", []):
@@ -520,8 +516,13 @@ class PeerSync:
             conn.execute("DELETE FROM admin_auth_nonces WHERE expires_at<=?", (time.time(),))
             conn.execute("""DELETE FROM admin_passkeys WHERE id IN
                          (SELECT entity_key FROM peer_tombstones WHERE entity_type='admin_passkey')""")
+            conn.execute("""DELETE FROM discord_users WHERE EXISTS (SELECT 1 FROM peer_tombstones
+                WHERE entity_type='discord_user' AND entity_key=discord_users.discord_id
+                AND deleted_at>=discord_users.created_at)""")
             conn.execute("""DELETE FROM api_keys WHERE EXISTS (SELECT 1 FROM peer_tombstones
-                WHERE entity_type='api_key' AND entity_key=api_keys.key_id AND deleted_at>=api_keys.updated_at)""")
+                WHERE deleted_at>=api_keys.created_at AND (
+                    (entity_type='api_key' AND entity_key=api_keys.key_id) OR
+                    (entity_type='discord_user' AND entity_key=api_keys.discord_id)))""")
             conn.execute("""DELETE FROM observed_user_agents WHERE EXISTS (SELECT 1 FROM peer_tombstones
                 WHERE entity_type='observed_ua' AND entity_key=observed_user_agents.user_agent AND deleted_at>=observed_user_agents.last_seen)""")
             for table, keys in _TABLES.items():
@@ -532,6 +533,28 @@ class PeerSync:
                 for incoming in snapshot.get(table, []):
                     row = {k: v for k, v in incoming.items() if k in table_cols}
                     values = tuple(row[k] for k in keys)
+                    if table in ("model_buckets", "quota_grants", "lottery_applications"):
+                        from .buckets import is_retired_ai_studio_model
+                        if is_retired_ai_studio_model(row["id" if table == "model_buckets" else "bucket_id"]):
+                            if table == "model_buckets":
+                                continue
+                            if table == "quota_grants" and (row["status"] == "active" or row["audit_status"] == "pending"):
+                                row.update(status="expired", audit_status="exempt_retired")
+                            elif table == "lottery_applications" and row["status"] == "pending":
+                                row["status"] = "cancelled"
+                    if table in ("discord_users", "api_keys"):
+                        did = row.get("discord_id")
+                        if not (did or "").strip() or gone.get(("discord_user", did), -1) >= row["created_at"]:
+                            continue
+                        if table == "api_keys" and (row["owner_type"] != "discord"
+                                or ("api_key", row["key_id"]) in gone):
+                            continue
+                    if table in ("quota_grants", "lottery_applications"):
+                        deleted = gone.get(("discord_user", row["discord_id"]), -1)
+                        if table == "quota_grants" and row["status"] == "active" and row["created_at"] <= deleted:
+                            continue
+                        if table == "lottery_applications" and row["status"] == "pending" and row["updated_at"] <= deleted:
+                            continue
                     if table == "system_settings" and values[0] in _LOCAL_SETTINGS:
                         continue
                     current = conn.execute(f"SELECT * FROM {table} WHERE {_where(keys)} ORDER BY rowid DESC LIMIT 1",
@@ -574,19 +597,17 @@ class PeerSync:
                     elif table == "penalty_appeals":
                         if current and current["resolved_at"] >= row["resolved_at"]:
                             continue
-                    elif table == "observed_user_agents":
-                        if gone.get(("observed_ua", str(values[0])), -1) >= row["last_seen"]:
-                            continue
-                        if current:
-                            for col in ("request_count", "flagged_count", "last_seen"):
-                                row[col] = max(row[col], current[col])
-                            ids = set(json.loads(row["sample_discord_ids_json"])) | set(json.loads(current["sample_discord_ids_json"]))
-                            row["sample_discord_ids_json"] = json.dumps(sorted(ids)[:32])
                     else:
                         kind = {"api_keys": "api_key", "discord_users": "discord_user",
                                 "quota_tiers": "quota_tier", "model_buckets": "model_bucket"}.get(table)
                         if kind and gone.get((kind, str(values[0])), -1) >= row["updated_at"]:
                             continue
+                        if table == "user_standing_ledger" and current:
+                            row["ban_count"] = max(current["ban_count"], row["ban_count"])
+                            row["permanent_banned"] = max(current["permanent_banned"], row["permanent_banned"])
+                            if current["updated_at"] >= row["updated_at"]:
+                                conn.execute("""UPDATE user_standing_ledger SET ban_count=?,permanent_banned=?
+                                    WHERE discord_id=?""", (row["ban_count"], row["permanent_banned"], values[0]))
                         if current and current["updated_at"] >= row["updated_at"]:
                             continue
                         if table == "api_keys":

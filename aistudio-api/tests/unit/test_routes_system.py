@@ -80,27 +80,29 @@ async def test_update_config_yaml_validation():
 
 
 @pytest.mark.asyncio
-async def test_rotation_status_and_clear_cooldown():
+async def test_rotation_status_and_clear_cooldown(monkeypatch):
     from unittest.mock import MagicMock
 
     from aistudio_api.api.state import runtime_state
     from aistudio_api.application.account_rotator import AccountRotator
 
     mock_rotator = MagicMock(spec=AccountRotator)
-    mock_rotator.get_all_stats.return_value = {"acc_1": {"requests": 1}}
+    rows = {"acc_1": {"requests": 1, "last_auth_verified_at": 123.5}}
+    mock_rotator.get_rotation_snapshot.return_value = {"accounts": rows}
 
-    runtime_state.rotator = mock_rotator
+    monkeypatch.setattr(runtime_state, "rotator", mock_rotator)
     async with _client() as client:
         resp = await client.get("/rotation")
         assert resp.status_code == 200
         data = resp.json()
         assert data["mode"] == "sticky"
-        assert "accounts" in data
+        assert data["accounts"] == rows
 
         resp_clear = await client.post(
             "/rotation/clear-cooldown", json={"account_id": "acc_1"}
         )
         assert resp_clear.status_code == 200
+        assert resp_clear.json()["accounts"] == rows
         mock_rotator.clear_cooldown.assert_called_once_with("acc_1", model=None)
 
 

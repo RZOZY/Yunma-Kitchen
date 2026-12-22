@@ -386,8 +386,7 @@ async def get_rotation_status(
     return {
         "enabled": True,
         "mode": str(get_configured_rotator_settings().get("strategy") or "per_model_round_robin"),
-        "accounts": rotator.get_account_rows(),
-        **rotator.region_status(),
+        **rotator.get_rotation_snapshot(),
         # 每个模型各自的号池指针（下次该用哪个号）
         "model_cursors": rotator.get_all_model_cursors(),
         "pool": [a.id for a in sorted(
@@ -436,7 +435,7 @@ async def clear_cooldown(
         req.model or "全部",
     )
 
-    return {"ok": True, "accounts": rotator.get_account_rows(), **rotator.region_status()}
+    return {"ok": True, **rotator.get_rotation_snapshot()}
 
 
 @protected_router.post("/rotation/cleanup-ghosts")

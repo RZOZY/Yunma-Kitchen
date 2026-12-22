@@ -367,50 +367,115 @@ async function quickPenaltyAction(did, action) {
     });
     toast('操作已完成');
     loadKeysTab();
-    if (['tab-audit', 'tab-blacklist'].some(id => { const el = document.getElementById(id); return el && el.classList.contains('active'); })) loadSecurityTab();
+    const auditPanel = document.getElementById('tab-audit');
+    if (auditPanel && auditPanel.classList.contains('active')) loadSecurityTab();
   } catch (e) { toast(e.message); }
 }
 
+let APPEALS = new Map();
+let APPEAL_SEL = '';
+let APPEAL_BUSY = false;
+const APPEAL_ACTS = { ban: ['unban', 'reject'], penalty: ['clear', 'reduce', 'reject'] };
+function appealTypeOf(a) { return a && a.appeal_type === 'ban' ? 'ban' : 'penalty'; }
 function renderAppealsList(items) {
   const box = document.getElementById('secAppealsBox');
-  const pendingCnt = (items || []).filter(a => a.status === 'pending').length;
-  document.getElementById('secPendingAppealsBadge').textContent = `${pendingCnt} 待审`;
-  if (!items || !items.length) {
+  if (!box) return;
+  const list = Array.isArray(items) ? items : [];
+  const pendingCnt = list.filter(a => a.status === 'pending').length;
+  const badge = document.getElementById('secPendingAppealsBadge');
+  if (badge) badge.textContent = `${pendingCnt} 待审`;
+  APPEALS = new Map(list.map(a => [String(a.id), a]));
+  if (!APPEALS.has(APPEAL_SEL)) APPEAL_SEL = '';
+  if (!list.length) {
     box.innerHTML = '<div class="muted tc" style="padding:10px 0;">暂无申诉工单</div>';
+    syncAppealActionBar();
     return;
   }
-  const stMap = { pending: ['b-warn', '待审核'], approved: ['b-ok', '已通过清零'], reduced: ['b-info', '已减免'], rejected: ['b-err', '已驳回'] };
-  box.innerHTML = items.map(a => {
-    const [cls, txt] = stMap[a.status] || ['b-dim', a.status];
-    const snaps = (a.events_snapshot || []).slice(0, 4).map(ev => {
+  const stMap = {
+    pending: ['b-warn', '待审核'], approved: ['b-ok', '已通过'], cleared: ['b-ok', '已清零'],
+    unbanned: ['b-ok', '已解封'], reduced: ['b-info', '已减免'], rejected: ['b-err', '已驳回'],
+  };
+  box.innerHTML = list.map(a => {
+    const id = String(a.id);
+    const type = appealTypeOf(a);
+    const [cls, txt] = stMap[a.status] || ['b-dim', String(a.status || '--')];
+    const typeBadge = type === 'ban'
+      ? '<span class="badge b-err">封禁申诉</span>'
+      : '<span class="badge b-warn">DEBUFF 申诉</span>';
+    const facts = type === 'ban'
+      ? `<div class="appeal-line"><span class="muted">封禁理由：</span>${escHtml(a.ban_reason_snapshot || '未填理由')}</div>`
+      : `<div class="appeal-line tnum"><span class="muted">层数：</span>提交时 ${escHtml(a.stacks_at_submit ?? 0)} 层 · 当前 ${escHtml(a.current_stacks ?? a.stacks_at_submit ?? 0)} 层${a.frozen_at_submit ? ' · 已冻结' : ''}</div>`;
+    const snaps = (Array.isArray(a.events_snapshot) ? a.events_snapshot : []).slice(0, 4).map(ev => {
       const code = ev.reason_code || ev.reason || 'event';
       const detail = ev.snapshot ? (typeof ev.snapshot === 'string' ? ev.snapshot : JSON.stringify(ev.snapshot)) : '';
-      return `<div class="muted mono" style="font-size:0.72rem;margin-top:2px;">• [${escAttr(code)}] ${escAttr(detail.slice(0, 140))}</div>`;
+      return `<div class="muted mono appeal-snap">[${escHtml(code)}] ${escHtml(detail.slice(0, 140))}</div>`;
     }).join('');
-    const isPending = a.status === 'pending';
-    return `<div style="background:var(--surface-low);border:1px solid var(--border);border-radius:14px;padding:12px 14px;margin-bottom:9px;">
-      <div class="row-flex" style="justify-content:space-between;margin-bottom:6px;">
+    const on = id === APPEAL_SEL;
+    return `<div class="appeal-item${on ? ' selected' : ''}${a.status === 'pending' ? '' : ' is-closed'}" data-appeal-id="${escHtml(id)}" role="option" tabindex="0" aria-selected="${on}">
+      <div class="appeal-head">
         <div class="row-flex">
-          <b>${escAttr(a.global_name || a.username)}</b>
-          <span class="muted mono" style="font-size:0.75rem;">${escAttr(a.discord_id)}</span>
-          <span class="badge ${a.frozen_at_submit ? 'b-err' : 'b-warn'} tnum">提交时 ${a.stacks_at_submit} 层${a.frozen_at_submit ? ' · 已冻结' : ''}</span>
-          <span class="badge ${cls}">${txt}</span>
+          <b>${escHtml(a.global_name || a.username || '成员')}</b>
+          ${typeBadge}
+          <span class="badge ${cls}">${escHtml(txt)}</span>
         </div>
-        <span class="muted tnum" style="font-size:0.75rem;">${escAttr(fmtBjtTs(a.created_at))}</span>
+        <span class="muted tnum appeal-time">${escHtml(fmtBjtTs(a.created_at))}</span>
       </div>
-      <div style="font-size:0.84rem;margin-bottom:6px;"><b>申诉理由：</b>${escAttr(a.user_reason || '--')}</div>
-      ${snaps ? `<div style="margin-bottom:8px;"><div class="muted" style="font-size:0.73rem;">系统抓拍违规快照：</div>${snaps}</div>` : ''}
-      ${isPending ? `
-        <div class="row-flex" style="margin-top:8px;">
-          <input id="appealReply_${a.id}" placeholder="填写审核回复（选填，将展示给该成员）..." style="flex:1;min-width:200px;" />
-          <button class="btn btn-green btn-sm" onclick="resolveAppeal(${a.id}, 'clear')">通过并清零解封</button>
-          <button class="btn btn-tonal btn-sm" onclick="resolveAppeal(${a.id}, 'reduce')">减免 1 层</button>
-          <button class="btn btn-red btn-sm" onclick="resolveAppeal(${a.id}, 'reject')">驳回申诉</button>
-        </div>
-      ` : (a.admin_reply ? `<div class="muted" style="font-size:0.78rem;">管理员回复：${escAttr(a.admin_reply)}</div>` : '')}
+      ${facts}
+      <div class="appeal-line"><span class="muted">申诉理由：</span>${escHtml(a.user_reason || '--')}</div>
+      ${snaps ? `<div class="appeal-snaps">${snaps}</div>` : ''}
+      ${a.admin_reply ? `<div class="appeal-line muted">管理员回复：${escHtml(a.admin_reply)}</div>` : ''}
     </div>`;
   }).join('');
+  syncAppealActionBar();
 }
+function syncAppealActionBar() {
+  const a = APPEAL_SEL ? APPEALS.get(APPEAL_SEL) : null;
+  const pending = !!a && a.status === 'pending';
+  document.querySelectorAll('#secAppealsBox .appeal-item').forEach(el => {
+    const on = el.dataset.appealId === APPEAL_SEL;
+    el.classList.toggle('selected', on);
+    el.setAttribute('aria-selected', on ? 'true' : 'false');
+  });
+  const bar = document.getElementById('auditAppealActionBar');
+  if (bar) bar.classList.toggle('active', !!a);
+  const txt = document.getElementById('appealSelText');
+  if (txt) {
+    txt.classList.toggle('hidden', !a);
+    txt.innerHTML = a ? `已选 <b>${escHtml(a.global_name || a.username || '成员')}</b> · ${appealTypeOf(a) === 'ban' ? '封禁申诉' : 'DEBUFF 申诉'}` : '';
+  }
+  const inp = document.getElementById('appealReplyInput');
+  if (inp) inp.classList.toggle('hidden', !pending);
+  const allowed = a ? APPEAL_ACTS[appealTypeOf(a)] : [];
+  document.querySelectorAll('#auditAppealActionBar [data-appeal-act]').forEach(b => {
+    const act = b.getAttribute('data-appeal-act');
+    const fit = !a || allowed.includes(act);
+    b.classList.toggle('hidden', !fit);
+    b.disabled = !pending || !fit || APPEAL_BUSY;
+    if (act === 'reject') b.textContent = a && appealTypeOf(a) === 'ban' ? '驳回并清退' : '驳回';
+  });
+}
+(function bindAppealsBox() {
+  const box = document.getElementById('secAppealsBox');
+  if (!box) return;
+  const pick = el => {
+    const id = el.dataset.appealId;
+    if (APPEAL_SEL !== id) {
+      const inp = document.getElementById('appealReplyInput');
+      if (inp) inp.value = '';
+    }
+    APPEAL_SEL = APPEAL_SEL === id ? '' : id;
+    syncAppealActionBar();
+  };
+  box.addEventListener('click', e => {
+    const el = e.target && e.target.closest ? e.target.closest('.appeal-item') : null;
+    if (el) pick(el);
+  });
+  box.addEventListener('keydown', e => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const el = e.target && e.target.closest ? e.target.closest('.appeal-item') : null;
+    if (el) { e.preventDefault(); pick(el); }
+  });
+})();
 
 async function loadAppealsList() {
   const st = document.getElementById('appealFilterSel') ? document.getElementById('appealFilterSel').value : 'pending';
@@ -420,16 +485,26 @@ async function loadAppealsList() {
   } catch (e) { toast(e.message); }
 }
 
-async function resolveAppeal(appealId, decision) {
-  const inp = document.getElementById(`appealReply_${appealId}`);
+async function resolveAppeal(decision) {
+  const a = APPEAL_SEL ? APPEALS.get(APPEAL_SEL) : null;
+  if (!a || a.status !== 'pending' || APPEAL_BUSY) return;
+  if (!APPEAL_ACTS[appealTypeOf(a)].includes(decision)) return;
+  if (appealTypeOf(a) === 'ban' && decision === 'reject'
+    && !confirm('确认驳回该封禁申诉？驳回后将直接删除该成员账号与 Key，并累计封禁前科 +1（满 3 次永久禁入）！')) return;
+  const inp = document.getElementById('appealReplyInput');
   const admin_reply = inp ? inp.value.trim() : '';
+  const body = { decision, admin_reply, appeal_type: appealTypeOf(a) };
+  if (decision === 'reduce') body.reduce_by = 1;
+  APPEAL_BUSY = true;
+  syncAppealActionBar();
   try {
-    await api(`/__zy/admin/appeals/${appealId}/resolve`, {
-      method: 'POST', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ decision, reduce_by: 1, admin_reply })
+    await api(`/__zy/admin/appeals/${encodeURIComponent(a.id)}/resolve`, {
+      method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body)
     });
     toast('申诉已裁决');
-    loadSecurityTab();
+    if (inp) inp.value = '';
+    APPEAL_SEL = '';
+    await loadSecurityTab();
   } catch (e) { toast(e.message); }
+  finally { APPEAL_BUSY = false; syncAppealActionBar(); }
 }
-

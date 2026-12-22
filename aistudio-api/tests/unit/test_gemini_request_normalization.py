@@ -6,6 +6,7 @@ from aistudio_api.api.schemas import (
     GeminiGenerationConfig,
     GeminiPart,
 )
+from aistudio_api.application import thinking_settings
 from aistudio_api.application.chat_service import normalize_gemini_request
 from aistudio_api.infrastructure.gateway.wire_types import AistudioImageOutputMode
 
@@ -191,7 +192,22 @@ def test_normalize_gemini_request_encodes_function_declarations_to_wire_tools():
     ]
 
 
-def test_normalize_gemini_request_does_not_inject_unrequested_default_tools():
+@pytest.fixture
+def no_panel_thinking_default(monkeypatch):
+    """Isolate request-only assertions from the dashboard's default and cached settings."""
+    monkeypatch.setattr(thinking_settings, "level_for", lambda model: "")
+
+
+def test_normalize_gemini_request_applies_panel_default(monkeypatch):
+    monkeypatch.setattr(thinking_settings, "level_for", lambda model: "low")
+    req = GeminiGenerateContentRequest(
+        contents=[GeminiContent(role="user", parts=[GeminiPart(text="hello")])],
+    )
+    normalized = normalize_gemini_request(req, "models/gemini-4-neon")
+    assert normalized.generation_config_overrides == {"thinking_config": [1, None, None, 1]}
+
+
+def test_normalize_gemini_request_does_not_inject_unrequested_default_tools(no_panel_thinking_default):
     req = GeminiGenerateContentRequest(
         contents=[GeminiContent(role="user", parts=[GeminiPart(text="hello")])],
     )
@@ -199,7 +215,7 @@ def test_normalize_gemini_request_does_not_inject_unrequested_default_tools():
     normalized_gemma = normalize_gemini_request(req, "models/gemma-4-31b-it")
     assert normalized_gemma.tools is None
 
-    normalized_gemini = normalize_gemini_request(req, "models/gemini-3.8-flash")
+    normalized_gemini = normalize_gemini_request(req, "models/gemini-4-neon")
     assert normalized_gemini.tools is None
 
     normalized_image = normalize_gemini_request(
@@ -209,7 +225,7 @@ def test_normalize_gemini_request_does_not_inject_unrequested_default_tools():
     assert normalized_image.generation_config_overrides is None
 
 
-def test_normalize_gemini_request_thinking_and_reasoning_effort():
+def test_normalize_gemini_request_thinking_and_reasoning_effort(no_panel_thinking_default):
     # 1. No thinkingConfig or reasoningEffort -> no thinking_config injected
     req_plain = GeminiGenerateContentRequest.model_validate(
         {
@@ -217,7 +233,7 @@ def test_normalize_gemini_request_thinking_and_reasoning_effort():
             "generationConfig": {"temperature": 0.7},
         }
     )
-    norm_plain = normalize_gemini_request(req_plain, "models/gemini-3.8-flash")
+    norm_plain = normalize_gemini_request(req_plain, "models/gemini-4-neon")
     assert norm_plain.generation_config_overrides == {"temperature": 0.7}
 
     # 2. Empty thinkingConfig or includeThoughts=False or thinkingBudget=0 -> never forces HIGH
@@ -234,7 +250,7 @@ def test_normalize_gemini_request_thinking_and_reasoning_effort():
                 "generationConfig": {"thinkingConfig": empty_tc},
             }
         )
-        norm_tc = normalize_gemini_request(req_tc, "models/gemini-3.8-flash")
+        norm_tc = normalize_gemini_request(req_tc, "models/gemini-4-neon")
         assert norm_tc.generation_config_overrides is None
 
     # 3. Positive thinkingBudget -> [1, budget]
@@ -244,7 +260,7 @@ def test_normalize_gemini_request_thinking_and_reasoning_effort():
             "generationConfig": {"thinkingConfig": {"thinkingBudget": 2048}},
         }
     )
-    norm_budget = normalize_gemini_request(req_budget, "models/gemini-3.8-flash")
+    norm_budget = normalize_gemini_request(req_budget, "models/gemini-4-neon")
     assert norm_budget.generation_config_overrides == {"thinking_config": [1, 2048]}
 
     # 4. Top-level reasoning_effort (e.g. Tavern "reasoning_effort": "low") -> [1, None, None, 1]
@@ -255,11 +271,26 @@ def test_normalize_gemini_request_thinking_and_reasoning_effort():
             "reasoning_effort": "low",
         }
     )
-    norm_effort = normalize_gemini_request(req_effort, "models/gemini-4-argon")
+    norm_effort = normalize_gemini_request(req_effort, "models/gemini-4-neon")
     assert norm_effort.generation_config_overrides == {
         "temperature": 1.0,
         "thinking_config": [1, None, None, 1],
     }
+
+
+@pytest.mark.parametrize(
+    ("model", "wire_level"),
+    [("gemini-4-neon", 6), ("gemini-4-carbon", 3), ("gemini-3.1-pro-preview", 3)],
+)
+def test_xhigh_is_clamped_to_model_thinking_levels(model, wire_level):
+    req = GeminiGenerateContentRequest.model_validate(
+        {
+            "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+            "generationConfig": {"thinkingConfig": {"thinkingLevel": "XHIGH"}},
+        }
+    )
+    normalized = normalize_gemini_request(req, f"models/{model}")
+    assert normalized.generation_config_overrides == {"thinking_config": [1, None, None, wire_level]}
 
 
 def test_normalize_gemini_request_encodes_builtin_tools_to_wire():
@@ -497,7 +528,7 @@ def test_normalize_gemini_request_mode_none_suppresses_tools():
             },
         }
     )
-    normalized = normalize_gemini_request(req, "models/gemini-3.8-flash")
+    normalized = normalize_gemini_request(req, "models/gemini-4-neon")
     # Tools and tool_config must both be None so MakerSuite generates text without calling functions
     assert normalized.tools is None
     assert normalized.tool_config is None
@@ -536,7 +567,7 @@ def test_normalize_gemini_request_supports_snake_case_function_declarations():
             },
         }
     )
-    normalized = normalize_gemini_request(req, "models/gemini-3.8-flash")
+    normalized = normalize_gemini_request(req, "models/gemini-4-neon")
     assert normalized.tools is not None
     assert len(normalized.tools) == 1
     # Single Tool entry with function declarations at index 1

@@ -61,6 +61,31 @@ function renderLotteryClockOnly() {
   }
 }
 
+function renderWinNoticeCard(notice) {
+  const card = document.getElementById('lotWinNoticeCard');
+  if (!card) return;
+  if (!notice || typeof notice !== 'object') {
+    card.classList.add('hidden');
+    card.innerHTML = '';
+    return;
+  }
+  const modelName = shortBucketTitle(notice.display_name, notice.bucket_id) || '--';
+  const winIdx = Number(notice.window_idx || 0);
+  const winName = winIdx > 0 ? `第 ${winIdx} 锅` : '加开锅';
+  const label = String(notice.label_bjt || '').trim();
+  const granted = Number(notice.granted_quota || 0);
+  const egg = Number(notice.easter_egg_quota || 0);
+  const settledStr = notice.settled_at ? fmtBjtDateTime(notice.settled_at) : '';
+  const eggHtml = egg > 0 ? `，另含彩蛋加赠 <b class="tnum">${escHtml(egg)}</b> 次` : '';
+  card.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12v9H4v-9"/><rect x="2" y="7" width="20" height="5" rx="1"/><path d="M12 21V7"/><path d="M12 7H7.5a2.5 2.5 0 0 1 0-5C11 2 12 7 12 7z"/><path d="M12 7h4.5a2.5 2.5 0 0 0 0-5C13 2 12 7 12 7z"/></svg>
+    <div class="win-notice-body">
+      <div class="win-notice-title">恭喜中签！你的专属饭票已发放</div>
+      <div class="win-notice-text">在 <b>${escHtml(winName)}</b>${label ? `（${escHtml(label)}）` : ''} 中签 <b>${escHtml(modelName)}</b>，发放 <b class="tnum">${escHtml(granted)}</b> 次${eggHtml}。</div>
+      ${settledStr ? `<div class="muted tnum" style="font-size:0.78rem;margin-top:4px;">开奖时间：北京时间 ${escHtml(settledStr)}</div>` : ''}
+    </div>`;
+  card.classList.remove('hidden');
+}
+
 function renderLotteryHall(lot) {
   STATE.lottery = lot;
   const sec = document.getElementById('lotterySection');
@@ -68,6 +93,7 @@ function renderLotteryHall(lot) {
   if (!lot || !lot.lottery_mode_enabled) {
     sec.classList.add('hidden');
     legacyQuota.classList.remove('hidden');
+    renderWinNoticeCard(null);
     return;
   }
   sec.classList.remove('hidden');
@@ -141,6 +167,8 @@ function renderLotteryHall(lot) {
   document.getElementById('lotBannerMeta').innerHTML = metaChips.join('');
 
   // 3) Active Bowl Card (Page 2: #ticket)
+  renderWinNoticeCard(my.latest_win_notice || null);
+
   const bowlEl = document.getElementById('lotBowlCard');
   const grant = my.active_grant || null;
   if (grant) {
@@ -473,7 +501,8 @@ function renderLotteryApplyBox() {
   }
 
   let disabledReason = '';
-  if (STATE.maintenanceClosed) disabledReason = '技术性闭站维护中，暂不可报名';
+  const maintBlocked = STATE.maintenanceClosed && !(STATE.lastUser && STATE.lastUser.is_admin);
+  if (maintBlocked) disabledReason = '技术性闭站维护中，暂不可报名';
   else if (daySettled) disabledReason = `今日四锅已收锅，北京时间 ${STATE.resetHm || '16:00'} 刷新`;
   else if (!openW) disabledReason = (nextW && nextW.label_bjt) ? `待开锅，${nextW.label_bjt} 开放申领` : '当前不在开窗期，请等待下一锅开放';
   else if (frozen) disabledReason = '申请窗口已因惩罚冻结，请先提交申诉';
@@ -533,7 +562,8 @@ function renderLotteryApplyBox() {
 }
 
 async function submitLotteryApply() {
-  if (STATE.maintenanceClosed) return showToast('技术性闭站维护中，暂不可报名');
+  const maintBlocked = STATE.maintenanceClosed && !(STATE.lastUser && STATE.lastUser.is_admin);
+  if (maintBlocked) return showToast('技术性闭站维护中，暂不可报名');
   if (!STATE.selectedBucketId) return;
   try {
     const r = await fetch('/api/portal/lottery/apply', {

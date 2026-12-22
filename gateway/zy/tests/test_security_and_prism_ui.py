@@ -72,6 +72,7 @@ def test_inbound_x_egg_header_spoofing_is_stripped(tmp_path: Path, monkeypatch) 
         global_name="Member One",
         guild_id="guild-leinai",
     )
+    store.grant_direct_ticket("700111", "pg-gemini-4-carbon", 5)
     cap = _CaptureHeadersUpstream()
     with TestClient(gw.app) as client:
         monkeypatch.setattr(gw, "_client", cap)
@@ -84,7 +85,7 @@ def test_inbound_x_egg_header_spoofing_is_stripped(tmp_path: Path, monkeypatch) 
                 "X-Egg-Forged": "pwn",
                 "X-Relay-Source": "direct-bypass",
             },
-            json={"model": "pg-gemini-3.8-flash", "messages": [{"role": "user", "content": "hi"}]},
+            json={"model": "pg-gemini-4-carbon", "messages": [{"role": "user", "content": "hi"}]},
         )
         assert resp.status_code == 200
         # Caller-supplied X-Egg-Is-Admin=1 and forged X-Egg-* MUST be stripped
@@ -281,19 +282,27 @@ def test_prism_ui_design_tokens_zero_emoji_and_admin_no_header_overlap() -> None
     for btn_inner in nav_btns:
         assert "<svg" not in btn_inner, f"Portal nav item should have no leading icon marker: {btn_inner}"
 
-    # 4. Admin 10-item flat sidebar order, zero top duplicate <h2> titles, and zero legacy group/backup/service-modal clutter
+    # 4. Admin 9-item sidebar order, user management, and removal of legacy UI elements
     assert "addAccountSection" in admin_zy_ui.ADMIN_ZY_HTML
+    assert "用户管理" in admin_zy_ui.ADMIN_ZY_HTML
+    assert "/__zy/admin/primary-roles" in admin_zy_ui.ADMIN_ZY_HTML
+    assert "/__zy/admin/accounts/probe-pong" in admin_zy_ui.ADMIN_ZY_HTML
+    assert "客户端观测" not in admin_zy_ui.ADMIN_ZY_HTML
+    assert "全部密钥" not in admin_zy_ui.ADMIN_ZY_HTML
+    # The bundled blacklist.css still mentions the retired label in a comment.
+    admin_without_comments = re.sub(r"/\*.*?\*/", "", admin_zy_ui.ADMIN_ZY_HTML, flags=re.DOTALL)
+    assert "风险黑名单" not in admin_without_comments
     main_html = admin_zy_ui.ADMIN_ZY_HTML.split("<main", 1)[1].split("</main>", 1)[0]
     assert "<h2" not in main_html
     for removed_label in ("日常管理", "监控与运维", "一键无痛迁机包", "modalFcServices"):
         assert removed_label not in admin_zy_ui.ADMIN_ZY_HTML, f"Obsolete UI element still present: {removed_label}"
     expected_nav_order = [
-        "账号蓄池", "用户密钥", "模型配额", "站点设置", "FLClash",
-        "VPS监控", "调用日志", "用户审计", "风险黑名单", "管理员后台",
+        "账号蓄池", "用户管理", "模型配额", "站点设置", "FLClash",
+        "VPS监控", "调用日志", "用户审计", "管理员后台",
     ]
     sidebar_html = admin_zy_ui.ADMIN_ZY_HTML.split('<nav class="sidebar"', 1)[1].split("</nav>", 1)[0]
-    positions = [sidebar_html.index(lbl) for lbl in expected_nav_order]
-    assert positions == sorted(positions), f"Admin sidebar order mismatch: {positions}"
+    nav_main = sidebar_html.split('<div class="nav-main">', 1)[1].split("</div>", 1)[0]
+    assert re.findall(r"<span>([^<]+)</span>", nav_main) == expected_nav_order
 
     # 5. Streamlined FlClash 服务状态 (dashboard only), dual-VPS 7d history, batch user action bar, mobile 2-char ripple dock, & Portal 6-color accent
     assert 'data-ppage="records"' in portal_ui.PORTAL_HTML
@@ -301,7 +310,6 @@ def test_prism_ui_design_tokens_zero_emoji_and_admin_no_header_overlap() -> None
     assert "accent-dot" in portal_ui.PORTAL_HTML
     assert "/terms" in portal_ui.PORTAL_HTML and "/privacy" in portal_ui.PORTAL_HTML
     assert "fcSvcDash" in admin_zy_ui.ADMIN_ZY_HTML
-    assert "fcAllDelayBtn" in admin_zy_ui.ADMIN_ZY_HTML and "总代理测速" in admin_zy_ui.ADMIN_ZY_HTML
     assert "/__zy/admin/mihomo/services/probe" in admin_zy_ui.ADMIN_ZY_HTML
     assert "/__zy/admin/vps/history" in admin_zy_ui.ADMIN_ZY_HTML
     assert "/__zy/admin/discord-users/batch" in admin_zy_ui.ADMIN_ZY_HTML
@@ -311,18 +319,15 @@ def test_prism_ui_design_tokens_zero_emoji_and_admin_no_header_overlap() -> None
     assert '<select id="lot_enabled">' not in admin_zy_ui.ADMIN_ZY_HTML
     assert "/__zy/admin/lottery/windows/" in admin_zy_ui.ADMIN_ZY_HTML
 
-    # 6. Round-2 Polish Contracts: real cat PNG cutout, straight 3-bar mobile icon, zero AAS_CFG, BJT time, concise titles & blacklist card order
+    # 6. Cat PNG cutout, three-bar mobile icon, no AAS_CFG, Beijing time, and concise headings
     assert "<img " in ui_theme.SLEEPY_CAT_SVG and "data:image/png;base64," in ui_theme.SLEEPY_CAT_SVG
     assert "<svg" not in ui_theme.SLEEPY_CAT_SVG
     assert 'd="M4 6h16M4 12h16M4 18h16"' in admin_zy_ui.ADMIN_ZY_HTML
     assert "AAS_CFG" not in admin_zy_ui.ADMIN_ZY_HTML
     assert "太平洋" not in portal_ui.PORTAL_HTML and "太平洋" not in admin_zy_ui.ADMIN_ZY_HTML
     assert "北京时间" in portal_ui.PORTAL_HTML
-    for concise in ("本地抓号", "导入 Cookie", "四锅调控", "封禁名单", "过滤策略"):
+    for concise in ("本地抓号", "导入 Cookie", "四锅调控"):
         assert concise in admin_zy_ui.ADMIN_ZY_HTML, f"Missing concise heading: {concise}"
-    bl_section = admin_zy_ui.ADMIN_ZY_HTML.split('<section id="tab-blacklist"', 1)[1].split("</section>", 1)[0]
-    bl_order = [bl_section.index(t) for t in ("封禁名单", "异常告警", "客户端观测", "过滤策略")]
-    assert bl_order == sorted(bl_order), f"Blacklist cards out of order: {bl_order}"
 
     # 7. Round-3 Polish, Arena & Primary/Hot-Standby Contracts
     assert "+ 本机指纹" not in admin_zy_ui.ADMIN_ZY_HTML

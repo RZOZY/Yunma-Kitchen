@@ -47,7 +47,7 @@ class _MockUpstreamClient:
 
 def test_openai_and_gemini_v1beta_quota_and_privacy(tmp_path: Path, monkeypatch) -> None:
     store = zy_db.reset_store_for_test(tmp_path / "egg.db")
-    store.set_settings({"lottery_mode_enabled": "0"})
+    store.set_settings({"admin_discord_id": "999001"})
     _, key_row = store.issue_or_get_discord_key(
         discord_id="999001",
         username="bob",
@@ -80,21 +80,21 @@ def test_openai_and_gemini_v1beta_quota_and_privacy(tmp_path: Path, monkeypatch)
         assert "key=" not in mock_up.last_url
         assert "alt=json" in mock_up.last_url
 
-        # 3. Upstream 500 error -> MUST NOT deduct quota on 4H!
+        # 3. Upstream 500 error -> MUST NOT deduct quota on 3.1 Pro Preview
         mock_up.status = 500
         mock_up.body = b'{"error":{"message":"upstream boom"}}'
         r3 = client.post(
             "/v1/chat/completions",
             headers={"x-api-key": kv},
-            json={"model": "gemini-4-hydrogen", "messages": [{"role": "user", "content": "fail test"}]},
+            json={"model": "gemini-3.1-pro-preview", "messages": [{"role": "user", "content": "fail test"}]},
         )
         assert r3.status_code == 500
 
     snap = store.get_quota_snapshot_for_key(key_row)
     bmap = {b["id"]: b for b in snap["buckets"]}
-    assert bmap["pg-gemini-4-carbon"]["used"] == 1 and bmap["pg-gemini-4-carbon"]["remaining"] == 24
-    assert bmap["pg-gemini-4-neon"]["used"] == 1 and bmap["pg-gemini-4-neon"]["remaining"] == 24
-    assert bmap["pg-gemini-4-hydrogen"]["used"] == 0 and bmap["pg-gemini-4-hydrogen"]["remaining"] == 40
+    assert bmap["pg-gemini-4-carbon"]["used"] == 1 and bmap["pg-gemini-4-carbon"]["remaining"] == zy_db.UNLIMITED
+    assert bmap["pg-gemini-4-neon"]["used"] == 1 and bmap["pg-gemini-4-neon"]["remaining"] == zy_db.UNLIMITED
+    assert bmap["pg-gemini-3.1-pro-preview"]["used"] == 0 and bmap["pg-gemini-3.1-pro-preview"]["remaining"] == zy_db.UNLIMITED
 
     # Strict privacy check: zero payloads stored in DB
     logs = store.query_logs(key_id=key_row["key_id"], include_payload=True)

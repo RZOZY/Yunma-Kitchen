@@ -263,7 +263,7 @@ async function accAction(id, action, model, btn) {
       method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body)
     });
     toast(ACC_ACTION_TOAST[action] ? (model && action === 'clear_cooldown' ? `已清除 ${model} 冷却` : ACC_ACTION_TOAST[action]) : '操作已生效');
-    loadAccountsTab();
+    await loadAccountsTab();
   } catch (e) { toast(e.message); }
   finally { if (btn) btn.disabled = false; }
 }
@@ -285,6 +285,9 @@ const ACC_ACTION_TOAST = {
 };
 let ACC_FILTER = 'all';
 let ACC_LAST = { accounts: [], region_emergency_stop: false, fetchedAt: 0 };
+let ACC_SEL = '';
+let ACC_BUSY = false;
+const ACC_PONG_RESULTS = {};
 function escHtml(s) {
   return escAttr(s).replace(/'/g, '&#39;');
 }
@@ -322,6 +325,120 @@ function accBjtTime(epoch, withDate) {
     if (withDate) { opts.month = '2-digit'; opts.day = '2-digit'; }
     return new Intl.DateTimeFormat('zh-CN', opts).format(new Date(n * 1000));
   } catch { return '--'; }
+}
+function accBjtHm(epoch) {
+  const n = accEpoch(epoch);
+  if (!n) return '--';
+  try {
+    return new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date(n * 1000));
+  } catch { return '--'; }
+}
+function accPongNorm(x) {
+  const o = (x && typeof x === 'object') ? x : { ok: x === true };
+  const text = String(o.result ?? o.reply ?? o.text ?? o.output ?? '');
+  const errRaw = o.error ?? o.error_message ?? o.reason ?? (o.ok === false ? o.message : '');
+  const err = errRaw ? String(errRaw) : '';
+  const ok = !err && (o.ok === true || o.success === true || o.pong === true || /pong/i.test(text));
+  const lat = Number(o.latency_ms ?? o.elapsed_ms ?? o.duration_ms ?? o.ms ?? o.latency);
+  return { ok, latency: Number.isFinite(lat) && lat >= 0 ? Math.round(lat) : null, error: ok ? '' : (err || text || '无 PONG 响应'), at: Date.now() };
+}
+function accPongRecord(id, x) {
+  if (id == null || id === '') return null;
+  const r = accPongNorm(x);
+  ACC_PONG_RESULTS[String(id)] = r;
+  return r;
+}
+function accPongIngest(resp) {
+  let n = 0, ok = 0;
+  const take = (id, x) => { const r = accPongRecord(id, x); if (r) { n++; if (r.ok) ok++; } };
+  if (resp && Array.isArray(resp.results)) {
+    resp.results.forEach(x => take(x && (x.id ?? x.account_id ?? x.accountId), x));
+  } else if (resp && resp.accounts && typeof resp.accounts === 'object' && !Array.isArray(resp.accounts)) {
+    Object.keys(resp.accounts).forEach(id => take(id, resp.accounts[id]));
+  } else if (resp && Array.isArray(resp.accounts)) {
+    resp.accounts.forEach(x => take(x && (x.id ?? x.account_id), x));
+  }
+  return { n, ok };
+}
+function accPongBadgeHtml(id) {
+  const r = ACC_PONG_RESULTS[String(id)];
+  if (!r) return '';
+  if (r.ok) return `<span class="acc-pong ok tnum">PONG${r.latency != null ? ' ' + escHtml(r.latency) + 'ms' : ''}</span>`;
+  const msg = String(r.error || '').slice(0, 40);
+  return `<span class="acc-pong fail" title="${escHtml(r.error)}">测活失败: ${escHtml(msg)}</span>`;
+}
+async function probeAllAccountsPong() {
+  const btn = document.getElementById('accProbeAllBtn');
+  if (btn && btn.disabled) return;
+  const label = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = '真推理测活中...'; }
+  try {
+    const r = await api('/__zy/admin/accounts/probe-pong', {
+      method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({})
+    });
+    const st = accPongIngest(r);
+    toast(st.n ? `测活完成：${st.ok}/${st.n} 个账号返回 PONG` : ((r && r.message) || '测活请求已完成'));
+    await loadAccountsTab();
+  } catch (e) { toast('测活失败: ' + e.message); }
+  finally { if (btn) { btn.disabled = false; btn.textContent = label || '一键真推理测活 (PONG)'; } }
+}
+async function probeAccountPong(id) {
+  if (!id) return;
+  const r = await api(`/__zy/admin/accounts/${encodeURIComponent(id)}/action`, {
+    method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ action: 'probe_pong' })
+  });
+  const res = accPongRecord(id, (r && (r.result && typeof r.result === 'object' ? r.result : r)) || {});
+  toast(res && res.ok ? `PONG ${res.latency != null ? res.latency + 'ms' : ''}`.trim() : `测活失败: ${res ? res.error : '未知错误'}`);
+  await loadAccountsTab();
+}
+function accFindById(id) {
+  return (ACC_LAST.accounts || []).find(a => String(a.id ?? '') === id) || null;
+}
+function syncAccActionBar() {
+  const a = ACC_SEL ? accFindById(ACC_SEL) : null;
+  if (!a) ACC_SEL = '';
+  document.querySelectorAll('#accountsContainer .acc-card[data-acc-card]').forEach(el => {
+    const on = !!ACC_SEL && el.getAttribute('data-acc-card') === ACC_SEL;
+    el.classList.toggle('selected', on);
+    el.setAttribute('aria-selected', on ? 'true' : 'false');
+  });
+  const bar = document.getElementById('accActionBar');
+  if (bar) bar.classList.toggle('active', !!a);
+  const txt = document.getElementById('accSelText');
+  if (txt) {
+    txt.classList.toggle('hidden', !a);
+    const email = a ? String(a.email || '') : '';
+    const name = a ? ((a.name && a.name !== 'Google') ? String(a.name) : (email || String(a.id))) : '';
+    txt.innerHTML = a ? `已选 <b>${escHtml(name)}</b>` : '';
+  }
+  const hs = a ? accNormState(a) : '';
+  document.querySelectorAll('#accActionBar [data-acc-bar]').forEach(b => {
+    const act = b.getAttribute('data-acc-bar');
+    let off = !a || ACC_BUSY;
+    if (!off && act === 'clear_cooldown' && hs === 'session_expired') off = true;
+    b.disabled = off;
+  });
+  const tg = document.getElementById('accToggleBtn');
+  if (tg) tg.textContent = a ? (a.enabled ? '停用账号' : '启用账号') : '启用或停用';
+}
+async function onAccBarClick(e) {
+  const b = e.target && e.target.closest ? e.target.closest('[data-acc-bar]') : null;
+  if (!b || b.disabled) return;
+  const a = ACC_SEL ? accFindById(ACC_SEL) : null;
+  if (!a || ACC_BUSY) return;
+  const id = String(a.id ?? '');
+  const act = b.getAttribute('data-acc-bar');
+  if (act === 'delete' && !confirm('确认删除该账号？')) return;
+  ACC_BUSY = true;
+  syncAccActionBar();
+  try {
+    if (act === 'probe_pong') await probeAccountPong(id);
+    else {
+      await accAction(id, act, '', null);
+      if (act === 'delete') { ACC_SEL = ''; delete ACC_PONG_RESULTS[id]; }
+    }
+  } catch (err) { toast('测活失败: ' + err.message); }
+  finally { ACC_BUSY = false; syncAccActionBar(); }
 }
 function accPtReset(nowMs) {
   // seconds until the real next 00:00:00 in America/Los_Angeles (PT), DST-aware (23h / 25h switch days)
@@ -416,7 +533,6 @@ function accModelCooldownsHtml(a, baseNow) {
     return `<div class="acc-mcd-row">
       <span class="acc-mcd-model mono" title="${escHtml(model)}">${escHtml(model)}</span>
       <span class="acc-mcd-meta tnum"><b data-cd-until="${until.toFixed(0)}">${accFmtCd(until - now)}</b><span>恢复 ${escHtml(resets)}</span>${drip}</span>
-      <button type="button" class="btn btn-ghost btn-sm" data-acc-id="${escHtml(a.id)}" data-acc-action="clear_cooldown" data-acc-model="${escHtml(model)}">清此模型</button>
     </div>`;
   }).filter(Boolean);
   if (!rows.length) return '';
@@ -436,7 +552,6 @@ function accCardHtml(a, idx, regionStop, baseNow) {
   const label = ACC_HEALTH[hs].label;
   let badgeTail = '';
   let note = '';
-  const extraBtns = [];
   if (hs === 'healthy') {
     if (inFlight > 0) badgeTail = ` · 并发 ${inFlight}`;
   } else if (hs === 'cooldown') {
@@ -446,33 +561,38 @@ function accCardHtml(a, idx, regionStop, baseNow) {
     if (a.restricted_reason) note = `<div class="acc-hs-note hs-restricted">受限原因：${escHtml(a.restricted_reason)}</div>`;
   } else if (hs === 'session_expired') {
     note = '<div class="acc-hs-note hs-session_expired"><b>登录已过期</b>：请重新抓号或刷新 Cookie，普通清冷却无法恢复。</div>';
-    extraBtns.push(`<button class="btn btn-tonal btn-sm" type="button" data-acc-id="${escHtml(id)}" data-acc-action="rotate_cookies">刷新Cookie</button>`);
   } else if (hs === 'verification_required') {
     const why = a.verification_reason || a.restricted_reason || '';
-    note = `<div class="acc-hs-note hs-verification_required"><b>需网页验证</b>：去 AI Studio 完成验证后点「解锁验证」${why ? `<br>${escHtml(why)}` : ''}</div>`;
-    extraBtns.push(`<button class="btn btn-primary btn-sm" type="button" data-acc-id="${escHtml(id)}" data-acc-action="unlock_verification">解锁验证</button>`);
+    note = `<div class="acc-hs-note hs-verification_required"><b>需网页验证</b>：去 AI Studio 完成验证后选中此号点「解锁验证」${why ? `<br>${escHtml(why)}` : ''}</div>`;
   } else if (hs === 'region_blocked') {
     note = `<div class="acc-hs-note hs-region_blocked"><b>受全局地区急停阻断</b>${regionStop ? '：解除顶部地区急停后自动恢复' : ''}</div>`;
   }
   const email = String(a.email || '');
   const title = (a.name && a.name !== 'Google') ? String(a.name) : (email || id);
-  const canClearCd = hs !== 'session_expired';
+  const sel = id && id === ACC_SEL;
+  const authAt = accEpoch(a.last_auth_verified_at);
+  const authHtml = authAt
+    ? `<span class="acc-auth ok tnum" title="北京时间 ${escHtml(accBjtTime(authAt, true))}">真验权 ${escHtml(accBjtHm(authAt))}</span>`
+    : '<span class="acc-auth">未验权</span>';
+  const expireWhy = a.session_expired && a.session_expired_reason
+    ? `<div class="acc-expire-why">失权原因：${escHtml(a.session_expired_reason)}</div>` : '';
   return `
-    <div class="acc-card hs-${hs}">
+    <div class="acc-card hs-${hs}${sel ? ' selected' : ''}" data-acc-card="${escHtml(id)}" tabindex="0" role="option" aria-selected="${sel ? 'true' : 'false'}">
       <div class="acc-top">
         <div class="acc-id-row">
           <span class="acc-idx tnum">${idx + 1}</span>
           <span class="acc-title" title="${escHtml(title)}">${escHtml(title)}</span>
           <span class="badge ${tCls}">${escHtml(t)}</span>
         </div>
-        <button type="button" role="switch" class="g-switch" aria-checked="${a.enabled ? 'true' : 'false'}"
-          title="${a.enabled ? '点击停用账号' : '点击启用账号'}" data-acc-id="${escHtml(id)}" data-acc-action="toggle"></button>
+        <span class="badge ${a.enabled ? 'b-ok' : 'b-dim'}">${a.enabled ? '已启用' : '已停用'}</span>
       </div>
       <div class="row-flex" style="justify-content:space-between; min-width:0;">
         <span class="acc-hs-badge hs-${hs} tnum">${label}${badgeTail}</span>
         <span class="muted mono" style="font-size:0.74rem; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escHtml(id)}</span>
       </div>
       ${note}
+      ${expireWhy}
+      <div class="acc-meta-row">${authHtml}${accPongBadgeHtml(id)}</div>
       ${accModelCooldownsHtml(a, base)}
       <div class="email-pill">
         <svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg>
@@ -486,12 +606,6 @@ function accCardHtml(a, idx, regionStop, baseNow) {
           <span class="muted">本周期调用</span>
           <b>${accNum(a.today_total_requests)} 次 · ${fmtTok(a.today_total_tokens)} tok</b>
         </div>
-      </div>
-      <div class="acc-acts">
-        ${extraBtns.join('')}
-        <button class="btn btn-tonal btn-sm" type="button" data-acc-id="${escHtml(id)}" data-acc-action="detect_tier">测档位</button>
-        ${canClearCd ? `<button class="btn btn-ghost btn-sm" type="button" data-acc-id="${escHtml(id)}" data-acc-action="clear_cooldown">清冷却</button>` : ''}
-        <button class="btn btn-red btn-sm" type="button" data-acc-id="${escHtml(id)}" data-acc-action="delete">删除</button>
       </div>
     </div>`;
 }
@@ -508,13 +622,17 @@ function renderAccountCards() {
           <div class="empty-sub">添加 Pro 或 Ultra 账号后自动按比例均衡调度，可使用上方「本地抓号」或「导入 Cookie」。</div>
         </div>
       </div>`;
+    ACC_SEL = '';
+    syncAccActionBar();
     return;
   }
   const shown = accs.map((a, idx) => ({ a, idx })).filter(x => ACC_FILTER === 'all' || accNormState(x.a) === ACC_FILTER);
   box.innerHTML = shown.length
     ? '<div class="acc-grid">' + shown.map(x => accCardHtml(x.a, x.idx, ACC_LAST.region_emergency_stop === true, ACC_LAST.fetchedAt || (Date.now() / 1000))).join('') + '</div>'
-    : `<div class="card"><div class="muted tc" style="padding:18px;">没有处于「${ACC_HEALTH[ACC_FILTER] ? ACC_HEALTH[ACC_FILTER].label : ACC_FILTER}」状态的账号</div></div>`;
+    : `<div class="card"><div class="muted tc" style="padding:18px;">没有处于「${ACC_HEALTH[ACC_FILTER] ? escHtml(ACC_HEALTH[ACC_FILTER].label) : escHtml(ACC_FILTER)}」状态的账号</div></div>`;
+  if (ACC_SEL && !shown.some(x => String(x.a.id ?? '') === ACC_SEL)) ACC_SEL = '';
   accTickCountdowns();
+  syncAccActionBar();
 }
 function renderAccountsPool(d) {
   const accs = Array.isArray(d && d.accounts) ? d.accounts : [];
@@ -558,7 +676,15 @@ function setAccHealthFilter(st) {
 }
 function onAccDelegatedClick(e) {
   const t = e.target && e.target.closest ? e.target.closest('[data-acc-action], [data-acc-filter]') : null;
-  if (!t) return;
+  if (!t) {
+    const card = e.target && e.target.closest ? e.target.closest('.acc-card[data-acc-card]') : null;
+    if (card) {
+      const cid = card.getAttribute('data-acc-card') || '';
+      ACC_SEL = ACC_SEL === cid ? '' : cid;
+      syncAccActionBar();
+    }
+    return;
+  }
   if (t.hasAttribute('data-acc-filter')) { setAccHealthFilter(t.getAttribute('data-acc-filter')); return; }
   const action = t.getAttribute('data-acc-action');
   if (action === 'copy_email') {
@@ -576,5 +702,19 @@ function onAccDelegatedClick(e) {
   const el = document.getElementById(elId);
   if (el) el.addEventListener('click', onAccDelegatedClick);
 });
+(function bindAccSelectKeys() {
+  const box = document.getElementById('accountsContainer');
+  if (box) box.addEventListener('keydown', e => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const card = e.target && e.target.closest ? e.target.closest('.acc-card[data-acc-card]') : null;
+    if (!card || e.target !== card) return;
+    e.preventDefault();
+    const cid = card.getAttribute('data-acc-card') || '';
+    ACC_SEL = ACC_SEL === cid ? '' : cid;
+    syncAccActionBar();
+  });
+  const bar = document.getElementById('accActionBar');
+  if (bar) bar.addEventListener('click', onAccBarClick);
+})();
 accTickCountdowns();
 

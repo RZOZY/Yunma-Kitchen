@@ -1,29 +1,10 @@
-/* ==================== 4. BUILT-IN FLCLASH 5-MODULE WORKBENCH ==================== */
+/* ==================== 4. 出口代理管家（单页） ==================== */
 function flDelayBadge(ms) {
   const n = Number(ms || 0);
   if (n < 0) return '<span class="badge b-err">超时</span>';
   if (n === 0) return '<span class="badge b-dim">--</span>';
   const cls = n < 200 ? 'b-ok' : (n <= 500 ? 'b-warn' : 'b-err');
   return `<span class="badge ${cls} tnum">${n} ms</span>`;
-}
-
-function switchFcSubTab(sub) {
-  window._FL_STATE.subTab = sub;
-  document.querySelectorAll('.fc-subtab').forEach(b => b.classList.remove('active'));
-  document.querySelectorAll('.fc-subpanel').forEach(p => p.classList.remove('active'));
-  const btn = document.getElementById('fc-sub-' + sub);
-  const pnl = document.getElementById('fc-panel-' + sub);
-  if (btn) btn.classList.add('active');
-  if (pnl) pnl.classList.add('active');
-  refreshActiveFcSubTab();
-}
-
-function refreshActiveFcSubTab() {
-  const sub = window._FL_STATE.subTab || 'dashboard';
-  if (sub === 'dashboard' || sub === 'proxies') loadMihomoTab(false);
-  else if (sub === 'profiles') loadFcProfiles();
-  else if (sub === 'connections') loadFcConnections(false);
-  else if (sub === 'logs') loadFcLogs(false);
 }
 
 function buildSmoothAreaPath(vals, w, h, maxVal, padTop) {
@@ -48,6 +29,10 @@ function fmtCoreVer(raw) {
   const ver = String(raw || '').trim().replace(/^v+/i, '');
   return ver ? 'v' + ver : '--';
 }
+function fcSetText(id, txt) {
+  const el = document.getElementById(id);
+  if (el) el.textContent = txt;
+}
 
 function renderFcDashboard(d) {
   const tr = d.traffic || {};
@@ -58,37 +43,31 @@ function renderFcDashboard(d) {
   if (modeBadge) modeBadge.textContent = mode.toUpperCase();
 
   const dot = document.getElementById('fcDashReachDot');
-  dot.className = `dot-st ${d.reachable ? 'dot-ok' : 'dot-err'}`;
-  dot.textContent = d.reachable ? '运行中' : '未启动';
-  document.getElementById('fcDashVersion').textContent = fmtCoreVer(d.version || d.core_version);
-  document.getElementById('fcDashPort').textContent = d.proxy_url || '--';
-  document.getElementById('fcDashProfile').textContent = sub.profile_title || '未激活配置';
+  if (dot) {
+    dot.className = `dot-st ${d.reachable ? 'dot-ok' : 'dot-err'}`;
+    dot.textContent = d.reachable ? '运行中' : '未启动';
+  }
+  fcSetText('fcDashVersion', fmtCoreVer(d.version || d.core_version));
+  fcSetText('fcDashPort', d.proxy_url || '--');
+  fcSetText('fcDashProfile', sub.profile_title || '未激活配置');
+  const profEl = document.getElementById('fcDashProfile');
+  if (profEl) profEl.title = sub.profile_title || '';
 
-  document.getElementById('fcDashDown').textContent = `↓ ${fmtSpeed(tr.down_bps || 0)}`;
-  document.getElementById('fcDashUp').textContent = `↑ ${fmtSpeed(tr.up_bps || 0)}`;
-  document.getElementById('fcDashTotals').textContent = `累计 ↓ ${fmtBytes(tr.down_total || 0)} / ↑ ${fmtBytes(tr.up_total || 0)}`;
-  document.getElementById('fcDashMem').textContent = fmtBytes(tr.memory_bytes || 0);
-  document.getElementById('fcDashConnCnt').textContent = `${tr.active_connections || 0} 条活跃连接`;
-
-  const pGrpName = d.primary_group || (d.groups && d.groups[0] && d.groups[0].name) || '--';
-  const pGrp = (d.groups || []).find(g => g.name === pGrpName) || (d.groups || [])[0] || null;
-  document.getElementById('fcDashPrimaryGrp').textContent = pGrpName;
-  const landing = (pGrp && (pGrp.resolved_leaf || pGrp.now)) || d.auto_resolved_node || d.active_node || '--';
-  const landingDelay = pGrp ? pGrp.resolved_delay_ms : 0;
-  document.getElementById('fcDashLandingNode').textContent = landing;
-  document.getElementById('fcDashLandingSub').textContent = pGrp
-    ? `当前选择：${pGrp.now || '--'}${pGrp.resolved_leaf && pGrp.resolved_leaf !== pGrp.now ? ' → ' + pGrp.resolved_leaf : ''} (${pGrp.type || ''})`
-    : '等待内核同步策略组';
-  document.getElementById('fcDashLandingDelay').innerHTML = flDelayBadge(landingDelay);
+  fcSetText('fcDashDown', `↓ ${fmtSpeed(tr.down_bps || 0)}`);
+  fcSetText('fcDashUp', `↑ ${fmtSpeed(tr.up_bps || 0)}`);
+  fcSetText('fcDashTotals', `累计 ↓ ${fmtBytes(tr.down_total || 0)} / ↑ ${fmtBytes(tr.up_total || 0)}`);
+  fcSetText('fcDashMem', fmtBytes(tr.memory_bytes || 0));
+  fcSetText('fcDashConnCnt', `${Number(tr.active_connections || 0)} 条活跃连接`);
 
   // Dual-area smooth speed waveform SVG
-  const hist = (d.speed_history && d.speed_history.length) ? d.speed_history : [{ down_bps: 0, up_bps: 0, memory_bytes: 0 }, { down_bps: 0, up_bps: 0, memory_bytes: 0 }];
+  const hist = (d.speed_history && d.speed_history.length) ? d.speed_history : [{ down_bps: 0, up_bps: 0 }, { down_bps: 0, up_bps: 0 }];
   const downs = hist.map(x => Number(x.down_bps || 0));
   const ups = hist.map(x => Number(x.up_bps || 0));
   const maxSpd = Math.max(1024, ...downs, ...ups);
   const wDown = buildSmoothAreaPath(downs, 600, 112, maxSpd, 14);
   const wUp = buildSmoothAreaPath(ups, 600, 112, maxSpd, 14);
-  document.getElementById('fcSpeedWaveBox').innerHTML = `
+  const box = document.getElementById('fcSpeedWaveBox');
+  if (box) box.innerHTML = `
     <svg class="fc-wave-svg" viewBox="0 0 600 112" preserveAspectRatio="none">
       <defs>
         <linearGradient id="fcGradDown" x1="0" y1="0" x2="0" y2="1">
@@ -106,15 +85,122 @@ function renderFcDashboard(d) {
       <path d="${wUp.line}" fill="none" stroke="var(--info)" stroke-width="1.8"/>
     </svg>`;
 
-  // Memory sparkline SVG
-  const mems = hist.map(x => Number(x.memory_bytes || 0));
-  const maxMem = Math.max(1024 * 1024, ...mems);
-  const wMem = buildSmoothAreaPath(mems, 180, 42, maxMem, 6);
-  document.getElementById('fcMemSparkBox').innerHTML = `
-    <svg viewBox="0 0 180 42" style="width:100%;height:100%;display:block;" preserveAspectRatio="none">
-      <path d="${wMem.area}" fill="var(--primary-soft)"/>
-      <path d="${wMem.line}" fill="none" stroke="var(--primary)" stroke-width="1.8"/>
-    </svg>`;
+  renderFcSticky(d.sticky_policy || null);
+}
+
+/* --- 粘性出口与自动低延迟容灾 --- */
+window._FC_STICKY = { autoDirty: false, busy: false, policy: null };
+
+function fmtBjtTs(sec) {
+  const n = Number(sec || 0);
+  if (!(n > 0)) return '--';
+  try {
+    return new Date(n * 1000).toLocaleString('zh-CN', {
+      timeZone: 'Asia/Shanghai', hour12: false,
+      month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit',
+    });
+  } catch (e) { return '--'; }
+}
+function fcStickyEditing(el) {
+  return Boolean(el) && (document.activeElement === el || el.dataset.dirty === '1');
+}
+function fcStickySetAuto(on) {
+  const sw = document.getElementById('fcStickyAuto');
+  if (sw) sw.setAttribute('aria-checked', on ? 'true' : 'false');
+}
+function toggleFcStickyAuto() {
+  const sw = document.getElementById('fcStickyAuto');
+  if (!sw) return;
+  const on = sw.getAttribute('aria-checked') !== 'true';
+  sw.setAttribute('aria-checked', on ? 'true' : 'false');
+  window._FC_STICKY.autoDirty = true;
+}
+function bindFcStickyForm() {
+  ['fcStickyRegion', 'fcStickyNodeSel'].forEach(id => {
+    const el = document.getElementById(id);
+    if (!el || el.dataset.bound === '1') return;
+    el.dataset.bound = '1';
+    const mark = () => { el.dataset.dirty = '1'; };
+    el.addEventListener('input', mark);
+    el.addEventListener('change', mark);
+  });
+}
+function renderFcSticky(sp) {
+  bindFcStickyForm();
+  if (!sp || typeof sp !== 'object') return;
+  window._FC_STICKY.policy = sp;
+  const node = String(sp.sticky_node || '');
+  fcSetText('fcStickyNode', node || '--');
+  const nodeEl = document.getElementById('fcStickyNode');
+  if (nodeEl) nodeEl.title = node;
+  const delayEl = document.getElementById('fcStickyDelay');
+  if (delayEl) delayEl.innerHTML = flDelayBadge(sp.sticky_delay_ms);
+  fcSetText('fcStickyCandCnt', String(Number(sp.candidate_count || 0)));
+  fcSetText('fcStickyLastAt', fmtBjtTs(sp.last_failover_at));
+  const reason = String(sp.last_failover_reason || '');
+  fcSetText('fcStickyReason', reason || '--');
+  const reasonEl = document.getElementById('fcStickyReason');
+  if (reasonEl) reasonEl.title = reason;
+
+  const auto = Boolean(sp.auto_failover);
+  const badge = document.getElementById('fcStickyAutoBadge');
+  if (badge) {
+    badge.className = `badge ${auto ? 'b-ok' : 'b-dim'}`;
+    badge.textContent = auto ? '自动容灾已开启' : '自动容灾已关闭';
+  }
+  if (!window._FC_STICKY.autoDirty) fcStickySetAuto(auto);
+
+  const regionEl = document.getElementById('fcStickyRegion');
+  if (regionEl && !fcStickyEditing(regionEl)) regionEl.value = String(sp.region_keywords || '');
+
+  const sel = document.getElementById('fcStickyNodeSel');
+  if (sel && !fcStickyEditing(sel)) {
+    const cands = Array.isArray(sp.candidate_nodes) ? sp.candidate_nodes.map(x => String(x)) : [];
+    if (node && !cands.includes(node)) cands.unshift(node);
+    sel.innerHTML = '<option value="">保持当前节点</option>' + cands.map(n =>
+      `<option value="${escAttr(n)}"${n === node ? ' selected' : ''}>${escHtml(n)}${n === node ? '（当前）' : ''}</option>`
+    ).join('');
+    sel.value = node && cands.includes(node) ? node : '';
+  }
+}
+function fcStickyClearDirty() {
+  ['fcStickyRegion', 'fcStickyNodeSel'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) delete el.dataset.dirty;
+  });
+  window._FC_STICKY.autoDirty = false;
+}
+async function saveFcStickyPolicy(triggerFailover) {
+  const S = window._FC_STICKY;
+  if (S.busy) return;
+  const regionEl = document.getElementById('fcStickyRegion');
+  const sel = document.getElementById('fcStickyNodeSel');
+  const sw = document.getElementById('fcStickyAuto');
+  const cur = (S.policy && S.policy.sticky_node) || '';
+  const picked = sel ? String(sel.value || '').trim() : '';
+  const body = {
+    region_keywords: regionEl ? regionEl.value.trim() : '',
+    auto_failover: sw && sw.getAttribute('aria-checked') === 'true' ? 1 : 0,
+    sticky_node: triggerFailover ? '' : (picked && picked !== cur ? picked : ''),
+  };
+  if (triggerFailover) body.trigger_failover = true;
+  const btn = document.getElementById(triggerFailover ? 'fcStickyFailBtn' : 'fcStickySaveBtn');
+  S.busy = true;
+  if (btn) { btn.disabled = true; btn.dataset.fcLabel = btn.textContent; btn.textContent = triggerFailover ? '测速择优中...' : '保存中...'; }
+  try {
+    const r = await api('/__zy/admin/mihomo/sticky-policy', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+    });
+    fcStickyClearDirty();
+    if (r && r.sticky_policy) renderFcSticky(r.sticky_policy);
+    if (triggerFailover) toast(r && r.switched ? '已切换至最优白名单节点' : '当前节点已是最优，无需切换');
+    else toast(r && r.switched ? '粘性策略已保存并切换节点' : '粘性策略已保存');
+    loadMihomoTab(true);
+  } catch (e) { toast(e.message); }
+  finally {
+    S.busy = false;
+    if (btn) { btn.disabled = false; if (btn.dataset.fcLabel != null) { btn.textContent = btn.dataset.fcLabel; delete btn.dataset.fcLabel; } }
+  }
 }
 
 async function setFcOutboundMode(mode) {
@@ -329,420 +415,6 @@ function renderFcServices() {
   if (dash) dash.innerHTML = fcSvcComponentHtml(false);
 }
 
-function setFcProxySort(mode) {
-  window._FL_STATE.proxySort = mode === 'delay' ? 'delay' : 'default';
-  const a = document.getElementById('fcSortDefaultBtn');
-  const b = document.getElementById('fcSortDelayBtn');
-  if (a) a.classList.toggle('active', window._FL_STATE.proxySort === 'default');
-  if (b) b.classList.toggle('active', window._FL_STATE.proxySort === 'delay');
-  renderFcProxies();
-}
-
-/* --- 4.2 Proxies: True FlClash 2-Column Independent Accordion & Tab Mode --- */
-function setFcProxyViewMode(mode) {
-  window._FL_STATE.proxyViewMode = mode === 'tab' ? 'tab' : 'list';
-  document.getElementById('fcViewListBtn').classList.toggle('active', window._FL_STATE.proxyViewMode === 'list');
-  document.getElementById('fcViewTabBtn').classList.toggle('active', window._FL_STATE.proxyViewMode === 'tab');
-  const toggleBtn = document.getElementById('fcToggleAllAccBtn');
-  if (toggleBtn) toggleBtn.classList.toggle('hidden', window._FL_STATE.proxyViewMode === 'tab');
-  renderFcProxies();
-}
-function selectFcGroupTab(name) {
-  window._FL_STATE.activeGroup = name;
-  renderFcProxies();
-}
-function toggleFcGroupAccordion(name) {
-  const s = window._FL_STATE.expandedGroups;
-  if (s.has(name)) s.delete(name);
-  else s.add(name);
-  renderFcProxies();
-}
-function toggleFcAllAccordions() {
-  const groups = (window._FL_STATE.data && window._FL_STATE.data.groups) || [];
-  const s = window._FL_STATE.expandedGroups;
-  const allOpen = groups.length > 0 && groups.every(g => s.has(g.name));
-  if (allOpen) s.clear();
-  else groups.forEach(g => s.add(g.name));
-  renderFcProxies();
-}
-function toggleFcHideTimeout() {
-  window._FL_STATE.hideTimeout = !window._FL_STATE.hideTimeout;
-  const b = document.getElementById('fcHideTimeoutBtn');
-  b.textContent = window._FL_STATE.hideTimeout ? '隐藏超时：开' : '隐藏超时：关';
-  b.className = window._FL_STATE.hideTimeout ? 'btn btn-tonal btn-sm' : 'btn btn-ghost btn-sm';
-  renderFcProxies();
-}
-function locateFcSelectedNode(groupName = null) {
-  let el = null;
-  if (groupName) {
-    const cards = Array.from(document.querySelectorAll('#fcProxiesContainer .fc-node.selected'));
-    el = cards.find(c => c.dataset.grp === groupName) || null;
-  } else {
-    el = document.querySelector('#fcProxiesContainer .fc-node.selected');
-  }
-  if (!el) return toast('当前组未找到已选中节点');
-  el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-  el.classList.add('flash-loc');
-  setTimeout(() => el.classList.remove('flash-loc'), 1200);
-}
-function fcGroupMonogram(name) {
-  const clean = String(name || '?').replace(/^[\s\W_]+/, '').trim() || String(name || '?');
-  return clean.slice(0, 1).toUpperCase();
-}
-function fcFilterAndSortCandidates(grp, kw) {
-  const sortMode = window._FL_STATE.proxySort || 'default';
-  let cands = [...(grp.candidates || [])];
-  if (kw && !String(grp.name || '').toLowerCase().includes(kw)) {
-    cands = cands.filter(c =>
-      String(c.name || '').toLowerCase().includes(kw) ||
-      String(c.type || '').toLowerCase().includes(kw)
-    );
-  }
-  if (window._FL_STATE.hideTimeout) {
-    cands = cands.filter(c => Number(c.delay_ms || 0) >= 0);
-  }
-  if (sortMode === 'delay') {
-    cands.sort((a, b) => (a.delay_ms > 0 ? a.delay_ms : 999999) - (b.delay_ms > 0 ? b.delay_ms : 999999));
-  } else if (sortMode === 'name') {
-    cands.sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
-  }
-  return cands;
-}
-function renderFcNodeTileHtml(grp, c) {
-  const selectable = Boolean(grp.selectable);
-  const isSel = Boolean(c.selected || c.name === grp.now);
-  const proto = String(c.type || 'PROXY').toUpperCase();
-  const clickAttr = selectable
-    ? `onclick="selectFcGroupNode(this.dataset.grp, this.dataset.node)"`
-    : `onclick="toast('该组为自动测速/故障转移策略组，由内核自动择优')"`;
-  return `<div class="fc-node ${isSel ? 'selected' : ''} ${selectable ? '' : 'readonly'}" data-grp="${escAttr(grp.name)}" data-node="${escAttr(c.name)}" ${clickAttr}>
-    <div class="fc-node-top">
-      <span class="fc-node-name" title="${escAttr(c.name)}">${escAttr(c.name)}</span>
-      <button type="button" class="fc-ping-btn" data-node="${escAttr(c.name)}" title="单点测速"
-        onclick="event.stopPropagation(); testSingleNode(this.dataset.node, this)">
-        <svg viewBox="0 0 24 24"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg>
-      </button>
-    </div>
-    ${c.resolved_now ? `<div class="fc-node-res" title="${escAttr(c.resolved_now)}">→ ${escAttr(c.resolved_now)}</div>` : ''}
-    <div class="fc-node-bot">
-      <div class="row-flex" style="gap:4px;">
-        <span class="badge b-dim mono" style="font-size:0.68rem;">${escAttr(proto)}</span>
-        ${c.udp ? '<span class="badge b-info mono" style="font-size:0.66rem;">UDP</span>' : ''}
-      </div>
-      ${flDelayBadge(c.delay_ms)}
-    </div>
-  </div>`;
-}
-function renderFcAccordionCard(grp, kw) {
-  const isOpen = Boolean(kw) || window._FL_STATE.expandedGroups.has(grp.name);
-  const mono = fcGroupMonogram(grp.name);
-  const iconHtml = grp.icon
-    ? `<img src="${escAttr(grp.icon)}" alt="" onerror="this.remove();this.parentNode.textContent='${escAttr(mono)}'" />`
-    : escAttr(mono);
-  const subTxt = (grp.resolved_leaf && grp.resolved_leaf !== grp.now)
-    ? `${grp.now || '--'} · ${grp.resolved_leaf}`
-    : (grp.now || '--');
-  const rightHtml = isOpen
-    ? `<button type="button" class="fc-circle-btn" data-grp="${escAttr(grp.name)}" title="定位当前选中节点" onclick="event.stopPropagation(); locateFcSelectedNode(this.dataset.grp)">
-         <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg>
-       </button>
-       <button type="button" class="fc-circle-btn" data-grp="${escAttr(grp.name)}" title="本组并发测速" onclick="event.stopPropagation(); testFcGroupDelay(this.dataset.grp, this)">
-         <svg viewBox="0 0 24 24"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg>
-       </button>
-       <span class="fc-circle-btn" aria-hidden="true"><svg class="fc-acc-chevron" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg></span>`
-    : `<span class="fc-acc-type">${escAttr(grp.type || 'Group')}</span>
-       <span class="fc-circle-btn" aria-hidden="true"><svg class="fc-acc-chevron" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg></span>`;
-
-  let bodyHtml = '';
-  if (isOpen) {
-    const cands = fcFilterAndSortCandidates(grp, kw);
-    const nodesHtml = cands.length
-      ? cands.map(c => renderFcNodeTileHtml(grp, c)).join('')
-      : '<div class="muted tc" style="grid-column:1/-1;padding:14px;">该策略组暂无匹配节点</div>';
-    bodyHtml = `<div class="fc-acc-body"><div class="fc-acc-nodes">${nodesHtml}</div></div>`;
-  }
-  return `<div class="fc-acc-card ${isOpen ? 'expanded' : ''}">
-    <div class="fc-acc-head" data-grp="${escAttr(grp.name)}" onclick="toggleFcGroupAccordion(this.dataset.grp)">
-      <div class="fc-acc-left">
-        <div class="fc-acc-icon">${iconHtml}</div>
-        <div class="fc-acc-meta">
-          <div class="fc-acc-title" title="${escAttr(grp.name)}">${escAttr(grp.name)}</div>
-          <div class="fc-acc-sub" title="${escAttr(subTxt)}">${escAttr(subTxt)}</div>
-        </div>
-      </div>
-      <div class="fc-acc-right">${rightHtml}</div>
-    </div>
-    ${bodyHtml}
-  </div>`;
-}
-
-function renderFcProxies() {
-  const d = window._FL_STATE.data;
-  const bar = document.getElementById('fcGroupBar');
-  const box = document.getElementById('fcProxiesContainer');
-  if (!d) return;
-  const groups = d.groups || [];
-  if (!groups.length) {
-    bar.classList.add('hidden');
-    bar.innerHTML = '';
-    box.innerHTML = '<div class="card"><div class="muted tc" style="padding:26px;">尚未加载策略组，请先在「配置」模块导入远程订阅或本地 YAML。</div></div>';
-    return;
-  }
-
-  const kw = (document.getElementById('fcProxySearch')?.value || '').trim().toLowerCase();
-  const mode = window._FL_STATE.proxyViewMode || 'list';
-
-  // Update Expand/Collapse All button text
-  const toggleBtn = document.getElementById('fcToggleAllAccBtn');
-  if (toggleBtn) {
-    const allOpen = groups.every(g => window._FL_STATE.expandedGroups.has(g.name));
-    toggleBtn.textContent = allOpen ? '全部收起' : '全部展开';
-    toggleBtn.classList.toggle('hidden', mode === 'tab');
-  }
-
-  if (mode === 'list') {
-    bar.classList.add('hidden');
-    const matchedGroups = kw
-      ? groups.filter(g =>
-          String(g.name || '').toLowerCase().includes(kw) ||
-          (g.candidates || []).some(c =>
-            String(c.name || '').toLowerCase().includes(kw) ||
-            String(c.type || '').toLowerCase().includes(kw)
-          )
-        )
-      : groups;
-    if (!matchedGroups.length) {
-      box.innerHTML = '<div class="card"><div class="muted tc" style="padding:22px;">未找到匹配的策略组或节点</div></div>';
-      return;
-    }
-    const leftHtml = [];
-    const rightHtml = [];
-    matchedGroups.forEach((g, idx) => {
-      const card = renderFcAccordionCard(g, kw);
-      if (idx % 2 === 0) leftHtml.push(card);
-      else rightHtml.push(card);
-    });
-    box.innerHTML = `<div class="fc-group-cols">
-      <div class="fc-group-col">${leftHtml.join('')}</div>
-      <div class="fc-group-col">${rightHtml.join('')}</div>
-    </div>`;
-    return;
-  }
-
-  // Tab View Mode
-  bar.classList.remove('hidden');
-  if (!window._FL_STATE.activeGroup || !groups.some(g => g.name === window._FL_STATE.activeGroup)) {
-    window._FL_STATE.activeGroup = d.primary_group || groups[0].name;
-  }
-  bar.innerHTML = groups.map(g => {
-    const act = g.name === window._FL_STATE.activeGroup;
-    return `<button type="button" class="fc-group-pill ${act ? 'active' : ''}" data-grp="${escAttr(g.name)}" onclick="selectFcGroupTab(this.dataset.grp)">
-      <span>${escAttr(g.name)}</span>
-      <span class="badge b-dim mono" style="font-size:0.67rem;">${escAttr(g.type || '')}</span>
-      <span class="muted" style="font-size:0.72rem;max-width:110px;overflow:hidden;text-overflow:ellipsis;">${escAttr(g.now || '')}</span>
-    </button>`;
-  }).join('');
-
-  const cur = groups.find(g => g.name === window._FL_STATE.activeGroup) || groups[0];
-  const cands = fcFilterAndSortCandidates(cur, kw);
-  const nodesHtml = cands.length
-    ? cands.map(c => renderFcNodeTileHtml(cur, c)).join('')
-    : '<div class="muted tc" style="grid-column:1/-1;padding:18px;">该策略组暂无匹配节点</div>';
-  box.innerHTML = `<div class="card">
-    <div class="row-flex" style="justify-content:space-between;margin-bottom:12px;">
-      <div class="row-flex">
-        <b>${escAttr(cur.name)}</b>
-        <span class="badge b-dim mono">${escAttr(cur.type || 'Group')}</span>
-        <span class="badge b-primary">${escAttr(cur.now || '--')}</span>
-      </div>
-      <div class="row-flex">
-        <button class="btn btn-ghost btn-sm" type="button" onclick="locateFcSelectedNode('${escAttr(cur.name)}')"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1"/></svg>定位选中</button>
-        <button class="btn btn-primary btn-sm" type="button" onclick="testFcGroupDelay('${escAttr(cur.name)}', this)"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></svg>组内并发测速</button>
-      </div>
-    </div>
-    <div class="fc-node-grid">${nodesHtml}</div>
-  </div>`;
-}
-
-/* ---- delay map helpers: resolve sub-group leaves, backfill every group/candidate ---- */
-function fcGroupMap(st) {
-  const m = new Map();
-  ((st && st.groups) || []).forEach(g => { if (g && g.name) m.set(g.name, g); });
-  return m;
-}
-function fcResolveLeaf(name, gm, visited) {
-  let cur = name;
-  const seen = visited || new Set();
-  while (cur && gm.has(cur) && !seen.has(cur)) {
-    seen.add(cur);
-    const g = gm.get(cur);
-    if (!g.now || g.now === cur) break;
-    cur = g.now;
-  }
-  return cur;
-}
-function fcRefreshResolved(st, extraDelays) {
-  if (!st || !Array.isArray(st.groups)) return;
-  const gm = fcGroupMap(st);
-  const leafDelay = new Map();
-  st.groups.forEach(g => (g.candidates || []).forEach(c => {
-    if (gm.has(c.name) || c.delay_ms == null) return;
-    const v = Number(c.delay_ms);
-    if (!leafDelay.has(c.name) || v > 0) leafDelay.set(c.name, v);
-  }));
-  if (extraDelays) Object.keys(extraDelays).forEach(k => { if (!gm.has(k)) leafDelay.set(k, Number(extraDelays[k])); });
-  st.groups.forEach(g => {
-    const leaf = fcResolveLeaf(g.now, gm, new Set([g.name]));
-    g.resolved_leaf = leaf || g.now || '';
-    if (leafDelay.has(g.resolved_leaf)) g.resolved_delay_ms = leafDelay.get(g.resolved_leaf);
-    (g.candidates || []).forEach(c => {
-      c.selected = c.name === g.now;
-      if (gm.has(c.name)) {
-        c.is_group = true;
-        const lf = fcResolveLeaf(c.name, gm, new Set());
-        c.resolved_now = lf && lf !== c.name ? lf : '';
-      }
-    });
-  });
-}
-function applyFcDelaysMap(delays) {
-  const st = window._FL_STATE.data;
-  if (!st || !Array.isArray(st.groups) || !delays || typeof delays !== 'object') return 0;
-  const has = k => Object.prototype.hasOwnProperty.call(delays, k);
-  const gm = fcGroupMap(st);
-  let touched = 0;
-  st.groups.forEach(g => (g.candidates || []).forEach(c => {
-    if (has(c.name)) {
-      c.delay_ms = Number(delays[c.name]);
-      c.alive = c.delay_ms > 0;
-      touched++;
-    }
-  }));
-  // sub-group candidates inherit the delay of their currently resolved leaf when the direct value is missing / timed out
-  st.groups.forEach(g => (g.candidates || []).forEach(c => {
-    if (!(c.is_group || gm.has(c.name))) return;
-    const leaf = fcResolveLeaf(c.name, gm, new Set());
-    if (!leaf || leaf === c.name || !has(leaf)) return;
-    const leafV = Number(delays[leaf]);
-    const directV = has(c.name) ? Number(delays[c.name]) : NaN;
-    if (!(directV > 0) && leafV > 0) { c.delay_ms = leafV; c.alive = true; touched++; }
-  }));
-  fcRefreshResolved(st, delays);
-  return touched;
-}
-function fcRerender() {
-  const st = window._FL_STATE.data;
-  renderFcProxies();
-  if (st) renderFcDashboard(st);
-}
-function fcBtnBusy(btn, on) {
-  if (!btn) return;
-  const iconOnly = btn.classList.contains('fc-circle-btn') || btn.classList.contains('fc-ping-btn');
-  if (on) {
-    btn.disabled = true;
-    btn.classList.add('is-busy');
-    if (!iconOnly) { btn.dataset.fcLabel = btn.innerHTML; btn.textContent = '测速中...'; }
-  } else {
-    btn.disabled = false;
-    btn.classList.remove('is-busy');
-    if (btn.dataset.fcLabel != null) { btn.innerHTML = btn.dataset.fcLabel; delete btn.dataset.fcLabel; }
-  }
-}
-function fcDelaySummary(delays) {
-  const names = Object.keys(delays || {});
-  const ok = names.filter(k => Number(delays[k]) > 0).length;
-  return { total: names.length, ok };
-}
-const FC_TESTING = new Set();
-
-async function selectFcGroupNode(group, name) {
-  const st = window._FL_STATE.data;
-  const g = st && (st.groups || []).find(x => x.name === group);
-  let snapshot = null;
-  if (g) {
-    snapshot = JSON.stringify(st.groups);
-    g.now = name;
-    fcRefreshResolved(st);
-    fcRerender();
-  }
-  try {
-    const r = await api('/__zy/admin/mihomo/select', {
-      method: 'POST', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ group, name })
-    });
-    const cur = window._FL_STATE.data;
-    if (cur && r && Array.isArray(r.groups) && r.groups.length) { cur.groups = r.groups; fcRefreshResolved(cur); }
-    if (r && r.delays) applyFcDelaysMap(r.delays);
-    if (r && (r.groups || r.delays)) fcRerender();
-    toast((r && r.message) || `已将 ${group} 切换至 ${name}`);
-  } catch (e) {
-    if (snapshot && window._FL_STATE.data === st) {
-      st.groups = JSON.parse(snapshot);
-      fcRerender();
-    }
-    toast(e.message);
-  }
-}
-
-async function testFcGroupDelay(groupOverride = null, btnEl = null) {
-  const grp = groupOverride || window._FL_STATE.activeGroup || null;
-  const key = 'group:' + (grp || '*');
-  if (FC_TESTING.has(key)) return;
-  FC_TESTING.add(key);
-  fcBtnBusy(btnEl, true);
-  toast(`正在并发测速${grp ? ' [' + grp + ']' : ''}...`);
-  try {
-    const r = await api('/__zy/admin/mihomo/test-delay', {
-      method: 'POST', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ group: grp, test_url: 'google' })
-    });
-    const delays = (r && r.delays && typeof r.delays === 'object') ? r.delays : {};
-    applyFcDelaysMap(delays);
-    fcRerender();
-    const sm = fcDelaySummary(delays);
-    toast(sm.total ? `${grp ? grp + ' ' : ''}测速完成：${sm.ok} / ${sm.total} 个节点可用` : '测速完成');
-  } catch (e) { toast(e.message); }
-  finally { FC_TESTING.delete(key); fcBtnBusy(btnEl, false); }
-}
-
-async function testFcAllDelay() {
-  if (FC_TESTING.has('all')) return;
-  FC_TESTING.add('all');
-  const btn = document.getElementById('fcAllDelayBtn');
-  fcBtnBusy(btn, true);
-  toast('正在对全部节点并发测速...');
-  try {
-    const r = await api('/__zy/admin/mihomo/test-delay', {
-      method: 'POST', headers: {'Content-Type':'application/json'}, body: '{}'
-    });
-    const delays = (r && r.delays && typeof r.delays === 'object') ? r.delays : {};
-    applyFcDelaysMap(delays);
-    fcRerender();
-    const sm = fcDelaySummary(delays);
-    toast(sm.total ? `总代理测速完成：${sm.ok} / ${sm.total} 个节点可用` : '总代理测速完成');
-  } catch (e) { toast(e.message); }
-  finally { FC_TESTING.delete('all'); fcBtnBusy(btn, false); }
-}
-
-async function testSingleNode(name, btnEl = null) {
-  const key = 'node:' + name;
-  if (FC_TESTING.has(key)) return;
-  FC_TESTING.add(key);
-  fcBtnBusy(btnEl, true);
-  try {
-    const r = await api('/__zy/admin/mihomo/test-delay', {
-      method: 'POST', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ nodes: [name], test_url: 'google' })
-    });
-    const delays = (r && r.delays && typeof r.delays === 'object') ? r.delays : {};
-    applyFcDelaysMap(delays);
-    fcRerender();
-    const v = Object.prototype.hasOwnProperty.call(delays, name) ? Number(delays[name]) : NaN;
-    toast(Number.isFinite(v) ? (v > 0 ? `${name}：${Math.round(v)} ms` : `${name}：超时`) : `${name} 测速完成`);
-  } catch (e) { toast(e.message); }
-  finally { FC_TESTING.delete(key); fcBtnBusy(btnEl, false); }
-}
-
 /* --- 4.3 Profiles Repository --- */
 async function loadFcProfiles() {
   try {
@@ -751,7 +423,7 @@ async function loadFcProfiles() {
     const list = d.profiles || [];
     const grid = document.getElementById('fcProfilesGrid');
     if (!list.length) {
-      grid.innerHTML = '<div class="muted tc" style="grid-column:1/-1;padding:24px;">暂无已保存配置，点击上方「新增订阅」或「导入 YAML」添加。</div>';
+      grid.innerHTML = '<div class="muted tc fc-prof-empty">暂无已保存配置，点击上方「新增订阅」或「导入 YAML」添加。</div>';
       return;
     }
     grid.innerHTML = list.map(p => {
@@ -759,10 +431,10 @@ async function loadFcProfiles() {
       const quotaHtml = ui.has_quota ? `
         <div>
           <div class="tnum fp-quota">
-            <span>已用 ${fmtBytes(ui.used)} / ${fmtBytes(ui.total)}</span>
-            <span class="muted">剩余 ${fmtBytes(ui.remaining)}</span>
+            <span>已用 ${escHtml(fmtBytes(ui.used))} / ${escHtml(fmtBytes(ui.total))}</span>
+            <span class="muted">剩余 ${escHtml(fmtBytes(ui.remaining))}</span>
           </div>
-          <div class="kpi-bar"><span style="width:${Math.min(100, Math.round(ui.used_pct || 0))}%;"></span></div>
+          <div class="kpi-bar"><span style="width:${Math.min(100, Math.max(0, Math.round(Number(ui.used_pct) || 0)))}%;"></span></div>
           ${ui.expire ? `<div class="muted tnum" style="font-size:0.72rem;margin-top:3px;">到期：${escAttr(fmtExpire(ui.expire))}</div>` : ''}
         </div>` : `<div class="muted" style="font-size:0.75rem;">未上报订阅流量头</div>`;
       let upTime = '--';
@@ -783,9 +455,9 @@ async function loadFcProfiles() {
         </div>
         ${p.url_masked ? `<div class="muted mono fp-url" title="${escAttr(p.url_masked)}">${escAttr(p.url_masked)}</div>` : ''}
         <div class="row-flex tnum" style="gap:6px;">
-          <span class="badge b-dim">${p.node_count || 0} 节点</span>
-          <span class="badge b-dim">${p.group_count || 0} 策略组</span>
-          <span class="badge b-dim">${p.rule_count || 0} 规则</span>
+          <span class="badge b-dim">${Number(p.node_count || 0)} 节点</span>
+          <span class="badge b-dim">${Number(p.group_count || 0)} 策略组</span>
+          <span class="badge b-dim">${Number(p.rule_count || 0)} 规则</span>
         </div>
         ${quotaHtml}
         <div class="muted tnum" style="font-size:0.73rem;">更新 ${escAttr(upTime)}${escAttr(autoTxt)}</div>
@@ -939,98 +611,22 @@ async function saveFcOverrideRules() {
   } catch (e) { toast(e.message); }
 }
 
-/* --- 4.4 Connections --- */
-function toggleFcConnPause() {
-  window._FL_STATE.connPaused = !window._FL_STATE.connPaused;
-  const b = document.getElementById('fcConnPauseBtn');
-  b.textContent = window._FL_STATE.connPaused ? '恢复刷新' : '暂停刷新';
-  b.className = window._FL_STATE.connPaused ? 'btn btn-tonal btn-sm' : 'btn btn-ghost btn-sm';
-}
-async function loadFcConnections(silent = false) {
-  const q = encodeURIComponent(document.getElementById('fcConnSearch')?.value.trim() || '');
-  try {
-    const d = await api(`/__zy/admin/mihomo/connections?search=${q}`);
-    document.getElementById('fcConnMeta').textContent =
-      `${d.count || 0} 条活跃连接 · 累计 ↓ ${fmtBytes(d.download_total)} / ↑ ${fmtBytes(d.upload_total)} · 内存 ${fmtBytes(d.memory_bytes)}`;
-    const rows = (d.connections || []).map(c => {
-      const chainParts = [c.rule, ...(c.chains || [])].filter(Boolean);
-      const chainHtml = chainParts.map((x, idx) =>
-        `<span class="badge ${idx === chainParts.length - 1 ? 'b-primary' : (idx === 0 ? 'b-info' : 'b-dim')}">${escAttr(x)}</span>`
-      ).join('<span class="fc-chain-arrow">→</span>');
-      return `<tr>
-        <td><b class="mono" style="font-size:0.79rem;">${escAttr(c.destination || '--')}</b><div class="muted mono" style="font-size:0.71rem;">${escAttr((c.network || '').toUpperCase())}</div></td>
-        <td><div class="fc-chain">${chainHtml || '--'}</div></td>
-        <td class="tc tnum nowrap">↓${fmtBytes(c.download)} / ↑${fmtBytes(c.upload)}</td>
-        <td class="tc nowrap"><button class="btn btn-red btn-sm" data-cid="${escAttr(c.id)}" onclick="closeOneFcConn(this.dataset.cid)" title="断开此连接">×</button></td>
-      </tr>`;
-    }).join('');
-    document.getElementById('fcConnsTable').innerHTML =
-      '<thead><tr><th>目标主机</th><th>规则与策略链路</th><th class="tc">流量</th><th class="tc">断开</th></tr></thead><tbody>' +
-      (rows || '<tr><td colspan="4" class="muted tc">暂无活跃连接</td></tr>') + '</tbody>';
-  } catch (e) { if (!silent) toast(e.message); }
-}
-async function closeOneFcConn(id) {
-  try {
-    await api(`/__zy/admin/mihomo/connections/${encodeURIComponent(id)}`, { method: 'DELETE' });
-    loadFcConnections(true);
-  } catch (e) { toast(e.message); }
-}
 async function closeAllFcConnections() {
   try {
     const r = await api('/__zy/admin/mihomo/close-connections', { method: 'POST' });
     toast(r.message || '已断开全部活跃连接');
-    if (window._FL_STATE.subTab === 'connections') loadFcConnections(true);
     loadMihomoTab(true);
-  } catch (e) { toast(e.message); }
-}
-
-/* --- 4.5 Logs --- */
-function setFcLogLevel(lv) {
-  window._FL_STATE.logLevel = lv;
-  document.querySelectorAll('[data-fclv]').forEach(b => {
-    b.className = b.dataset.fclv === lv ? 'btn btn-tonal btn-sm' : 'btn btn-ghost btn-sm';
-  });
-  loadFcLogs(false);
-}
-async function loadFcLogs(silent = false) {
-  const lv = encodeURIComponent(window._FL_STATE.logLevel || 'all');
-  const q = encodeURIComponent(document.getElementById('fcLogSearch')?.value.trim() || '');
-  try {
-    const d = await api(`/__zy/admin/mihomo/logs?level=${lv}&search=${q}&limit=150`);
-    const list = d.logs || [];
-    const box = document.getElementById('fcLogsStream');
-    if (!list.length) {
-      box.innerHTML = '<div class="muted tc" style="padding:20px;">暂无符合条件的内核日志</div>';
-      return;
-    }
-    box.innerHTML = list.map(l => {
-      const ts = l.ts ? new Date(l.ts * 1000).toLocaleTimeString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' }) : '--:--:--';
-      const tp = String(l.type || 'info').toLowerCase();
-      return `<div class="fc-log-line">
-        <span class="muted tnum" style="flex-shrink:0;">${escAttr(ts)}</span>
-        <span class="fc-lv-${escAttr(tp)}" style="width:54px;flex-shrink:0;">${escAttr(tp.toUpperCase())}</span>
-        <span style="word-break:break-all;">${escAttr(l.payload || '')}</span>
-      </div>`;
-    }).join('');
-  } catch (e) { if (!silent) toast(e.message); }
-}
-async function clearFcLogs() {
-  try {
-    await api('/__zy/admin/mihomo/logs/clear', { method: 'POST' });
-    toast('已清空内核日志缓存');
-    loadFcLogs(true);
   } catch (e) { toast(e.message); }
 }
 
 async function loadMihomoTab(silent = false) {
   if (!window._FC_SVC.loaded && !window._FC_SVC.loading) { renderFcServices(); loadFcServices(); }
+  if (!silent) loadFcProfiles();
   try {
     const d = await api('/__zy/admin/mihomo/status');
     window._FL_STATE.data = d;
     renderFcDashboard(d);
-    if (window._FL_STATE.subTab === 'proxies' || !silent) renderFcProxies();
   } catch (e) {
     if (!silent) toast(e.message);
   }
 }
-

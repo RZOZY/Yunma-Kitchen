@@ -2,7 +2,7 @@
 1. GGGateway standardized `pg-*` 1:1 catalog, `-minimal/-low/-medium/-high/-xhigh` thinking expansion,
    JSPB `XHIGH=6` wire encoding, and seamless SQLite migration from legacy 7-series buckets.
 2. Genuine Built-in FlClash multi-profile repository, 100% original `proxy-groups` & `rules` preservation,
-   per-profile `selected_map` replay, outbound mode switch, active connections chain, and log buffer.
+   per-profile `selected_map` replay, outbound mode switch, active connections chain, and empty log responses.
 3. Independent Upstream Claude Code OAuth anti-ban locks (`access_scope`, `min_interval_sec`, FlClash host pin).
 """
 
@@ -36,17 +36,11 @@ def test_gggateway_catalog_thinking_levels_xhigh_wire_and_1to1_quotas() -> None:
         "pg-gemini-4-carbon",
         "pg-gemini-4-neon",
         "pg-gemini-3.1-pro-preview",
-        "pg-gemini-4-hydrogen",
-        "pg-gemini-helium",
-        "pg-gemini-3.8-flash",
     ]
-    assert gggateway_catalog.fallback_thinking_levels("gemini-helium") == [
-        "MINIMAL",
-        "LOW",
-        "MEDIUM",
-        "HIGH",
-        "XHIGH",
-    ]
+    for retired in ("gemini-helium", "gemini-4-hydrogen", "gemini-3.8-flash"):
+        assert gggateway_catalog.is_excluded_upstream_model(retired)
+        assert not gggateway_catalog.is_chat_catalog_entry({"id": retired, "capabilityCodes": [1]})
+        assert gggateway_catalog.built_in_quota_cap(retired, "Ultra") == (0, 0)
     assert gggateway_catalog.fallback_thinking_levels("gemini-4-neon") == [
         "LOW",
         "MEDIUM",
@@ -56,24 +50,23 @@ def test_gggateway_catalog_thinking_levels_xhigh_wire_and_1to1_quotas() -> None:
     # Clamping unsupported MINIMAL on gemini-4-neon -> LOW, XHIGH on gemini-4-carbon -> HIGH
     assert gggateway_catalog.clamp_thinking_level("MINIMAL", "gemini-4-neon") == "LOW"
     assert gggateway_catalog.clamp_thinking_level("XHIGH", "gemini-4-carbon") == "HIGH"
-    assert gggateway_catalog.clamp_thinking_level("XHIGH", "gemini-helium") == "XHIGH"
+    assert gggateway_catalog.clamp_thinking_level("XHIGH", "gemini-4-neon") == "XHIGH"
 
     # 2. Wire encoding: XHIGH must encode to JSPB enum code 6 ([1, None, None, 6])
     assert int(ThinkingLevel.XHIGH) == 6
     req = GeminiGenerateContentRequest.model_validate(
-        {"contents": [{"role": "user", "parts": [{"text": "hello helium"}]}]}
+        {"contents": [{"role": "user", "parts": [{"text": "hello 4-neon"}]}]}
     )
-    norm_req = normalize_gemini_request(req, " pg-gemini-helium-xhigh  ")
-    assert norm_req.model == "models/gemini-helium"
+    norm_req = normalize_gemini_request(req, " pg-gemini-4-neon-xhigh  ")
+    assert norm_req.model == "models/gemini-4-neon"
     assert norm_req.generation_config_overrides is not None
     assert norm_req.generation_config_overrides["thinking_config"] == [1, None, None, 6]
 
-    assert gggateway_catalog.built_in_quota_cap("gemini-3.8-flash", "Pro") == (100, 25_000_000)
     for base in ("gemini-3.6-flash", "gemini-3.1-flash-lite", "gemini-robotics-er-2-preview", "gemini-2.5-pro"):
         assert not gggateway_catalog.is_chat_catalog_entry({"id": base, "capabilityCodes": [1]})
         assert gggateway_catalog.built_in_quota_cap(base, "Pro") == (0, 0)
     assert gggateway_catalog.built_in_quota_cap("gemini-4-neon", "Ultra") == (100, 15_000_000)
-    assert gggateway_catalog.built_in_quota_cap("gemini-helium", "Ultra") == (150, 35_000_000)
+    assert gggateway_catalog.built_in_quota_cap("gemini-3.1-pro-preview", "Pro") == (50, 13_000_000)
 
 
 def test_legacy_7_series_sqlite_seamless_migration_to_1to1_pg_entries(tmp_path: Path) -> None:
@@ -90,21 +83,25 @@ def test_legacy_7_series_sqlite_seamless_migration_to_1to1_pg_entries(tmp_path: 
         "INSERT INTO quota_grants (pt_date, window_idx, discord_id, bucket_id, granted_quota, used_valid, status, audit_status, created_at, updated_at) VALUES (?, 1, 'u_mig', '4He', 35, 3, 'active', 'pending', 1, 1)",
         (zy_db.pt_date_key(),),
     )
+    conn.execute("""INSERT INTO model_buckets (id, display_name, match_patterns_json, default_daily_limit,
+        min_claim, max_claim, daily_pool_override, enabled, sort_order, updated_at)
+        VALUES ('4C','Carbon','["carbon"]',25,10,30,150,1,1,1)""")
+    conn.execute("""INSERT INTO quota_grants (pt_date,window_idx,discord_id,bucket_id,granted_quota,
+        used_valid,status,audit_status,created_at,updated_at)
+        VALUES (?,2,'u_mig','4C',20,0,'active','pending',1,1)""", (zy_db.pt_date_key(),))
     conn.commit()
     conn.close()
 
     # Re-open ZyStore -> triggers automatic migration!
     migrated = zy_db.ZyStore(db_file)
     b_ids = [b["id"] for b in migrated.list_buckets()]
-    assert "4He" not in b_ids
-    assert "pg-gemini-helium" in b_ids
-    he_bucket = next(b for b in migrated.list_buckets() if b["id"] == "pg-gemini-helium")
-    assert he_bucket["daily_pool_override"] == 180
-
-    # User's active 4He grant was migrated to `pg-gemini-helium` and accepts `pg-gemini-helium-xhigh`!
-    dec = migrated.acquire_quota_slot(key_u["key_value"], "抗截断-pg-gemini-helium-xhigh")
-    assert dec.allowed is True
-    assert dec.bucket_id == "pg-gemini-helium"
+    assert not {"4C", "4He", "pg-gemini-helium"}.intersection(b_ids)
+    assert "pg-gemini-4-carbon" in b_ids
+    with migrated._connect() as conn:
+        row = conn.execute("SELECT audit_status,status FROM quota_grants WHERE bucket_id='pg-gemini-helium'").fetchone()
+        assert tuple(row) == ("exempt_retired", "expired")
+    dec = migrated.acquire_quota_slot(key_u["key_value"], "pg-gemini-4-carbon-high")
+    assert dec.allowed and dec.bucket_id == "pg-gemini-4-carbon"
     migrated.commit_quota_slot(dec.reservation)
 
 
@@ -261,7 +258,7 @@ def test_flclash_multi_profiles_native_proxy_groups_mode_connections_and_logs(
 ) -> None:
     monkeypatch.setenv("EGG_DATA_DIR", str(tmp_path / "data"))
     mihomo_mgr._SPEED_HISTORY.clear()
-    mihomo_mgr.clear_mihomo_logs()
+    assert mihomo_mgr.clear_mihomo_logs() == {"ok": True, "count": 0}
     fake = _FakeFlClashController()
     monkeypatch.setattr(mihomo_mgr, "_fetch_subscription", fake.get)
 
@@ -347,12 +344,11 @@ rules:
         ok_c, _ = await mihomo_mgr.close_single_connection(fake, "conn-1")  # type: ignore[arg-type]
         assert ok_c is True and fake.closed_ids == ["conn-1"]
 
-        # 6. Logs ring buffer filtering
-        mihomo_mgr._append_log_entry("info", "[TCP] alkalimakersuite-pa.clients6.google.com match DOMAIN-SUFFIX using AI 策略总组[SG-Node-01]")
-        mihomo_mgr._append_log_entry("warning", "[DNS] fallback query timeout")
-        logs_warn = mihomo_mgr.get_mihomo_logs(level="warning")
-        assert logs_warn["count"] == 1
-        assert "DNS" in logs_warn["logs"][0]["payload"]
+        # 6. Legacy clients still get an empty response without a streaming task.
+        assert not hasattr(mihomo_mgr, "_mihomo_log_stream_loop")
+        empty = {"ok": True, "total_buffered": 0, "count": 0, "logs": []}
+        assert mihomo_mgr.get_mihomo_logs() == empty
+        assert mihomo_mgr.get_mihomo_logs(level="warning", search="DNS", limit=1) == empty
 
     asyncio.run(_scenario())
 
@@ -436,11 +432,12 @@ def test_flclash_5_module_workbench_and_gggateway_ui_contracts() -> None:
     from gateway.zy.portal_ui import PORTAL_HTML
 
     assert "FLClash" in ADMIN_ZY_HTML
+    assert "出口代理管家" in ADMIN_ZY_HTML
+    assert "fc-panel-connections" not in ADMIN_ZY_HTML
+    assert "fc-panel-logs" not in ADMIN_ZY_HTML
     for endpoint in (
-        "/__zy/admin/mihomo/test-delay",
+        "/__zy/admin/mihomo/sticky-policy",
         "/__zy/admin/mihomo/profiles",
-        "/__zy/admin/mihomo/connections",
-        "/__zy/admin/mihomo/logs",
         "/__zy/admin/mihomo/services/probe",
         "/__zy/admin/mihomo/override-rules",
     ):
@@ -450,8 +447,6 @@ def test_flclash_5_module_workbench_and_gggateway_ui_contracts() -> None:
     assert "min_interval_sec" in ADMIN_ZY_HTML
     assert "thinking_levels" in ADMIN_ZY_HTML
     assert "-xhigh" in PORTAL_HTML
-    # Verify FlClash 2-column independent accordion & 4-page multi-level portal navigation
-    assert "fc-group-cols" in ADMIN_ZY_HTML and "expandedGroups" in ADMIN_ZY_HTML
     for nav_label in ("开锅摇号", "我的饭票", "酒馆接入", "信誉与申诉"):
         assert nav_label in PORTAL_HTML, f"Missing 4-page portal nav {nav_label}"
     assert "本锅暂无可申配额" in PORTAL_HTML and "lotApplyModal" in PORTAL_HTML
@@ -500,50 +495,22 @@ def test_round5_manual_key_deduction_rollover_bonus_pot_and_easter_egg(tmp_path:
     store = zy_db.ZyStore(db_file)
     assert store.get_lottery_config()["pool_safety_ratio"] == 1.0
 
-    # Configure 8-account-like caps: 4-carbon=150, 4-neon=450, 3.1-pro=450
-    store.set_settings(
-        {
-            "upstream_bucket_caps_json": json.dumps(
-                {
-                    "pg-gemini-4-carbon": 150,
-                    "pg-gemini-4-neon": 450,
-                    "pg-gemini-3.1-pro-preview": 450,
-                    "pg-gemini-3.8-flash": 100,
-                }
-            )
-        }
-    )
-    store.upsert_bucket("pg-gemini-3.8-flash", min_claim=10, max_claim=30, daily_pool_override=100)
-
-    # 2. Permanent manual key deducts ONLY configured buckets (4-carbon: 25, 4-neon: 25), leaving 3.1-pro untouched at 450
-    mkey = store.create_manual_key(
-        name="owner-perm",
-        bucket_limits_override={"pg-gemini-4-carbon": 25, "pg-gemini-4-neon": 25, "pg-gemini-3.1-pro-preview": 0},
-    )
+    store.upsert_bucket("pg-gemini-4-carbon", daily_pool_override=150)
+    store.upsert_bucket("pg-gemini-4-neon", daily_pool_override=100)
     # BJT 2026-12-19 16:05 (UTC 08:05) -> Window 1 open
     w1_open = datetime(2026, 12, 19, 8, 5, 0, tzinfo=timezone.utc).timestamp()
     st1 = store.get_portal_lottery_state(now=w1_open)
     pmap1 = {p["id"]: p for p in st1["pools"]}
     assert pmap1["pg-gemini-4-carbon"]["raw_upstream_cap"] == 150
-    assert pmap1["pg-gemini-4-carbon"]["manual_reserved_quota"] == 25
-    assert pmap1["pg-gemini-4-carbon"]["daily_pool_total"] == 125
-    # floor(125 * 0.25) = 31 for Pot 1!
-    assert pmap1["pg-gemini-4-carbon"]["window_pool_available"] == 31
-    assert pmap1["pg-gemini-4-neon"]["daily_pool_total"] == 425
-    assert pmap1["pg-gemini-3.1-pro-preview"]["daily_pool_total"] == 450
-
-    # Disabling manual key restores full 150 ceiling immediately; re-enabling deducts 25 again
-    store.update_key(mkey["id"], {"enabled": False})
-    assert {p["id"]: p for p in store.get_portal_lottery_state(now=w1_open)["pools"]}["pg-gemini-4-carbon"]["daily_pool_total"] == 150
-    store.update_key(mkey["id"], {"enabled": True})
-    assert {p["id"]: p for p in store.get_portal_lottery_state(now=w1_open)["pools"]}["pg-gemini-4-carbon"]["daily_pool_total"] == 125
-
-    # 3. Progressive rollover + early return + Temporary Bonus Pot R between Pot 1 (16:00) and Pot 2 (20:00) on 3.8-flash (T=100, S=25)
+    assert pmap1["pg-gemini-4-carbon"]["daily_pool_total"] == 150
+    assert pmap1["pg-gemini-4-carbon"]["window_pool_available"] == 37
+    assert pmap1["pg-gemini-4-neon"]["window_pool_available"] == 25
+    assert len(st1["windows"]) == 4
     for idx, uid in enumerate(("u1", "u2", "u3", "u4", "u5"), start=1):
         store.issue_or_get_discord_key(discord_id=f"90000{idx}", username=uid, global_name=f"Member{idx}")
 
     # Pot 1 (16:05 BJT): pool=25. u1 claims 20 -> 5 left; then u1 returns remaining 5 early (used 15, returned 5) -> A = 5 + 5 = 10!
-    store.submit_or_update_lottery_application("900001", "pg-gemini-3.8-flash", 20, now=w1_open)
+    store.submit_or_update_lottery_application("900001", "pg-gemini-4-neon", 20, now=w1_open)
     w1_close = datetime(2026, 12, 19, 8, 35, 0, tzinfo=timezone.utc).timestamp()
     store.tick_lottery_and_audits(now=w1_close)
     with store._connect() as conn:
@@ -556,37 +523,37 @@ def test_round5_manual_key_deduction_rollover_bonus_pot_and_easter_egg(tmp_path:
     r_open = datetime(2026, 12, 19, 10, 0, 0, tzinfo=timezone.utc).timestamp()
     store.admin_open_bonus_window(duration_minutes=30, label="临时加开R", now=r_open)
     st_r = store.get_portal_lottery_state(now=r_open + 10)
-    flash_r = {p["id"]: p for p in st_r["pools"]}["pg-gemini-3.8-flash"]
-    assert flash_r["window_pool_available"] == 35 and flash_r["rollover_from_prev"] == 10
+    neon_r = {p["id"]: p for p in st_r["pools"]}["pg-gemini-4-neon"]
+    assert neon_r["window_pool_available"] == 35 and neon_r["rollover_from_prev"] == 10
     # u2 wins 30 in R -> leaves F = 5!
-    store.submit_or_update_lottery_application("900002", "pg-gemini-3.8-flash", 30, now=r_open + 10)
+    store.submit_or_update_lottery_application("900002", "pg-gemini-4-neon", 30, now=r_open + 10)
     store.tick_lottery_and_audits(now=r_open + 35 * 60)
 
     # Pot 2 (20:05 BJT, UTC 12:05): gets 25% + F = 25 + 5 = 30! u3 wins 30 -> leaves B = 0
     w2_open = datetime(2026, 12, 19, 12, 5, 0, tzinfo=timezone.utc).timestamp()
-    flash_2 = {p["id"]: p for p in store.get_portal_lottery_state(now=w2_open)["pools"]}["pg-gemini-3.8-flash"]
-    assert flash_2["window_pool_available"] == 30 and flash_2["rollover_from_prev"] == 5
-    store.submit_or_update_lottery_application("900003", "pg-gemini-3.8-flash", 30, now=w2_open)
+    neon_2 = {p["id"]: p for p in store.get_portal_lottery_state(now=w2_open)["pools"]}["pg-gemini-4-neon"]
+    assert neon_2["window_pool_available"] == 30 and neon_2["rollover_from_prev"] == 5
+    store.submit_or_update_lottery_application("900003", "pg-gemini-4-neon", 30, now=w2_open)
     store.tick_lottery_and_audits(now=w2_open + 30 * 60)
 
     # Pot 3 (00:05 BJT next calendar day, UTC 16:05): gets 4th 25% chunk + B = 25 + 0 = 25! Nobody applies -> leaves C = 25
     w3_open = datetime(2026, 12, 19, 16, 5, 0, tzinfo=timezone.utc).timestamp()
-    flash_3 = {p["id"]: p for p in store.get_portal_lottery_state(now=w3_open)["pools"]}["pg-gemini-3.8-flash"]
-    assert flash_3["window_pool_available"] == 25
+    neon_3 = {p["id"]: p for p in store.get_portal_lottery_state(now=w3_open)["pools"]}["pg-gemini-4-neon"]
+    assert neon_3["window_pool_available"] == 25
     store.tick_lottery_and_audits(now=w3_open + 30 * 60)
 
     # Pot 4 (10:05 BJT, UTC 2026-12-20 02:05): total ceiling 100 was already unlocked (15 + 30 + 30 + 25 = 100), so Pot 4 draws remaining all = C = 25 (no over-issuance!)
     # AND test Easter-Egg Lucky Draw:
-    # - On pg-gemini-3.8-flash (pool=25): u4 applies 15 (wins 15), u5 applies 20 (loses normal draw because 10 < 20, then wins remaining 10 as Priority-1 Easter Egg!)
-    # - On pg-gemini-4-carbon (pool=125, max_claim=30): u1 applies 20 (wins 20 normal -> 105 left; since u4 & u5 & u1 all hold grants now, Priority-3 gives u1 +30 Easter-Egg add-on meal!)
+    # Neon splits 25 between one regular winner and one lucky loser.
+    # Carbon has room for an additional 30 calls for its sole winner.
     w4_open = datetime(2026, 12, 20, 2, 5, 0, tzinfo=timezone.utc).timestamp()
     st4 = store.get_portal_lottery_state(now=w4_open)
     pmap4 = {p["id"]: p for p in st4["pools"]}
-    assert pmap4["pg-gemini-3.8-flash"]["window_pool_available"] == 25
-    assert pmap4["pg-gemini-4-carbon"]["window_pool_available"] == 125
+    assert pmap4["pg-gemini-4-neon"]["window_pool_available"] == 25
+    assert pmap4["pg-gemini-4-carbon"]["window_pool_available"] == 150
 
-    store.submit_or_update_lottery_application("900004", "pg-gemini-3.8-flash", 15, now=w4_open)
-    store.submit_or_update_lottery_application("900005", "pg-gemini-3.8-flash", 20, now=w4_open)
+    store.submit_or_update_lottery_application("900004", "pg-gemini-4-neon", 15, now=w4_open)
+    store.submit_or_update_lottery_application("900005", "pg-gemini-4-neon", 20, now=w4_open)
     store.submit_or_update_lottery_application("900001", "pg-gemini-4-carbon", 20, now=w4_open)
 
     w4_close = datetime(2026, 12, 20, 2, 35, 0, tzinfo=timezone.utc).timestamp()
@@ -597,7 +564,7 @@ def test_round5_manual_key_deduction_rollover_bonus_pot_and_easter_egg(tmp_path:
     assert all(p["block_reason"] == "day_settled" and p["can_apply"] is False for p in st_after["pools"])
     u5_grant = st_after["my_status"]["active_grant"]
     assert u5_grant is not None
-    # One of u4/u5 won normal draw and the other won the remaining flash pool via Priority-1 Easter Egg!
+    # One of u4/u5 won normal draw and the other won the remaining Neon pool via Priority-1 Easter Egg!
     st_u4 = store.get_portal_lottery_state("900004", now=w4_close + 60)
     u4_grant = st_u4["my_status"]["active_grant"]
     assert u4_grant is not None
@@ -609,10 +576,13 @@ def test_round5_manual_key_deduction_rollover_bonus_pot_and_easter_egg(tmp_path:
     u1_grant = st_u1["my_status"]["active_grant"]
     assert u1_grant["granted_quota"] == 50 and u1_grant["easter_egg_quota"] == 30
 
-    # Arena bulletin highlights Easter-Egg winners
-    arena = store.get_lottery_arena("900005", now=w4_close + 60)
-    tags = {p["highlight_tag"] for p in arena["latest_settlement"]["participants"] if p["is_easter_egg"]}
-    assert "彩蛋" in tags and "彩蛋加餐" in tags
+    assert "latest_settlement" not in store.get_lottery_arena("900005", now=w4_close + 60)
+    for state in (st_u1, st_u4, st_after):
+        status = state["my_status"]
+        notice = status["latest_win_notice"]
+        assert notice["window_idx"] == 4 and notice["settled_at"] == w4_close
+        for field in ("bucket_id", "granted_quota", "easter_egg_quota"):
+            assert notice[field] == status["active_grant"][field]
 
     # Next PT day (BJT 16:05): Easter-Egg winner with 0 calls gets ZERO waste penalty; u1 using 20/20 normal (0/30 add-on) also gets ZERO penalty!
     with store._connect() as conn:
@@ -682,9 +652,10 @@ def test_round6_dbsc_disable_osid_domain_passthrough_and_clean_v1_models(tmp_pat
     assert "OSID" not in rpc_cookies and "__Secure-OSID" not in rpc_cookies and "LSID" not in rpc_cookies
     assert rpc_cookies["SAPISID"] == "sap_1" and rpc_cookies["SIDCC"] == "sidcc_new"
 
-    # 3. Clean 1:1 /v1/models for BOTH manual keys and Discord keys (Option 1A)
+    # Only clean flagship IDs should appear for a Discord member.
     store = zy_db.reset_store_for_test(tmp_path / "clean_models.db")
-    manual_k = store.create_manual_key(name="自用")
+    _, member_key = store.issue_or_get_discord_key(discord_id="610001", username="member")
+    store.grant_direct_ticket("610001", "pg-gemini-4-carbon", 5)
 
     class _NoisyUpstream:
         async def aclose(self):
@@ -701,6 +672,9 @@ def test_round6_dbsc_disable_osid_domain_passthrough_and_clean_v1_models(tmp_pat
                     {"id": "抗截断-pg-gemini-4-carbon", "object": "model", "owned_by": "google-aistudio-playground"},
                     {"id": "流式扛截断-pg-gemini-4-carbon", "object": "model", "owned_by": "google-aistudio-playground"},
                     {"id": "pg-gemini-4-carbon-缓存", "object": "model", "owned_by": "gateway-cache"},
+                    {"id": "pg-gemini-4-neon", "object": "model", "owned_by": "google-aistudio-playground"},
+                    {"id": "pg-gemini-3.1-pro-preview", "object": "model", "owned_by": "google-aistudio-playground"},
+                    {"id": "pg-gemini-helium", "object": "model", "owned_by": "google-aistudio-playground"},
                     {"id": "pg-gemini-4-hydrogen", "object": "model", "owned_by": "google-aistudio-playground"},
                     {"id": "pg-gemini-3.8-flash", "object": "model", "owned_by": "google-aistudio-playground"},
                     {"id": "查询额度", "object": "model", "owned_by": "egg-relay"},
@@ -710,10 +684,10 @@ def test_round6_dbsc_disable_osid_domain_passthrough_and_clean_v1_models(tmp_pat
 
     with TestClient(gw.app) as client:
         monkeypatch.setattr(gw, "_client", _NoisyUpstream())
-        resp = client.get("/v1/models", headers={"Authorization": f"Bearer {manual_k['key_value']}"})
+        resp = client.get("/v1/models", headers={"Authorization": f"Bearer {member_key['key_value']}"})
         assert resp.status_code == 200
         ids = [m["id"] for m in resp.json()["data"]]
-        assert ids == ["pg-gemini-4-carbon", "pg-gemini-4-hydrogen", "pg-gemini-3.8-flash"]
+        assert ids == ["pg-gemini-4-carbon", "pg-gemini-4-neon", "pg-gemini-3.1-pro-preview"]
 
 
 def test_round7_warm_service_probe_rtt_and_manual_loopback_ua_exemption(tmp_path: Path) -> None:
@@ -750,25 +724,17 @@ def test_round7_warm_service_probe_rtt_and_manual_loopback_ua_exemption(tmp_path
     assert gem["delay_ms"] < 60
     mihomo_mgr.clear_service_probe_cache()
 
-    # 2. Manual keys & local loopback ops checks do NOT pollute community observed_user_agents,
-    #    while external Discord community keys are still audited and delete_observed_ua tombstones cleanly.
     store = zy_db.ZyStore(tmp_path / "ua_exempt.db")
-    mkey = store.create_manual_key(name="自用")
-    _, dkey = store.issue_or_get_discord_key(discord_id="777001", username="member1")
-
-    v_manual = store.check_and_record_client_ua(mkey, "Python-urllib/3.12", client_ip="203.0.113.5")
-    assert v_manual.allowed is True and v_manual.flagged is False
-    v_loopback = store.check_and_record_client_ua(dkey, "Python-urllib/3.12", client_ip="127.0.0.1")
-    assert v_loopback.allowed is True and v_loopback.flagged is False
-    assert store.get_model_security_overview()["observed_uas"] == []
-    assert store.get_discord_user("777001")["ua_flag_count"] == 0
-
-    # External community request with Python-urllib IS flagged & recorded
-    v_ext = store.check_and_record_client_ua(dkey, "Python-urllib/3.12", client_ip="198.51.100.88")
-    assert v_ext.flagged is True
-    assert [x["user_agent"] for x in store.get_model_security_overview()["observed_uas"]] == ["Python-urllib/3.12"]
-    assert store.delete_observed_ua("Python-urllib/3.12") is True
-    assert store.get_model_security_overview()["observed_uas"] == []
+    _, key = store.issue_or_get_discord_key(discord_id="777001", username="member1")
+    store.grant_direct_ticket("777001", "pg-gemini-4-carbon", 5)
+    local = store.check_non_gen_key_access(key, client_ua="Python-urllib/3.12", client_ip="127.0.0.1")
+    assert local[:2] == (True, 200)
+    assert store.get_discord_user("777001")["code_strike_count"] == 0
+    external = store.check_non_gen_key_access(key, client_ua="Python-urllib/3.12", client_ip="198.51.100.88")
+    assert external[:3] == (False, 403, "coding_client_blocked")
+    assert store.get_discord_user("777001")["code_strike_count"] == 1
+    with store._connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM observed_user_agents").fetchone()[0] == 0
 
 
 def test_round8_ultra_tier_protection_concurrency_slot_401_guard_and_hot_reload(
@@ -853,7 +819,7 @@ def test_round8_ultra_tier_protection_concurrency_slot_401_guard_and_hot_reload(
     async def _scenario() -> None:
         await svc.activate_account(ultra.id, session)
 
-        # 1. Ultra dedicated to 4-carbon; 4-neon & 3.8-flash prefer Pro accounts and spread by in-flight count!
+        # 1. Ultra dedicated to 4-carbon; 4-neon & 3.1-pro-preview prefer Pro accounts and spread by in-flight count!
         c_carbon = await rotator.get_next_account(model="gemini-4-carbon")
         assert c_carbon is not None and c_carbon.id == ultra.id
 
@@ -926,13 +892,13 @@ def test_round8_ultra_tier_protection_concurrency_slot_401_guard_and_hot_reload(
         assert u_st is not None and u_st.session_expired is False
 
         # 5. Level 3 retries once with a fresh signer, then expires the failed account.
-        pro2_ctx = await account_orchestrator.ensure_active_account(0, model="gemini-3.8-flash")
+        pro2_ctx = await account_orchestrator.ensure_active_account(0, model="gemini-3.1-pro-preview")
         assert pro2_ctx is not None
         _, target_403_id = gemini._request_account(pro2_ctx)
         assert target_403_id in {pro1.id, pro2.id}
         mgr = gemini.Auth403RetryManager()
         err_403 = AuthError("HTTP 403: The caller does not have permission")
-        options = dict(model="gemini-3.8-flash", client=client, request_ctx=pro2_ctx)
+        options = dict(model="gemini-3.1-pro-preview", client=client, request_ctx=pro2_ctx)
         assert await mgr.handle_403(err_403, **options) is True
         assert mgr.force_recreate_signer and mgr.pinned_ctx is pro2_ctx
         assert not rotator.get_account_stats(target_403_id).session_expired
@@ -940,9 +906,9 @@ def test_round8_ultra_tier_protection_concurrency_slot_401_guard_and_hot_reload(
         assert not mgr.force_recreate_signer
         assert rotator.get_account_stats(target_403_id).session_expired
         assert svc.get_active_account().id != target_403_id
-        assert not rotator.is_account_available(target_403_id, "gemini-3.8-flash")
+        assert not rotator.is_account_available(target_403_id, "gemini-3.1-pro-preview")
         rotator.clear_cooldown(target_403_id, clear_auth_flags=True)
-        assert rotator.is_account_available(target_403_id, "gemini-3.8-flash") is True
+        assert rotator.is_account_available(target_403_id, "gemini-3.1-pro-preview") is True
 
         # 6. reload_accounts revives stale session_expired account & prunes orphan waa_workers
         rotator.record_session_expired(pro1.id)
@@ -990,17 +956,14 @@ def test_round9_v106_six_models_capacity_round_robin_and_geo_headers(
     from aistudio_api.infrastructure.gateway import model_defaults
     from aistudio_api.infrastructure.waa import daemon as waa_daemon
 
-    # 1. Strictly 6 approved core models across catalog, buckets, and Admin UI
-    expected_6 = [
+    # 1. Strictly 3 approved core models across catalog, buckets, and Admin UI
+    expected_3 = [
         "pg-gemini-4-carbon",
         "pg-gemini-4-neon",
         "pg-gemini-3.1-pro-preview",
-        "pg-gemini-4-hydrogen",
-        "pg-gemini-helium",
-        "pg-gemini-3.8-flash",
     ]
-    assert [s.pg_id for s in gggateway_catalog.GGGATEWAY_BASE_MODELS] == expected_6
-    assert [b["id"] for b in zy_buckets.DEFAULT_MODEL_BUCKETS] == expected_6
+    assert [s.pg_id for s in gggateway_catalog.GGGATEWAY_BASE_MODELS] == expected_3
+    assert [b["id"] for b in zy_buckets.DEFAULT_MODEL_BUCKETS] == expected_3
     for retired in ("gemini-3.6-flash", "gemini-3-flash-preview", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-robotics-er-2-preview"):
         assert gggateway_catalog.is_excluded_upstream_model(retired) is True
         assert f"pg-{retired}" not in ADMIN_ZY_HTML
@@ -1010,12 +973,13 @@ def test_round9_v106_six_models_capacity_round_robin_and_geo_headers(
     # 2. Existing DB migration retires 4 small models, exempts grants from midnight waste audit, and blocks API calls
     db_path = tmp_path / "v106_retire.db"
     store = zy_db.reset_store_for_test(db_path)
-    assert [b["id"] for b in store.list_buckets()] == expected_6
-    mkey = store.create_manual_key(name="tester")
+    assert [b["id"] for b in store.list_buckets()] == expected_3
+    store.set_settings({"admin_discord_id": "910001"})
+    _, mkey = store.issue_or_get_discord_key(discord_id="910001", username="tester")
     dec_retired = store.acquire_quota_slot(mkey["key_value"], "pg-gemini-3.6-flash")
     assert dec_retired.allowed is False
     assert "已下架" in dec_retired.message
-    dec_ok = store.acquire_quota_slot(mkey["key_value"], "pg-gemini-3.8-flash")
+    dec_ok = store.acquire_quota_slot(mkey["key_value"], "pg-gemini-4-carbon")
     assert dec_ok.allowed is True
 
     # 3. Geo-profile & Firefox 152 XHR header alignment (TW proxy -> Asia/Taipei + zh-TW + Sec-Fetch-*)
@@ -1194,28 +1158,22 @@ def test_round10_v107_anti_dbsc_dynamic_rotate_and_maintenance_close(
     assert seen_bodies == ['[null, "3391827364519283746"]']
     assert cookies["__Secure-1PSIDTS"] == "fresh_ts_val"
 
-    # Verify Technical Maintenance Close blocks Discord community keys & exempts pending grants while allowing manual admin keys
+    # Verify Technical Maintenance Close blocks Discord community keys & exempts pending grants while allowing Discord admin keys
     store = zy_db.ZyStore(tmp_path / "maint.db")
-    mkey = store.create_manual_key(name="自用")
+    store.set_settings({"admin_discord_id": "999002"})
+    _, admin_key = store.issue_or_get_discord_key(discord_id="999002", username="admin")
     _, dkey = store.issue_or_get_discord_key(discord_id="999001", username="member_maint")
     with store._connect() as conn:
         conn.execute(
-            "INSERT INTO quota_grants (pt_date, window_idx, discord_id, bucket_id, granted_quota, used_valid, status, audit_status, created_at, updated_at) VALUES ('2026-12-20', 1, '999001', 'pg-gemini-3.8-flash', 40, 0, 'active', 'pending', 1, 1)"
+            "INSERT INTO quota_grants (pt_date, window_idx, discord_id, bucket_id, granted_quota, used_valid, status, audit_status, created_at, updated_at) VALUES ('2026-12-20', 1, '999001', 'pg-gemini-4-carbon', 40, 0, 'active', 'pending', 1, 1)"
         )
         conn.commit()
     store.set_settings({"site_maintenance_closed": "1"})
     assert store.is_maintenance_closed() is True
-    dec_discord = store.acquire_quota_slot(dkey["key_value"], "pg-gemini-3.8-flash")
+    dec_discord = store.acquire_quota_slot(dkey["key_value"], "pg-gemini-4-carbon")
     assert dec_discord.allowed is False and dec_discord.status_code == 503 and dec_discord.error_type == "site_maintenance"
-    dec_manual = store.acquire_quota_slot(mkey["key_value"], "pg-gemini-3.8-flash")
-    assert dec_manual.allowed is True
+    dec_admin = store.acquire_quota_slot(admin_key["key_value"], "pg-gemini-4-carbon")
+    assert dec_admin.allowed is True
     with store._connect() as conn:
         audit_st = conn.execute("SELECT audit_status FROM quota_grants WHERE discord_id='999001'").fetchone()[0]
     assert audit_st == "exempt_outage"
-
-
-
-
-
-
-
