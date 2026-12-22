@@ -327,13 +327,13 @@ async def _probe_pong(
             failure = None
             try:
                 prepared = await client.prepare_request(
-                    prompt="Reply with exact word PONG only.", model=model, max_tokens=16, ctx=ctx
+                    prompt="Reply with exact word PONG only.", model=model, max_tokens=512, ctx=ctx
                 )
                 if not current():
                     raise StaleSessionError("节点角色或账号凭据已变更")
                 output = await client.generate_content(model=model, prepared=prepared)
                 reply = output.text.strip()
-                if reply.strip(" .!\n\r\t\"'").upper() != "PONG":
+                if "PONG" not in reply.upper():
                     raise TransportError("测活未收到预期回复 PONG")
             except Exception as exc:
                 failure = exc

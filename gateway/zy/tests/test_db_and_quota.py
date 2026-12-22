@@ -124,6 +124,28 @@ def test_default_buckets_and_model_matching(tmp_path: Path) -> None:
     assert is_model_allowed("gemini-4-carbon-high", ["gemini-4-carbon"], buckets) is True
 
 
+def test_init_db_retires_pg_general(tmp_path: Path) -> None:
+    db_path = tmp_path / "egg.db"
+    store = ZyStore(db_path)
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.executescript("""
+            INSERT INTO model_buckets (id, display_name) VALUES ('pg-general', 'General');
+            INSERT INTO quota_grants (pt_date, window_idx, discord_id, bucket_id, granted_quota)
+            VALUES ('2026-12-01', 1, '1001', 'pg-general', 10);
+            INSERT INTO lottery_applications (pt_date, window_idx, discord_id, bucket_id, requested_quota)
+            VALUES ('2026-12-01', 2, '1002', 'pg-general', 10);
+        """)
+        store._init_db()
+
+        assert conn.execute("SELECT 1 FROM model_buckets WHERE id='pg-general'").fetchone() is None
+        assert conn.execute(
+            "SELECT audit_status, status FROM quota_grants WHERE bucket_id='pg-general'"
+        ).fetchone() == ("exempt_retired", "expired")
+        assert conn.execute(
+            "SELECT status FROM lottery_applications WHERE bucket_id='pg-general'"
+        ).fetchone() == ("cancelled",)
+
+
 def test_discord_key_rotation_preserves_daily_usage(tmp_path: Path) -> None:
     store = ZyStore(tmp_path / "egg.db")
     user, key1 = store.issue_or_get_discord_key(

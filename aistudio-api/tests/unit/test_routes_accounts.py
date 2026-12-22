@@ -336,20 +336,32 @@ async def test_probe_pong_success(pong_client, state):
         rotator.record_rate_limited("acc_1", model, reset_seconds=600)
     before = rotator.get_account_rows()["acc_1"]
     assert before["health_state"] == state
-    if state != "healthy":
-        pong_client.generate_content.return_value.text = ' "PoNg!"\n'
+    reply = "Sure, PoNg." if state == "healthy" else ' "PoNg!"\n'
+    pong_client.generate_content.return_value.text = reply
     async with _client() as client:
         response = await client.post("/api/accounts/acc_1/probe-pong")
     assert response.status_code == 200
     result = response.json()
     assert result["ok"] is True and result["status_code"] == 200
+    assert result["reply"] == reply.strip()
     assert result["health_state"] == "healthy"
     assert stats.last_auth_verified_at > 123.0
     assert not stats.session_expired_reason
     after = rotator.get_account_rows()["acc_1"]
     assert after["today_total_requests"] == before["today_total_requests"] > 0
     assert after["today_total_tokens"] == before["today_total_tokens"]
+    pong_client.prepare_request.assert_awaited_once()
+    assert pong_client.prepare_request.await_args.kwargs["max_tokens"] == 512
     pong_client.generate_content.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_probe_pong_rejects_missing_pong(pong_client):
+    pong_client.generate_content.return_value.text = "Sure, PING."
+    async with _client() as client:
+        result = (await client.post("/api/accounts/acc_1/probe-pong")).json()
+    assert result["ok"] is False
+    assert result["error"] == "测活未收到预期回复 PONG"
 
 
 @pytest.mark.asyncio
