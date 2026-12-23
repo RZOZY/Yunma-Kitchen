@@ -51,12 +51,8 @@ def test_announcements(store, admin, method):
     store.set_settings({"site_announcement": "legacy"})
     assert admin.post(ADMIN + "settings", json={"site_announcements_json": []}).json()["ok"]
     assert store.get_setting("site_announcement") == ""
-    assert admin.post(ADMIN + "mock-sandbox", json={"enabled": True}).json()["enabled"]
-    body["site_tagline"] = " mock "
-    mock = admin.request(method, path, json=body).json()
-    assert mock["ok"] and mock["mock_sandbox"] and mock["site_tagline"] == "mock"
-    assert mock["message"] == "假人沙盒演练成功（零写库保护中）"
-    assert mock["announcements"][0]["text"] == "hello"
+    assert admin.post("/__zy/admin/mock-sandbox").status_code == 404
+    assert admin.post("/api/portal/mock-sandbox").status_code == 404
     assert store.get_setting("site_tagline") == "hi"
     assert store.get_setting("site_announcements_json") == "[]"
 
@@ -96,9 +92,11 @@ def test_cycle_and_validation(store, admin, key):
     assert old["status"] == "returned" and old["returned_eligible"] == 20
 
 
-def test_cross_day(store, admin, key, monkeypatch):
+def test_cross_day(store, request, key, monkeypatch):
     boundary = db.next_pt_midnight_ts(time.time())
     monkeypatch.setattr(time, "time", lambda: boundary - 60)
+    # Authenticate after advancing the clock so the admin session cannot expire mid-test.
+    admin = request.getfixturevalue("admin")
     grant = issue(admin, expire_mode="custom", duration_minutes=3).json()["grant"]
     assert grant["expires_at"] == boundary + 120
     ts = boundary + 1

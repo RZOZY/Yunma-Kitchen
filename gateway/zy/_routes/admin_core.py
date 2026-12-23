@@ -7,9 +7,9 @@ from typing import Any
 from fastapi import APIRouter, Request
 from fastapi.responses import Response
 
-from .. import mock_sandbox as sandbox, routes
+from .. import routes
 from ..request_origin import _origin_key
-from .context import RouteContext, sandbox_control
+from .context import RouteContext
 
 
 def _validate_site_settings(store, updates: dict[str, Any]) -> list[dict[str, Any]] | None:
@@ -29,23 +29,6 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
     # ==================================================================
     # 2. Unified Yunma-Kitchen Admin Console & APIs
     # ==================================================================
-
-    def guard_sandbox_write(request: Request):
-        deny = deps.require_admin_api(request)
-        if deny is not None:
-            return deny
-        if routes.get_store().mock_sandbox_enabled:
-            return {"ok": True, "mock_sandbox": True, "deleted": 0, "processed": 1, "succeeded": 1,
-                    "failed": 0, "results": [], "message": "假人沙盒演练成功（零写库保护中）"}
-        return None
-
-    @router.get("/__zy/admin/mock-sandbox")
-    @router.post("/__zy/admin/mock-sandbox")
-    async def admin_mock_sandbox(request: Request) -> Any:
-        deny = deps.require_admin_api(request)
-        if deny is not None:
-            return deny
-        return await sandbox_control(request, routes.get_store())
 
     @router.get("/admin/zy", response_class=routes.HTMLResponse)
     async def admin_zy_page(request: Request) -> Response:
@@ -101,7 +84,6 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             return deny
         client = deps.get_http_client()
         store = routes.get_store()
-        preview = store.mock_sandbox_enabled
         services = (
             await routes.vps_monitor.check_services_health(
                 client,
@@ -113,8 +95,8 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         )
         peer = store.peer
         peer.local_services = services
-        local = await routes.asyncio.to_thread(routes.vps_monitor.local_telemetry, store, sample=not preview)
-        matrix = await deps.fetch_upstream_matrix(sync_caps=not preview)
+        local = await routes.asyncio.to_thread(routes.vps_monitor.local_telemetry, store, sample=True)
+        matrix = await deps.fetch_upstream_matrix(sync_caps=True)
         remote = peer.remote_telemetry
         if peer.enabled and not remote:
             try:
@@ -140,9 +122,8 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             node["tunnel_state"] = peer.tunnel_state if node["is_current"] else remote.get("tunnel_state")
         nodes.sort(key=lambda n: not n["is_primary"])
         return {"vps": local["vps"], "services": services, "nodes": nodes,
-                "summary": sandbox.build_mock_dashboard_summary() if preview else store.get_dashboard_summary(),
-                "peer_sync": peer.status(), "matrix": matrix,
-                **(sandbox.markers(store.mock_portal_scene) if preview else {})}
+                "summary": store.get_dashboard_summary(),
+                "peer_sync": peer.status(), "matrix": matrix}
 
     @router.post("/__zy/admin/cluster/primary")
     async def admin_cluster_primary(request: Request):
@@ -198,8 +179,6 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         if state not in ("all", "normal", "risk", "banned"):
             return routes.JSONResponse({"detail": "未知的用户状态"}, status_code=400)
         store = routes.get_store()
-        if store.mock_sandbox_enabled:
-            return sandbox.build_mock_keys_overview(store, state=state, role_id=role_id, q=q)
         return store.keys_overview(state, role_id, q)
 
     @router.get("/__zy/admin/primary-roles")
@@ -253,8 +232,6 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         if deny is not None:
             return deny
         store = routes.get_store()
-        if store.mock_sandbox_enabled:
-            return sandbox.build_mock_lottery_activity(store)
         await deps.fetch_upstream_matrix()
         return store.get_admin_lottery_activity()
 
@@ -277,8 +254,8 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
 
     @router.post("/__zy/admin/lottery/windows/{window_idx}/action")
     async def admin_window_action(request: Request, window_idx: int) -> Any:
-        if (response := guard_sandbox_write(request)) is not None:
-            return response
+        if (deny := deps.require_admin_api(request)) is not None:
+            return deny
         try:
             body = await request.json()
             if not isinstance(body, dict):
@@ -293,8 +270,8 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
 
     @router.post("/__zy/admin/lottery/bonus-window")
     async def admin_lottery_bonus_window(request: Request) -> Any:
-        if (response := guard_sandbox_write(request)) is not None:
-            return response
+        if (deny := deps.require_admin_api(request)) is not None:
+            return deny
         body = await request.json() if (await request.body()) else {}
         mins = int((body or {}).get("duration_minutes") or 30)
         label = str((body or {}).get("label") or "临时加开").strip()
@@ -306,8 +283,8 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
 
     @router.post("/__zy/admin/lottery/settle-now")
     async def admin_lottery_settle_now(request: Request) -> Any:
-        if (response := guard_sandbox_write(request)) is not None:
-            return response
+        if (deny := deps.require_admin_api(request)) is not None:
+            return deny
         try:
             await routes.get_store().peer.pull(quick=True, before_draw=True)
             return routes.get_store().admin_force_settle_open_window()
@@ -316,8 +293,8 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
 
     @router.post("/__zy/admin/lottery/grant-direct")
     async def admin_lottery_grant_direct(request: Request) -> Any:
-        if (response := guard_sandbox_write(request)) is not None:
-            return response
+        if (deny := deps.require_admin_api(request)) is not None:
+            return deny
         try:
             body = await request.json()
             if not isinstance(body, dict):
@@ -353,14 +330,12 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         if deny is not None:
             return deny
         store = routes.get_store()
-        if store.mock_sandbox_enabled:
-            return sandbox.build_mock_appeals(store, status=status)
         return {"ok": True, "items": store.list_penalty_appeals(status=status)}
 
     @router.post("/__zy/admin/appeals/{appeal_id}/resolve")
     async def admin_resolve_appeal(request: Request, appeal_id: int) -> Any:
-        if (response := guard_sandbox_write(request)) is not None:
-            return response
+        if (deny := deps.require_admin_api(request)) is not None:
+            return deny
         body = await request.json()
         try:
             return routes.get_store().resolve_penalty_appeal(
@@ -399,8 +374,8 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
 
     @router.post("/__zy/admin/discord-users/batch")
     async def admin_batch_users(request: Request) -> Any:
-        if (response := guard_sandbox_write(request)) is not None:
-            return response
+        if (deny := deps.require_admin_api(request)) is not None:
+            return deny
         try:
             body = await request.json()
         except ValueError:
@@ -459,8 +434,8 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
 
     @router.patch("/__zy/admin/discord-users/{discord_id}")
     async def admin_patch_discord_user(request: Request, discord_id: str) -> Any:
-        if (response := guard_sandbox_write(request)) is not None:
-            return response
+        if (deny := deps.require_admin_api(request)) is not None:
+            return deny
         body = await request.json()
         updated = routes.get_store().update_discord_user(discord_id, body or {})
         if not updated:
@@ -470,8 +445,8 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
 
     @router.post("/__zy/admin/discord-users/{discord_id}/reverify")
     async def admin_reverify_discord_user(request: Request, discord_id: str) -> Any:
-        if (response := guard_sandbox_write(request)) is not None:
-            return response
+        if (deny := deps.require_admin_api(request)) is not None:
+            return deny
         client = deps.get_http_client()
         if client is None:
             return routes.JSONResponse({"detail": "HTTP 客户端尚未就绪"}, status_code=503)
@@ -501,8 +476,6 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         if deny is not None:
             return deny
         store = routes.get_store()
-        if store.mock_sandbox_enabled:
-            return sandbox.build_mock_model_security(store)
         return store.get_model_security_overview()
 
     @router.post("/__zy/admin/model-security/policy")
@@ -551,8 +524,8 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
 
     @router.post("/__zy/admin/model-security/users/{discord_id}/action")
     async def admin_model_security_user_action(request: Request, discord_id: str) -> Any:
-        if (response := guard_sandbox_write(request)) is not None:
-            return response
+        if (deny := deps.require_admin_api(request)) is not None:
+            return deny
         body = await request.json()
         action = str((body or {}).get("action") or "").strip().lower()
         reason = str((body or {}).get("reason") or "").strip()
@@ -598,16 +571,14 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             return deny
         store = routes.get_store()
         filters = dict(model=model, status=status, member=member, search=search)
-        if store.mock_sandbox_enabled:
-            return sandbox.build_mock_admin_logs(store, limit=limit, pt_date=pt_date, **filters)
         items = store.query_logs(limit=limit, pt_date=pt_date, **filters)
         return {"ok": True, "items": items, **store.get_logs_daily_summary(**filters)}
 
     @router.delete("/__zy/admin/logs")
     @router.post("/__zy/admin/logs/clear")
     async def admin_clear_logs(request: Request) -> Any:
-        if (response := guard_sandbox_write(request)) is not None:
-            return response
+        if (deny := deps.require_admin_api(request)) is not None:
+            return deny
         try:
             body = await request.json() if await request.body() else {}
             if not isinstance(body, dict):
@@ -641,15 +612,9 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
                 announcements = _validate_site_settings(store, updates)
             except ValueError as exc:
                 return routes.JSONResponse({"detail": str(exc)}, status_code=400)
-            if store.mock_sandbox_enabled:
-                return dict(ok=True, mock_sandbox=True, announcements=announcements,
-                            site_tagline=updates.get("site_tagline", ""),
-                            message="假人沙盒演练成功（零写库保护中）")
             settings = store.set_settings(updates)
             store.peer.schedule_notify()
             return {"ok": True, "announcements": announcements, "site_tagline": settings["site_tagline"]}
-        if store.mock_sandbox_enabled:
-            return sandbox.build_mock_announcements_payload(store)
         return {"ok": True, "announcements": store.get_announcements(),
                 "site_tagline": store.get_setting("site_tagline", "")}
 
@@ -689,7 +654,7 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             )
         try:
             r = await client.post(
-                f"{routes.discord_auth.DISCORD_API_BASE}/oauth2/token",
+                f"{routes.discord_auth.get_discord_api_base()}/oauth2/token",
                 data={
                     "client_id": cid,
                     "client_secret": csec,

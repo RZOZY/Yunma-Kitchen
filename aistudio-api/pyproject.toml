@@ -82,6 +82,7 @@ addopts = "-p no:anyio"
 filterwarnings = [
     "error",
     "ignore:.*_UnionGenericAlias.*:DeprecationWarning:google\\.genai\\.types",
+    "ignore:Using `httpx` with `starlette.testclient` is deprecated:starlette.exceptions.StarletteDeprecationWarning",
 ]
 
 [tool.ruff]

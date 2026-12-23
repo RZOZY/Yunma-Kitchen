@@ -20,7 +20,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 
 from . import db, token_crypto
-from .discord_auth import DISCORD_API_BASE, DISCORD_AUTHORIZE_URL, is_oauth_prefetch
+from .discord_auth import get_discord_api_base, get_discord_authorize_url, is_oauth_prefetch
 from .request_origin import same_origin_write
 
 TOTP_AAD = "admin_totp_v1"
@@ -687,7 +687,7 @@ class AdminAuth:
                       binding=token_hash(binding), ctx_hash=token_hash(ctx),
                       admin_tok_hash=token_hash(request.cookies.get("gw_admin", "")) if mode == "admin_bind" else "")
         oauth_state = "admin." + signed
-        url = DISCORD_AUTHORIZE_URL + "?" + urlencode(dict(client_id=cid, redirect_uri=uri,
+        url = get_discord_authorize_url() + "?" + urlencode(dict(client_id=cid, redirect_uri=uri,
             response_type="code", scope="identify", state=oauth_state))
         resp = RedirectResponse(url, 302, headers=NO_STORE)
         if not has_ctx:
@@ -728,7 +728,7 @@ class AdminAuth:
             store.admin_change(ticket["ver"], ticket=ticket)
             await store.peer.sync_admin(notify=True)
             client = gw._client
-            response = await client.post(DISCORD_API_BASE + "/oauth2/token", data={
+            response = await client.post(get_discord_api_base() + "/oauth2/token", data={
                 "client_id": store.get_setting("discord_client_id"),
                 "client_secret": store.get_setting("discord_client_secret"),
                 "grant_type": "authorization_code", "code": code, "redirect_uri": uri,
@@ -736,7 +736,7 @@ class AdminAuth:
             if response.status_code != 200:
                 raise ValueError()
             token = response.json()["access_token"]
-            response = await client.get(DISCORD_API_BASE + "/users/@me",
+            response = await client.get(get_discord_api_base() + "/users/@me",
                                         headers={"Authorization": f"Bearer {token}"}, timeout=10.0)
             if response.status_code != 200:
                 raise ValueError()

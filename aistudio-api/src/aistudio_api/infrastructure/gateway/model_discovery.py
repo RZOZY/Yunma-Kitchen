@@ -425,7 +425,9 @@ class ModelDiscoveryService:
         )
         from aistudio_api.config import settings
 
-        url = "https://alkalimakersuite-pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/ListModels"
+        from aistudio_api.infrastructure.gateway.session import get_makersuite_rpc_url
+
+        url = get_makersuite_rpc_url("ListModels")
         async with httpx.AsyncClient(
             timeout=10.0,
             proxy=settings.proxy_url,
@@ -459,7 +461,9 @@ class ModelDiscoveryService:
         )
         from aistudio_api.config import settings
 
-        url = "https://alkalimakersuite-pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/ListQuotaModels"
+        from aistudio_api.infrastructure.gateway.session import get_makersuite_rpc_url
+
+        url = get_makersuite_rpc_url("ListQuotaModels")
         async with httpx.AsyncClient(
             timeout=10.0,
             proxy=settings.proxy_url,

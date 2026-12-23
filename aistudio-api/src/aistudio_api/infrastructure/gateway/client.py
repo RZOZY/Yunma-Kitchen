@@ -20,10 +20,10 @@ from aistudio_api.infrastructure.gateway.headers import (
     merge_header_case_insensitive,
 )
 from aistudio_api.infrastructure.gateway.session import (
-    COUNT_TOKENS_URL,
-    CREATE_DECISION_URL,
+    get_count_tokens_url,
+    get_create_decision_url,
     DEFAULT_UPSTREAM_HEADERS,
-    GENERATE_CONTENT_URL,
+    get_generate_content_url,
     GatewaySession,
     SessionContext,
 )
@@ -141,7 +141,7 @@ class AIStudioClient:
         )
         headers = self._build_upstream_headers(active_ctx)
         prepared = PreparedRequest(
-            url=GENERATE_CONTENT_URL,
+            url=get_generate_content_url(),
             headers=headers,
             body=body,
             model=model,
@@ -306,7 +306,7 @@ class AIStudioClient:
         )
         headers = self._build_upstream_headers(active_ctx)
         prepared = PreparedRequest(
-            url=CREATE_DECISION_URL,
+            url=get_create_decision_url(),
             headers=headers,
             body=body,
             model=model,
@@ -368,7 +368,7 @@ class AIStudioClient:
         headers = self._build_upstream_headers(active_ctx)
         status, raw = await self._session.send_request(
             body=body,
-            url=COUNT_TOKENS_URL,
+            url=get_count_tokens_url(),
             headers=headers,
             ctx=active_ctx,
         )

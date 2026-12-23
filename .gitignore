@@ -39,7 +39,9 @@ cloudflared/current-url.txt
 .agents/
 .claude/
 .codex/
+sim/
 tmp/
+.phase6-*/
 pids/
 *.tmp
 *.bak

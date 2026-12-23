@@ -9,15 +9,7 @@ import httpx
 from fastapi import Request
 from fastapi.responses import JSONResponse, Response
 
-from .. import mock_sandbox as sandbox, routes
-
-
-async def sandbox_control(request: Request, store):
-    try:
-        changes = await request.json() if request.method == "POST" else {}
-        return sandbox.sandbox_settings(store, changes)
-    except ValueError as exc:
-        return routes.JSONResponse({"detail": str(exc)}, status_code=400)
+from .. import routes
 
 
 @dataclass
@@ -71,13 +63,6 @@ class RouteContext:
         announcements = store.get_announcements(enabled_only=True)
         legacy = store.get_setting("site_announcement", "")
         tagline = store.get_setting("site_tagline", "")
-        if preview and getattr(store, "mock_sandbox_enabled", False):
-            if not announcements:
-                announcements = sandbox.build_mock_announcements()
-                if legacy.startswith("欢迎来到"):
-                    legacy = ""
-            if not tagline.strip():
-                tagline = sandbox.MOCK_TAGLINE
         return {
             "site_title": store.get_setting("site_title", "雲妈小锅饭"),
             "site_tagline": tagline,
@@ -94,7 +79,6 @@ class RouteContext:
         return {
             **routes.quota_clock(),
             **self.site_info(store, preview=preview),
-            **(sandbox.markers(store.mock_portal_scene) if preview and getattr(store, "mock_sandbox_enabled", False) else {}),
             "gate_subtitle": store.get_setting("gate_subtitle", ""),
             "discord_guild_name": store.get_setting("discord_guild_name", "类脑ΟΔΥΣΣΕΙΑ"),
             "discord_guild_invite_url": "",
@@ -130,14 +114,6 @@ class RouteContext:
         raw_cookie = request.cookies.get(routes.discord_auth.PORTAL_COOKIE_NAME)
         did, sv = routes.discord_auth.parse_portal_session_full(raw_cookie)
         if not did:
-            if getattr(store, "mock_sandbox_enabled", False) and self.admin_cookie_ok(request):
-                if not self.same_origin_write(request):
-                    return None, routes.JSONResponse({"detail": "拒绝跨源请求"}, status_code=403)
-                return {
-                    "discord_id": store.get_setting("admin_discord_id", "").strip() or "900000000000000000",
-                    "username": "mock_admin", "global_name": "管理员", "avatar": "",
-                    "is_admin": True, "is_banned": False, "user_state": "normal", "penalty_stacks": 0,
-                }, None
             return None, self.gate_401(store, clear_cookie=bool(raw_cookie))
         if not self.same_origin_write(request):
             return None, routes.JSONResponse({"detail": "拒绝跨源请求"}, status_code=403)
@@ -155,8 +131,6 @@ class RouteContext:
                 clear_cookie=True,
             )
         user["is_admin"] = store.is_admin_discord(did)
-        if user["is_admin"] and getattr(store, "mock_sandbox_enabled", False):
-            return user, None
         if user["is_banned"]:
             info = store.ban_info(user)
             if routes.time.time() >= info["ban_expires_at"] and not info["active_appeal"]:

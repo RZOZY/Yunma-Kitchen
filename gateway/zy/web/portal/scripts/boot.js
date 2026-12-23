@@ -7,109 +7,12 @@ async function logoutPortal() {
   await loadPortal();
 }
 
-/* ==================== 假人沙盒预览条 ==================== */
-const PORTAL_MOCK_SCENES = [['lobby', '竞争大厅'], ['won', '中签喜报'], ['destroyed', '销钥空窗'], ['banned', '封禁申诉']];
-const PORTAL_MOCK_PAGE = { lobby: 'lottery', won: 'ticket', destroyed: 'connect', banned: '' };
-let PORTAL_MOCK_BUSY = false;
-function syncPortalMockBarHeight() {
-  const bar = document.getElementById('portalMockBar');
-  if (!bar || bar.classList.contains('hidden')) {
-    document.documentElement.style.removeProperty('--mock-bar-h');
-    return;
-  }
-  document.documentElement.style.setProperty('--mock-bar-h', Math.ceil(bar.getBoundingClientRect().height) + 'px');
-}
-window.addEventListener('resize', syncPortalMockBarHeight);
-function syncPortalMockBar(payload) {
-  const bar = document.getElementById('portalMockBar');
-  if (!bar) return;
-  if (!(payload && payload.mock_sandbox === true)) {
-    bar.classList.add('hidden');
-    bar.replaceChildren();
-    document.body.classList.remove('has-mock-bar');
-    syncPortalMockBarHeight();
-    return;
-  }
-  const active = PORTAL_MOCK_PAGE.hasOwnProperty(payload.mock_scene) ? payload.mock_scene : 'lobby';
-  const inner = document.createElement('div');
-  inner.className = 'p-mock-inner';
-  const label = document.createElement('span');
-  label.className = 'p-mock-label';
-  label.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3h6"/><path d="M10 3v6.5L4.6 18.2A2 2 0 0 0 6.3 21h11.4a2 2 0 0 0 1.7-2.8L14 9.5V3"/><path d="M7.5 15h9"/></svg>';
-  label.appendChild(document.createTextNode('沙盒预览'));
-  inner.appendChild(label);
-  PORTAL_MOCK_SCENES.forEach(([key, text]) => {
-    const b = document.createElement('button');
-    b.type = 'button';
-    b.className = 'p-mock-chip' + (key === active ? ' active' : '');
-    b.textContent = text;
-    b.setAttribute('aria-pressed', key === active ? 'true' : 'false');
-    b.disabled = PORTAL_MOCK_BUSY;
-    b.addEventListener('click', () => switchPortalMockScene(key));
-    inner.appendChild(b);
-  });
-  const exit = document.createElement('button');
-  exit.type = 'button';
-  exit.className = 'p-mock-exit';
-  exit.textContent = '退出沙盒';
-  exit.disabled = PORTAL_MOCK_BUSY;
-  exit.addEventListener('click', () => exitPortalMockSandbox());
-  inner.appendChild(exit);
-  bar.replaceChildren(inner);
-  bar.classList.remove('hidden');
-  document.body.classList.add('has-mock-bar');
-  syncPortalMockBarHeight();
-}
-async function postPortalMockSandbox(body) {
-  if (PORTAL_MOCK_BUSY) return false;
-  PORTAL_MOCK_BUSY = true;
-  document.querySelectorAll('#portalMockBar button').forEach(b => { b.disabled = true; });
-  try {
-    const r = await fetch('/api/portal/mock-sandbox', {
-      method: 'POST', credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-    const j = await r.json().catch(() => ({}));
-    if (r.status === 401) {
-      showGateView(STATE.lastGate, j.reason || 'unauthenticated', j.message || '登录态已失效，请重新登录。');
-      return false;
-    }
-    if (!r.ok || j.ok === false) {
-      showToast(j.message || j.detail || '沙盒切换失败，请稍后重试');
-      return false;
-    }
-    return true;
-  } catch {
-    showToast('网络错误，请重试');
-    return false;
-  } finally {
-    PORTAL_MOCK_BUSY = false;
-    document.querySelectorAll('#portalMockBar button').forEach(b => { b.disabled = false; });
-  }
-}
-async function switchPortalMockScene(scene) {
-  if (!PORTAL_MOCK_PAGE.hasOwnProperty(scene)) return;
-  const ok = await postPortalMockSandbox({ enabled: true, scene });
-  if (!ok) return;
-  await loadPortal(PORTAL_MOCK_PAGE[scene] || undefined);
-}
-async function exitPortalMockSandbox() {
-  const ok = await postPortalMockSandbox({ enabled: false });
-  if (!ok) return;
-  await loadPortal('lottery');
-  showToast('已退出假人沙盒');
-}
-window.switchPortalMockScene = switchPortalMockScene;
-window.exitPortalMockSandbox = exitPortalMockSandbox;
-
 function syncCountdownText() {
   const hc = document.getElementById('heroCountdown');
   if (hc) hc.textContent = fmtCountdown(STATE.resetSec);
 }
 
 function renderStatus(stRes) {
-  if (stRes && typeof stRes.mock_sandbox === 'boolean') syncPortalMockBar(stRes);
   if (stRes.site_title) {
     document.getElementById('siteTitle').textContent = stRes.site_title;
     const mobTitle = document.getElementById('siteTitleMob');
@@ -169,12 +72,9 @@ async function loadPortal(preferredPage) {
     meStatus = r.status;
     meRes = await r.json().catch(() => ({}));
   } catch {
-    syncPortalMockBar(null);
     showGateView(STATE.lastGate, 'discord_api_error', '无法连接门户服务，请稍后刷新重试。');
     return;
   }
-
-  syncPortalMockBar(meStatus === 401 ? null : meRes);
 
   // 2) HTTP 401 or not logged_in -> render full-screen Gate View in-place (never call /api/portal/status).
   const gateReason = urlReason || meRes.reason || 'unauthenticated';

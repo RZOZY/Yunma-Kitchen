@@ -5,8 +5,8 @@ from typing import Any
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, Response
 
-from .. import mock_sandbox as sandbox, routes
-from .context import RouteContext, sandbox_control
+from .. import routes
+from .context import RouteContext
 
 
 def _portal_key(row: dict[str, Any]) -> dict[str, Any]:
@@ -58,30 +58,6 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         _ensure_portal_oauth_ctx(request, resp)
         return resp
 
-    def _mock_viewer(request: Request, store, user) -> bool:
-        # A valid portal identity takes precedence over a separate admin cookie.
-        if user is not None and not user.get("is_admin"):
-            return False
-        return sandbox.is_admin_mock_viewer(request, deps, store, user)
-
-    @router.post("/api/portal/mock-sandbox")
-    async def portal_mock_sandbox(request: Request) -> Any:
-        if not deps.same_origin_write(request):
-            return routes.JSONResponse({"detail": "拒绝访问"}, status_code=403)
-        store = routes.get_store()
-        user = None
-        raw_cookie = request.cookies.get(routes.discord_auth.PORTAL_COOKIE_NAME)
-        if raw_cookie:
-            did, sv = routes.discord_auth.parse_portal_session_full(raw_cookie)
-            if did:
-                row = store.get_discord_user(did)
-                if not row or (sv is not None and int(row.get("session_ver", 1)) != sv):
-                    return routes.JSONResponse({"detail": "拒绝访问"}, status_code=403)
-                user = dict(row, is_admin=store.is_admin_discord(did))
-        if not _mock_viewer(request, store, user):
-            return routes.JSONResponse({"detail": "拒绝访问"}, status_code=403)
-        return await sandbox_control(request, store)
-
     @router.get("/api/portal/status")
     async def portal_status(request: Request) -> Any:
         user, deny = await deps.require_portal_user(request)
@@ -89,9 +65,6 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             return deny
         store = routes.get_store()
         site = deps.site_info(store, preview=True)
-        if _mock_viewer(request, store, user):
-            return sandbox.build_mock_portal_status(store, sandbox.resolve_portal_mock_scene(request, store),
-                                                    site, deps.public_origin(request))
         buckets = store.list_buckets()
         matrix = await deps.fetch_upstream_matrix()
         pool_totals = (matrix or {}).get("pool_totals") or {}
@@ -147,8 +120,6 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         if deny is not None or user is None:
             return deny
         store = routes.get_store()
-        if _mock_viewer(request, store, user):
-            return sandbox.build_mock_portal_me(store, sandbox.resolve_portal_mock_scene(request, store))
         did = user["discord_id"]
         identity = {k: user[k] for k in ("discord_id", "username", "global_name", "avatar", "is_admin",
                                           "user_state", "is_banned", "penalty_stacks")}
@@ -198,14 +169,11 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         q = request.query_params
         store = routes.get_store()
         try:
-            if _mock_viewer(request, store, user):
-                data = sandbox.build_mock_portal_records(sandbox.resolve_portal_mock_scene(request, store), q, limit)
-            else:
-                data = await routes.asyncio.to_thread(
-                    store.get_portal_user_records, user["discord_id"],
-                    range_mode=q.get("range", "current_cycle"), status_filter=q.get("status", "all"),
-                    protocol=q.get("protocol", ""), model=q.get("model", ""), search=q.get("q", ""), limit=limit,
-                )
+            data = await routes.asyncio.to_thread(
+                store.get_portal_user_records, user["discord_id"],
+                range_mode=q.get("range", "current_cycle"), status_filter=q.get("status", "all"),
+                protocol=q.get("protocol", ""), model=q.get("model", ""), search=q.get("q", ""), limit=limit,
+            )
             return routes.JSONResponse(data, headers={"Cache-Control": "private, no-store"})
         except ValueError as exc:
             return routes.JSONResponse({"detail": str(exc)}, status_code=400)
@@ -217,8 +185,6 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             return deny
         # Opportunistically refresh upstream pool totals if uninitialized or missing migrated pg-* keys
         store = routes.get_store()
-        if _mock_viewer(request, store, user):
-            return sandbox.build_mock_portal_lottery(store, sandbox.resolve_portal_mock_scene(request, store))
         if not store.has_complete_upstream_caps():
             await deps.fetch_upstream_matrix()
         return store.get_portal_lottery_state(user["discord_id"])
@@ -229,12 +195,8 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         if deny is not None or user is None:
             return deny
         store = routes.get_store()
-        if _mock_viewer(request, store, user):
-            data = sandbox.build_mock_arena(store, sandbox.resolve_portal_mock_scene(request, store),
-                                            sim_bucket.strip(), sim_quota)
-        else:
-            data = await routes.asyncio.to_thread(store.get_lottery_arena, user["discord_id"],
-                                                  sim_bucket=sim_bucket.strip(), sim_quota=sim_quota)
+        data = await routes.asyncio.to_thread(store.get_lottery_arena, user["discord_id"],
+                                              sim_bucket=sim_bucket.strip(), sim_quota=sim_quota)
         return routes.JSONResponse(data, headers={"Cache-Control": "private, no-store"})
 
     @router.get("/api/portal/lottery/arena/avatar/{avatar}")
@@ -257,19 +219,12 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
                 pass
         return routes.Response(status_code=404)
 
-    def _mock_lottery_action(request: Request, store) -> dict[str, Any]:
-        scene = sandbox.resolve_portal_mock_scene(request, store)
-        return {"ok": True, **sandbox.markers(scene), "message": "假人沙盒演练成功（零写库保护中）",
-                "lottery": sandbox.build_mock_portal_lottery(store, scene)}
-
     @router.post("/api/portal/lottery/apply")
     async def portal_lottery_apply(request: Request) -> Any:
         user, deny = await deps.require_portal_user(request)
         if deny is not None or user is None:
             return deny
         store = routes.get_store()
-        if _mock_viewer(request, store, user):
-            return _mock_lottery_action(request, store)
         body = await request.json()
         bucket_id = str((body or {}).get("bucket_id") or "").strip()
         try:
@@ -291,8 +246,6 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         if deny is not None or user is None:
             return deny
         store = routes.get_store()
-        if _mock_viewer(request, store, user):
-            return _mock_lottery_action(request, store)
         try:
             res = store.cancel_lottery_application(user["discord_id"])
             store.peer.schedule_notify()
@@ -306,8 +259,6 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         if deny is not None or user is None:
             return deny
         store = routes.get_store()
-        if _mock_viewer(request, store, user):
-            return _mock_lottery_action(request, store)
         try:
             res = store.release_active_grant(user["discord_id"])
             return {**res, "lottery": store.get_portal_lottery_state(user["discord_id"])}
@@ -320,13 +271,6 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         if deny is not None or user is None:
             return deny
         store = routes.get_store()
-        if _mock_viewer(request, store, user):
-            scene = sandbox.resolve_portal_mock_scene(request, store)
-            result = sandbox.mock_portal_action(store, scene, "appeal")
-            result.update(appeal_id=999, message="假人沙盒演练：申诉已模拟提交（零写库保护中）")
-            if scene == "banned":
-                result["ban_info"]["active_appeal"]["id"] = result["appeal_id"]
-            return result
         body = await request.json()
         reason = str((body or {}).get("reason") or "").strip()
         try:
@@ -347,10 +291,6 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         if deny is not None or user is None:
             return deny
         store = routes.get_store()
-        if _mock_viewer(request, store, user):
-            scene = "destroyed" if destroy else "won"
-            store.mock_portal_scene = scene
-            return {"ok": True, **sandbox.markers(scene), "key": sandbox.mock_portal_key(scene)}
         replace = store.destroy_discord_key if destroy else store.rotate_discord_key
         key = replace(user["discord_id"])
         if not key:

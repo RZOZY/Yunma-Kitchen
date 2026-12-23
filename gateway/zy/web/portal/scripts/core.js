@@ -251,10 +251,6 @@ function renderGateAlert(reason, message) {
 
 function showGateView(gate, reason, message) {
   stopLotteryPoll();
-  const mockBar = document.getElementById('portalMockBar');
-  if (mockBar) { mockBar.classList.add('hidden'); mockBar.replaceChildren(); }
-  document.body.classList.remove('has-mock-bar');
-  document.documentElement.style.removeProperty('--mock-bar-h');
   const g = gate || STATE.lastGate || {};
   STATE.lastGate = g;
   STATE.activation = null;
