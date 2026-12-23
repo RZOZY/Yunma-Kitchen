@@ -349,6 +349,9 @@ let ANN_ITEMS = [];
 let ANN_LEGACY_SEEDED = false;
 let ANN_PICK_IDX = -1;
 let SETTINGS_LOADED = false;
+/* 自动持久化：单飞锁 + 合并重放；ANN_EDIT_VER 为本地编辑版本戳，用于判断请求在途期间是否有新改动 */
+const ANN_PERSIST = { busy: false, pending: null, waiters: [] };
+let ANN_EDIT_VER = 0;
 function annHasIcon(key) { return Object.prototype.hasOwnProperty.call(ANN_SVG_ICONS, key); }
 function annMoodSvgHtml(key) { return ANN_SVG_ICONS[annHasIcon(key) ? key : 'sparkle'].svg; }
 function annNormItem(raw) {
@@ -439,8 +442,85 @@ function renderAnnouncementsEditor() {
   const add = document.getElementById('annAddBtn');
   if (add) add.disabled = ANN_ITEMS.length >= ANN_MAX_ITEMS;
 }
+function annRenderKeepFocus() {
+  const ae = document.activeElement;
+  const idx = ae && ae.hasAttribute && ae.hasAttribute('data-ann-text') ? ae.getAttribute('data-ann-text') : null;
+  const sel = idx != null ? [ae.selectionStart, ae.selectionEnd] : null;
+  renderAnnouncementsEditor();
+  if (idx == null) return;
+  const ta = document.querySelector(`#annEditorList [data-ann-text="${idx}"]`);
+  if (!ta) return;
+  ta.focus();
+  try { ta.setSelectionRange(sel[0], sel[1]); } catch (e) {}
+}
+async function annPersistOnce(toastMsg) {
+  const tag = document.getElementById('set_site_tagline');
+  const site_tagline = String((tag && tag.value) || '').trim();
+  if (site_tagline.length > ANN_MAX_TAGLINE) { toast(`标语最多 ${ANN_MAX_TAGLINE} 字，公告未自动保存`); return false; }
+  /* 纯空草稿仅保留在本地，不提交、不阻断其他公告（尤其是刚选好的配图）落库 */
+  const valid = [];
+  for (let i = 0; i < ANN_ITEMS.length; i++) {
+    const it = ANN_ITEMS[i];
+    if (!it) continue;
+    const text = String(it.text || '').trim();
+    if (!text && !it.image_webp) continue;
+    if (text.length > ANN_MAX_TEXT) { toast(`第 ${i + 1} 条公告文字超过 ${ANN_MAX_TEXT} 字，公告未自动保存`); return false; }
+    if (it.image_webp && !annValidWebp(it.image_webp)) { toast(`第 ${i + 1} 条公告配图不是有效的 WebP（或超过 64 KB），公告未自动保存`); return false; }
+    valid.push({ src: it, data: annNormItem(Object.assign({}, it, { text })) });
+  }
+  const ver = ANN_EDIT_VER;
+  try {
+    const r = await api('/__zy/admin/announcements', {
+      method: 'PUT', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ site_tagline, announcements: valid.map(v => v.data) })
+    });
+    if (r && r.ok === false) throw new Error(r.error || r.message || '服务器拒绝保存');
+    const saved = Array.isArray(r && r.announcements) ? r.announcements : null;
+    const fresh = ver === ANN_EDIT_VER;
+    valid.forEach((v, j) => {
+      const sv = saved && saved.length === valid.length ? annNormItem(saved[j]) : v.data;
+      /* 在途期间无新编辑：采用服务端规范化结果；否则仅回填 id，保留用户最新输入（随后由重放提交） */
+      if (fresh) Object.assign(v.src, sv);
+      else if (!v.src.id && sv.id) v.src.id = sv.id;
+    });
+    if (fresh && tag && document.activeElement !== tag) tag.value = r && typeof r.site_tagline === 'string' ? r.site_tagline : site_tagline;
+    ANN_LEGACY_SEEDED = false;
+    annRenderKeepFocus();
+    if (toastMsg && !ANN_PERSIST.pending) toast(toastMsg);
+    return true;
+  } catch (err) {
+    toast('公告自动保存失败: ' + err.message);
+    return false;
+  }
+}
+async function persistAnnouncementsNow(toastMsg, opts) {
+  if (!SETTINGS_LOADED) return false;
+  ANN_EDIT_VER++;
+  if (ANN_PERSIST.busy) {
+    /* 保存中又有新操作：合并为一次待重放任务，完成后按最新本地状态再提交 */
+    const prev = ANN_PERSIST.pending;
+    ANN_PERSIST.pending = { toastMsg: toastMsg || (prev && prev.toastMsg) || '', opts: opts || (prev && prev.opts) || null };
+    return new Promise(resolve => ANN_PERSIST.waiters.push(resolve));
+  }
+  ANN_PERSIST.busy = true;
+  let job = { toastMsg: toastMsg || '', opts: opts || null };
+  let ok = false;
+  try {
+    while (job) {
+      ok = await annPersistOnce(job.toastMsg, job.opts);
+      job = ANN_PERSIST.pending;
+      ANN_PERSIST.pending = null;
+    }
+  } finally {
+    ANN_PERSIST.busy = false;
+    const waiters = ANN_PERSIST.waiters.splice(0);
+    waiters.forEach(fn => fn(ok));
+  }
+  return ok;
+}
 function addAnnouncementItem() {
   if (ANN_ITEMS.length >= ANN_MAX_ITEMS) { toast(`公告最多 ${ANN_MAX_ITEMS} 条`); return; }
+  ANN_EDIT_VER++;
   ANN_ITEMS.push(annNormItem({ enabled: true, mood_type: 'none' }));
   renderAnnouncementsEditor();
   const ta = document.querySelector(`#annEditorList [data-ann-text="${ANN_ITEMS.length - 1}"]`);
@@ -501,7 +581,7 @@ function annFileInput() {
       if (ANN_ITEMS.indexOf(target) < 0) return;
       target.image_webp = url;
       renderAnnouncementsEditor();
-      toast(`配图已压缩为 WebP（${annFmtKb(bytes)}）`);
+      await persistAnnouncementsNow(`配图已上传并保存（WebP · ${annFmtKb(bytes)}）`);
     } catch (err) { toast(err.message); }
   });
   document.body.appendChild(inp);
@@ -522,8 +602,18 @@ function pickAnnImage(idx) {
     const it = ANN_ITEMS[Number(t.getAttribute('data-ann-text'))];
     if (!it) return;
     it.text = String(t.value || '').slice(0, ANN_MAX_TEXT);
+    ANN_EDIT_VER++;
     const cnt = t.parentElement && t.parentElement.querySelector('.ann-text-count');
     if (cnt) cnt.textContent = `${it.text.length} / ${ANN_MAX_TEXT}`;
+  });
+  box.addEventListener('change', e => {
+    const t = e.target;
+    if (!t || !t.hasAttribute || !t.hasAttribute('data-ann-text')) return;
+    const it = ANN_ITEMS[Number(t.getAttribute('data-ann-text'))];
+    if (!it) return;
+    it.text = String(t.value || '').slice(0, ANN_MAX_TEXT);
+    /* 失焦提交：清空已落库公告的文字也需同步（纯空项由 persist 过滤，不提交） */
+    persistAnnouncementsNow('公告与标语已自动保存');
   });
   box.addEventListener('click', e => {
     const b = e.target && e.target.closest ? e.target.closest('[data-ann-act]') : null;
@@ -535,7 +625,7 @@ function pickAnnImage(idx) {
     const val = b.getAttribute('data-ann-val') || '';
     if (act === 'pick-img') { pickAnnImage(i); return; }
     if (act === 'remove') {
-      if ((it.text || it.image_webp) && !confirm(`确认删除第 ${i + 1} 条公告？保存后生效。`)) return;
+      if ((it.text || it.image_webp) && !confirm(`确认删除第 ${i + 1} 条公告？将立即保存生效。`)) return;
       ANN_ITEMS.splice(i, 1);
     } else if (act === 'toggle') {
       it.enabled = !it.enabled;
@@ -552,7 +642,13 @@ function pickAnnImage(idx) {
       it.image_webp = '';
     } else return;
     renderAnnouncementsEditor();
+    persistAnnouncementsNow('公告已自动保存');
   });
+})();
+(function bindTaglineAutoSave() {
+  const tag = document.getElementById('set_site_tagline');
+  if (!tag) return;
+  tag.addEventListener('change', () => { persistAnnouncementsNow('公告与标语已自动保存'); });
 })();
 function syncMaintSwitchUi() {
   const inp = document.getElementById('set_site_maintenance_closed');
@@ -600,39 +696,22 @@ async function loadSettingsTab() {
 }
 async function saveSettings() {
   if (!SETTINGS_LOADED) { toast('站点设置尚未加载成功，请先刷新后再保存'); return; }
-  const tag = document.getElementById('set_site_tagline');
-  const site_tagline = String((tag && tag.value) || '').trim();
-  if (site_tagline.length > ANN_MAX_TAGLINE) { toast(`标语最多 ${ANN_MAX_TAGLINE} 字`); if (tag) tag.focus(); return; }
-  const badImg = ANN_ITEMS.findIndex(it => it && it.image_webp && !annValidWebp(it.image_webp));
-  if (badImg >= 0) { toast(`第 ${badImg + 1} 条公告配图不是有效的 WebP（或超过 64 KB），请重新选择`); return; }
-  const announcements = ANN_ITEMS.map(it => annNormItem(Object.assign({}, it, { text: String(it.text || '').trim() })));
-  const focusAnn = i => { const ta = document.querySelector(`#annEditorList [data-ann-text="${i}"]`); if (ta) ta.focus(); };
-  const empty = announcements.findIndex(it => !it.text && !it.image_webp);
-  if (empty >= 0) { toast(`第 ${empty + 1} 条公告需填写文字或添加配图`); focusAnn(empty); return; }
-  const long = announcements.findIndex(it => it.text.length > ANN_MAX_TEXT);
-  if (long >= 0) { toast(`第 ${long + 1} 条公告文字超过 ${ANN_MAX_TEXT} 字`); focusAnn(long); return; }
-  const big = announcements.findIndex(it => it.image_webp && !annValidWebp(it.image_webp));
-  if (big >= 0) { toast(`第 ${big + 1} 条公告配图无效或超过 64 KB，请重新选择`); return; }
   const payload = {};
   for (const k of SETTINGS_KEYS) {
     const el = document.getElementById('set_' + k);
     if (el) payload[k] = el.value;
   }
+  /* 须在公告持久化之前读取：persistAnnouncementsNow 成功后会重置 ANN_LEGACY_SEEDED */
   const legacyEl = document.getElementById('set_site_announcement');
   if (legacyEl) payload.site_announcement = legacyEl.value;
   else if (ANN_LEGACY_SEEDED) payload.site_announcement = '';
   const secEl = document.getElementById('set_discord_client_secret');
   const sec = secEl ? secEl.value.trim() : '';
   if (sec) payload.discord_client_secret = sec;
+  /* 先经单飞队列落公告（含标语，校验与空草稿过滤规则与自动保存完全一致），成功后再写常规设置 */
+  const annOk = await persistAnnouncementsNow('');
+  if (!annOk) return;
   try {
-    /* 先落公告（含标语），成功后再写常规设置，避免旧版公告被提前清空 */
-    const r = await api('/__zy/admin/announcements', {
-      method: 'PUT', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ site_tagline, announcements })
-    });
-    ANN_ITEMS = (Array.isArray(r && r.announcements) ? r.announcements : announcements).map(annNormItem);
-    if (tag) tag.value = r && typeof r.site_tagline === 'string' ? r.site_tagline : site_tagline;
-    renderAnnouncementsEditor();
     await api('/__zy/admin/settings', {
       method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload)
     });

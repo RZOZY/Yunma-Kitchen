@@ -303,7 +303,7 @@ function renderRecLottery() {
   el.innerHTML = recGroupByDay(items, it => it.updated_at).map(g =>
     `<div class="rec-day"><div class="rec-day-head"><span>${escHtml(recDayLabel(g.key))}</span><span class="cnt">${g.items.length} 条</span></div><div class="rec-group">${g.items.map(it => {
       const st = REC_LOT_STATUS[it.status] || [escHtml(it.status || '未知'), 'b-dim'];
-      const win = recNum(it.window_idx) ? `<span class="badge b-primary tnum">第 ${recNum(it.window_idx)} 锅</span>` : '<span class="badge b-primary">直发</span>';
+      const win = recNum(it.window_idx) > 0 ? `<span class="badge b-primary tnum">第 ${recNum(it.window_idx)} 锅</span>` : '<span class="badge b-primary">管理员直发</span>';
       return `<div class="rec-row">
         <div class="rec-top">${win}<span class="rec-model" title="${escHtml(it.bucket_id)}">${escHtml(it.bucket_id || '未知模型池')}</span><span class="badge ${st[1]}">${st[0]}</span></div>
         <div class="rec-split">

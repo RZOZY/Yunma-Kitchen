@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time
 from typing import Any
 
 from fastapi import APIRouter, Request
@@ -317,15 +318,31 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
     async def admin_lottery_grant_direct(request: Request) -> Any:
         if (response := guard_sandbox_write(request)) is not None:
             return response
-        body = await request.json()
-        did = str((body or {}).get("discord_id") or "").strip()
-        bid = str((body or {}).get("bucket_id") or "").strip()
-        if not did or not bid:
-            return routes.JSONResponse({"detail": "缺少 discord_id 或 bucket_id"}, status_code=400)
         try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError("请求必须为 JSON 对象")
+            did = str(body.get("discord_id") or "").strip()
+            bid = str(body.get("bucket_id") or "").strip()
+            if not did or not bid:
+                raise ValueError("缺少 discord_id 或 bucket_id")
             quota = int(body.get("quota") or 10)
-            res = routes.get_store().grant_direct_ticket(did, bid, quota)
-        except (TypeError, ValueError) as exc:
+            ts = time.time()
+            mode = body.get("expire_mode", "cycle")
+            minutes = body.get("duration_minutes")
+            deadline = float(body.get("expires_at") or 0)
+            if deadline and not ts < deadline <= ts + 10080 * 60:
+                raise ValueError("到期时间必须在未来七天内")
+            if mode == "custom" or (minutes not in (None, "") and int(minutes) > 0):
+                if minutes not in (None, "") or not deadline:
+                    if not 1 <= int(minutes or 0) <= 10080:
+                        raise ValueError("有效期必须为 1 至 10080 分钟")
+                    deadline = deadline or ts + int(minutes) * 60.0
+                mode = "custom"
+            res = routes.get_store().grant_direct_ticket(
+                did, bid, quota, expires_at=deadline, expire_mode=mode, duration_minutes=minutes, now=ts,
+            )
+        except (TypeError, ValueError, OverflowError) as exc:
             return routes.JSONResponse({"detail": str(exc)}, status_code=400)
         routes.get_store().peer.schedule_notify()
         return {"ok": True, "grant": res}
@@ -607,22 +624,27 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         return {"ok": True, "deleted": deleted}
 
     @router.get("/__zy/admin/announcements")
+    @router.post("/__zy/admin/announcements")
     @router.put("/__zy/admin/announcements")
     async def admin_announcements(request: Request) -> Any:
         if deny := deps.require_admin_api(request):
             return deny
         store = routes.get_store()
-        if request.method == "PUT":
+        if request.method in ("POST", "PUT"):
             try:
                 body = await request.json()
                 if not isinstance(body, dict) or "announcements" not in body:
                     raise ValueError("请提供 announcements")
-                updates = {"site_announcements_json": body["announcements"]}
+                updates = {"site_announcements_json": body["announcements"], "site_announcement": ""}
                 if "site_tagline" in body:
                     updates["site_tagline"] = body["site_tagline"]
                 announcements = _validate_site_settings(store, updates)
             except ValueError as exc:
                 return routes.JSONResponse({"detail": str(exc)}, status_code=400)
+            if store.mock_sandbox_enabled:
+                return dict(ok=True, mock_sandbox=True, announcements=announcements,
+                            site_tagline=updates.get("site_tagline", ""),
+                            message="假人沙盒演练成功（零写库保护中）")
             settings = store.set_settings(updates)
             store.peer.schedule_notify()
             return {"ok": True, "announcements": announcements, "site_tagline": settings["site_tagline"]}
@@ -720,6 +742,8 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         if "cluster_primary_node" in body and body.pop("cluster_primary_node") != store.peer.designated_primary():
             return routes.JSONResponse({"error": "use cluster/primary"}, status_code=400)
         try:
+            if "site_announcements_json" in body and not body.get("site_announcement"):
+                body["site_announcement"] = ""
             _validate_site_settings(store, body)
         except ValueError as exc:
             return routes.JSONResponse({"detail": str(exc)}, status_code=400)

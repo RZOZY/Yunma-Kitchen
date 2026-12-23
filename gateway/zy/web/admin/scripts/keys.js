@@ -377,8 +377,12 @@ async function duBatch(action) {
 function duGrantDirect() {
   if (duSelectedIds.size !== 1) { toast('直发饭票仅支持单选 1 位成员'); return; }
   const did = [...duSelectedIds][0];
+  /* 统一入口：openGrantDirectModal 会重置有效期为「本周期」并刷新到期预估 */
   if (typeof openGrantDirectModal === 'function') openGrantDirectModal();
-  else openModal('modalGrantDirect');
+  else {
+    if (typeof gdResetExpire === 'function') gdResetExpire();
+    openModal('modalGrantDirect');
+  }
   const sel = document.getElementById('gdBucketId');
   if (sel && !sel.options.length) {
     const lastBuckets = DU_LAST && Array.isArray(DU_LAST.buckets) && DU_LAST.buckets.length

@@ -330,13 +330,15 @@ function renderAdminLotteryPanel(lot) {
       rows.map(g => {
         const [gCls, gTxt] = grantStMap[g.status] || ['b-dim', String(g.status || '--')];
         const junk = Number(g.junk_strikes) || 0;
+        const expAt = Number(g.expires_at) > 0 ? gdFmtBjtMdHm(g.expires_at) : '';
+        const expHtml = expAt ? `<div class="muted tnum" style="font-size:0.7rem;" title="北京时间到期">至 ${escAttr(expAt)}</div>` : '';
         return `<tr>
       <td class="tc">${memberCell(g)}</td>
       <td class="tc nowrap"><span class="badge b-primary mono">${escAttr(g.bucket_id || '--')}</span></td>
       <td class="tc tnum nowrap">${escAttr(Number(g.used_valid) || 0)} / ${escAttr(Number(g.granted_quota) || 0)}</td>
       <td class="tc tnum nowrap">${escAttr(Number(g.returned_quota) || 0)}</td>
       <td class="tc tnum nowrap">${junk > 0 ? `<span class="badge b-err">${junk}</span>` : '<span class="muted">0</span>'}</td>
-      <td class="tc nowrap"><span class="badge ${gCls}">${escAttr(gTxt)}</span></td>
+      <td class="tc nowrap"><span class="badge ${gCls}">${escAttr(gTxt)}</span>${expHtml}</td>
     </tr>`;
       }).join('') + '</tbody>',
   });
@@ -383,6 +385,112 @@ async function settleLotteryNow() {
   } catch (e) { toast(e.message); }
 }
 
+/* --- 手动直发：有效期（本周期 / 预设时长 / 自定义） --- */
+const GD_MAX_MINUTES = 10080;
+const GD_EXP = { mode: 'cycle', val: '0', unit: 'm' };
+function gdBjtParts(date) {
+  const out = {};
+  try {
+    new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
+      .formatToParts(date).forEach(p => { out[p.type] = p.value; });
+  } catch (e) {}
+  if (out.hour === '24') out.hour = '00';
+  return out;
+}
+function gdFmtBjtMdHm(ts) {
+  const n = Number(ts || 0);
+  if (!n) return '';
+  const p = gdBjtParts(new Date(n > 1e12 ? n : n * 1000));
+  return p.month ? `${p.month}-${p.day} ${p.hour}:${p.minute}` : '';
+}
+function gdFmtDuration(min) {
+  const m = Math.round(Number(min) || 0);
+  const h = Math.floor(m / 60), r = m % 60;
+  if (!h) return `${m} 分钟`;
+  return r ? `${h} 小时 ${r} 分钟` : `${h} 小时`;
+}
+/* 返回 { mode, minutes, error }：cycle 为 0 分钟；custom 校验 1..10080 */
+function gdReadExpire() {
+  if (GD_EXP.mode !== 'custom') return { mode: 'cycle', minutes: 0, error: '' };
+  let minutes;
+  if (GD_EXP.val === 'custom') {
+    const inp = document.getElementById('gdCustomVal');
+    const raw = Number(inp ? inp.value : 0);
+    minutes = Math.round(raw * (GD_EXP.unit === 'h' ? 60 : 1));
+  } else {
+    minutes = Math.round(Number(GD_EXP.val) || 0);
+  }
+  if (!Number.isFinite(minutes) || minutes < 1 || minutes > GD_MAX_MINUTES) {
+    return { mode: 'custom', minutes, error: `有效期需在 1 ~ ${GD_MAX_MINUTES} 分钟（最长 7 天）之间` };
+  }
+  return { mode: 'custom', minutes, error: '' };
+}
+function updateGdExpireUi() {
+  document.querySelectorAll('#gdExpirePills .gd-exp-pill').forEach(b => {
+    const on = b.getAttribute('data-exp-mode') === GD_EXP.mode && String(b.getAttribute('data-exp-val')) === String(GD_EXP.val);
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  });
+  const isCustom = GD_EXP.mode === 'custom' && GD_EXP.val === 'custom';
+  const row = document.getElementById('gdCustomRow');
+  if (row) { row.classList.toggle('hidden', !isCustom); row.style.display = isCustom ? 'flex' : 'none'; }
+  document.querySelectorAll('#gdUnitSeg [data-unit]').forEach(b => {
+    const on = b.getAttribute('data-unit') === GD_EXP.unit;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  });
+  const inp = document.getElementById('gdCustomVal');
+  if (inp) inp.max = String(GD_EXP.unit === 'h' ? GD_MAX_MINUTES / 60 : GD_MAX_MINUTES);
+  const tip = document.getElementById('gdExpireTip');
+  if (!tip) return;
+  const ex = gdReadExpire();
+  if (ex.mode === 'cycle') {
+    const hour = Number(gdBjtParts(new Date()).hour);
+    tip.textContent = `预计到期：北京时间 ${Number.isFinite(hour) && hour >= 16 ? '明日' : '今日'} 16:00（跟随本周期重置）`;
+  } else if (ex.error) {
+    tip.textContent = ex.error;
+  } else {
+    tip.textContent = `预计到期：北京时间 ${gdFmtBjtMdHm(Date.now() + ex.minutes * 60000)}（${gdFmtDuration(ex.minutes)}后）`;
+  }
+}
+function gdResetExpire() {
+  GD_EXP.mode = 'cycle';
+  GD_EXP.val = '0';
+  GD_EXP.unit = 'm';
+  const inp = document.getElementById('gdCustomVal');
+  if (inp) inp.value = '30';
+  updateGdExpireUi();
+}
+/* 弹窗为异步注入的视图片段，统一用 document 级事件委托 */
+(function bindGdExpire() {
+  document.addEventListener('click', e => {
+    const t = e.target && e.target.closest ? e.target : null;
+    if (!t) return;
+    const pill = t.closest('#gdExpirePills .gd-exp-pill');
+    if (pill) {
+      GD_EXP.mode = pill.getAttribute('data-exp-mode') === 'custom' ? 'custom' : 'cycle';
+      GD_EXP.val = String(pill.getAttribute('data-exp-val') || '0');
+      updateGdExpireUi();
+      if (GD_EXP.val === 'custom') { const inp = document.getElementById('gdCustomVal'); if (inp) inp.focus(); }
+      return;
+    }
+    const unit = t.closest('#gdUnitSeg [data-unit]');
+    if (unit) {
+      const next = unit.getAttribute('data-unit') === 'h' ? 'h' : 'm';
+      if (next === GD_EXP.unit) return;
+      const inp = document.getElementById('gdCustomVal');
+      const v = Number(inp && inp.value);
+      /* 切换单位时尽量保持总时长不变（无法整除时取整） */
+      if (inp && Number.isFinite(v) && v > 0) inp.value = String(next === 'h' ? Math.max(1, Math.round(v / 60)) : Math.round(v * 60));
+      GD_EXP.unit = next;
+      updateGdExpireUi();
+    }
+  });
+  const onVal = e => { if (e.target && e.target.id === 'gdCustomVal') updateGdExpireUi(); };
+  document.addEventListener('input', onVal);
+  document.addEventListener('change', onVal);
+})();
+
 function openGrantDirectModal() {
   const sel = document.getElementById('gdBucketId');
   const gdList = (window._BUCKETS || []).length ? window._BUCKETS : FLAGSHIP_BUCKETS.map(id => ({ id }));
@@ -391,6 +499,7 @@ function openGrantDirectModal() {
   ).join('');
   document.getElementById('gdDiscordId').value = '';
   document.getElementById('gdQuota').value = '20';
+  gdResetExpire();
   openModal('modalGrantDirect');
 }
 
@@ -399,14 +508,24 @@ async function submitGrantDirect() {
   const bucket_id = document.getElementById('gdBucketId').value;
   const quota = Number(document.getElementById('gdQuota').value || 20);
   if (!discord_id || !bucket_id) return toast('请填写 Discord ID 并选择模型池');
+  const ex = gdReadExpire();
+  if (ex.error) { updateGdExpireUi(); return toast(ex.error); }
+  const expire_mode = ex.mode;
+  const duration_minutes = ex.mode === 'custom' ? ex.minutes : 0;
   try {
-    await api('/__zy/admin/lottery/grant-direct', {
+    const r = await api('/__zy/admin/lottery/grant-direct', {
       method: 'POST', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ discord_id, bucket_id, quota })
+      body: JSON.stringify({ discord_id, bucket_id, quota, expire_mode, duration_minutes })
     });
-    toast(`已向 ${discord_id} 直发 ${bucket_id} (${quota} 次)`);
+    const g = (r && (r.grant || r)) || {};
+    const at = gdFmtBjtMdHm(g.expires_at || (r && r.expires_at));
+    const expTxt = expire_mode === 'cycle'
+      ? `有效期至本周期 16:00${at ? `（北京时间 ${at}）` : ''}`
+      : `有效期 ${gdFmtDuration(duration_minutes)}（至北京时间 ${at || gdFmtBjtMdHm(Date.now() + duration_minutes * 60000)}）`;
+    toast(`已向 ${discord_id} 直发 ${bucket_id} (${quota} 次) · ${expTxt}`);
     closeModal('modalGrantDirect');
     loadModelsTab();
+    if (typeof loadKeysTab === 'function') loadKeysTab();
   } catch (e) { toast(e.message); }
 }
 
@@ -431,7 +550,15 @@ function renderBucketsGrid() {
     const maxC = b.max_claim ?? 30;
     const ov = b.daily_pool_override ?? -1;
     const lp = lotPoolMap[id] || null;
-    const poolText = ov >= 0 ? `每日总池 ${ov}（手动）` : (lp && lp.daily_pool_total != null ? `每日总池 ${lp.daily_pool_total}` : '每日总池 自动 100%');
+    let poolText;
+    if (lp) {
+      const tot = Number(lp.daily_pool_total ?? (ov >= 0 ? ov : 0)) || 0;
+      const rem = Number(lp.daily_pool_remaining ?? tot) || 0;
+      const man = Number(lp.manual_reserved ?? lp.manual_reserved_quota ?? 0) || 0;
+      poolText = man > 0 ? `今日上限 ${tot} · 余 ${rem}（直发占 ${man}）` : `今日上限 ${tot} · 余 ${rem}`;
+    } else {
+      poolText = ov >= 0 ? `每日总池 ${ov}（手动）` : '每日总池 自动 100%';
+    }
     const patterns = (b.match_patterns || []).join(', ') || id;
     const on = id === BUCKET_SEL;
     const flag = FLAGSHIP_BUCKETS.includes(id) ? '<span class="badge b-primary">旗舰</span>' : '';

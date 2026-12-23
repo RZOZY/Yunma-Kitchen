@@ -47,9 +47,8 @@ class QuotaMixin:
         grant = None
         if user and not admin:
             with db.closing(self._connect()) as conn:
-                grant = conn.execute("""SELECT * FROM quota_grants WHERE discord_id=? AND pt_date=?
-                    AND status='active' AND granted_quota>returned_quota+used_valid
-                    ORDER BY id DESC LIMIT 1""", (did, db.pt_date_key(ts))).fetchone()
+                grant = conn.execute(f"""SELECT * FROM quota_grants WHERE discord_id=? AND {self._ACTIVE_GRANT}
+                    ORDER BY id DESC LIMIT 1""", (did, db.pt_date_key(ts), ts)).fetchone()
         total = default
         if grant:
             total = grant["granted_quota"] - grant["returned_quota"]
@@ -224,12 +223,12 @@ class QuotaMixin:
                 conn = self._connect()
                 try:
                     g_row = conn.execute(
-                        """
+                        f"""
                         SELECT * FROM quota_grants
-                        WHERE discord_id=? AND pt_date=? AND status='active' AND granted_quota>returned_quota+used_valid
+                        WHERE discord_id=? AND {self._ACTIVE_GRANT}
                         ORDER BY id DESC LIMIT 1
                         """,
-                        (did, pt_day),
+                        (did, pt_day, ts),
                     ).fetchone()
                     if g_row is None:
                         w_sched = self.get_setting("lottery_window_times_bjt", db.DEFAULT_WINDOW_TIMES_BJT)
@@ -508,8 +507,8 @@ class QuotaMixin:
                 used_map = {str(r["bucket_id"]): int(r["success_count"]) for r in rows}
                 if is_discord_lottery:
                     active_grant_row = conn.execute(
-                        "SELECT * FROM quota_grants WHERE discord_id=? AND pt_date=? AND status='active' AND granted_quota>returned_quota+used_valid ORDER BY id DESC LIMIT 1",
-                        (str(key_row["discord_id"]), pt_day),
+                        f"SELECT * FROM quota_grants WHERE discord_id=? AND {self._ACTIVE_GRANT} ORDER BY id DESC LIMIT 1",
+                        (str(key_row["discord_id"]), pt_day, ts),
                     ).fetchone()
             finally:
                 conn.close()
