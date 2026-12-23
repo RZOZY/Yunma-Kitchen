@@ -141,6 +141,26 @@
       <div><label class="fld">模型池</label><select id="gdBucketId"></select></div>
       <div style="grid-column: 1 / -1;"><label class="fld">直发额度（次）</label><input id="gdQuota" type="number" min="1" value="20" /></div>
     </div>
+    <div class="gd-expire-section" style="margin-top:12px;">
+      <label class="fld">有效期</label>
+      <div class="gd-expire-pills" id="gdExpirePills">
+        <button type="button" class="btn btn-sm gd-exp-pill active" data-exp-mode="cycle" data-exp-val="0">本周期 (至16:00)</button>
+        <button type="button" class="btn btn-sm gd-exp-pill" data-exp-mode="custom" data-exp-val="60">1 小时</button>
+        <button type="button" class="btn btn-sm gd-exp-pill" data-exp-mode="custom" data-exp-val="180">3 小时</button>
+        <button type="button" class="btn btn-sm gd-exp-pill" data-exp-mode="custom" data-exp-val="360">6 小时</button>
+        <button type="button" class="btn btn-sm gd-exp-pill" data-exp-mode="custom" data-exp-val="720">12 小时</button>
+        <button type="button" class="btn btn-sm gd-exp-pill" data-exp-mode="custom" data-exp-val="1440">24 小时</button>
+        <button type="button" class="btn btn-sm gd-exp-pill" data-exp-mode="custom" data-exp-val="custom">自定义</button>
+      </div>
+      <div class="gd-custom-row hidden" id="gdCustomRow" style="margin-top:8px; display:flex; align-items:center; gap:8px;">
+        <input type="number" id="gdCustomVal" min="1" max="10080" value="30" placeholder="时长数值" style="flex:1 1 120px;" />
+        <div class="seg-ctrl gd-unit-seg" id="gdUnitSeg">
+          <button type="button" class="active" data-unit="m">分钟</button>
+          <button type="button" data-unit="h">小时</button>
+        </div>
+      </div>
+      <div class="gd-expire-tip muted tnum" id="gdExpireTip" style="margin-top:6px; font-size:0.76rem; color:var(--primary-ink);">预计到期：北京时间 今日 16:00（跟随本周期重置）</div>
+    </div>
     <div class="row-flex" style="justify-content:flex-end; margin-top:14px;">
       <button class="btn btn-ghost" onclick="closeModal('modalGrantDirect')">取消</button>
       <button class="btn btn-primary" onclick="submitGrantDirect()">确认直发</button>

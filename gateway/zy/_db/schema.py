@@ -244,6 +244,7 @@ class SchemaMixin:
                         returned_eligible INTEGER NOT NULL DEFAULT 0,
                         junk_strikes INTEGER NOT NULL DEFAULT 0,
                         status TEXT NOT NULL DEFAULT 'active',
+                        expires_at REAL NOT NULL DEFAULT 0,
                         audit_status TEXT NOT NULL DEFAULT 'pending',
                         waste_ratio REAL DEFAULT NULL,
                         created_at REAL NOT NULL DEFAULT 0,
@@ -291,7 +292,11 @@ class SchemaMixin:
                     col[1] for col in conn.execute("PRAGMA table_info(discord_users)")
                 }
                 self._ensure_columns(conn, "vps_metrics_history", [("cpu_quota_percent", "INTEGER NOT NULL DEFAULT 100")])
-                self._ensure_columns(conn, "quota_grants", [("easter_egg_quota", "INTEGER NOT NULL DEFAULT 0")])
+                self._ensure_columns(conn, "quota_grants", [
+                    ("easter_egg_quota", "INTEGER NOT NULL DEFAULT 0"),
+                    ("expires_at", "REAL NOT NULL DEFAULT 0"),
+                ])
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_quota_grants_expires ON quota_grants(status, expires_at)")
                 self._ensure_columns(conn, "lottery_windows", [("manual_override", "INTEGER NOT NULL DEFAULT 0")])
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_logs_user_time ON request_logs(discord_id, ts DESC)")
                 self._ensure_columns(

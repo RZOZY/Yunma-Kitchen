@@ -477,3 +477,26 @@
     #tab-accounts > .page-head { width: 100%; justify-content: space-between !important; }
     #tab-accounts > .page-head > .row-flex { width: 100%; display: flex; justify-content: space-between !important; align-items: center; flex-wrap: nowrap !important; gap: 8px; }
   }
+
+  /* ==================== 手动直发饭票：有效期胶囊 / 自定义时长 / 到期预估 ==================== */
+  .gd-expire-section { display: flex; flex-direction: column; min-width: 0; }
+  .gd-expire-pills { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-start; gap: 6px; }
+  .gd-exp-pill {
+    flex: 0 0 auto; border-radius: 999px; padding: 5px 12px; white-space: nowrap;
+    background: var(--liquid-sheen, transparent), var(--surface); border: 1px solid var(--border, rgba(127, 127, 127, 0.25));
+    color: var(--text, inherit); transition: background 0.18s ease, border-color 0.18s ease, color 0.18s ease;
+  }
+  .gd-exp-pill:hover { border-color: var(--primary-border); }
+  .gd-exp-pill.active,
+  .gd-exp-pill[aria-pressed="true"] {
+    background: var(--primary-soft); border-color: var(--primary-border); color: var(--primary-ink); font-weight: 600;
+  }
+  .gd-custom-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .gd-custom-row.hidden { display: none !important; }
+  .gd-custom-row input { min-width: 0; }
+  .gd-unit-seg { flex: 0 0 auto; }
+  .gd-unit-seg button.active { background: var(--primary-soft); color: var(--primary-ink); }
+  .gd-expire-tip { line-height: 1.45; word-break: break-word; }
+  @media (max-width: 480px) {
+    .gd-exp-pill { padding: 5px 10px; font-size: 0.78rem; }
+  }

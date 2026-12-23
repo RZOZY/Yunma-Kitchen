@@ -532,6 +532,8 @@ class PeerSync:
                     table_cols.discard("id")
                 for incoming in snapshot.get(table, []):
                     row = {k: v for k, v in incoming.items() if k in table_cols}
+                    if table == "quota_grants":
+                        row.setdefault("expires_at", 0.0)
                     values = tuple(row[k] for k in keys)
                     if table in ("model_buckets", "quota_grants", "lottery_applications"):
                         from .buckets import is_retired_ai_studio_model

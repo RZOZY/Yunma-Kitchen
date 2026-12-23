@@ -673,7 +673,7 @@ def test_portal_announcements_during_maintenance(save_announcements, store, port
             result = portal.get(path)
             assert result.status_code == 200
             data = result.json()
-            assert data["site_tagline"] == tagline and data["site_announcement"] == "Legacy notice"
+            assert data["site_tagline"] == tagline and data["site_announcement"] == ""
             assert data["maintenance_closed"] is True and data["maintenance_message"] == "Back soon"
             assert data["announcements"] == expected and data["active_announcement"] == active
 
@@ -684,6 +684,5 @@ def test_portal_announcements_during_maintenance(save_announcements, store, port
     choose.assert_called_with(enabled)
     assert save_announcements([], tagline).status_code == 200
     assert notify.call_count == 2
-    check_portal([], {"id": "legacy", "text": "Legacy notice", "enabled": True,
-                      "mood_type": "none", "mood_value": "", "image_webp": ""})
+    check_portal([], None)
     assert choose.call_count == 2

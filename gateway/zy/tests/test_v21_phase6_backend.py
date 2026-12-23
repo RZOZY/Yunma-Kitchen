@@ -1,0 +1,174 @@
+"""Offline tests for announcement writes and manual ticket accounting."""
+import json
+import time
+from contextlib import closing
+from unittest.mock import patch
+
+import pytest
+
+from gateway import gateway as gw
+from gateway.zy import db, discord_auth, peer_sync
+from gateway.zy.tests.test_v21_phase2_backend import ADMIN, BUCKET, DID, HOST, PUBLIC, SECRET, admin
+
+
+@pytest.fixture
+def store(tmp_path, monkeypatch):
+    monkeypatch.setenv("EGG_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("GATEWAY_ADMIN_PASSWORD", "fixture-password")
+    monkeypatch.setenv("GATEWAY_ADMIN_SECRET", "test-only-kitchen-admin-secret")
+    monkeypatch.setenv("GATEWAY_PORTAL_SECRET", SECRET)
+    monkeypatch.setenv("PUBLIC_BASE_URL", PUBLIC)
+    monkeypatch.setenv("SITE_MAINTENANCE_CLOSED", "1")
+    monkeypatch.setattr(gw, "_LOGIN_FAILS", {})
+    monkeypatch.setattr(gw, "GATEWAY_ADMIN_HOST", HOST)
+    monkeypatch.setattr(gw, "_client", None)
+    monkeypatch.setattr(discord_auth, "LOGIN_IP_LIMITER", db.SlidingWindowRateLimiter(window_seconds=60))
+    local = db.ZyStore(tmp_path / "gateway/egg.db", data_dir=tmp_path,
+                       peer_config=peer_sync.PeerConfig("solo", "primary", "", ""))
+    monkeypatch.setattr(db, "_GLOBAL_STORE", local)
+    local.set_settings({"site_maintenance_closed": "1"})
+    yield local
+    assert local.get_setting("site_maintenance_closed") == "1"
+
+
+@pytest.fixture
+def key(store):
+    _, issued = store.issue_or_get_discord_key(discord_id=DID, username="alice", global_name="Alice", avatar="")
+    return issued["key_value"]
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+def test_announcements(store, admin, method):
+    path = ADMIN + "announcements"
+    store.set_settings({"site_announcement": "old"})
+    assert admin.request(method, path, json={}).status_code == 400
+    assert store.get_setting("site_announcement") == "old"
+    body = {"announcements": [{"text": "hello"}], "site_tagline": " hi "}
+    saved = admin.request(method, path, json=body).json()
+    assert saved["site_tagline"] == "hi"
+    assert json.loads(store.get_setting("site_announcements_json")) == saved["announcements"]
+    assert store.get_setting("site_announcement") == ""
+    store.set_settings({"site_announcement": "legacy"})
+    assert admin.post(ADMIN + "settings", json={"site_announcements_json": []}).json()["ok"]
+    assert store.get_setting("site_announcement") == ""
+    assert admin.post(ADMIN + "mock-sandbox", json={"enabled": True}).json()["enabled"]
+    body["site_tagline"] = " mock "
+    mock = admin.request(method, path, json=body).json()
+    assert mock["ok"] and mock["mock_sandbox"] and mock["site_tagline"] == "mock"
+    assert mock["message"] == "假人沙盒演练成功（零写库保护中）"
+    assert mock["announcements"][0]["text"] == "hello"
+    assert store.get_setting("site_tagline") == "hi"
+    assert store.get_setting("site_announcements_json") == "[]"
+
+
+def issue(admin, **opts):
+    return admin.post(ADMIN + "lottery/grant-direct",
+                      json=dict(discord_id=DID, bucket_id=BUCKET, quota=20, **opts))
+
+
+def row(store, gid):
+    with closing(store._connect()) as conn:
+        return dict(conn.execute("SELECT * FROM quota_grants WHERE id=?", (gid,)).fetchone())
+
+
+def acquire(store, key, ts):
+    assert store.acquire_quota_slot(key, BUCKET, now=ts).error_type == "site_maintenance"
+    # Isolate the maintenance gate on this temporary store only. SQLite stays closed.
+    with patch.object(store, "is_maintenance_closed", return_value=False):
+        return store.acquire_quota_slot(key, BUCKET, now=ts, check_rpm=False)
+
+
+def spend(store, key, ts):
+    slot = acquire(store, key, ts)
+    assert slot.allowed, slot.message
+    store.commit_quota_slot(slot.reservation)
+
+
+def test_cycle_and_validation(store, admin, key):
+    grant = issue(admin).json()["grant"]
+    assert grant["expire_mode"] == "cycle" and grant["expires_at"] == 0 and grant["is_manual"]
+    for opts in (dict(duration_minutes=10081), dict(expire_mode="custom", duration_minutes=0),
+                 dict(expires_at=time.time()-1), dict(expires_at=time.time()+700000)):
+        assert issue(admin, **opts).status_code == 400
+    deadline = time.time() + 3600
+    assert issue(admin, expires_at=deadline).json()["grant"]["expires_at"] == deadline
+    old = row(store, grant["id"])
+    assert old["status"] == "returned" and old["returned_eligible"] == 20
+
+
+def test_cross_day(store, admin, key, monkeypatch):
+    boundary = db.next_pt_midnight_ts(time.time())
+    monkeypatch.setattr(time, "time", lambda: boundary - 60)
+    grant = issue(admin, expire_mode="custom", duration_minutes=3).json()["grant"]
+    assert grant["expires_at"] == boundary + 120
+    ts = boundary + 1
+    assert db.pt_date_key(ts) != grant["pt_date"]
+    store.tick_lottery_and_audits(now=ts)
+    spend(store, key, ts)
+    me = store.get_portal_lottery_state(DID, now=ts)["my_status"]
+    for item in (me["active_grant"], me["latest_win_notice"], store.get_admin_lottery_activity(now=ts)["today_grants"][0]):
+        assert item["is_manual"] and item["expires_at"] == grant["expires_at"]
+    assert me["active_grant"]["remaining"] == 19
+    end = grant["expires_at"]
+    store.tick_lottery_and_audits(now=end)
+    assert not acquire(store, key, end).allowed
+    expired = row(store, grant["id"])
+    assert expired["status"] == "expired" and expired["audit_status"] == "exempt_manual"
+    assert store.get_portal_lottery_state(DID, now=end)["my_status"]["penalty_stacks"] == 0
+
+
+@pytest.mark.parametrize("release", [True, False])
+def test_pool(store, key, release):
+    with closing(store._connect()) as conn:
+        conn.execute("UPDATE model_buckets SET daily_pool_override=150 WHERE id=?", (BUCKET,))
+        conn.commit()
+    ts = db.next_pt_midnight_ts(time.time()) - 3600
+
+    def check(now, expected):
+        pool = next(p for p in store.get_portal_lottery_state(now=now)["pools"] if p["id"] == BUCKET)
+        assert pool["raw_daily_pool"] == pool["raw_upstream_cap"] == 150
+        assert pool["manual_reserved"] == pool["manual_reserved_quota"] == 150 - expected
+        assert pool["daily_pool_total"] == pool["daily_pool_remaining"] == expected
+
+    check(ts, 150)
+    grant = store.grant_direct_ticket(DID, BUCKET, 20, now=ts, duration_minutes=1)
+    check(ts, 130)
+    for _ in range(5):
+        spend(store, key, ts)
+    if release:
+        store.release_active_grant(DID, now=ts)
+    check(ts + 60, 145)
+    assert row(store, grant["id"])["audit_status"] == "exempt_manual"
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_peer(store, key, tmp_path, legacy):
+    grant = store.grant_direct_ticket(DID, BUCKET, 20, duration_minutes=10)
+    snapshot = store.peer.snapshot()
+    if legacy:
+        snapshot["quota_grants"][0].pop("expires_at")
+    root = tmp_path / "other"
+    other = db.ZyStore(root / "gateway/egg.db", data_dir=root,
+                       peer_config=peer_sync.PeerConfig("other", "secondary", "", ""))
+    other.peer.merge(snapshot)
+    assert other.peer.snapshot()["quota_grants"][0]["expires_at"] == (0 if legacy else grant["expires_at"])
+
+
+@pytest.mark.parametrize("minutes", [1, 10080])
+def test_direct_duration_limits(store, admin, key, minutes):
+    grant = issue(admin, expire_mode="custom", duration_minutes=minutes).json()["grant"]
+    saved = row(store, grant["id"])
+    assert grant["duration_minutes"] == minutes
+    assert saved["expires_at"] == grant["expires_at"] == saved["created_at"] + minutes * 60
+    assert saved["audit_status"] == "exempt_manual"
+
+
+def test_manual_carryover_pool(store, key):
+    boundary = db.next_pt_midnight_ts(time.time())
+    grant = store.grant_direct_ticket(DID, BUCKET, 20, now=boundary - 30, duration_minutes=2)
+    with closing(store._connect()) as conn:
+        conn.execute("UPDATE quota_grants SET used_valid=5 WHERE id=?", (grant["id"],))
+        conn.commit()
+    for ts, reserved in [(boundary - 1, 20), (boundary, 15), (boundary + 90, 0)]:
+        pools = store.get_portal_lottery_state(now=ts)["pools"]
+        assert next(p for p in pools if p["id"] == BUCKET)["manual_reserved"] == reserved

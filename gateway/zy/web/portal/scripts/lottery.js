@@ -169,17 +169,26 @@ function renderLotteryHall(lot) {
       : '今日窗口已全部结束，此时退回不免计浪费度';
     const wastePct = Number(cfg.waste_threshold_pct ?? 40);
     const eggQ = Number(grant.easter_egg_quota || 0);
+    const isManual = Number(grant.window_idx) === 0 || !!grant.is_manual;
+    const expAt = Number(grant.expires_at) > 0 ? fmtBjtDateTime(grant.expires_at) : '';
+    const expireTxt = `有效至北京时间 ${escHtml(expAt || STATE.resetHm || '16:00')}`;
+    const bowlBadge = isManual
+      ? '<span class="badge b-primary">我的碗里饭票 · 管理员直发</span>'
+      : `<span class="badge b-primary">我的碗里饭票 · 第 ${escHtml(grant.window_idx)} 锅中签</span>`;
+    const bowlWarn = isManual
+      ? '<div class="bowl-warn">管理员直发饭票 · 到期未用完免计浪费度惩罚。刷新 <code class="inline">/v1/models</code> 即可选用 <code class="inline">pg-*</code> 模型。</div>'
+      : `<div class="bowl-warn">刷新 <code class="inline">/v1/models</code> 即可选用中签 <code class="inline">pg-*</code> 模型。日结浪费度 &gt; ${wastePct}% 或 0 使用将叠加 DEBUFF。</div>`;
     bowlEl.className = 'bowl-card';
     bowlEl.innerHTML = `
       <div style="display:flex;align-items:center;justify-content:center;gap:6px;flex-wrap:wrap;">
-        <span class="badge b-primary">我的碗里饭票 · 第 ${escHtml(grant.window_idx)} 锅中签</span>
+        ${bowlBadge}
         ${eggQ > 0 ? `<span class="badge b-ok tnum" title="彩蛋额度免计浪费度">彩蛋免责 +${escHtml(eggQ)} 次</span>` : ''}
       </div>
       <div class="bowl-model mono" title="${escHtml(grant.display_name || grant.bucket_id)}">${escHtml(shortBucketTitle(grant.display_name, grant.bucket_id))}</div>
       <div class="bowl-num">剩余 ${escHtml(gRem)} / ${escHtml(gTotal)} 次</div>
-      <div class="muted tnum" style="font-size:0.79rem;">有效调用 ${escHtml(gUsed)} 次 · 有效至北京时间 ${escHtml(STATE.resetHm || '16:00')}${grant.junk_strikes > 0 ? ` · <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/></svg>水字告警 ${grant.junk_strikes} 次` : ''}</div>
+      <div class="muted tnum" style="font-size:0.79rem;">有效调用 ${escHtml(gUsed)} 次 · ${expireTxt}${grant.junk_strikes > 0 ? ` · <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/></svg>水字告警 ${grant.junk_strikes} 次` : ''}</div>
       <div class="bar-track" style="max-width:360px;"><div class="bar-fill" style="width:${pct}%"></div></div>
-      <div class="bowl-warn">刷新 <code class="inline">/v1/models</code> 即可选用中签 <code class="inline">pg-*</code> 模型。日结浪费度 &gt; ${wastePct}% 或 0 使用将叠加 DEBUFF。</div>
+      ${bowlWarn}
       <div class="bowl-actions">
         <button class="btn btn-primary btn-sm" type="button" onclick="switchPortalPage('connect');copyText(document.getElementById('oaiBaseUrl').textContent, '已复制酒馆接入地址')">复制酒馆地址并接入</button>
         <button class="btn btn-tonal btn-sm" type="button" onclick="releaseLotteryGrant()">退回剩余额度</button>
@@ -305,8 +314,9 @@ function renderLotteryHall(lot) {
       const rMin = Number(p.min_claim || 1);
       const rMax = Number(p.max_claim || rMin);
       const effMax = Number(p.effective_max_claim ?? 0);
-      const dailyTot = Number(p.daily_pool_total || 0);
-      const remDaily = p.daily_pool_remaining != null ? Number(p.daily_pool_remaining) : dailyTot;
+      const dailyTot = Number(p.daily_pool_total ?? p.daily_pool_limit ?? 0) || 0;
+      const remDaily = Number(p.daily_pool_remaining ?? dailyTot) || 0;
+      const man = Number(p.manual_reserved ?? p.manual_reserved_quota ?? 0) || 0;
       const rollover = Number(p.rollover_from_prev || 0);
       const daySettled = p.block_reason === 'day_settled' || (!openW && !nextW);
       const upcoming = p.block_reason === 'upcoming_window' || (!openW && Boolean(nextW));
@@ -333,9 +343,9 @@ function renderLotteryHall(lot) {
 
       const mainNum = daySettled ? remDaily : avail;
       const mainUnit = openW ? '次本锅可抽' : (nextW ? '次下锅可抽' : (remDaily > 0 ? '次今日余量' : '次 · 今日收锅'));
-      const dailyLine = remDaily >= dailyTot
-        ? `今日总上限 ${dailyTot} 次`
-        : `总上限 ${dailyTot} 次 · 余 ${remDaily} 次`;
+      const dailyLine = man > 0
+        ? (remDaily >= dailyTot ? `今日总上限 ${dailyTot} 次（直发占 ${man}）` : `总上限 ${dailyTot} 次 · 余 ${remDaily} 次（直发占 ${man}）`)
+        : (remDaily >= dailyTot ? `今日总上限 ${dailyTot} 次` : `总上限 ${dailyTot} 次 · 余 ${remDaily} 次`);
       const isSel = STATE.selectedBucketId === p.id;
       const fullTitle = p.display_name || p.id;
       const shortTitle = shortBucketTitle(p.display_name, p.id);
@@ -376,7 +386,7 @@ function renderLotteryHall(lot) {
       : '';
     return `<div class="pen-item" style="margin-bottom:6px;">
       <div>
-        <span class="badge b-dim">第${escHtml(h.window_idx)}锅</span>
+        ${Number(h.window_idx) === 0 ? '<span class="badge b-dim">管理员直发</span>' : `<span class="badge b-dim">第${escHtml(h.window_idx)}锅</span>`}
         <b class="mono" style="margin-left:6px;font-size:0.82rem;">${escHtml(shortBucketTitle(h.display_name, h.bucket_id))}</b>
         <span class="muted tnum" style="margin-left:8px;">申请 ${escHtml(h.requested_quota)} 次${h.granted_quota > 0 ? ` → 中签 ${escHtml(h.granted_quota)} 次` : ''}</span>
         ${eggBadge}

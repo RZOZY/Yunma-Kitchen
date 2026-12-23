@@ -395,7 +395,7 @@ def _lottery(store, scene, now):
         used = windows[0]["summary"][bid]["granted_sum"]
         pools.append(dict(
             id=bid, display_name=bid, min_claim=10, max_claim=30, effective_max_claim=30,
-            raw_upstream_cap=1600, manual_reserved_quota=0, daily_pool_remaining=1200 - used,
+            raw_upstream_cap=1600, raw_daily_pool=1600, manual_reserved=0, manual_reserved_quota=0, daily_pool_remaining=1200 - used,
             block_reason="open", daily_pool_total=1200, window_base_share=available,
             rollover_from_prev=0, window_pool_available=available, applicants_count=len(pending),
             requested_sum=requested, demand_ratio=round(requested / available, 2), can_apply=True,
