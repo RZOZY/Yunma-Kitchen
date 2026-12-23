@@ -37,6 +37,7 @@ from aistudio_api.infrastructure.waa.daemon import (
     LocalSignerProcess,
     SignerProcessPool,
     account_worker_key,
+    mock_upstream_signer_disabled,
     get_signer_process,
 )
 from aistudio_api.infrastructure.waa.web_fallback import WebPageFallbackSigner
@@ -337,6 +338,12 @@ class WaaSigner(_Snapshots):
     ) -> WaaSigningResult:
         """Compute content hash and generate fresh WAA proof token."""
         prompt, content_hash = extract_content_digest(contents)
+        if mock_upstream_signer_disabled():
+            return self._remember(WaaSigningResult(
+                proof="mock-waa-proof", headers={"x-goog-mock-waa": "1"},
+                pool_state="mock", digest=content_hash,
+                account_key=account_worker_key(cookies, auth_user), mode="mock",
+            ))
         wire_contents = [c.to_wire() for c in contents]
         logger.debug(
             "计算请求摘要: hash=%s, prompt_len=%d, u/%s",

@@ -19,6 +19,7 @@ import hashlib
 import hmac
 import json
 import math
+import os
 import secrets
 import threading
 import time
@@ -34,8 +35,25 @@ from ._db.standing import PermanentBanError
 from .rate_limit import SlidingWindowRateLimiter
 from .token_crypto import get_portal_secret
 
-DISCORD_API_BASE = "https://discord.com/api/v10"
-DISCORD_AUTHORIZE_URL = "https://discord.com/oauth2/authorize"
+def get_discord_api_base() -> str:
+    return (
+        os.getenv("ZY_DISCORD_API_BASE", "").strip()
+        or os.getenv("DISCORD_API_BASE", "").strip()
+        or "https://discord.com/api/v10"
+    ).rstrip("/")
+
+
+def get_discord_authorize_url() -> str:
+    return (
+        os.getenv("ZY_DISCORD_OAUTH_AUTHORIZE_URL", "").strip()
+        or os.getenv("ZY_DISCORD_AUTHORIZE_URL", "").strip()
+        or os.getenv("DISCORD_AUTHORIZE_URL", "").strip()
+        or "https://discord.com/oauth2/authorize"
+    )
+
+
+DISCORD_API_BASE = get_discord_api_base()
+DISCORD_AUTHORIZE_URL = get_discord_authorize_url()
 DISCORD_OAUTH_SCOPE = "identify guilds.members.read"
 PORTAL_COOKIE_NAME = "zy_portal_session"
 
@@ -216,7 +234,7 @@ class OAuthGuildMemberReadProvider:
         for gid in allowed_guild_ids:
             try:
                 resp = await client.get(
-                    f"{DISCORD_API_BASE}/users/@me/guilds/{gid}/member",
+                    f"{get_discord_api_base()}/users/@me/guilds/{gid}/member",
                     headers=headers,
                     timeout=15.0,
                 )
@@ -297,7 +315,7 @@ async def _try_legacy_guilds_list(
     allowed_guild_ids: list[str],
 ) -> GuildAuthResult | None:
     try:
-        g_resp = await client.get(f"{DISCORD_API_BASE}/users/@me/guilds", headers=headers, timeout=10.0)
+        g_resp = await client.get(f"{get_discord_api_base()}/users/@me/guilds", headers=headers, timeout=10.0)
     except Exception:
         return None
     if g_resp.status_code != 200:
@@ -344,7 +362,7 @@ class BotRoleTierProvider:
         for gid in allowed_guild_ids:
             try:
                 resp = await client.get(
-                    f"{DISCORD_API_BASE}/guilds/{gid}/members/{discord_id}",
+                    f"{get_discord_api_base()}/guilds/{gid}/members/{discord_id}",
                     headers={"Authorization": f"Bot {self._bot_token}"},
                     timeout=15.0,
                 )
@@ -560,7 +578,7 @@ def build_discord_authorize_url(
         "scope": DISCORD_OAUTH_SCOPE,
         "state": state,
     }
-    return f"{DISCORD_AUTHORIZE_URL}?{urlencode(params)}"
+    return f"{get_discord_authorize_url()}?{urlencode(params)}"
 
 
 def build_discord_avatar_url(discord_id: str, avatar: str | None) -> str:
@@ -600,7 +618,7 @@ async def complete_discord_oauth_detailed(
 
     try:
         tok_resp = await client.post(
-            f"{DISCORD_API_BASE}/oauth2/token",
+            f"{get_discord_api_base()}/oauth2/token",
             data={
                 "client_id": client_id,
                 "client_secret": client_secret,
@@ -636,7 +654,7 @@ async def complete_discord_oauth_detailed(
 
     try:
         me_resp = await client.get(
-            f"{DISCORD_API_BASE}/users/@me",
+            f"{get_discord_api_base()}/users/@me",
             headers={"Authorization": f"Bearer {access_token}"},
             timeout=15.0,
         )
@@ -781,7 +799,7 @@ async def _refresh_discord_access_token(
         return None, "Discord OAuth2 未配置", False
     try:
         resp = await client.post(
-            f"{DISCORD_API_BASE}/oauth2/token",
+            f"{get_discord_api_base()}/oauth2/token",
             data={
                 "client_id": client_id,
                 "client_secret": client_secret,

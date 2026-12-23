@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import inspect
 import itertools
 import time
@@ -53,9 +54,32 @@ class SessionContext:
         return bool(self.auth_file or self.cookies)
 
 
-GENERATE_CONTENT_URL = "https://alkalimakersuite-pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/GenerateContent"
-CREATE_DECISION_URL = "https://alkalimakersuite-pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/CreateDecision"
-COUNT_TOKENS_URL = "https://alkalimakersuite-pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/CountTokens"
+def get_makersuite_rpc_url(method: str) -> str:
+    base = (
+        os.getenv("AISTUDIO_RPC_BASE_URL", "").strip()
+        or os.getenv("AISTUDIO_UPSTREAM_BASE_URL", "").strip()
+        or "https://alkalimakersuite-pa.clients6.google.com"
+    ).rstrip("/")
+    if "$rpc" not in base:
+        base += "/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService"
+    return f"{base}/{method.lstrip('/')}"
+
+
+def get_generate_content_url() -> str:
+    return get_makersuite_rpc_url("GenerateContent")
+
+
+def get_create_decision_url() -> str:
+    return get_makersuite_rpc_url("CreateDecision")
+
+
+def get_count_tokens_url() -> str:
+    return get_makersuite_rpc_url("CountTokens")
+
+
+GENERATE_CONTENT_URL = get_generate_content_url()
+CREATE_DECISION_URL = get_create_decision_url()
+COUNT_TOKENS_URL = get_count_tokens_url()
 
 DEFAULT_UPSTREAM_HEADERS: dict[str, str] = build_makersuite_headers()
 
@@ -326,7 +350,7 @@ class GatewaySession:
         active_ctx = (
             ctx if isinstance(ctx, SessionContext) else await self.ensure_ready()
         )
-        target_url = url or GENERATE_CONTENT_URL
+        target_url = url or get_generate_content_url()
         req_headers = self.build_request_headers(
             headers, auth_user=active_ctx.auth_user
         )
@@ -354,7 +378,7 @@ class GatewaySession:
         active_ctx = (
             ctx if isinstance(ctx, SessionContext) else await self.ensure_ready()
         )
-        target_url = url or GENERATE_CONTENT_URL
+        target_url = url or get_generate_content_url()
         req_headers = self.build_request_headers(
             headers, auth_user=active_ctx.auth_user
         )
@@ -383,6 +407,10 @@ class GatewaySession:
 
 
 __all__ = [
+    "get_makersuite_rpc_url",
+    "get_generate_content_url",
+    "get_create_decision_url",
+    "get_count_tokens_url",
     "COUNT_TOKENS_URL",
     "CREATE_DECISION_URL",
     "DEFAULT_UPSTREAM_HEADERS",

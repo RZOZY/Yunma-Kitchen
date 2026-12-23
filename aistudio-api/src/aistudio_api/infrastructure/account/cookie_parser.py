@@ -874,7 +874,9 @@ async def probe_account_benefit_tier(
         auth_user=u_index,
         include_visit_id=True,
     )
-    tier_url = "https://alkalimakersuite-pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/GetAiStudioBenefitTier"
+    from aistudio_api.infrastructure.gateway.session import get_makersuite_rpc_url
+
+    tier_url = get_makersuite_rpc_url("GetAiStudioBenefitTier")
     try:
         if client is not None:
             resp = await client.post(tier_url, headers=headers, content="[]")
@@ -995,7 +997,9 @@ async def verify_makersuite_auth(
         auth_user=u_index,
         include_visit_id=True,
     )
-    tier_url = "https://alkalimakersuite-pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/GetAiStudioBenefitTier"
+    from aistudio_api.infrastructure.gateway.session import get_makersuite_rpc_url
+
+    tier_url = get_makersuite_rpc_url("GetAiStudioBenefitTier")
 
     async def _check(http_client: httpx.AsyncClient) -> tuple[bool, int, str]:
         resp = await http_client.post(tier_url, headers=headers, content="[]")
@@ -1180,7 +1184,9 @@ async def probe_google_accounts_infinite(
                 auth_user=u_index,
                 include_visit_id=True,
             )
-            url = "https://alkalimakersuite-pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/ListModels"
+            from aistudio_api.infrastructure.gateway.session import get_makersuite_rpc_url
+
+            url = get_makersuite_rpc_url("ListModels")
             try:
                 resp = await client.post(url, headers=headers, content="[]")
                 # 200 (OK), 400 (Bad Request on param but authed), 403 (Forbidden/Permission/Quota) 均表示此账号 Session 存在
@@ -1188,7 +1194,7 @@ async def probe_google_accounts_infinite(
                 if resp.status_code in (200, 400, 403):
                     consecutive_failures = 0
                     detected_tier = "Free"
-                    tier_url = "https://alkalimakersuite-pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/GetAiStudioBenefitTier"
+                    tier_url = get_makersuite_rpc_url("GetAiStudioBenefitTier")
                     try:
                         tier_resp = await client.post(
                             tier_url, headers=headers, content="[]"

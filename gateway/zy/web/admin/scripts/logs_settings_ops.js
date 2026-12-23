@@ -2,7 +2,7 @@
 let SEC_PENALIZED = new Map();
 let SEC_PEN_SEL = '';
 let SEC_BUSY = false;
-/* 头像 URL 白名单：https://、站内绝对路径、data:image/(svg+xml|webp|png|jpeg)（沙盒假人） */
+/* 头像 URL 白名单：https://、站内绝对路径、data:image/(svg+xml|webp|png|jpeg) */
 function admSafeAvatar(url) {
   const u = String(url || '').trim();
   if (/^https:\/\//i.test(u)) return u;
@@ -734,5 +734,4 @@ initCsrf().then(() => {
   else loadAccountsTab();
   if (bound) toast('管理员 Discord 已成功绑定');
   else if (err) toast('操作未完成：' + err);
-  if (typeof loadAdminMockSandbox === 'function') loadAdminMockSandbox();
 });

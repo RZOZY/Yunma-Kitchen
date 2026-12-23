@@ -753,14 +753,16 @@ async def get_system_config() -> dict[str, object]:
     from aistudio_api.infrastructure.waa.daemon import (
         get_signer_process,
         is_signer_binary_ready,
+        mock_upstream_signer_disabled,
     )
 
+    mock_signer = mock_upstream_signer_disabled()
     signer_proc = get_signer_process()
     return {
         "port": settings.port,
         "signer_mode": "local_ipc",
-        "signer_ready": is_signer_binary_ready(),
-        "signer_running": signer_proc.is_running,
+        "signer_ready": mock_signer or is_signer_binary_ready(),
+        "signer_running": mock_signer or signer_proc.is_running,
         "proxy_configured": bool(settings.proxy_url),
         "auth_enabled": settings.auth_enabled,
         "yaml_content": yaml_content,

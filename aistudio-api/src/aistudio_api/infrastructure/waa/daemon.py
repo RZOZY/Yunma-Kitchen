@@ -607,8 +607,17 @@ async def apply_worker_pool_limits(resident_workers: int, max_workers: int, star
     await get_signer_process().resize(resident_workers, max_workers, startup_concurrency)
 
 
+def mock_upstream_signer_disabled() -> bool:
+    return os.getenv("AISTUDIO_DISABLE_WAA_SIGNER_FOR_MOCK_UPSTREAM", "").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+
+
 async def ensure_signer_ready() -> None:
     """Verify binary and start local waa-signer IPC process on service startup."""
+    if mock_upstream_signer_disabled():
+        logger.info("Mock upstream enabled, skipping WAA signer startup")
+        return
     bin_path = signer_binary_path()
     if not is_signer_binary_ready():
         logger.error("%s", _missing_binary_message(bin_path))
