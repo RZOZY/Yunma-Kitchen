@@ -310,6 +310,9 @@ POOL_DEFAULTS = {
     "max_workers": 4,
     "startup_concurrency": 2,
     "per_account_concurrency": 4,
+    "ultra_per_account_concurrency": 1,
+    "ultra_queue_timeout_sec": 35,
+    "carbon_long_context_token_threshold": 60000,
     "switch_max_retries": 3,
     "quota_exhausted_switch_limit": 0,
     "min_switch_interval_sec": 0,
@@ -1143,7 +1146,7 @@ def update_pool_capacity_settings(
         elif key == "protect_ultra_tier":
             if not isinstance(value, bool):
                 raise ValueError(f"{key} 必须为布尔值")
-        elif key in {"min_switch_interval_sec", "queue_timeout_sec"}:
+        elif key in {"min_switch_interval_sec", "queue_timeout_sec", "ultra_queue_timeout_sec"}:
             if type(value) not in (int, float) or not 0 <= value < float("inf"):
                 raise ValueError(f"{key} 必须是非负秒数")
         else:

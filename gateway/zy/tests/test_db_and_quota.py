@@ -244,15 +244,15 @@ def test_discord_key_rotation_preserves_daily_usage(tmp_path: Path) -> None:
 def test_failure_does_not_deduct_and_concurrency_never_overspends(tmp_path: Path) -> None:
     store = ZyStore(tmp_path / "egg.db")
     _, mk = store.issue_or_get_discord_key(discord_id="10002", username="burst-test")
-    store.grant_direct_ticket("10002", "pg-gemini-4-carbon", 2)
+    store.grant_direct_ticket("10002", "pg-gemini-4-neon", 2)
     kv = mk["key_value"]
 
     # Failed call releases slot with 0 deduction
-    dec_fail = store.acquire_quota_slot(kv, "pg-gemini-4-carbon")
+    dec_fail = store.acquire_quota_slot(kv, "pg-gemini-4-neon")
     assert dec_fail.allowed is True
     store.release_quota_slot(dec_fail.reservation, record_error=True)
     snap_after_fail = store.get_quota_snapshot_for_key(mk)
-    assert next(b for b in snap_after_fail["buckets"] if b["id"] == "pg-gemini-4-carbon")["used"] == 0
+    assert next(b for b in snap_after_fail["buckets"] if b["id"] == "pg-gemini-4-neon")["used"] == 0
 
     # 8 concurrent threads try to grab remaining 2 slots
     results: list[bool] = []
@@ -260,7 +260,7 @@ def test_failure_does_not_deduct_and_concurrency_never_overspends(tmp_path: Path
 
     def worker() -> None:
         barrier.wait()
-        d = store.acquire_quota_slot(kv, "pg-gemini-4-carbon")
+        d = store.acquire_quota_slot(kv, "pg-gemini-4-neon")
         if d.allowed:
             time.sleep(0.02)
             store.commit_quota_slot(d.reservation)
@@ -275,7 +275,7 @@ def test_failure_does_not_deduct_and_concurrency_never_overspends(tmp_path: Path
     assert sum(1 for r in results if r) == 2
     assert sum(1 for r in results if not r) == 6
     snap_final = store.get_quota_snapshot_for_key(mk)
-    assert next(b for b in snap_final["buckets"] if b["id"] == "pg-gemini-4-carbon")["used"] == 2
+    assert next(b for b in snap_final["buckets"] if b["id"] == "pg-gemini-4-neon")["used"] == 2
 
 
 def test_pt_midnight_automatic_reset(tmp_path: Path) -> None:

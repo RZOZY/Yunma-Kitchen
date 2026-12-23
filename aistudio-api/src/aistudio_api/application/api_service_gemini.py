@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import random
 import json
 import os
 import re
@@ -696,11 +697,21 @@ async def handle_attempt_exception(
         }) from exc
 
     if isinstance(exc, RequestError) and exc.status == 503:
-        if (not has_yielded_data and attempt < retry_limit - 1
-                and await try_switch_account(
-                    model=target_model, failed_account_id=failed_id, immediate=True,
-                )):
-            return True
+        if not has_yielded_data and attempt < retry_limit - 1:
+            if await try_switch_account(model=target_model, failed_account_id=failed_id, immediate=True):
+                return True
+            rotator = runtime_state.rotator
+            account_usable = True
+            if rotator is not None and failed_id:
+                account_usable = rotator.is_account_available(failed_id, model=target_model)
+            if account_usable and attempt < 2:
+                delay = min(6.0, 2.0 * (2 ** attempt) + random.uniform(0.2, 1.0))
+                logger.warning(
+                    "503 服务暂不可用且无其他可用账号切换，执行原地退避重试 (%d/%d): model=%s, account=%s, delay=%.2fs",
+                    attempt + 1, min(2, retry_limit - 1), target_model, failed_id, delay,
+                )
+                await asyncio.sleep(delay)
+                return True
         raise HTTPException(503, detail={"message": str(exc), "type": "unavailable"}) from exc
 
     if isinstance(exc, UsageLimitExceeded):

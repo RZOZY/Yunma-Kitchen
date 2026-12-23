@@ -10,6 +10,9 @@ rotator:
   max_workers: 4
   startup_concurrency: 2
   per_account_concurrency: 4
+  ultra_per_account_concurrency: 1
+  ultra_queue_timeout_sec: 35
+  carbon_long_context_token_threshold: 60000
   switch_max_retries: 3
   quota_exhausted_switch_limit: 0
   min_switch_interval_sec: 0
