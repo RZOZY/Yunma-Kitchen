@@ -276,7 +276,7 @@ def _localize_error(raw: bytes, status: int) -> bytes | None:
         return None
 
     raw_msg = str(err.get("message") or "")
-    if "（原始信息：" in raw_msg:
+    if "（原始信息：" in raw_msg or any("\u4e00" <= ch <= "\u9fff" for ch in raw_msg):
         # 已中文化过：原样保留，避免二次翻译把真实原因抹成通用文案
         err["message"] = raw_msg
     else:
