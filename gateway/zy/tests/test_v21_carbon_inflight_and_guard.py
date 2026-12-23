@@ -26,3 +26,21 @@ def test_carbon_inflight(tmp_path):
     retry = store.acquire_quota_slot(key, model)
     assert retry.allowed
     store.release_quota_slot(retry.reservation)
+
+
+def test_localize_cooldown_error(monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    from gateway._gw import config_helpers
+
+    gateway = SimpleNamespace(json=json, _CN_ERROR_HINTS=[("quota", "配额不足")])
+    monkeypatch.setattr(config_helpers, "gw", lambda: gateway)
+
+    def localize(message):
+        raw = json.dumps({"error": {"message": message}}).encode()
+        return json.loads(config_helpers._localize_error(raw, 429))["error"]["message"]
+
+    message = "当前 4C (Ultra) 上游配额已耗尽冷却中，预计北京时间 08:02 自动恢复（剩余约 2 分钟，本次不扣饭票）。"
+    assert localize(message) == message
+    assert localize("Quota exhausted") == "配额不足（原始信息：Quota exhausted）"

@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import math
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 import os
@@ -482,6 +485,80 @@ def _rotator_strategy() -> str:
     return str(cfg.get("strategy") or "per_model_round_robin").strip().lower()
 
 
+def _cooldown_rate_limit_exception(
+    model: str | None, *, allowed_tiers: set[str] | None = None, req_tier: str | None = None
+) -> HTTPException | None:
+    from aistudio_api.infrastructure.account.cookie_parser import normalize_benefit_tier
+
+    account_svc = runtime_state.account_service
+    rotator = runtime_state.rotator
+    if not model or account_svc is None or rotator is None:
+        return None
+    list_accounts = getattr(account_svc, "list_accounts", None)
+    get_stats = getattr(rotator, "get_account_stats", None)
+    if not list_accounts or not get_stats:
+        return None
+
+    now = time.time()
+    cooling_deadlines = []
+    for acc in list_accounts():
+        if not getattr(acc, "enabled", True):
+            continue
+        if allowed_tiers is not None:
+            if normalize_benefit_tier(getattr(acc, "tier", None)).lower() not in allowed_tiers:
+                continue
+        elif hasattr(rotator, "_tier_allowed") and not rotator._tier_allowed(model, getattr(acc, "tier", "")):
+            continue
+        stats = get_stats(acc.id)
+        if (
+            stats is None
+            or getattr(stats, "session_expired", False)
+            or getattr(stats, "verification_required", False)
+            or getattr(stats, "restricted_until", 0.0) > now
+        ):
+            continue
+        if hasattr(stats, "_check_date_reset"):
+            try:
+                from aistudio_api.application.account_rotator import get_pacific_date_key
+
+                stats._check_date_reset(get_pacific_date_key(now))
+            except TypeError:
+                stats._check_date_reset()
+        siblings = (
+            stats._quota_siblings(model)
+            if hasattr(stats, "_quota_siblings")
+            else (model, model.removeprefix("models/"))
+        )
+        for sibling in siblings:
+            m_stats = stats.daily_models.get(sibling)
+            if m_stats is not None and m_stats.cooldown_until > now:
+                cooling_deadlines.append(m_stats.cooldown_until)
+
+    if not cooling_deadlines:
+        return None
+    earliest_deadline = min(cooling_deadlines)
+    rem_sec = max(1, math.ceil(earliest_deadline - now))
+    bjt = ZoneInfo("Asia/Shanghai")
+    now_dt = datetime.fromtimestamp(now, bjt)
+    deadline_dt = datetime.fromtimestamp(earliest_deadline, bjt)
+    bjt_str = deadline_dt.strftime("%H:%M" if deadline_dt.date() == now_dt.date() else "%m-%d %H:%M")
+    rem_hint = f"约 {max(1, round(rem_sec / 60))} 分钟" if rem_sec >= 60 else f"约 {rem_sec} 秒"
+    if "carbon" in model.lower():
+        label = "4C (Ultra)"
+    elif req_tier:
+        label = f"模型 '{model}' ({req_tier})"
+    else:
+        label = f"模型 '{model}'"
+    return HTTPException(
+        status_code=429,
+        headers={"Retry-After": str(rem_sec)},
+        detail={
+            "message": f"当前 {label} 上游配额已耗尽冷却中，预计北京时间 {bjt_str} 自动恢复（剩余{rem_hint}，本次不扣饭票）。",
+            "type": "rate_limit_exceeded",
+        },
+    )
+
+
 async def ensure_active_account(
     attempt: int, model: str | None = None
 ) -> SessionContext | None:
@@ -490,6 +567,7 @@ async def ensure_active_account(
     account_svc = runtime_state.account_service
     rotator = runtime_state.rotator
     current = account_svc.get_active_account() if account_svc else None
+    req_tier: str | None = None
     allowed_tiers: set[str] | None = None
 
     # 核心拦截：检测目标模型是否为 Paid 模型且当前账号层级不满足要求（含重试期间被并发请求切到 Free 的场景）
@@ -528,6 +606,12 @@ async def ensure_active_account(
                     else tuple(allowed_tiers),
                 )
                 if not switched:
+                    cooldown = _cooldown_rate_limit_exception(
+                        model, allowed_tiers=allowed_tiers, req_tier=req_tier
+                    )
+                    if cooldown is not None:
+                        logger.warning("切换订阅账号失败: %s", cooldown.detail["message"])
+                        raise cooldown
                     logger.warning(
                         "模型 %s 要求 %s 订阅，当前无可用对应等级账号",
                         model,
@@ -618,6 +702,13 @@ async def ensure_active_account(
         model=model, failed_account_id=current.id if current else None
     )
     if not switched_ok:
+        if not getattr(rotator, "region_emergency_stop", False):
+            cooldown = _cooldown_rate_limit_exception(
+                model, allowed_tiers=allowed_tiers, req_tier=req_tier
+            )
+            if cooldown is not None:
+                logger.warning("无可用账号: %s", cooldown.detail["message"])
+                raise cooldown
         raise HTTPException(503, detail="No available accounts for this request.")
     return switched_ctx or await _resolve_active_session_context()
 

@@ -77,3 +77,58 @@ def test_thinking(monkeypatch, name, size, level, budget, expected, cap):
     content = AistudioContent.from_user_prompt("中" * size)
     chat._guard_carbon_thinking("pg-gemini-4-" + name, None, [content], None, overrides)
     assert overrides["thinking_config"] == chat.AistudioThinkingConfig(level=expected, budget=cap).to_wire()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("active,state,status", [
+    ("pro", "cooling", 429),
+    ("ultra", "cooling", 429),
+    ("pro", "disabled", 403),
+    ("pro", "expired", 403),
+    ("pro", "verification", 403),
+    ("pro", "restricted", 403),
+    ("ultra", "elapsed", 503),
+])
+async def test_carbon_cooldown_dispatch(monkeypatch, active, state, status):
+    from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
+
+    model = "models/gemini-4-carbon"
+    now = 1735689600
+    monkeypatch.setattr(pool, "time", SimpleNamespace(time=lambda: now))
+    monkeypatch.setattr(model_discovery, "get_required_tiers", lambda m: ("Ultra",))
+    monkeypatch.setattr(model_discovery, "get_required_tier", lambda m: "Ultra")
+    monkeypatch.setattr(pool, "_rotator_strategy", lambda: "sticky")
+    monkeypatch.setattr(pool, "_try_switch_account_with_context", AsyncMock(return_value=(False, None)))
+    accounts = {
+        "pro": SimpleNamespace(id="pro", tier="Pro"),
+        "ultra": SimpleNamespace(id="ultra", tier="Ultra", enabled=state != "disabled"),
+    }
+    service = SimpleNamespace(get_active_account=lambda: accounts[active], list_accounts=accounts.values)
+    stats = SimpleNamespace(
+        session_expired=state == "expired",
+        verification_required=state == "verification",
+        restricted_until=now + 60 if state == "restricted" else 0,
+        _quota_siblings=lambda m: (m, m.removeprefix("models/")),
+        daily_models={"gemini-4-carbon": SimpleNamespace(
+            cooldown_until=now if state == "elapsed" else now + 119.5
+        )},
+    )
+    rotator = SimpleNamespace(
+        is_account_available=lambda *args, **kwargs: False,
+        get_account_stats=lambda aid: stats,
+    )
+    monkeypatch.setattr(pool, "runtime_state", SimpleNamespace(account_service=service, rotator=rotator))
+    with pytest.raises(HTTPException) as caught:
+        await pool.ensure_active_account(0, model)
+    error = caught.value
+    assert error.status_code == status
+    if status == 429:
+        assert error.headers["Retry-After"] == "120"
+        assert error.detail["type"] == "rate_limit_exceeded"
+        assert error.detail["message"] == (
+            "当前 4C (Ultra) 上游配额已耗尽冷却中，预计北京时间 08:01 自动恢复（剩余约 2 分钟，本次不扣饭票）。"
+        )
+    elif status == 403:
+        assert error.detail["type"] == "permission_denied"
+    else:
+        assert error.detail == "No available accounts for this request."
