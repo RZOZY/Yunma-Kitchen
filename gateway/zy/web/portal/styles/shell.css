@@ -15,6 +15,11 @@
   .p-side-brand-row { display: flex; align-items: center; justify-content: center; gap: 6px; flex-wrap: wrap; }
   .p-side-brand .brand-cat { width: 40px; height: 40px; border-radius: 13px; }
   .p-side-brand h1 { margin: 0; font-size: 1.05rem; font-weight: 700; letter-spacing: -0.01em; line-height: 1.25; }
+  .p-side-tagline {
+    font-size: 0.74rem; line-height: 1.4; text-align: center; word-break: break-word; margin-top: 2px;
+    color: var(--muted); max-width: 100%;
+  }
+  .p-side-tagline.hidden { display: none; }
   .p-nav-list { display: flex; flex-direction: column; gap: 4px; margin: auto 0; width: 100%; }
   .p-nav-btn {
     appearance: none; width: 100%; text-align: center; position: relative;
@@ -82,8 +87,12 @@
     to { opacity: 1; transform: translateY(0); }
   }
   .p-page-head {
-    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    display: flex; align-items: center; justify-content: center; text-align: center; gap: 10px;
     flex-wrap: wrap; margin-bottom: 14px;
+  }
+  .sec-head {
+    display: flex; align-items: center; justify-content: center; text-align: center; gap: 8px;
+    flex-wrap: wrap; min-width: 0;
   }
   .p-page-head h2 { margin: 0; font-size: 1.2rem; font-weight: 700; letter-spacing: -0.01em; }
 

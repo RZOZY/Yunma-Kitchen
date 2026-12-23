@@ -1,13 +1,31 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+import asyncio
+import time
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 import httpx
 from fastapi import Request
 from fastapi.responses import JSONResponse, Response
 
-from .. import routes
+from .. import mock_sandbox as sandbox, routes
+
+
+async def sandbox_control(request: Request, store):
+    try:
+        changes = await request.json() if request.method == "POST" else {}
+        return sandbox.sandbox_settings(store, changes)
+    except ValueError as exc:
+        return routes.JSONResponse({"detail": str(exc)}, status_code=400)
+
+
+@dataclass
+class TierReferenceCache:
+    matrix: dict[str, Any] = field(default_factory=dict)
+    live_ids: frozenset[str] = frozenset()
+    refresh_after: float = 0.0
+    task: asyncio.Task[None] | None = None
 
 
 @dataclass(frozen=True)
@@ -28,6 +46,10 @@ class RouteContext:
     get_client_ip: Callable[[Request], str] | None
     get_quick_url: Callable[[], str] | None
 
+    _tier_cache: dict[tuple[str, str], TierReferenceCache] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+
     def same_origin_write(self, request: Request) -> bool:
         return routes.same_origin_write(request, self.request_origin(request))
 
@@ -44,20 +66,41 @@ class RouteContext:
             return self.get_client_ip(request)
         return (request.client.host if request.client else "") or "unknown"
 
-    def build_gate_info(self, store: Any) -> dict[str, Any]:
+    @staticmethod
+    def site_info(store: Any, *, preview: bool = True) -> dict[str, Any]:
+        announcements = store.get_announcements(enabled_only=True)
+        legacy = store.get_setting("site_announcement", "")
+        tagline = store.get_setting("site_tagline", "")
+        if preview and getattr(store, "mock_sandbox_enabled", False):
+            if not announcements:
+                announcements = sandbox.build_mock_announcements()
+                if legacy.startswith("欢迎来到"):
+                    legacy = ""
+            if not tagline.strip():
+                tagline = sandbox.MOCK_TAGLINE
+        return {
+            "site_title": store.get_setting("site_title", "雲妈小锅饭"),
+            "site_tagline": tagline,
+            "site_announcement": legacy,
+            "announcements": announcements,
+            "active_announcement": store.pick_active_announcement(enabled_items=announcements),
+            "maintenance_closed": store.is_maintenance_closed(),
+            "maintenance_message": store.get_maintenance_message(),
+        }
+
+    def build_gate_info(self, store: Any, *, preview: bool = True) -> dict[str, Any]:
         cid = store.get_setting("discord_client_id", "").strip()
         csec = store.get_setting("discord_client_secret", "").strip()
         return {
             **routes.quota_clock(),
-            "site_title": store.get_setting("site_title", "雲妈小锅饭"),
+            **self.site_info(store, preview=preview),
+            **(sandbox.markers(store.mock_portal_scene) if preview and getattr(store, "mock_sandbox_enabled", False) else {}),
             "gate_subtitle": store.get_setting("gate_subtitle", ""),
             "discord_guild_name": store.get_setting("discord_guild_name", "类脑ΟΔΥΣΣΕΙΑ"),
             "discord_guild_invite_url": "",
             "discord_configured": bool(cid and csec),
             "login_url": "/auth/discord/login",
             "activation_cycle_days": store.get_activation_cycle_days(),
-            "maintenance_closed": store.is_maintenance_closed(),
-            "maintenance_message": store.get_maintenance_message(),
         }
 
     def gate_401(
@@ -74,7 +117,7 @@ class RouteContext:
                 "error": "authentication_required",
                 "reason": reason,
                 "message": message,
-                "gate": self.build_gate_info(store),
+                "gate": self.build_gate_info(store, preview=False),
             },
             status_code=401,
         )
@@ -87,6 +130,14 @@ class RouteContext:
         raw_cookie = request.cookies.get(routes.discord_auth.PORTAL_COOKIE_NAME)
         did, sv = routes.discord_auth.parse_portal_session_full(raw_cookie)
         if not did:
+            if getattr(store, "mock_sandbox_enabled", False) and self.admin_cookie_ok(request):
+                if not self.same_origin_write(request):
+                    return None, routes.JSONResponse({"detail": "拒绝跨源请求"}, status_code=403)
+                return {
+                    "discord_id": store.get_setting("admin_discord_id", "").strip() or "900000000000000000",
+                    "username": "mock_admin", "global_name": "管理员", "avatar": "",
+                    "is_admin": True, "is_banned": False, "user_state": "normal", "penalty_stacks": 0,
+                }, None
             return None, self.gate_401(store, clear_cookie=bool(raw_cookie))
         if not self.same_origin_write(request):
             return None, routes.JSONResponse({"detail": "拒绝跨源请求"}, status_code=403)
@@ -104,6 +155,8 @@ class RouteContext:
                 clear_cookie=True,
             )
         user["is_admin"] = store.is_admin_discord(did)
+        if user["is_admin"] and getattr(store, "mock_sandbox_enabled", False):
+            return user, None
         if user["is_banned"]:
             info = store.ban_info(user)
             if routes.time.time() >= info["ban_expires_at"] and not info["active_appeal"]:
@@ -185,25 +238,74 @@ class RouteContext:
                 uris.append(candidate)
         return uris
 
-    async def fetch_upstream_matrix(self) -> dict[str, Any] | None:
-        client = self.get_http_client()
-        if client is None:
-            return None
-        hdrs: dict[str, str] = {"X-Relay-Source": "yunma-kitchen"}
-        tok = self.get_upstream_admin_token()
-        if tok:
-            hdrs["Authorization"] = f"Bearer {tok}"
+    def _tier_entry(self, store, base: str) -> TierReferenceCache:
+        key = (str(store.db_path), base)
+        return self._tier_cache.setdefault(key, TierReferenceCache())
+
+    def upstream_headers(self) -> dict[str, str]:
+        headers = {"X-Relay-Source": "yunma-kitchen"}
+        token = self.get_upstream_admin_token()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        return headers
+
+    async def _fetch_matrix(self, client, store, base: str, timeout: float, *, sync_caps=True) -> dict[str, Any] | None:
         try:
-            r = await client.get(
-                f"{self.get_upstream_url().rstrip('/')}/rotation/matrix",
-                headers=hdrs,
-                timeout=3.5,
+            response = await client.get(
+                f"{base}/rotation/matrix", headers=self.upstream_headers(), timeout=timeout
             )
-            if r.status_code == 200:
-                mat = r.json()
-                if isinstance(mat, dict) and isinstance(mat.get("pool_totals"), dict):
-                    routes.get_store().sync_upstream_pool_totals(mat["pool_totals"])
-                return mat
+            if response.status_code == 200:
+                matrix = response.json()
+                if isinstance(matrix, dict) and isinstance(matrix.get("accounts", []), list):
+                    if sync_caps and isinstance(matrix.get("pool_totals"), dict):
+                        store.sync_upstream_pool_totals(matrix["pool_totals"])
+                    self._tier_entry(store, base).matrix = matrix
+                    return matrix
         except Exception:
             pass
         return None
+
+    async def fetch_upstream_matrix(self, *, sync_caps=True) -> dict[str, Any] | None:
+        client = self.get_http_client()
+        if client is None:
+            return None
+        return await self._fetch_matrix(client, routes.get_store(), self.get_upstream_url().rstrip("/"), 3.5,
+                                        sync_caps=sync_caps)
+
+    async def _refresh_tiers(self, client, store, base: str, entry: TierReferenceCache) -> None:
+        async def fetch_models() -> None:
+            response = await client.get(
+                f"{base}/v1beta/models", headers=self.upstream_headers(), timeout=2.5
+            )
+            if response.status_code == 200:
+                models = response.json().get("models")
+                if isinstance(models, list):
+                    entry.live_ids = frozenset(
+                        routes.normalize_base_model(name)
+                        for item in models if isinstance(item, dict)
+                        if (name := str(item.get("name") or "").removeprefix("models/"))
+                        and not name.startswith(("抗截断-", "流式扛截断-"))
+                    )
+
+        try:
+            # Bound the whole refresh, even for transports without HTTP timeout support.
+            await asyncio.wait_for(asyncio.gather(
+                self._fetch_matrix(client, store, base, 2.5), fetch_models(), return_exceptions=True
+            ), timeout=2.5)
+        except (TimeoutError, asyncio.CancelledError):
+            pass
+        finally:
+            entry.refresh_after = time.monotonic() + 45.0
+            entry.task = None
+
+    async def tier_reference(self, store, *, refresh: bool) -> TierReferenceCache:
+        base = self.get_upstream_url().rstrip("/")
+        entry = self._tier_entry(store, base)
+        client = self.get_http_client()
+        if client is not None and (refresh or time.monotonic() >= entry.refresh_after):
+            # No await before publishing the task. All callers on this loop share one refresh.
+            if entry.task is None or entry.task.done():
+                entry.task = asyncio.create_task(self._refresh_tiers(client, store, base, entry))
+            if refresh:
+                await asyncio.shield(entry.task)
+        return entry

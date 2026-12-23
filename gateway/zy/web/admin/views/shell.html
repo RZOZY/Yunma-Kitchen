@@ -13,12 +13,17 @@
       <div class="adm-appear-lbl">主题色</div>
       __ACCENT_PICKER_HTML__
       <div class="adm-appear-links">
-        <a class="btn btn-ghost btn-sm" href="/portal" target="_blank" rel="noopener">打开门户</a>
+        <a class="btn btn-ghost btn-sm" href="/__zy/admin/portal-bridge" target="_blank" rel="noopener">打开门户</a>
         <button type="button" class="btn btn-red btn-sm" onclick="logoutAdmin()">退出登录</button>
       </div>
     </div>
   </div>
 </header>
+<div class="adm-mob-global" id="admMobGlobalBar" aria-hidden="true">
+  <button type="button" class="adm-glass-btn" id="admMobRefreshBtn" onclick="admGlobalRefresh()"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg><span>刷新</span></button>
+  <button type="button" class="adm-glass-btn" id="admMobSaveBtn" onclick="admGlobalSave()"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg><span>保存</span></button>
+  <button type="button" class="adm-glass-btn" id="admMobMockBtn" onclick="toggleAdminMockSandbox()" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3h6"/><path d="M10 3v6.5L4.6 18.2A2 2 0 0 0 6.3 21h11.4a2 2 0 0 0 1.7-2.8L14 9.5V3"/><path d="M7.5 15h9"/></svg><span id="admMobMockLabel">沙盒</span></button>
+</div>
 <nav class="adm-mob-dock" id="admMobDock" aria-label="移动端导航">
   <button type="button" class="adm-dock-toggle" id="admDockToggle" aria-label="切换导航分组" aria-expanded="false" onclick="admDockToggle(event)"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path class="dt-bars" d="M4 6h16M4 12h16M4 18h16"/><path class="dt-x" d="M6 6l12 12M18 6L6 18"/></svg></button>
   <div class="adm-dock-slots" id="admDockSlots"></div>
@@ -83,9 +88,14 @@
   </div>
 
   <div class="side-foot">
+    <div class="side-global-actions">
+      <button type="button" class="btn btn-ghost btn-sm" id="admGlobalRefreshBtn" onclick="admGlobalRefresh()"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg><span>刷新</span></button>
+      <button type="button" class="btn btn-primary btn-sm" id="admGlobalSaveBtn" onclick="admGlobalSave()"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg><span>保存</span></button>
+    </div>
+    <button type="button" class="side-mock-btn" id="admGlobalMockBtn" onclick="toggleAdminMockSandbox()" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3h6"/><path d="M10 3v6.5L4.6 18.2A2 2 0 0 0 6.3 21h11.4a2 2 0 0 0 1.7-2.8L14 9.5V3"/><path d="M7.5 15h9"/></svg><span id="admGlobalMockLabel">假人沙盒</span></button>
     __THEME_SWITCHER_HTML__
     <div style="display:flex;justify-content:center;padding:2px 0;">__ACCENT_PICKER_HTML__</div>
-    <a class="nav-btn" href="/portal" target="_blank">
+    <a class="nav-btn" href="/__zy/admin/portal-bridge" target="_blank" rel="noopener">
       <svg viewBox="0 0 24 24"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
       <span>打开小锅饭门户</span>
     </a>
@@ -97,3 +107,16 @@
 </nav>
 
 <main>
+<div id="admMockBanner" class="adm-mock-banner hidden" role="status">
+  <div class="adm-mock-tag"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3h6"/><path d="M10 3v6.5L4.6 18.2A2 2 0 0 0 6.3 21h11.4a2 2 0 0 0 1.7-2.8L14 9.5V3"/><path d="M7.5 15h9"/></svg><span>假人沙盒预览中 · 零写库保护</span></div>
+  <div class="adm-mock-scenes" role="group" aria-label="沙盒场景">
+    <button type="button" class="adm-mock-pill" data-mock-scene="lobby" onclick="setAdminMockScene(this.dataset.mockScene)">竞争大厅</button>
+    <button type="button" class="adm-mock-pill" data-mock-scene="won" onclick="setAdminMockScene(this.dataset.mockScene)">中签喜报</button>
+    <button type="button" class="adm-mock-pill" data-mock-scene="destroyed" onclick="setAdminMockScene(this.dataset.mockScene)">销钥空窗</button>
+    <button type="button" class="adm-mock-pill" data-mock-scene="banned" onclick="setAdminMockScene(this.dataset.mockScene)">封禁申诉</button>
+  </div>
+  <div class="adm-mock-actions">
+    <a class="btn btn-tonal btn-sm" href="/__zy/admin/portal-bridge" target="_blank" rel="noopener">打开门户预览</a>
+    <button type="button" class="btn btn-ghost btn-sm" onclick="toggleAdminMockSandbox(false)">退出沙盒</button>
+  </div>
+</div>

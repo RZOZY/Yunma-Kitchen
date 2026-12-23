@@ -103,7 +103,6 @@ function escAttr(s) {
   return String(s ?? '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 window._BUCKETS = [];
-window._UPSTREAMS = [];
 window._FL_STATE = {
   data: null,
   subTab: 'dashboard',
@@ -154,6 +153,149 @@ function startFlPoll() {
   }, 2500);
 }
 
+/* ---------- Global refresh / save router ---------- */
+const ADM_GLOBAL_ACTIONS = {
+  accounts: { refresh: () => loadAccountsTab(), save: () => savePoolCapacity() },
+  keys: { refresh: () => loadKeysTab(), save: null },
+  quotas: { refresh: () => loadModelsTab(true), save: () => saveLotteryConfig() },
+  settings: { refresh: () => loadSettingsTab(), save: () => saveSettings() },
+  mihomo: { refresh: () => loadMihomoTab(false), save: () => saveFcStickyPolicy(false) },
+  monitor: { refresh: () => loadMonitorTab(), save: null },
+  logs: { refresh: () => loadLogsTab(), save: null },
+  audit: { refresh: () => loadSecurityTab(), save: null },
+  'admin-security': { refresh: () => loadAdminAuthConfig(), save: null },
+};
+const ADM_GLOBAL_BTNS = { refresh: ['admGlobalRefreshBtn', 'admMobRefreshBtn'], save: ['admGlobalSaveBtn', 'admMobSaveBtn'] };
+let ADM_ACTIVE_TAB = 'accounts';
+const ADM_GLOBAL_BUSY = { refresh: false, save: false };
+function admGlobalBtns(kind) {
+  return ADM_GLOBAL_BTNS[kind].map(id => document.getElementById(id)).filter(Boolean);
+}
+function admSyncGlobalActions(tabName) {
+  if (tabName && ADM_GLOBAL_ACTIONS[tabName]) ADM_ACTIVE_TAB = tabName;
+  const route = ADM_GLOBAL_ACTIONS[ADM_ACTIVE_TAB] || {};
+  const canSave = typeof route.save === 'function';
+  admGlobalBtns('save').forEach(b => {
+    const off = !canSave || ADM_GLOBAL_BUSY.save;
+    b.disabled = off;
+    b.setAttribute('aria-disabled', off ? 'true' : 'false');
+    b.title = canSave ? '保存当前页配置' : '当前页无需保存';
+  });
+  admGlobalBtns('refresh').forEach(b => {
+    b.disabled = ADM_GLOBAL_BUSY.refresh;
+    b.setAttribute('aria-disabled', ADM_GLOBAL_BUSY.refresh ? 'true' : 'false');
+  });
+}
+async function admRunGlobalAction(kind) {
+  if (ADM_GLOBAL_BUSY[kind]) return;
+  const tab = ADM_ACTIVE_TAB;
+  const fn = (ADM_GLOBAL_ACTIONS[tab] || {})[kind];
+  if (typeof fn !== 'function') return;
+  ADM_GLOBAL_BUSY[kind] = true;
+  const btns = admGlobalBtns(kind);
+  btns.forEach(b => { b.classList.add('is-busy'); b.setAttribute('aria-busy', 'true'); });
+  admSyncGlobalActions();
+  try {
+    await fn();
+  } catch (e) {
+    if (typeof toast === 'function') toast((kind === 'save' ? '保存失败: ' : '刷新失败: ') + ((e && e.message) || e));
+  } finally {
+    ADM_GLOBAL_BUSY[kind] = false;
+    btns.forEach(b => { b.classList.remove('is-busy'); b.removeAttribute('aria-busy'); });
+    admSyncGlobalActions();
+  }
+}
+function admGlobalRefresh() { return admRunGlobalAction('refresh'); }
+function admGlobalSave() { return admRunGlobalAction('save'); }
+
+/* ==================== 假人全状态沙盒（Mock Sandbox） ==================== */
+const ADM_MOCK_SCENES = ['lobby', 'won', 'destroyed', 'banned'];
+const ADM_MOCK_SCENE_LABELS = { lobby: '竞争大厅', won: '中签喜报', destroyed: '销钥空窗', banned: '封禁申诉' };
+const ADM_MOCK_STATE = { enabled: false, scene: 'lobby', busy: false };
+function admApplyMockPayload(d) {
+  const src = (d && typeof d === 'object') ? (d.state && typeof d.state === 'object' ? d.state : d) : {};
+  const enabled = src.enabled ?? src.mock_sandbox;
+  const scene = src.scene ?? src.mock_scene;
+  ADM_MOCK_STATE.enabled = Boolean(enabled);
+  ADM_MOCK_STATE.scene = ADM_MOCK_SCENES.includes(scene) ? scene : 'lobby';
+}
+function renderAdminMockSandbox() {
+  const on = ADM_MOCK_STATE.enabled;
+  const gLbl = document.getElementById('admGlobalMockLabel');
+  const mLbl = document.getElementById('admMobMockLabel');
+  if (gLbl) gLbl.textContent = on ? '退出沙盒' : '假人沙盒';
+  if (mLbl) mLbl.textContent = on ? '退出' : '沙盒';
+  ['admGlobalMockBtn', 'admMobMockBtn'].forEach(id => {
+    const b = document.getElementById(id);
+    if (!b) return;
+    b.classList.toggle('is-active', on);
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    b.disabled = ADM_MOCK_STATE.busy;
+  });
+  const banner = document.getElementById('admMockBanner');
+  if (banner) banner.classList.toggle('hidden', !on);
+  document.querySelectorAll('#admMockBanner [data-mock-scene]').forEach(p => {
+    const act = on && p.dataset.mockScene === ADM_MOCK_STATE.scene;
+    p.classList.toggle('active', act);
+    p.setAttribute('aria-pressed', act ? 'true' : 'false');
+    p.disabled = ADM_MOCK_STATE.busy;
+  });
+}
+async function loadAdminMockSandbox() {
+  try {
+    admApplyMockPayload(await api('/__zy/admin/mock-sandbox'));
+  } catch (e) {
+    ADM_MOCK_STATE.enabled = false;
+  }
+  renderAdminMockSandbox();
+}
+async function admPostMockSandbox(enabled, scene) {
+  if (ADM_MOCK_STATE.busy) return false;
+  ADM_MOCK_STATE.busy = true;
+  renderAdminMockSandbox();
+  try {
+    const r = await api('/__zy/admin/mock-sandbox', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: Boolean(enabled), scene }),
+    });
+    if (r && typeof r === 'object' && (('enabled' in r) || ('mock_sandbox' in r) || r.state)) admApplyMockPayload(r);
+    else admApplyMockPayload({ enabled, scene });
+    return true;
+  } catch (e) {
+    toast('沙盒切换失败: ' + ((e && e.message) || e));
+    return false;
+  } finally {
+    ADM_MOCK_STATE.busy = false;
+    renderAdminMockSandbox();
+  }
+}
+async function toggleAdminMockSandbox(forceEnabled) {
+  const next = typeof forceEnabled === 'boolean' ? forceEnabled : !ADM_MOCK_STATE.enabled;
+  const ok = await admPostMockSandbox(next, ADM_MOCK_STATE.scene || 'lobby');
+  if (!ok) return;
+  toast(ADM_MOCK_STATE.enabled
+    ? `已进入假人沙盒 · ${ADM_MOCK_SCENE_LABELS[ADM_MOCK_STATE.scene]}`
+    : '已退出假人沙盒，恢复真实数据');
+  admGlobalRefresh();
+}
+async function setAdminMockScene(scene) {
+  if (!ADM_MOCK_SCENES.includes(scene)) return;
+  const ok = await admPostMockSandbox(true, scene);
+  if (!ok) return;
+  toast(`沙盒场景已切换：${ADM_MOCK_SCENE_LABELS[ADM_MOCK_STATE.scene]}`);
+  admGlobalRefresh();
+}
+window.toggleAdminMockSandbox = toggleAdminMockSandbox;
+window.setAdminMockScene = setAdminMockScene;
+window.loadAdminMockSandbox = loadAdminMockSandbox;
+function admSyncMobGlobalBar() {
+  const bar = document.getElementById('admMobGlobalBar');
+  if (!bar) return;
+  const open = ADM_DOCK.mode === 'groups';
+  bar.classList.toggle('open', open);
+  bar.setAttribute('aria-hidden', open ? 'false' : 'true');
+}
+
 const ADM_TABS = ['accounts', 'keys', 'quotas', 'settings', 'mihomo', 'monitor', 'logs', 'audit', 'admin-security'];
 const ADM_LEGACY_TABS = { models: 'quotas', security: 'audit', ops: 'monitor' };
 function showTab(name, btn) {
@@ -171,11 +313,13 @@ function showTab(name, btn) {
   if (name === 'quotas') loadModelsTab();
   if (name === 'settings') loadSettingsTab();
   if (name === 'mihomo') { loadMihomoTab(false); startFlPoll(); }
-  if (name === 'monitor') { loadMonitorTab(); loadCompLog(); startMonitorPoll(); }
+  if (name === 'monitor') { loadMonitorTab(); startMonitorPoll(); }
   if (name === 'logs') loadLogsTab();
   if (name === 'audit') loadSecurityTab();
   if (name === 'admin-security') loadAdminAuthConfig();
   syncAdmMobNav(name);
+  admSyncGlobalActions(name);
+  admSyncMobGlobalBar();
 }
 function setAuditView(view) {
   const penalty = view === 'penalty';
@@ -232,6 +376,7 @@ function admDockRender(animate) {
   const groupsMode = ADM_DOCK.mode === 'groups';
   if (dock) dock.classList.toggle('is-groups', groupsMode);
   if (toggle) toggle.setAttribute('aria-expanded', groupsMode ? 'true' : 'false');
+  admSyncMobGlobalBar();
   const token = ++ADM_DOCK.anim;
   const html = admDockItemsHtml();
   ADM_DOCK.shownMode = ADM_DOCK.mode;
@@ -320,6 +465,8 @@ function syncAdmMobNav(name) {
 }
 function admMobGo(name) {
   showTab(name, document.getElementById('nav-' + name));
+  if (ADM_DOCK.mode === 'groups') { ADM_DOCK.mode = 'tabs'; ADM_DOCK.group = admGroupOf(ADM_DOCK.tab); admDockRender(true); }
+  admSyncMobGlobalBar();
   try { window.scrollTo({ top: 0, behavior: 'smooth' }); } catch (e) { window.scrollTo(0, 0); }
 }
 function toggleAdmAppear(force) {
@@ -342,6 +489,8 @@ document.addEventListener('keydown', e => {
 });
 admLastTabInGroup.set('core', 'accounts');
 admDockRender(false);
+admSyncGlobalActions('accounts');
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => { admSyncGlobalActions(); admSyncMobGlobalBar(); });
 
 /* ---------- Dual-active peer cluster ---------- */
 function peerAgo(ts) {
@@ -402,7 +551,7 @@ function renderPeerCluster(ps, remote) {
   const remoteTxt = peerRemoteLine(remote || ps.peer_remote_status);
   body.innerHTML = `
     <div class="peer-grid">
-      <div class="peer-metric"><span class="k">当前主站</span><span class="v" title="${escAttr(primaryNode)}">${escAttr(primaryNode)}${ps.tunnel_state ? ` <span class="muted" style="font-size:0.74rem;font-weight:600;">(${escAttr(ps.tunnel_state)})</span>` : ''}</span></div>
+      <div class="peer-metric"><span class="k">当前主站</span><span class="v" title="${escAttr(primaryNode)}">${escAttr(primaryNode)}</span></div>
       <div class="peer-metric"><span class="k">热备副机</span><span class="v mono" title="${escAttr(standbyNode)}">${escAttr(standbyNode)}</span></div>
       <div class="peer-metric"><span class="k">同步次数</span><span class="v">${Number(ps.pull_count || 0).toLocaleString()} <span class="muted" style="font-size:0.74rem;font-weight:600;">次</span></span></div>
       <div class="peer-metric"><span class="k">最近同步</span><span class="v">${escAttr(ps.enabled ? peerAgo(ps.last_pull_ok_at) : '--')}</span></div>

@@ -44,6 +44,13 @@ function renderPoolQuotaView(mat) {
   const sel = document.getElementById('rotatorStrategySel');
   const bar = document.getElementById('pqUnusedBar');
   if (!host) return;
+  if (!host.dataset.pqBound) {
+    host.dataset.pqBound = '1';
+    host.addEventListener('click', ev => {
+      const btn = ev.target.closest('.pq-row-btn[data-pq-model]');
+      if (btn && host.contains(btn)) togglePqExpand(btn.dataset.pqModel);
+    });
+  }
   if (mat && mat.strategy && sel) sel.value = mat.strategy;
   const models = (mat && Array.isArray(mat.models)) ? mat.models : [];
   const accs = (mat && Array.isArray(mat.accounts)) ? mat.accounts : [];
@@ -116,7 +123,7 @@ function renderPoolQuotaView(mat) {
       </div>`;
     }).join('');
     return `<div class="pq-row${exp ? ' expanded' : ''}">
-      <button type="button" class="pq-row-btn" onclick="togglePqExpand('${escAttr(x.m)}')" aria-expanded="${exp ? 'true' : 'false'}">
+      <button type="button" class="pq-row-btn" data-pq-model="${escAttr(x.m)}" aria-expanded="${exp ? 'true' : 'false'}">
         <div class="pq-top">
           <span class="pq-name mono" title="${escAttr(x.m)}">${escAttr(x.label)}</span>
           <span class="pq-rem-wrap"><span class="pq-rem ${remCls}">${escAttr(remTxt)}</span><svg class="pq-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg></span>
@@ -371,7 +378,7 @@ async function probeAllAccountsPong() {
   const btn = document.getElementById('accProbeAllBtn');
   if (btn && btn.disabled) return;
   const label = btn ? btn.textContent : '';
-  if (btn) { btn.disabled = true; btn.textContent = '真推理测活中...'; }
+  if (btn) { btn.disabled = true; btn.textContent = '测活中...'; }
   try {
     const r = await api('/__zy/admin/accounts/probe-pong', {
       method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({})
@@ -380,7 +387,7 @@ async function probeAllAccountsPong() {
     toast(st.n ? `测活完成：${st.ok}/${st.n} 个账号返回 PONG` : ((r && r.message) || '测活请求已完成'));
     await loadAccountsTab();
   } catch (e) { toast('测活失败: ' + e.message); }
-  finally { if (btn) { btn.disabled = false; btn.textContent = label || '一键真推理测活 (PONG)'; } }
+  finally { if (btn) { btn.disabled = false; btn.textContent = label || '测活'; } }
 }
 async function probeAccountPong(id) {
   if (!id) return;

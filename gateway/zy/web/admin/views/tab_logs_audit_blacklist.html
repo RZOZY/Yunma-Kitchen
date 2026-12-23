@@ -1,13 +1,36 @@
   <!-- ==================== 6. 调用日志 ==================== -->
   <section id="tab-logs" class="panel">
-    <div class="page-head">
-      <div class="row-flex">
-        <input id="logSearch" placeholder="按 Key / 模型 / 状态搜索..." style="width:230px;" onkeydown="if(event.key==='Enter')loadLogsTab()" />
-        <button class="btn btn-tonal" onclick="loadLogsTab()">搜索</button>
+    <div class="logs-workspace">
+      <div class="card logs-today-card">
+        <h3><span class="h-title">今日调用日志</span><div class="row-flex"><span class="badge b-dim tnum" id="logsTodayMeta">--</span><button type="button" class="btn btn-ghost btn-sm" id="logsClearTodayBtn" onclick="deleteLogsByDate(LOGS_STATE.todayDate)">清空今日</button></div></h3>
+        <div class="logs-today-scroll"><table id="logsTable"></table></div>
+      </div>
+
+      <div class="card logs-history-card">
+        <h3><span class="h-title">历史调用日志（近 7 天）</span><span class="muted tnum" id="logsHistoryMeta" style="font-size:0.78rem;">默认折叠 · 点击日期按需加载</span></h3>
+        <div id="logsHistoryAccordion" class="logs-acc-list"></div>
       </div>
     </div>
-    <div class="card">
-      <div style="overflow-x:auto;"><table id="logsTable"></table></div>
+
+    <div class="du-action-bar logs-control-bar" id="logsControlBar" role="toolbar" aria-label="日志筛选与操作">
+      <div class="du-left">
+        <select id="logsFilterModel" aria-label="模型筛选" onchange="onLogsFilterChange()">
+          <option value="">全部模型</option>
+          <option value="pg-gemini-4-carbon">pg-gemini-4-carbon</option>
+          <option value="pg-gemini-4-neon">pg-gemini-4-neon</option>
+          <option value="pg-gemini-3.1-pro-preview">pg-gemini-3.1-pro-preview</option>
+        </select>
+        <select id="logsFilterStatus" aria-label="状态筛选" onchange="onLogsFilterChange()">
+          <option value="all">全部状态</option>
+          <option value="ok">成功</option>
+          <option value="err">异常</option>
+        </select>
+        <input id="logsFilterMember" type="search" aria-label="成员筛选" placeholder="搜索成员昵称 / 用户名 / ID..." oninput="onLogsMemberInput(this.value)" />
+      </div>
+      <div class="du-actions">
+        <span class="muted tnum" id="logsFilterSummary" style="font-size:0.76rem;"></span>
+        <button type="button" class="btn btn-red btn-sm" onclick="clearAllLogs()">清空全部日志</button>
+      </div>
     </div>
   </section>
 
@@ -18,7 +41,6 @@
         <button type="button" class="active" id="auditSegAppeals" role="tab" aria-selected="true" onclick="setAuditView('appeals')">申诉工单</button>
         <button type="button" id="auditSegPenalty" role="tab" aria-selected="false" onclick="setAuditView('penalty')">违规调控</button>
       </div>
-      <button class="btn btn-ghost btn-sm" type="button" onclick="loadSecurityTab()">刷新</button>
     </div>
 
     <div class="card" id="auditAppealsView">

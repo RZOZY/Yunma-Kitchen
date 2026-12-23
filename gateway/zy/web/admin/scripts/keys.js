@@ -4,7 +4,7 @@ const duSelectedIds = new Set();
 let DU_USERS = new Map();
 let DU_BUSY = false;
 let DU_LAST = null;
-const DU_STATE = { state: 'normal', role: '', q: '' };
+const DU_STATE = { state: 'normal', role: '', q: '', roleInitialized: false };
 let _duSearchTimer = null;
 const DU_STATES = [['normal', '正常'], ['risk', '风险'], ['banned', '封禁'], ['all', '全部']];
 const DU_ACTION_LABELS = {
@@ -136,7 +136,65 @@ function syncDuSelectionUi() {
     const singleOnly = el.hasAttribute('data-du-single');
     el.disabled = DU_BUSY || !n || (singleOnly && n !== 1);
   });
+  syncDuActionsByState();
+  if (DU_BUSY || !n) toggleDuManageMenu(null, false);
 }
+/* 按分段状态裁剪操作按钮：key -> 在哪些状态下隐藏 */
+const DU_ACTION_HIDE = {
+  normal: ['unban', 'clear_risk'],
+  risk: ['unban'],
+  banned: ['grant', 'ban'],
+  all: [],
+};
+function syncDuActionsByState() {
+  const st = DU_STATE.state;
+  const hide = DU_ACTION_HIDE[st] || [];
+  document.querySelectorAll('#duActionBar [data-du-key]').forEach(el => {
+    el.classList.toggle('hidden', hide.includes(el.getAttribute('data-du-key')));
+  });
+  const unban = document.querySelector('#duActionBar [data-du-key="unban"]');
+  if (unban) {
+    const hi = st === 'banned';
+    unban.classList.toggle('btn-primary', hi);
+    unban.classList.toggle('btn-ghost', !hi);
+  }
+  const wrap = document.getElementById('duManageWrap');
+  if (wrap) {
+    const anyItem = [...wrap.querySelectorAll('.du-manage-item')].some(b => !b.classList.contains('hidden'));
+    wrap.classList.toggle('hidden', !anyItem);
+  }
+}
+function toggleDuManageMenu(ev, force) {
+  if (ev && ev.stopPropagation) ev.stopPropagation();
+  const menu = document.getElementById('duManageMenu');
+  const btn = document.getElementById('duManageBtn');
+  if (!menu || !btn) return;
+  let open = typeof force === 'boolean' ? force : menu.classList.contains('hidden');
+  if (open && btn.disabled) open = false;
+  menu.classList.toggle('hidden', !open);
+  btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  btn.classList.toggle('active', open);
+  if (open) {
+    const first = menu.querySelector('.du-manage-item:not(.hidden):not([disabled])');
+    if (first && ev && ev.detail === 0) first.focus();
+  }
+}
+function duManagePick(action) {
+  toggleDuManageMenu(null, false);
+  duBatch(action);
+}
+document.addEventListener('click', e => {
+  const wrap = document.getElementById('duManageWrap');
+  if (wrap && e.target && !wrap.contains(e.target)) toggleDuManageMenu(null, false);
+});
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Escape') return;
+  const menu = document.getElementById('duManageMenu');
+  if (!menu || menu.classList.contains('hidden')) return;
+  toggleDuManageMenu(null, false);
+  const btn = document.getElementById('duManageBtn');
+  if (btn) btn.focus();
+});
 function duClearSelection() {
   duSelectedIds.clear();
   syncDuSelectionUi();
@@ -230,6 +288,19 @@ async function loadKeysTab() {
   if (DU_STATE.q) qs.set('q', DU_STATE.q);
   try {
     const d = await api(`/__zy/admin/keys-overview?${qs.toString()}`);
+    if (!DU_STATE.roleInitialized) {
+      const roles = Array.isArray(d && d.primary_roles) ? d.primary_roles : null;
+      if (roles) {
+        DU_STATE.roleInitialized = true;
+        if (!DU_STATE.role) {
+          const reqRole = roles.find(r => r && r.access === 'required' && String(r.role_id || r.id || ''));
+          if (reqRole) {
+            DU_STATE.role = String(reqRole.role_id || reqRole.id);
+            return loadKeysTab();
+          }
+        }
+      }
+    }
     DU_LAST = d;
     renderKeysOverview(d);
   } catch (e) { toast(e.message); }
@@ -246,6 +317,7 @@ function renderKeysOverview(d) {
     };
     renderDuStateSeg(counts);
     renderDuRoleSelect(d.primary_roles);
+    syncDuActionsByState();
     DU_USERS = new Map(list.map(u => [String(u.discord_id), u]));
     duSelectedIds.forEach(id => { if (!DU_USERS.has(id)) duSelectedIds.delete(id); });
     const rows = list.map(u => {
@@ -372,17 +444,21 @@ async function confirmBan() {
   }
 }
 
-/* ---------- 主身份组字典 ---------- */
+/* ---------- 身份组（自由编辑 + 上下调序） ---------- */
 let PR_ROLES = [];
 const PR_ACCESS = [['normal', '普通'], ['required', '必选'], ['blocked', '禁入']];
-function prRowHtml(r, i) {
+function prRowHtml(r, i, all) {
   const acc = PR_ACCESS.some(([k]) => k === r.access) ? r.access : 'normal';
+  const last = (all ? all.length : PR_ROLES.length) - 1;
+  /* 两行 × 4 列：[上移 名称 RoleID 删除] / [下移 准入 优先级 删除]，删除按钮跨两行 */
   return `<div class="pr-row" data-pr-index="${i}">
-    <input class="mono pr-id" placeholder="Role ID" inputmode="numeric" value="${duEsc(r.role_id || '')}" aria-label="Role ID" />
+    <button type="button" class="btn btn-ghost btn-sm pr-move pr-move-up" data-pr-move="up" data-pr-index="${i}" aria-label="上移"${i === 0 ? ' disabled' : ''}>↑</button>
     <input class="pr-name" placeholder="名称" maxlength="40" value="${duEsc(r.name || '')}" aria-label="名称" />
-    <input class="pr-prio tnum" type="number" placeholder="优先级" value="${duEsc(r.priority ?? i + 1)}" aria-label="优先级" />
+    <input class="mono pr-id" placeholder="Role ID" inputmode="numeric" value="${duEsc(r.role_id || '')}" aria-label="Role ID" />
+    <button type="button" class="btn btn-ghost btn-sm pr-del" data-pr-remove="${i}" aria-label="删除" title="删除"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+    <button type="button" class="btn btn-ghost btn-sm pr-move pr-move-down" data-pr-move="down" data-pr-index="${i}" aria-label="下移"${i === last ? ' disabled' : ''}>↓</button>
     <select class="pr-access" aria-label="准入">${PR_ACCESS.map(([k, l]) => `<option value="${k}"${k === acc ? ' selected' : ''}>${l}</option>`).join('')}</select>
-    <button type="button" class="btn btn-ghost btn-sm" data-pr-remove="${i}" aria-label="删除">删除</button>
+    <input class="pr-prio tnum" type="number" placeholder="优先级" value="${duEsc(r.priority ?? i + 1)}" aria-label="优先级" />
   </div>`;
 }
 function prCollect() {
@@ -420,8 +496,8 @@ async function openPrimaryRolesModal() {
     PR_LOADED = false;
     prSetEditable(false);
     const box = document.getElementById('prRolesList');
-    if (box) box.innerHTML = '<div class="muted pr-empty">主身份组字典加载失败，请关闭后重试</div>';
-    toast(`主身份组字典加载失败：${e.message}`);
+    if (box) box.innerHTML = '<div class="muted pr-empty">身份组加载失败，请关闭后重试</div>';
+    toast(`身份组加载失败：${e.message}`);
   }
 }
 function addPrimaryRoleRow() {
@@ -434,7 +510,25 @@ function addPrimaryRoleRow() {
   const box = document.getElementById('prRolesList');
   if (!box) return;
   box.addEventListener('click', e => {
-    const b = e.target && e.target.closest ? e.target.closest('[data-pr-remove]') : null;
+    if (!PR_LOADED || !e.target || !e.target.closest) return;
+    const mv = e.target.closest('[data-pr-move]');
+    if (mv) {
+      if (mv.disabled) return;
+      PR_ROLES = prCollect();
+      const i = Number(mv.getAttribute('data-pr-index'));
+      const j = mv.getAttribute('data-pr-move') === 'up' ? i - 1 : i + 1;
+      if (!Number.isInteger(i) || j < 0 || j >= PR_ROLES.length) return;
+      /* 只互换两条的优先级数值，保留 10 / 20 / 30… 等原始阶梯，不再整表重编号 */
+      const tmpPrio = PR_ROLES[i].priority;
+      PR_ROLES[i].priority = PR_ROLES[j].priority;
+      PR_ROLES[j].priority = tmpPrio;
+      [PR_ROLES[i], PR_ROLES[j]] = [PR_ROLES[j], PR_ROLES[i]];
+      renderPrimaryRolesEditor();
+      const again = box.querySelector(`.pr-row[data-pr-index="${j}"] [data-pr-move="${mv.getAttribute('data-pr-move')}"]`);
+      if (again && !again.disabled) again.focus();
+      return;
+    }
+    const b = e.target.closest('[data-pr-remove]');
     if (!b) return;
     PR_ROLES = prCollect();
     PR_ROLES.splice(Number(b.getAttribute('data-pr-remove')), 1);
@@ -442,7 +536,7 @@ function addPrimaryRoleRow() {
   });
 })();
 async function savePrimaryRoles() {
-  if (!PR_LOADED) { toast('主身份组字典尚未加载成功，无法保存'); return; }
+  if (!PR_LOADED) { toast('身份组尚未加载成功，无法保存'); return; }
   const roles = prCollect().filter(r => r.role_id);
   const badRole = roles.find(r => !/^[1-9][0-9]{0,19}$/.test(r.role_id) || BigInt(r.role_id) >= 18446744073709551616n);
   if (badRole) { toast(`Role ID 无效：${badRole.role_id}（须为非零开头的 1~20 位纯数字且小于 2^64）`); return; }
@@ -452,7 +546,7 @@ async function savePrimaryRoles() {
     await api('/__zy/admin/primary-roles', {
       method: 'PUT', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ roles })
     });
-    toast('主身份组字典已保存');
+    toast('身份组已保存，全站即刻生效');
     closeModal('modalPrimaryRoles');
     loadKeysTab();
   } catch (e) { toast(e.message); }

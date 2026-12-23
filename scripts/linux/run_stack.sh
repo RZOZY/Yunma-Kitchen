@@ -45,6 +45,7 @@ export AISTUDIO_CONFIG_FILE="$AISTUDIO_DATA_DIR/config.yaml"
 export AISTUDIO_PORT="${AISTUDIO_PORT:-8080}" AISTUDIO_HOST=127.0.0.1
 export GATEWAY_PORT="${GATEWAY_PORT:-3001}" GATEWAY_HOST=127.0.0.1
 export GATEWAY_UPSTREAM="http://127.0.0.1:$AISTUDIO_PORT"
+export GOMEMLIMIT="${GOMEMLIMIT:-48MiB}"
 PY="$ROOT_DIR/.venv/bin/python"
 AI_PY="$ROOT_DIR/aistudio-api/.venv/bin/python"
 [[ -x "$AI_PY" ]] || AI_PY="$PY"

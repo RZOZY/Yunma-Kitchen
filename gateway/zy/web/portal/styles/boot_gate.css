@@ -3,13 +3,11 @@
     min-height: 100vh; display: flex; flex-direction: column;
     align-items: center; justify-content: center;
     padding: 24px 16px 40px; position: relative; overflow: hidden;
+    max-width: 100vw; box-sizing: border-box;
   }
   .gate-shell::before {
     content: ""; position: fixed; inset: -20% -10% auto; height: 60vh; pointer-events: none; z-index: 0;
     background: radial-gradient(ellipse 56% 52% at 50% 34%, var(--primary-soft), transparent 72%);
-  }
-  .gate-theme-float {
-    position: fixed; top: 16px; right: 16px; z-index: 10;
   }
   .boot-box {
     position: relative; z-index: 1; display: flex; flex-direction: column;
@@ -107,15 +105,15 @@
     backdrop-filter: blur(var(--liquid-blur, 28px)) saturate(205%) contrast(104%);
     border: 1px solid color-mix(in srgb, var(--warn) 42%, var(--glass-border));
     box-shadow: inset 0 1.5px 0.5px var(--glass-rim), var(--shadow-glass);
-    color: var(--text); text-align: left;
+    color: var(--text); text-align: center; justify-content: center;
   }
   .maint-banner svg {
     width: 18px; height: 18px; stroke: var(--warn); fill: none; stroke-width: 1.9;
-    stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; margin-top: 2px;
+    stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; margin: 0;
   }
-  .maint-banner-body { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 3px; }
-  .maint-banner-title { font-size: 0.88rem; font-weight: 700; color: var(--text); display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-  .maint-banner-msg { font-size: 0.8rem; color: var(--muted); line-height: 1.5; word-break: break-word; }
+  .maint-banner-body { min-width: 0; flex: 1; display: flex; flex-direction: column; align-items: center; gap: 4px; }
+  .maint-banner-title { font-size: 0.88rem; font-weight: 700; color: var(--text); display: flex; align-items: center; justify-content: center; gap: 6px; flex-wrap: wrap; text-align: center; }
+  .maint-banner-msg { font-size: 0.8rem; color: var(--muted); line-height: 1.5; word-break: break-word; text-align: center; }
   .gate-foot {
     margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border);
     display: flex; align-items: center; justify-content: center; gap: 10px;

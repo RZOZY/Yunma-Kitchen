@@ -7,15 +7,109 @@ async function logoutPortal() {
   await loadPortal();
 }
 
+/* ==================== 假人沙盒预览条 ==================== */
+const PORTAL_MOCK_SCENES = [['lobby', '竞争大厅'], ['won', '中签喜报'], ['destroyed', '销钥空窗'], ['banned', '封禁申诉']];
+const PORTAL_MOCK_PAGE = { lobby: 'lottery', won: 'ticket', destroyed: 'connect', banned: '' };
+let PORTAL_MOCK_BUSY = false;
+function syncPortalMockBarHeight() {
+  const bar = document.getElementById('portalMockBar');
+  if (!bar || bar.classList.contains('hidden')) {
+    document.documentElement.style.removeProperty('--mock-bar-h');
+    return;
+  }
+  document.documentElement.style.setProperty('--mock-bar-h', Math.ceil(bar.getBoundingClientRect().height) + 'px');
+}
+window.addEventListener('resize', syncPortalMockBarHeight);
+function syncPortalMockBar(payload) {
+  const bar = document.getElementById('portalMockBar');
+  if (!bar) return;
+  if (!(payload && payload.mock_sandbox === true)) {
+    bar.classList.add('hidden');
+    bar.replaceChildren();
+    document.body.classList.remove('has-mock-bar');
+    syncPortalMockBarHeight();
+    return;
+  }
+  const active = PORTAL_MOCK_PAGE.hasOwnProperty(payload.mock_scene) ? payload.mock_scene : 'lobby';
+  const inner = document.createElement('div');
+  inner.className = 'p-mock-inner';
+  const label = document.createElement('span');
+  label.className = 'p-mock-label';
+  label.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3h6"/><path d="M10 3v6.5L4.6 18.2A2 2 0 0 0 6.3 21h11.4a2 2 0 0 0 1.7-2.8L14 9.5V3"/><path d="M7.5 15h9"/></svg>';
+  label.appendChild(document.createTextNode('沙盒预览'));
+  inner.appendChild(label);
+  PORTAL_MOCK_SCENES.forEach(([key, text]) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'p-mock-chip' + (key === active ? ' active' : '');
+    b.textContent = text;
+    b.setAttribute('aria-pressed', key === active ? 'true' : 'false');
+    b.disabled = PORTAL_MOCK_BUSY;
+    b.addEventListener('click', () => switchPortalMockScene(key));
+    inner.appendChild(b);
+  });
+  const exit = document.createElement('button');
+  exit.type = 'button';
+  exit.className = 'p-mock-exit';
+  exit.textContent = '退出沙盒';
+  exit.disabled = PORTAL_MOCK_BUSY;
+  exit.addEventListener('click', () => exitPortalMockSandbox());
+  inner.appendChild(exit);
+  bar.replaceChildren(inner);
+  bar.classList.remove('hidden');
+  document.body.classList.add('has-mock-bar');
+  syncPortalMockBarHeight();
+}
+async function postPortalMockSandbox(body) {
+  if (PORTAL_MOCK_BUSY) return false;
+  PORTAL_MOCK_BUSY = true;
+  document.querySelectorAll('#portalMockBar button').forEach(b => { b.disabled = true; });
+  try {
+    const r = await fetch('/api/portal/mock-sandbox', {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (r.status === 401) {
+      showGateView(STATE.lastGate, j.reason || 'unauthenticated', j.message || '登录态已失效，请重新登录。');
+      return false;
+    }
+    if (!r.ok || j.ok === false) {
+      showToast(j.message || j.detail || '沙盒切换失败，请稍后重试');
+      return false;
+    }
+    return true;
+  } catch {
+    showToast('网络错误，请重试');
+    return false;
+  } finally {
+    PORTAL_MOCK_BUSY = false;
+    document.querySelectorAll('#portalMockBar button').forEach(b => { b.disabled = false; });
+  }
+}
+async function switchPortalMockScene(scene) {
+  if (!PORTAL_MOCK_PAGE.hasOwnProperty(scene)) return;
+  const ok = await postPortalMockSandbox({ enabled: true, scene });
+  if (!ok) return;
+  await loadPortal(PORTAL_MOCK_PAGE[scene] || undefined);
+}
+async function exitPortalMockSandbox() {
+  const ok = await postPortalMockSandbox({ enabled: false });
+  if (!ok) return;
+  await loadPortal('lottery');
+  showToast('已退出假人沙盒');
+}
+window.switchPortalMockScene = switchPortalMockScene;
+window.exitPortalMockSandbox = exitPortalMockSandbox;
+
 function syncCountdownText() {
-  const cd = fmtCountdown(STATE.resetSec);
-  const rc = document.getElementById('resetCountdown');
-  if (rc) rc.textContent = `北京时间 ${STATE.resetHm || '16:00'} 刷新 · 剩余 ${cd}`;
   const hc = document.getElementById('heroCountdown');
-  if (hc) hc.textContent = cd;
+  if (hc) hc.textContent = fmtCountdown(STATE.resetSec);
 }
 
 function renderStatus(stRes) {
+  if (stRes && typeof stRes.mock_sandbox === 'boolean') syncPortalMockBar(stRes);
   if (stRes.site_title) {
     document.getElementById('siteTitle').textContent = stRes.site_title;
     const mobTitle = document.getElementById('siteTitleMob');
@@ -31,13 +125,13 @@ function renderStatus(stRes) {
   if (pMaintBox) pMaintBox.classList.toggle('hidden', !maintClosed);
   if (pMaintMsg) pMaintMsg.textContent = maintMsg;
   if (STATE.lottery) { try { renderLotteryApplyBox(); } catch {} }
-  const ab = document.getElementById('announcementBox');
-  if (stRes.site_announcement) {
-    ab.innerHTML = `<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg><span>${escHtml(stRes.site_announcement)}</span>`;
-    ab.classList.remove('hidden');
-  } else {
-    ab.classList.add('hidden');
+  const tagEl = document.getElementById('siteTagline');
+  if (tagEl) {
+    const tagline = String(stRes.site_tagline || '').trim();
+    tagEl.textContent = tagline;
+    tagEl.classList.toggle('hidden', !tagline);
   }
+  renderAnnouncementCard(document.getElementById('announcementBox'), stRes.active_announcement);
   if (stRes.public_base_url) STATE.baseOrigin = stRes.public_base_url.replace(/\/+$/, '');
   document.getElementById('oaiBaseUrl').textContent = `${STATE.baseOrigin}/v1`;
   document.getElementById('gemBaseUrl').textContent = STATE.baseOrigin;
@@ -59,7 +153,8 @@ function renderStatus(stRes) {
     : '--%';
 }
 
-async function loadPortal() {
+async function loadPortal(preferredPage) {
+  const wantPage = (typeof preferredPage === 'string' && VALID_PORTAL_PAGES.includes(preferredPage)) ? preferredPage : '';
   switchView('boot');
   const urlParams = new URLSearchParams(window.location.search);
   const urlReason = urlParams.get('reason') || '';
@@ -74,9 +169,12 @@ async function loadPortal() {
     meStatus = r.status;
     meRes = await r.json().catch(() => ({}));
   } catch {
+    syncPortalMockBar(null);
     showGateView(STATE.lastGate, 'discord_api_error', '无法连接门户服务，请稍后刷新重试。');
     return;
   }
+
+  syncPortalMockBar(meStatus === 401 ? null : meRes);
 
   // 2) HTTP 401 or not logged_in -> render full-screen Gate View in-place (never call /api/portal/status).
   const gateReason = urlReason || meRes.reason || 'unauthenticated';
@@ -92,6 +190,7 @@ async function loadPortal() {
     STATE.lastUser = meRes.user;
     STATE.rawKey = '';
     STATE.maskedKey = '';
+    STATE.keyDestroyed = false;
     if (loginOk || urlReason || urlError) window.history.replaceState({}, '', window.location.pathname);
     renderBannedView(meRes);
     switchView('banned');
@@ -116,13 +215,14 @@ async function loadPortal() {
   STATE.lastUser = meRes.user;
   STATE.lastQuota = meRes.quota || {};
   STATE.activation = meRes.activation || null;
-  STATE.rawKey = meRes.key.key_value || '';
+  STATE.keyDestroyed = Boolean(meRes.key.destroyed);
+  STATE.rawKey = STATE.keyDestroyed ? '' : (meRes.key.key_value || '');
   STATE.maskedKey = meRes.key.key_preview || 'sk-••••••••';
   STATE.showKey = false;
   STATE.resetSec = Number((meRes.quota && meRes.quota.seconds_until_reset) || 0);
   if (meRes.quota && (meRes.quota.reset_bjt_hm || meRes.quota.seconds_until_reset)) { STATE.resetHm = getBjtResetHm(meRes.quota); syncResetHmLabels(); }
 
-  document.getElementById('myKeyDisplay').textContent = STATE.maskedKey;
+  renderKeyStateUI();
   const uname = meRes.user.global_name || meRes.user.username || '社区成员';
   const tierName = (meRes.quota && meRes.quota.tier_name) || meRes.user.tier_name || '默认档';
   const rpm = (meRes.quota && meRes.quota.rpm_limit) ?? '--';
@@ -138,9 +238,6 @@ async function loadPortal() {
     <span class="user-chip" title="${escHtml(uname)}">${avatarEl}<span class="user-chip-name">${escHtml(uname)}</span></span>${adminBadgeHtml}
     <button class="btn btn-ghost btn-sm" type="button" onclick="logoutPortal()">退出</button>`;
 
-  const dailyUsed = (meRes.quota && meRes.quota.daily_total_used) ?? 0;
-  const lifeUsed = (meRes.quota && meRes.quota.lifetime_total_used) ?? 0;
-  document.getElementById('myQuotaSummary').textContent = `今日累计 ${dailyUsed} 次 · 历史总计 ${lifeUsed} 次 · 仅 HTTP 200 计次`;
   renderQuotaBoxes('myQuotaGrid', meRes.quota);
   renderActivationCard();
   syncCountdownText();
@@ -155,7 +252,8 @@ async function loadPortal() {
   }
   switchView('portal');
   const initHash = (window.location.hash || '').replace(/^#/, '');
-  switchPortalPage(VALID_PORTAL_PAGES.includes(initHash) ? initHash : 'lottery', false);
+  if (wantPage) switchPortalPage(wantPage, true);
+  else switchPortalPage(VALID_PORTAL_PAGES.includes(initHash) ? initHash : 'lottery', false);
   startLotteryPoll();
 
   // 4) Fetch gated /api/portal/status after authentication succeeds.

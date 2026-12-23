@@ -434,6 +434,25 @@ _OAUTH_NONCE_LOCK = threading.Lock()
 _MAX_OAUTH_NONCES = 4096
 
 
+def issue_portal_bridge_ticket(discord_id: str, ttl_seconds: float = 60.0) -> str:
+    return _sign_payload({
+        "typ": "portal_bridge",
+        "did": str(discord_id),
+        "n": secrets.token_urlsafe(18),
+        "exp": time.time() + min(60.0, max(1.0, float(ttl_seconds))),
+    })
+
+
+def verify_portal_bridge_ticket(ticket: str) -> tuple[bool, str, str, float]:
+    # _verify_signed checks the HMAC and rejects non-finite or expired timestamps.
+    data = _verify_signed(ticket)
+    if data and data.get("typ") == "portal_bridge":
+        did, nonce = data.get("did"), data.get("n")
+        if isinstance(did, str) and did.strip() and isinstance(nonce, str) and nonce.strip():
+            return True, did.strip(), nonce.strip(), float(data["exp"])
+    return False, "", "", 0.0
+
+
 def sanitize_return_to(raw: str | None) -> str:
     val = (raw or "").strip()
     if not val or not val.startswith("/") or val.startswith("//") or "\\" in val:
@@ -480,7 +499,7 @@ def peek_oauth_state_ctx(state: str) -> str:
 def consume_oauth_state(state: str, *, store: ZyStore | None = None) -> tuple[bool, str]:
     """Validate and atomically burn an OAuth2 state nonce across single or shared-secret active-active nodes."""
     data = _verify_signed(state)
-    if not data:
+    if not data or "typ" in data:
         return False, "/portal"
     nonce = str(data.get("n") or "").strip()
     if not nonce:
@@ -514,7 +533,7 @@ def issue_portal_session(discord_id: str, *, session_ver: int = 1, ttl_seconds: 
 
 def parse_portal_session_full(cookie_val: str | None) -> tuple[str | None, int | None]:
     data = _verify_signed(cookie_val or "")
-    if not data:
+    if not data or "typ" in data:
         return None, None
     did = str(data.get("did") or "").strip()
     if not did:

@@ -120,6 +120,22 @@ async function loadRecords() {
   renderRecords();
 }
 
+/* 个人中心右上角刷新：旋转至少 450ms，同时刷新调用记录 / 摇号流水与信誉保底 */
+window.refreshProfileData = async function () {
+  const btn = document.getElementById('recRefreshBtn');
+  if (btn && btn.classList.contains('is-spinning')) return;
+  if (btn) btn.classList.add('is-spinning');
+  const minSpin = new Promise(resolve => setTimeout(resolve, 450));
+  const jobs = [loadRecords()];
+  if (typeof refreshLotterySilent === 'function') jobs.push(refreshLotterySilent());
+  try {
+    await Promise.allSettled(jobs);
+  } finally {
+    await minSpin;
+    if (btn) btn.classList.remove('is-spinning');
+  }
+};
+
 function switchRecTab(tab) {
   REC.tab = tab === 'lottery' ? 'lottery' : 'calls';
   document.querySelectorAll('#recTabSeg [data-rtab]').forEach(b => {
@@ -240,12 +256,9 @@ function recStatusBadge(r) {
   return `<span class="badge b-err tnum">${code || 'ERR'} 失败</span>`;
 }
 function recRowHtml(r) {
-  const proto = String(r.protocol || '').toLowerCase();
   const meta = [];
-  if (proto) meta.push(`<span class="badge b-primary">${proto === 'gemini' ? 'Gemini' : (proto === 'openai' ? 'OpenAI' : escHtml(r.protocol))}</span>`);
   meta.push(`<span class="badge b-dim">${r.is_stream ? '流式' : '非流'}</span>`);
   if (r.is_cache) meta.push('<span class="badge b-info">缓存命中</span>');
-  if (r.bucket_id) meta.push(`<span class="badge b-dim mono" title="${escHtml(r.bucket_id)}">${escHtml(r.bucket_id)}</span>`);
   let detail = '';
   if (r.ok) {
     detail = `<div class="rec-split"><div><span class="l">输入 Token</span><span class="v">${recNum(r.prompt_tokens).toLocaleString()}</span></div><div><span class="l">输出 Token</span><span class="v">${recNum(r.completion_tokens).toLocaleString()}</span></div></div>`;

@@ -20,6 +20,7 @@ const STATE = {
   rawKey: '',
   maskedKey: '',
   showKey: false,
+  keyDestroyed: false,
   resetSec: 0,
   activation: null,
   baseOrigin: window.location.origin,
@@ -57,6 +58,78 @@ const WARN_REASONS = new Set([
   'guild_revoked', 'role_required', 'role_blocked', 'not_in_guild',
   'guild_pending', 'guild_muted', 'oauth_cancelled', 'invalid_oauth_state', 'rate_limited',
 ]);
+
+/* ==================== 公告卡片：单色线性情绪图标（与管理后台 1:1）+ 严格 WebP 校验 + 安全 DOM 构建 ==================== */
+function annSvg(paths) { return `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true">${paths}</svg>`; }
+const ANN_SVG_ICONS = {
+  sparkle: { label: '闪耀', svg: annSvg('<path d="M12 3v4M12 17v4M3 12h4M17 12h4"/><path d="m12 8 1.2 2.8L16 12l-2.8 1.2L12 16l-1.2-2.8L8 12l2.8-1.2z"/>') },
+  bell: { label: '提醒', svg: annSvg('<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>') },
+  coffee: { label: '休憩', svg: annSvg('<path d="M17 8h1a4 4 0 1 1 0 8h-1"/><path d="M3 8h14v9a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4z"/><path d="M6 2v2M10 2v2M14 2v2"/>') },
+  heart: { label: '温暖', svg: annSvg('<path d="M19 14c1.5-1.5 3-3.2 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.8 0-3 .5-4.5 2-1.5-1.5-2.7-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4 3 5.5l7 7z"/>') },
+  moon: { label: '夜间', svg: annSvg('<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9z"/>') },
+  shield: { label: '守护', svg: annSvg('<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/>') },
+  zap: { label: '加速', svg: annSvg('<path d="M13 2 4 14h7l-1 8 9-12h-7z"/>') },
+  gift: { label: '福利', svg: annSvg('<rect x="3" y="8" width="18" height="4" rx="1"/><path d="M12 8v13M19 12v7a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-7"/><path d="M7.5 8a2.5 2.5 0 0 1 0-5C10 3 12 8 12 8s2-5 4.5-5a2.5 2.5 0 0 1 0 5"/>') },
+};
+const ANN_WEBP_RE = /^data:image\/webp;base64,[A-Za-z0-9+/]+={0,2}$/;
+const ANN_WEBP_PREFIX = 'data:image/webp;base64,';
+/* 合法返回精确解码字节数，否则 0 */
+function annValidWebp(dataUrl) {
+  if (typeof dataUrl !== 'string' || !ANN_WEBP_RE.test(dataUrl)) return 0;
+  const b64 = dataUrl.slice(ANN_WEBP_PREFIX.length);
+  if (b64.length % 4 !== 0) return 0;
+  let bin;
+  try { bin = atob(b64); } catch { return 0; }
+  const bytes = bin.length;
+  if (bytes < 12 || bytes > 65536) return 0;
+  if (bin.slice(0, 4) !== 'RIFF' || bin.slice(8, 12) !== 'WEBP') return 0;
+  return bytes;
+}
+/* 仅消费新版 active_announcement 对象；不再回退旧版 site_announcement 纯文本 */
+function renderAnnouncementCard(boxEl, activeAnn) {
+  if (!boxEl) return;
+  while (boxEl.firstChild) boxEl.removeChild(boxEl.firstChild);
+  const ann = (activeAnn && typeof activeAnn === 'object') ? activeAnn : null;
+  const text = String((ann && ann.text) || '').trim();
+  const img = ann && annValidWebp(ann.image_webp) ? ann.image_webp : '';
+  if (!text && !img) {
+    boxEl.classList.add('hidden');
+    return;
+  }
+  const moodType = ann ? String(ann.mood_type || 'none') : 'none';
+  const moodValue = ann ? String(ann.mood_value || '') : '';
+  if (moodType === 'svg' && Object.prototype.hasOwnProperty.call(ANN_SVG_ICONS, moodValue)) {
+    const mood = document.createElement('div');
+    mood.className = 'ann-mood ann-mood-svg';
+    mood.title = ANN_SVG_ICONS[moodValue].label;
+    /* 仅插入字典内静态 SVG 常量，mood_value 只用于白名单键查找 */
+    mood.innerHTML = ANN_SVG_ICONS[moodValue].svg;
+    boxEl.appendChild(mood);
+  } else if (moodType === 'kaomoji' && moodValue) {
+    const mood = document.createElement('div');
+    mood.className = 'ann-mood';
+    const kao = document.createElement('span');
+    kao.className = 'ann-mood-kao';
+    kao.textContent = moodValue.slice(0, 32);
+    mood.appendChild(kao);
+    boxEl.appendChild(mood);
+  }
+  if (img) {
+    const im = document.createElement('img');
+    im.className = 'ann-img';
+    im.alt = '公告配图';
+    im.decoding = 'async';
+    im.src = img;
+    boxEl.appendChild(im);
+  }
+  if (text) {
+    const t = document.createElement('div');
+    t.className = 'ann-text';
+    t.textContent = text;
+    boxEl.appendChild(t);
+  }
+  boxEl.classList.remove('hidden');
+}
 
 function escHtml(s) {
   return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -145,9 +218,8 @@ function getBjtResetHm(src) {
   return (typeof STATE !== 'undefined' && STATE.resetHm) || '16:00';
 }
 function syncResetHmLabels() {
-  const hm = STATE.resetHm || '16:00';
   const t = document.getElementById('ticketResetHint');
-  if (t) t.textContent = `北京时间 ${hm} 刷新`;
+  if (t) t.textContent = `北京时间 ${STATE.resetHm || '16:00'} 刷新`;
 }
 function fmtLocalTime(ts) {
   return fmtBjtDateTime(ts);
@@ -179,11 +251,17 @@ function renderGateAlert(reason, message) {
 
 function showGateView(gate, reason, message) {
   stopLotteryPoll();
+  const mockBar = document.getElementById('portalMockBar');
+  if (mockBar) { mockBar.classList.add('hidden'); mockBar.replaceChildren(); }
+  document.body.classList.remove('has-mock-bar');
+  document.documentElement.style.removeProperty('--mock-bar-h');
   const g = gate || STATE.lastGate || {};
   STATE.lastGate = g;
   STATE.activation = null;
   STATE.rawKey = '';
   STATE.maskedKey = '';
+  STATE.showKey = false;
+  STATE.keyDestroyed = false;
 
   const title = g.site_title || '雲妈小锅饭';
   document.getElementById('gateTitle').textContent = title;
@@ -193,7 +271,8 @@ function showGateView(gate, reason, message) {
   document.getElementById('gateGuildName').textContent = gname;
 
   const cycleEl = document.getElementById('gateCycleRule');
-  if (cycleEl) cycleEl.textContent = '每次 Discord 登录赋予 7 天有效租约，失效或失格后重新登录即可恢复。';
+  if (cycleEl) cycleEl.textContent = '每次登录仅7天有效';
+  renderAnnouncementCard(document.getElementById('gateAnnouncementBox'), g.active_announcement);
 
   const loginBtn = document.getElementById('gateLoginBtn');
   const loginSpan = loginBtn ? loginBtn.querySelector('span') : null;
@@ -208,15 +287,20 @@ function showGateView(gate, reason, message) {
   const gMaintMsg = document.getElementById('gateMaintenanceMsg');
   if (gMaintBox) gMaintBox.classList.toggle('hidden', !maintClosed);
   if (gMaintMsg) gMaintMsg.textContent = maintMsg;
-  const canLogin = configured && !maintClosed;
+  /* 闭站维护期间保留可点击的管理员登录通道 */
+  const canLogin = configured;
   loginBtn.classList.toggle('disabled', !canLogin);
-  loginBtn.setAttribute('aria-disabled', canLogin ? 'false' : 'true');
-  if (canLogin) loginBtn.removeAttribute('tabindex');
-  else loginBtn.setAttribute('tabindex', '-1');
-  if (loginSpan) loginSpan.textContent = maintClosed ? '技术性闭站维护中' : '用 Discord 验证类脑身份进入';
-  document.getElementById('gateFootHint').textContent = maintClosed
-    ? '维护期间已中签未用额度自动豁免违规审计'
-    : (configured ? '通过 OAuth2 安全授权进入' : '等待管理员配置 Discord OAuth2');
+  if (canLogin) {
+    loginBtn.removeAttribute('aria-disabled');
+    loginBtn.removeAttribute('tabindex');
+  } else {
+    loginBtn.setAttribute('aria-disabled', 'true');
+    loginBtn.setAttribute('tabindex', '-1');
+  }
+  if (loginSpan) loginSpan.textContent = (maintClosed && configured) ? '管理员维护通道登录' : '用 Discord 验证类脑身份进入';
+  document.getElementById('gateFootHint').textContent = !configured
+    ? '等待管理员配置 Discord OAuth2'
+    : (maintClosed ? '闭站维护期间仅开放管理员登录' : '通过 OAuth2 安全授权进入');
 
   // Only show alert when explicit reason/error comes from URL or non-trivial 401 reason
   if (reason === 'unauthenticated') {
@@ -236,6 +320,7 @@ function renderHeroEndpoint(origin) {
 }
 
 function toggleKeyMask() {
+  if (STATE.keyDestroyed) return;
   STATE.showKey = !STATE.showKey;
   document.getElementById('myKeyDisplay').textContent = STATE.showKey ? STATE.rawKey : STATE.maskedKey;
 }

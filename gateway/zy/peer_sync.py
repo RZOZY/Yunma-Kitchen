@@ -756,16 +756,6 @@ class PeerSync:
         self.last_peer_node_id = node
         return data.get("telemetry") or {}
 
-    async def fetch_remote_ops_logs(self, component, lines=120):
-        from .vps_monitor import LOG_COMPONENTS
-        if component not in LOG_COMPONENTS:
-            raise ValueError("Unknown component")
-        query = urlencode({"component": component, "lines": max(1, min(500, int(lines)))})
-        node, data = await self._fetch_json("/__zy/peer/ops-logs?" + query)
-        if data.get("node") != node or data.get("component") != component:
-            raise ValueError("Unexpected remote log")
-        return data
-
     def _install_peer_file(self, entry, data):
         if not _account_path(entry["path"]):
             return _write_file(self.root, entry, data)
@@ -926,11 +916,6 @@ def register_peer_routes(router: APIRouter, get_store):
         try:
             if path.endswith("/mihomo-action"):
                 response = JSONResponse({"ok": await peer.apply_mihomo_action(await request.json())})
-            elif path.endswith("/ops-logs"):
-                component = request.query_params.get("component", "gateway")
-                lines = int(request.query_params.get("lines", "120"))
-                content = await asyncio.to_thread(vps_monitor.tail_component_log, component, lines, root=peer.root)
-                response = JSONResponse({"component": component, "node": peer.config.node_id, "content": content})
             elif path.endswith("/file"):
                 data, _ = await asyncio.to_thread(_read_file, peer.root, request.query_params.get("path", ""))
                 response = Response(data, media_type="application/octet-stream")
@@ -959,7 +944,7 @@ def register_peer_routes(router: APIRouter, get_store):
         response.headers["X-Egg-Peer-Sig"] = _response_mac(peer.config, nonce, peer.config.node_id, response.body)
         return response
 
-    for endpoint in ("status", "snapshot", "file", "ops-logs"):
+    for endpoint in ("status", "snapshot", "file"):
         router.add_api_route("/__zy/peer/" + endpoint, serve, methods=["GET"], include_in_schema=False)
     router.add_api_route("/__zy/peer/cluster-changed", serve, methods=["POST"], include_in_schema=False)
     router.add_api_route("/__zy/peer/admin-changed", serve, methods=["POST"], include_in_schema=False)

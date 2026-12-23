@@ -72,8 +72,10 @@
   .rec-stat-sub { font-size: 0.72rem; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .rec-day { margin-bottom: 14px; }
   .rec-day-head {
-    position: sticky; top: 0; z-index: 5; display: flex; align-items: center; justify-content: space-between;
-    padding: 8px 4px 6px; font-size: 0.78rem; font-weight: 600; color: var(--muted); background: var(--bg);
+    position: sticky; top: 0; z-index: 5; display: flex; align-items: center; justify-content: space-around; gap: 12px;
+    min-height: 38px; padding: 9px 22px; line-height: 1.35; margin-bottom: 8px; box-sizing: border-box;
+    border: 1px solid var(--glass-border); border-radius: 999px;
+    font-size: 0.78rem; font-weight: 600; color: var(--muted); background: var(--bg);
   }
   .rec-day-head .cnt { font-size: 0.72rem; font-variant-numeric: tabular-nums; opacity: 0.8; font-weight: 500; }
   @media (max-width: 859px) { .rec-day-head { top: 105px; } }
@@ -90,7 +92,7 @@
     font-size: 0.82rem; font-weight: 700; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
   .rec-time { flex-shrink: 0; font-size: 0.75rem; color: var(--muted); font-variant-numeric: tabular-nums; }
-  .rec-meta { display: flex; flex-wrap: wrap; gap: 5px; min-width: 0; }
+  .rec-meta { display: flex; flex-wrap: wrap; justify-content: center; gap: 5px; min-width: 0; text-align: center; }
   .rec-meta .badge { font-size: 0.69rem; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
   .rec-split { display: flex; align-items: stretch; background: var(--surface-low); border-radius: 10px; padding: 7px 0; }
   .rec-split > div { flex: 1; min-width: 0; text-align: center; display: flex; flex-direction: column; gap: 2px; }
@@ -99,10 +101,10 @@
   .rec-split .v { font-size: 0.88rem; font-weight: 700; font-variant-numeric: tabular-nums; color: var(--text); }
   .rec-err {
     font-size: 0.78rem; color: var(--err); background: var(--err-soft); border-radius: 10px;
-    padding: 7px 10px; line-height: 1.5; word-break: break-word;
+    padding: 7px 10px; line-height: 1.5; word-break: break-word; text-align: center; justify-content: center;
     display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
   }
-  .rec-foot { font-size: 0.73rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .rec-foot { display: flex; justify-content: center; text-align: center; font-size: 0.73rem; color: var(--muted); font-variant-numeric: tabular-nums; }
   .rec-more { display: flex; justify-content: center; margin: 4px 0 12px; }
   .rec-loading { text-align: center; padding: 28px 12px; font-size: 0.82rem; color: var(--muted); }
 
@@ -225,7 +227,15 @@
 
   /* Quota & Pool Cards Grid (Centered, Single-Line Titles) */
   .metric-split .metric-col { text-align: center; }
-  .grid-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(236px, 1fr)); gap: 10px; }
+  .grid-cards { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; }
+  .grid-cards > .stat-tile { flex: 0 1 calc((100% - 20px) / 3); min-width: 220px; max-width: 340px; box-sizing: border-box; }
+  .grid-cards > .card { width: 100%; flex: 1 1 100%; box-sizing: border-box; }
+  @media (max-width: 859px) {
+    .grid-cards > .stat-tile { flex: 0 1 calc((100% - 10px) / 2); min-width: 200px; max-width: none; }
+  }
+  @media (max-width: 640px) {
+    .grid-cards > .stat-tile { flex: 1 1 100%; min-width: 0; max-width: 100%; }
+  }
   .stat-tile {
     background: var(--surface); border: 1px solid var(--border); border-radius: 16px;
     padding: 15px 15px; box-shadow: var(--shadow-card);

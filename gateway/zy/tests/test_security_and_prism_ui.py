@@ -326,8 +326,9 @@ def test_prism_ui_design_tokens_zero_emoji_and_admin_no_header_overlap() -> None
     assert "AAS_CFG" not in admin_zy_ui.ADMIN_ZY_HTML
     assert "太平洋" not in portal_ui.PORTAL_HTML and "太平洋" not in admin_zy_ui.ADMIN_ZY_HTML
     assert "北京时间" in portal_ui.PORTAL_HTML
-    for concise in ("本地抓号", "导入 Cookie", "四锅调控"):
+    for concise in ("本地抓号", "导入 Cookie", "摇号调控"):
         assert concise in admin_zy_ui.ADMIN_ZY_HTML, f"Missing concise heading: {concise}"
+    assert "四锅调控" not in admin_zy_ui.ADMIN_ZY_HTML
 
     # 7. Round-3 Polish, Arena & Primary/Hot-Standby Contracts
     assert "+ 本机指纹" not in admin_zy_ui.ADMIN_ZY_HTML

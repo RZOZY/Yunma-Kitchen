@@ -74,7 +74,7 @@ def test_history_buckets_counts_and_retention(pair):
         assert conn.execute("SELECT COUNT(*) FROM vps_metrics_history").fetchone()[0] == 1
 
 
-def test_dual_history_overview_and_signed_logs(pair, monkeypatch):
+def test_dual_history_overview_and_retired_ops(pair, monkeypatch):
     a, b = pair
     now = time.time()
     for node in pair:
@@ -106,18 +106,12 @@ def test_dual_history_overview_and_signed_logs(pair, monkeypatch):
     a.peer.remote_telemetry["captured_at"] -= 500
     assert not c.get(ROOT+"overview").json()["nodes"][0]["online"]
 
-    for store in pair:
-        path = store.peer.root / "logs"
-        path.mkdir()
-        for comp in vps_monitor.LOG_COMPONENTS:
-            (path / (comp+".log")).write_text("old\n"+store.peer.config.node_id, encoding="utf8")
-    assert asyncio.run(a.peer.client.get("/__zy/peer/ops-logs?component=gateway")).status_code == 404
-    for comp in vps_monitor.LOG_COMPONENTS:
-        for node in ("", "node-hk"):
-            response = c.get(ROOT+"ops/logs", params={"component": comp, "node": node, "lines": 1})
-            assert response.json() == {"component": comp, "node": node or "node-sg", "content": node or "node-sg"}
-    assert c.get(ROOT+"ops/logs?component=../x").status_code == 400
-    assert c.get(ROOT+"ops/logs?node=other").status_code == 404
+    assert c.get(ROOT+"ops/logs?component=gateway").status_code == 404
+    assert c.get(ROOT+"ops/logs?component=gateway&node=node-hk").status_code == 404
+    assert c.post(ROOT+"ops/restart", json={"component": "gateway"}).status_code == 404
+    retired = "/__zy/peer/ops-logs?component=gateway"
+    headers = peer_sync.signed_headers(a.peer.config, retired)
+    assert asyncio.run(a.peer.client.get(retired, headers=headers)).status_code == 404
     monkeypatch.setattr(db, "_GLOBAL_STORE", b)
     assert c.get(ROOT+"overview").json()["nodes"][0]["is_current"]
 

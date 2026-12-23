@@ -23,7 +23,6 @@
   .nd-sub { font-size: 0.7rem; color: var(--muted); margin-top: 3px; }
   .nd-meta { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 0.78rem; color: var(--muted); }
   .nd-meta b { color: var(--text); }
-  .nd-svcs { display: flex; flex-wrap: wrap; gap: 6px; }
   .nd-svc {
     display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px;
     font-size: 0.72rem; font-weight: 600; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -50,8 +49,21 @@
   .vh-summary { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
   .vh-sum { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; font-size: 0.76rem; color: var(--muted); }
   .vh-sum b { color: var(--text); }
+  /* ==================== 双机节点卡片：居中排版 + 底部组件胶囊均匀分布 ==================== */
+  .nd-card { height: 100%; box-sizing: border-box; }
+  .nd-head { flex-direction: column; align-items: center; justify-content: center; text-align: center; }
+  .nd-title { align-items: center; max-width: 100%; }
+  .nd-title, .nd-badges, .nd-meta { justify-content: center; text-align: center; }
+  .nd-svcs {
+    margin-top: auto; padding: 12px 0 6px;
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px 14px; align-items: center; justify-items: center;
+    width: 100%; box-sizing: border-box;
+  }
+  .nd-svc { width: 100%; max-width: 152px; box-sizing: border-box; justify-content: center; }
   @media (max-width: 768px) {
     .dual-nodes-grid { grid-template-columns: minmax(0, 1fr); }
+    .vps-kpis-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
     .vh-ctrls { width: 100%; }
     .vh-ctrls .seg-ctrl { width: 100%; display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); }
     .vh-ctrls .seg-ctrl button { padding: 7px 4px; min-width: 0; overflow: hidden; text-overflow: ellipsis; }

@@ -500,8 +500,10 @@ class SchemaMixin:
                         )
                 default_settings = {
                     "site_title": "雲妈小锅饭",
+                    "site_tagline": "",
+                    "site_announcements_json": "[]",
                     "gate_subtitle": "",
-                    "site_announcement": "欢迎来到雲妈小锅饭！请通过 Discord 验证目标服务器成员身份领取专属 Key，每日北京时间 15:00 或 16:00 自动刷新。",
+                    "site_announcement": "",
                     "site_maintenance_closed": db.os.getenv("SITE_MAINTENANCE_CLOSED", "0"),
                     "site_maintenance_message": "雲妈小锅饭当前处于技术性闭站维护与号池调优中，期间暂停摇号与社区调用（已中签未用额度自动豁免违规审计），整备完成后重新开锅！",
                     "discord_client_id": db.os.getenv("DISCORD_CLIENT_ID", ""),
@@ -562,9 +564,6 @@ class SchemaMixin:
                 # Migrate only the verbatim shipped defaults. Preserve customized copy.
                 conn.execute("UPDATE quota_tiers SET description=? WHERE id='default' AND description=?",
                              (tier_description, "社区服务器成员默认每日配额（太平洋时间 00:00 自动刷新）"))
-                conn.execute("UPDATE system_settings SET value=? WHERE key='site_announcement' AND value=?",
-                             (default_settings["site_announcement"],
-                              "欢迎来到雲妈小锅饭！请通过 Discord 验证目标服务器成员身份领取专属 Key，每日太平洋时间 00:00 自动刷新。"))
                 # Promote bootstrap settings on migration without replacing an operator's domain.
                 for key in ("public_base_url", "discord_redirect_uri"):
                     configured = default_settings[key]
@@ -589,8 +588,14 @@ class SchemaMixin:
                     ("雲妈小锅饭", now),
                 )
                 conn.execute(
-                    "UPDATE system_settings SET value = ?, updated_at = ? WHERE key = 'site_announcement' AND value LIKE '欢迎来到公益站！%'",
-                    (default_settings["site_announcement"], now),
+                    "UPDATE system_settings SET value = '', updated_at = ? "
+                    "WHERE key = 'site_announcement' AND ("
+                    "value LIKE '欢迎来到雲妈小锅饭！%' OR "
+                    "value LIKE '欢迎来到公益站！%' OR "
+                    "value = '欢迎来到雲妈小锅饭！请通过 Discord 验证目标服务器成员身份领取专属 Key，每日北京时间 15:00 或 16:00 自动刷新。' OR "
+                    "value = '欢迎来到雲妈小锅饭！请通过 Discord 验证目标服务器成员身份领取专属 Key，每日太平洋时间 00:00 自动刷新。'"
+                    ")",
+                    (now,),
                 )
                 # Backfill official Odysseia (类脑ΟΔΥΣΣΕΙΑ) guild ID & name when blank; strictly purge invite links & default gate subtitle
                 conn.execute(

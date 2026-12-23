@@ -1,12 +1,8 @@
   <!-- ==================== 5. 概览与监控 ==================== -->
   <section id="tab-monitor" class="panel">
-    <div class="page-head">
-      <button class="btn btn-ghost" onclick="loadMonitorTab()">刷新数据</button>
-    </div>
-
     <div class="card peer-card" id="peerClusterCard">
       <h3>
-        <span class="h-title"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="8" height="16" rx="2"/><rect x="14" y="4" width="8" height="16" rx="2"/><path d="M10 9h4M14 15h-4"/><path d="m12.5 7.5 1.5 1.5-1.5 1.5M11.5 13.5 10 15l1.5 1.5"/></svg>主备容灾集群 <span class="tip" tabindex="0" data-tip="主备节点状态与双向同步">?</span></span>
+        <span class="h-title"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="8" height="16" rx="2"/><rect x="14" y="4" width="8" height="16" rx="2"/><path d="M10 9h4M14 15h-4"/><path d="m12.5 7.5 1.5 1.5-1.5 1.5M11.5 13.5 10 15l1.5 1.5"/></svg>VPS <span class="tip" tabindex="0" data-tip="主备节点状态与双向同步">?</span></span>
         <span class="badge b-dim" id="peerHealthBadge">读取中...</span>
       </h3>
       <div id="peerClusterBody"><div class="muted" style="font-size:0.8rem;">正在读取集群状态...</div></div>
@@ -38,33 +34,6 @@
       <div class="vh-summary" id="vhSummary"></div>
     </div>
 
-    <div class="grid-4" id="vpsKpis"></div>
-
-    <div class="card">
-      <h3>组件运行状态</h3>
-      <div class="grid-4" id="svcHealth" style="margin-bottom:0;"></div>
-    </div>
-
-    <div class="card" id="opsLogsCard">
-      <h3>
-        <span class="h-title">组件运行日志 <span class="tip" tabindex="0" data-tip="实时拉取各核心组件尾部日志，并可一键重启对应服务。">?</span></span>
-        <div class="row-flex">
-          <select id="logNodeSel" style="width:130px;" onchange="loadCompLog()" aria-label="日志节点">
-            <option value="">当前节点</option>
-          </select>
-          <select id="logCompSel" style="width:150px;" onchange="loadCompLog()">
-            <option value="gateway">gateway</option>
-            <option value="aistudio">aistudio-api</option>
-            <option value="mihomo">mihomo</option>
-            <option value="cloudflared">cloudflared</option>
-            <option value="cloudflared_peer">cloudflared-peer</option>
-            <option value="watchdog">watchdog</option>
-          </select>
-          <button class="btn btn-ghost btn-sm" onclick="loadCompLog()">刷新</button>
-          <button class="btn btn-red btn-sm" onclick="restartComp()">重启服务</button>
-        </div>
-      </h3>
-      <pre class="logbox" id="compLogBox">加载中...</pre>
-    </div>
+    <div class="grid-4 vps-kpis-grid" id="vpsKpis"></div>
   </section>
 

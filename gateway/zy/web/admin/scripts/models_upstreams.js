@@ -1,28 +1,17 @@
-/* ==================== 3. MODELS, LOTTERY, BUCKETS & INDEPENDENT UPSTREAMS ==================== */
-/* --- 四锅抽签调控面板：pill 控件、开窗时刻编辑、可交互锅次卡片 --- */
+/* ==================== 3. MODELS, LOTTERY & BUCKETS ==================== */
+/* --- 摇号调控面板：pill 控件、开窗时刻编辑、可交互锅次卡片 --- */
 const LOT_UI = { lot: null, editIdx: -1, seedOpen: new Set(), bonusOpen: false };
-const LOT_FIELD = {
-  minutes: 'lot_window_minutes', safety: 'lot_pool_safety_ratio', alpha: 'lot_weight_alpha',
-  pity: 'lot_pity_multiplier', penalty: 'lot_penalty_factor',
-};
+const LOT_FIELD = { minutes: 'lot_window_minutes', safety: 'lot_pool_safety_ratio' };
 const LOT_PRESETS = {
   minutes: [[15, '15 分钟'], [30, '30 分钟'], [45, '45 分钟'], [60, '60 分钟']],
-  safety: [[0.70, '70%'], [0.85, '85%'], [0.95, '95%'], [1.00, '100% 推荐']],
-  alpha: [[0.8, '0.8 温和'], [1.2, '1.2 标准'], [1.8, '1.8 抑大额']],
-  pity: [[1.0, '1.0x 关'], [1.25, '1.25x'], [1.5, '1.5x 强']],
-  penalty: [[0.7, '0.7x 轻'], [0.5, '0.5x'], [0.3, '0.3x 严']],
+  safety: [[0.70, '70%'], [0.85, '85%'], [0.95, '95%'], [1.00, '100%']],
 };
 const LOT_ICON_CHECK = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 5 5 9-10"/></svg>';
 function lotEl(id) { return document.getElementById(id); }
 
 const FLAGSHIP_BUCKETS = ['pg-gemini-4-carbon', 'pg-gemini-4-neon', 'pg-gemini-3.1-pro-preview'];
-function setLotMode(on) {
-  const el = lotEl('lot_enabled');
-  if (el) el.value = '1';
-  if (!on) toast('固定直扣已下线，统一按四锅摇号');
-  syncLotUi();
-}
 function setLotPreset(key, val) {
+  if (key === 'safety') { setLotSafetyRatio(val, true); return; }
   const el = lotEl(LOT_FIELD[key]);
   if (el) el.value = String(val);
   syncLotUi();
@@ -32,6 +21,34 @@ function stepLotMinutes(delta) {
   if (!el) return;
   el.value = String(Math.max(5, Math.min(180, (Number(el.value) || 30) + delta)));
   syncLotUi();
+}
+function lotClampSafety(ratio) {
+  const n = Number(ratio);
+  if (!Number.isFinite(n)) return 1;
+  return Math.round(Math.max(0.1, Math.min(1, n)) * 100) / 100;
+}
+function lotSafetyRatio() {
+  const el = lotEl('lot_pool_safety_ratio');
+  return lotClampSafety(el ? el.value : 1);
+}
+function setLotSafetyRatio(ratio, writePct) {
+  const r = lotClampSafety(ratio);
+  const el = lotEl('lot_pool_safety_ratio');
+  if (el) el.value = String(r);
+  if (writePct) {
+    const pct = lotEl('lot_safety_pct');
+    if (pct) pct.value = String(Math.round(r * 100));
+  }
+  renderLotPills('safety');
+}
+function stepLotSafety(deltaPct) {
+  const pct = Math.round(lotSafetyRatio() * 100) + Number(deltaPct || 0);
+  setLotSafetyRatio(Math.max(10, Math.min(100, pct)) / 100, true);
+}
+function onLotSafetyPctInput(val) {
+  const n = Number(val);
+  if (String(val).trim() === '' || !Number.isFinite(n)) return;
+  setLotSafetyRatio(Math.max(10, Math.min(100, n)) / 100, false);
 }
 function renderLotPills(key) {
   const host = lotEl('lotPills_' + key);
@@ -108,16 +125,8 @@ function applyLotTimePreset(str) {
 }
 
 function syncLotUi() {
-  const enabledEl = lotEl('lot_enabled');
-  const on = !enabledEl || enabledEl.value === '1';
-  const a = lotEl('lotModeOnBtn');
-  const b = lotEl('lotModeOffBtn');
-  if (a) { a.classList.toggle('active', on); a.setAttribute('aria-pressed', on ? 'true' : 'false'); }
-  if (b) { b.classList.toggle('active', !on); b.setAttribute('aria-pressed', on ? 'false' : 'true'); }
-  const notice = lotEl('lotFixedNotice');
-  if (notice) notice.classList.toggle('hidden', on);
-  const params = lotEl('lotParamsSection');
-  if (params) { params.classList.toggle('dim', !on); params.setAttribute('aria-disabled', on ? 'false' : 'true'); }
+  const pct = lotEl('lot_safety_pct');
+  if (pct && document.activeElement !== pct) pct.value = String(Math.round(lotSafetyRatio() * 100));
   Object.keys(LOT_PRESETS).forEach(renderLotPills);
   renderLotTimeChips();
 }
@@ -202,16 +211,63 @@ function renderLotWindows() {
   }).join('');
 }
 
+/* 今日摇号明细：按锅次分组的液态玻璃折叠卡片（当前开窗锅或最新一锅默认展开） */
+const LOT_FOLD = { apps: new Map(), grants: new Map() };
+function renderLotFoldList(hostId, kind, rows, openIdx, opts) {
+  const host = document.getElementById(hostId);
+  if (!host) return;
+  if (!host.dataset.foldBound) {
+    host.dataset.foldBound = '1';
+    host.addEventListener('click', ev => {
+      const head = ev.target.closest('.lot-fold-head');
+      if (!head || !host.contains(head)) return;
+      const card = head.closest('.lot-fold');
+      const idx = Number(card.dataset.lotIdx);
+      const open = !card.classList.contains('open');
+      card.classList.toggle('open', open);
+      head.setAttribute('aria-expanded', open ? 'true' : 'false');
+      const body = card.querySelector('.lot-fold-body');
+      if (body) body.hidden = !open;
+      LOT_FOLD[kind].set(idx, open);
+    });
+  }
+  if (!rows.length) {
+    host.innerHTML = `<div class="muted tc lot-fold-empty">${escAttr(opts.empty)}</div>`;
+    return;
+  }
+  const groups = new Map();
+  rows.forEach(r => {
+    const idx = Math.max(0, Number(r.window_idx) || 0);
+    if (!groups.has(idx)) groups.set(idx, []);
+    groups.get(idx).push(r);
+  });
+  /* 新锅在上：第 N 锅 … 第 1 锅，直发（window_idx = 0）垫底 */
+  const keys = [...groups.keys()].sort((a, b) => (a === 0) - (b === 0) || b - a);
+  const numbered = keys.filter(k => k > 0);
+  const defIdx = (openIdx != null && groups.has(openIdx)) ? openIdx : (numbered.length ? numbered[0] : keys[0]);
+  host.innerHTML = keys.map(idx => {
+    const list = groups.get(idx);
+    const memo = LOT_FOLD[kind];
+    const open = memo.has(idx) ? memo.get(idx) : idx === defIdx;
+    const label = idx > 0 ? `第${idx}锅` : '直发';
+    const live = openIdx != null && idx === openIdx ? '<span class="badge b-primary">开窗中</span>' : '';
+    return `<div class="lot-fold${open ? ' open' : ''}" data-lot-idx="${idx}">
+      <button type="button" class="lot-fold-head" aria-expanded="${open ? 'true' : 'false'}">
+        <svg class="ico lot-fold-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+        <span class="badge b-dim">${escAttr(label)}</span>${live}
+        <span class="muted tnum lot-fold-stat">${escAttr(opts.stat(list))}</span>
+      </button>
+      <div class="lot-fold-body"${open ? '' : ' hidden'}><div class="lot-fold-scroll"><table>${opts.table(list)}</table></div></div>
+    </div>`;
+  }).join('');
+}
+
 function renderAdminLotteryPanel(lot) {
   if (!lot) return;
   const cfg = lot.config || {};
-  document.getElementById('lot_enabled').value = cfg.enabled ? '1' : '0';
   document.getElementById('lot_window_times_bjt').value = cfg.window_times_bjt || '16:00,20:00,00:00,10:00';
   document.getElementById('lot_window_minutes').value = cfg.window_minutes ?? 30;
-  document.getElementById('lot_pool_safety_ratio').value = cfg.pool_safety_ratio ?? 1.0;
-  document.getElementById('lot_weight_alpha').value = cfg.weight_alpha ?? 1.2;
-  document.getElementById('lot_pity_multiplier').value = cfg.pity_multiplier ?? 1.25;
-  document.getElementById('lot_penalty_factor').value = cfg.penalty_factor ?? 0.5;
+  document.getElementById('lot_pool_safety_ratio').value = String(lotClampSafety(cfg.pool_safety_ratio ?? 1.0));
   LOT_UI.lot = lot;
   LOT_UI.editIdx = -1;
   syncLotUi();
@@ -225,7 +281,8 @@ function renderAdminLotteryPanel(lot) {
     settleBtn.title = openW ? `提前截止第 ${openW.window_idx} 锅并立即开奖` : '当前无正在报名的锅次';
   }
   if (settleHint) settleHint.classList.toggle('hidden', Boolean(openW));
-  document.getElementById('lotAdminStatusSummary').textContent = openW
+  const statusSummary = document.getElementById('lotAdminStatusSummary');
+  if (statusSummary) statusSummary.textContent = openW
     ? `当前开窗：第 ${openW.window_idx} 锅 (${openW.label_bjt}) · 剩余 ${Math.ceil((openW.remaining_seconds || 0) / 60)} 分钟`
     : (nextW ? `下一锅：第 ${nextW.window_idx} 锅 (${nextW.label_bjt})` : `今日全部已开奖 (北京时间 ${lot.bjt_date || fmtBjtDate()})`);
 
@@ -235,58 +292,68 @@ function renderAdminLotteryPanel(lot) {
   const grants = lot.today_grants || [];
   document.getElementById('lotActivityCounts').textContent = `${apps.length} 报名 · ${grants.length} 中签`;
   const appStMap = { pending: ['b-primary', '待开奖'], won: ['b-ok', '已中签'], lost: ['b-dim', '未中签'], cancelled: ['b-dim', '已撤回'], disqualified: ['b-err', '取消资格'] };
-  const lotName = x => escAttr(x.global_name || x.username || '成员');
-  document.getElementById('lotAppsTable').innerHTML =
-    '<colgroup><col style="width:11%" /><col style="width:21%" /><col style="width:22%" /><col style="width:11%" /><col style="width:11%" /><col style="width:11%" /><col style="width:13%" /></colgroup>' +
-    '<thead><tr><th class="tc">锅次</th><th class="tc">成员</th><th class="tc">模型</th><th class="tc">申请量</th><th class="tc">权重</th><th class="tc">中签量</th><th class="tc">状态</th></tr></thead><tbody>' +
-    (apps.map(a => {
-      const [cls, txt] = appStMap[a.status] || ['b-dim', String(a.status || '--')];
-      const wVal = Number(a.final_weight || a.weight_preview || 0).toFixed(3);
-      return `<tr>
-        <td class="tc nowrap"><span class="badge b-dim">第${escAttr(a.window_idx)}锅</span></td>
-        <td class="tc"><b>${lotName(a)}</b></td>
+  const grantStMap = { active: ['b-ok', '生效中'], expired: ['b-dim', '已过期'], revoked: ['b-err', '已吊销'], returned: ['b-dim', '已退回'], exhausted: ['b-dim', '已用完'] };
+  const lotName = x => String(x.global_name || x.username || '成员');
+  const memberCell = x => admMemberHtml(x, lotName(x), 'lot-member');
+  const openIdx = openW ? Number(openW.window_idx) : null;
+
+  renderLotFoldList('lotAppsTable', 'apps', apps, openIdx, {
+    empty: '今日暂无报名记录',
+    stat: rows => {
+      const people = new Set(rows.map(a => String(a.discord_id || a.user_id || a.username || lotName(a)))).size;
+      const won = rows.filter(a => a.status === 'won').length;
+      return `${people} 人报名 · ${won} 中签`;
+    },
+    table: rows => '<colgroup><col style="width:28%" /><col style="width:26%" /><col style="width:14%" /><col style="width:14%" /><col style="width:18%" /></colgroup>' +
+      '<thead><tr><th class="tc">成员</th><th class="tc">模型</th><th class="tc">申请量</th><th class="tc">中签量</th><th class="tc">状态</th></tr></thead><tbody>' +
+      rows.map(a => {
+        const [cls, txt] = appStMap[a.status] || ['b-dim', String(a.status || '--')];
+        return `<tr>
+        <td class="tc">${memberCell(a)}</td>
         <td class="tc nowrap"><span class="badge b-primary mono">${escAttr(a.bucket_id || '--')}</span></td>
         <td class="tc tnum nowrap">${escAttr(Number(a.requested_quota) || 0)}</td>
-        <td class="tc tnum nowrap">${escAttr(wVal)}</td>
         <td class="tc tnum nowrap"><b>${escAttr(Number(a.granted_quota) || 0)}</b></td>
         <td class="tc nowrap"><span class="badge ${cls}">${escAttr(txt)}</span></td>
       </tr>`;
-    }).join('') || '<tr><td colspan="7" class="muted tc">今日暂无报名记录</td></tr>') + '</tbody>';
+      }).join('') + '</tbody>',
+  });
 
-  const grantStMap = { active: ['b-ok', '生效中'], expired: ['b-dim', '已过期'], revoked: ['b-err', '已吊销'], returned: ['b-dim', '已退回'], exhausted: ['b-dim', '已用完'] };
-  document.getElementById('lotGrantsTable').innerHTML =
-    '<colgroup><col style="width:11%" /><col style="width:21%" /><col style="width:22%" /><col style="width:13%" /><col style="width:10%" /><col style="width:10%" /><col style="width:13%" /></colgroup>' +
-    '<thead><tr><th class="tc">锅次</th><th class="tc">成员</th><th class="tc">模型</th><th class="tc">已用 / 发放</th><th class="tc">退回</th><th class="tc">水字告警</th><th class="tc">状态</th></tr></thead><tbody>' +
-    (grants.map(g => {
-      const [gCls, gTxt] = grantStMap[g.status] || ['b-dim', String(g.status || '--')];
-      const junk = Number(g.junk_strikes) || 0;
-      return `<tr>
-      <td class="tc nowrap"><span class="badge b-dim">${Number(g.window_idx) > 0 ? '第' + escAttr(g.window_idx) + '锅' : '直发'}</span></td>
-      <td class="tc"><b>${lotName(g)}</b></td>
+  renderLotFoldList('lotGrantsTable', 'grants', grants, openIdx, {
+    empty: '今日暂无饭票发放记录',
+    stat: rows => {
+      const people = new Set(rows.map(g => String(g.discord_id || g.user_id || g.username || lotName(g)))).size;
+      const total = rows.reduce((n, g) => n + (Number(g.granted_quota) || 0), 0);
+      return `${people} 人中签 · 共 ${total} 次`;
+    },
+    table: rows => '<colgroup><col style="width:24%" /><col style="width:24%" /><col style="width:14%" /><col style="width:11%" /><col style="width:12%" /><col style="width:15%" /></colgroup>' +
+      '<thead><tr><th class="tc">成员</th><th class="tc">模型</th><th class="tc">已用 / 发放</th><th class="tc">退回</th><th class="tc">水字告警</th><th class="tc">状态</th></tr></thead><tbody>' +
+      rows.map(g => {
+        const [gCls, gTxt] = grantStMap[g.status] || ['b-dim', String(g.status || '--')];
+        const junk = Number(g.junk_strikes) || 0;
+        return `<tr>
+      <td class="tc">${memberCell(g)}</td>
       <td class="tc nowrap"><span class="badge b-primary mono">${escAttr(g.bucket_id || '--')}</span></td>
       <td class="tc tnum nowrap">${escAttr(Number(g.used_valid) || 0)} / ${escAttr(Number(g.granted_quota) || 0)}</td>
       <td class="tc tnum nowrap">${escAttr(Number(g.returned_quota) || 0)}</td>
       <td class="tc tnum nowrap">${junk > 0 ? `<span class="badge b-err">${junk}</span>` : '<span class="muted">0</span>'}</td>
       <td class="tc nowrap"><span class="badge ${gCls}">${escAttr(gTxt)}</span></td>
     </tr>`;
-    }).join('') || '<tr><td colspan="7" class="muted tc">今日暂无饭票发放记录</td></tr>') + '</tbody>';
+      }).join('') + '</tbody>',
+  });
 }
 
 async function saveLotteryConfig() {
   const payload = {
-    enabled: document.getElementById('lot_enabled').value === '1',
+    enabled: true,
     window_times_bjt: document.getElementById('lot_window_times_bjt').value.trim(),
-    window_minutes: Number(document.getElementById('lot_window_minutes').value || 30),
-    pool_safety_ratio: Number(document.getElementById('lot_pool_safety_ratio').value || 1.0),
-    weight_alpha: Number(document.getElementById('lot_weight_alpha').value || 1.2),
-    pity_multiplier: Number(document.getElementById('lot_pity_multiplier').value || 1.25),
-    penalty_factor: Number(document.getElementById('lot_penalty_factor').value || 0.5),
+    window_minutes: Math.max(5, Math.min(180, Number(document.getElementById('lot_window_minutes').value) || 30)),
+    pool_safety_ratio: lotSafetyRatio(),
   };
   try {
     const r = await api('/__zy/admin/lottery/config', {
       method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload)
     });
-    toast('已保存四锅抽签配置');
+    toast('已保存摇号配置');
     if (r.activity) renderAdminLotteryPanel(r.activity);
     else loadModelsTab();
   } catch (e) { toast(e.message); }
@@ -343,7 +410,7 @@ async function submitGrantDirect() {
   } catch (e) { toast(e.message); }
 }
 
-/* --- 模型池卡片：纯展示 + 点选唤醒底部操作栏 --- */
+/* --- 模型池卡片：默认选中首个，点选切换 + 右上角编辑 --- */
 let BUCKET_SEL = '';
 function sortFlagshipFirst(list) {
   const arr = Array.isArray(list) ? list.slice() : [];
@@ -355,7 +422,7 @@ function renderBucketsGrid() {
   if (!grid) return;
   const buckets = window._BUCKETS || [];
   const lotPoolMap = window._LOT_POOL_MAP || {};
-  if (!buckets.some(b => String(b.id) === BUCKET_SEL)) BUCKET_SEL = '';
+  if (!BUCKET_SEL || !buckets.some(b => String(b.id) === BUCKET_SEL)) BUCKET_SEL = buckets.length ? String(buckets[0].id) : '';
   grid.innerHTML = buckets.map(b => {
     const id = String(b.id || '');
     const fullTitle = b.display_name || id;
@@ -384,13 +451,6 @@ function syncBucketActionBar() {
     el.classList.toggle('selected', on);
     el.setAttribute('aria-selected', on ? 'true' : 'false');
   });
-  const bar = document.getElementById('bucketActionBar');
-  if (bar) bar.classList.toggle('active', !!b);
-  const txt = document.getElementById('bucketSelText');
-  if (txt) {
-    txt.classList.toggle('hidden', !b);
-    txt.innerHTML = b ? `已选 <b>${escAttr(b.display_name || b.id)}</b>` : '';
-  }
   const btn = document.getElementById('bucketEditBtn');
   if (btn) btn.disabled = !b;
 }
@@ -403,7 +463,7 @@ function editSelectedBucket() {
   if (!grid) return;
   const pick = el => {
     const id = el.getAttribute('data-bucket-id') || '';
-    BUCKET_SEL = BUCKET_SEL === id ? '' : id;
+    if (id) BUCKET_SEL = id;
     syncBucketActionBar();
   };
   grid.addEventListener('click', e => {
@@ -417,11 +477,10 @@ function editSelectedBucket() {
   });
 })();
 
-async function loadModelsTab() {
+async function loadModelsTab(refresh = false) {
   try {
-    const [d, upRes, lotRes] = await Promise.all([
-      api('/__zy/admin/tier-reference'),
-      api('/__zy/admin/upstreams').catch(() => ({ upstreams: [] })),
+    const [d, lotRes] = await Promise.all([
+      api(refresh === true ? '/__zy/admin/tier-reference?refresh=1' : '/__zy/admin/tier-reference'),
       api('/__zy/admin/lottery/overview').catch(() => null),
     ]);
     window._BUCKETS = d.buckets || [];
@@ -444,8 +503,6 @@ async function loadModelsTab() {
     }
     window._TIER_REF_DATA = d;
     renderTierQuotaPanel(d);
-
-    renderUpstreamsList(upRes.upstreams || []);
   } catch (e) { toast(e.message); }
 }
 let _TQ_TIER = 'pro';
@@ -497,6 +554,13 @@ function renderTierQuotaPanel(d) {
   const cntEl = document.getElementById('tqPoolStat');
   const subEl = document.getElementById('tqSubHead');
   const listEl = document.getElementById('tierRefTable');
+  if (listEl && !listEl.dataset.tqBound) {
+    listEl.dataset.tqBound = '1';
+    listEl.addEventListener('click', ev => {
+      const btn = ev.target.closest('.tq-row-btn[data-tq-id]');
+      if (btn && listEl.contains(btn)) toggleTqExpand(btn.dataset.tqId);
+    });
+  }
   const tierLabel = _TQ_TIER === 'ultra' ? 'Ultra' : (_TQ_TIER === 'free' ? 'Free' : 'Pro');
   const rawCounts = (d && d.account_tier_counts) || {};
   const parts = [];
@@ -520,7 +584,7 @@ function renderTierQuotaPanel(d) {
     const uVal = fmtTierQuotaVal(r, 'ultra').text;
     const dotCls = r.live_discovered === false ? 'tq-dot off' : 'tq-dot';
     return `<div class="tq-item${exp ? ' expanded' : ''}">
-      <button type="button" class="tq-row-btn" onclick="toggleTqExpand('${escAttr(id)}')" aria-expanded="${exp ? 'true' : 'false'}">
+      <button type="button" class="tq-row-btn" data-tq-id="${escAttr(id)}" aria-expanded="${exp ? 'true' : 'false'}">
         <div class="tq-main">
           <div class="tq-name-line">
             <span class="${dotCls}" title="${r.live_discovered === false ? '未在线发现' : '在线'}"></span>
@@ -545,208 +609,6 @@ function renderTierQuotaPanel(d) {
     </div>`;
   }).join('');
 }
-let UPSTREAM_SEL = '';
-let UPSTREAM_BUSY = false;
-function renderUpstreamsList(list) {
-  list = Array.isArray(list) ? list : [];
-  window._UPSTREAMS = list;
-  const box = document.getElementById('upstreamsBox');
-  if (!box) return;
-  if (!list.some(u => String(u.id) === UPSTREAM_SEL)) UPSTREAM_SEL = '';
-  if (!list.length) {
-    box.innerHTML = '<div class="muted tc">当前使用主账号池供电；如需接入 Claude Code OAuth、官方 API Key 或外部 OpenAI 兼容中转上游，点击右上角「新增上游」即可配置。</div>';
-    syncUpstreamActionBar();
-    return;
-  }
-  const scopeMap = { public: ['b-ok', '全站公开'], whitelist: ['b-info', '白名单'], admin_only: ['b-warn', '仅管理员'] };
-  const outMap = { direct: ['b-dim', 'VPS直连'], flclash: ['b-primary', 'FlClash锁IP'], custom_proxy: ['b-info', '自定义代理'] };
-  box.innerHTML = list.map(u => {
-    const id = String(u.id || '');
-    const mCount = Array.isArray(u.models) ? u.models.length : (Number(u.model_count) || 0);
-    const [scCls, scTxt] = scopeMap[u.access_scope || 'public'] || ['b-dim', String(u.access_scope || 'public')];
-    const [obCls, obTxt] = outMap[u.outbound_mode || 'direct'] || ['b-dim', String(u.outbound_mode || 'direct')];
-    const interval = Number(u.min_interval_sec || 0);
-    const on = id === UPSTREAM_SEL;
-    return `<div class="up-row${on ? ' selected' : ''}" data-up-id="${escAttr(id)}" tabindex="0" role="option" aria-selected="${on}">
-      <div class="up-main">
-        <div class="row-flex" style="gap:6px;">
-          <b>${escAttr(u.name || id)}</b>
-          <span class="badge ${u.enabled ? 'b-ok' : 'b-dim'}">${u.enabled ? '已启用' : '已停用'}</span>
-          <span class="badge b-primary mono">${escAttr(u.prefix || '')}*</span>
-          <span class="badge b-dim tnum">${escAttr(mCount)} 模型 · 并发 ${escAttr(Number(u.max_concurrency) || 1)}${interval > 0 ? ` · 冷却 ${escAttr(interval)}s` : ''}</span>
-          <span class="badge ${scCls}">${escAttr(scTxt)}</span>
-          <span class="badge ${obCls}">${escAttr(obTxt)}${u.outbound_mode === 'flclash' && u.flclash_group ? ' · ' + escAttr(u.flclash_group) : ''}</span>
-        </div>
-        <div class="muted mono up-url" title="${escAttr(u.base_url || '')}">${escAttr(u.base_url || '')}</div>
-        ${u.protection_note ? `<div class="muted up-note"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>${escAttr(u.protection_note)}</div>` : ''}
-      </div>
-    </div>`;
-  }).join('');
-  syncUpstreamActionBar();
-}
-function syncUpstreamActionBar() {
-  const u = (window._UPSTREAMS || []).find(x => String(x.id) === UPSTREAM_SEL) || null;
-  document.querySelectorAll('#upstreamsBox .up-row[data-up-id]').forEach(el => {
-    const on = !!u && el.getAttribute('data-up-id') === UPSTREAM_SEL;
-    el.classList.toggle('selected', on);
-    el.setAttribute('aria-selected', on ? 'true' : 'false');
-  });
-  const bar = document.getElementById('upstreamActionBar');
-  if (bar) bar.classList.toggle('active', !!u);
-  const txt = document.getElementById('upstreamSelText');
-  if (txt) {
-    txt.classList.toggle('hidden', !u);
-    txt.innerHTML = u ? `已选 <b>${escAttr(u.name || u.id)}</b>` : '';
-  }
-  document.querySelectorAll('#upstreamActionBar [data-up-act]').forEach(b => { b.disabled = !u || UPSTREAM_BUSY; });
-  const tg = document.getElementById('upToggleBtn');
-  if (tg) tg.textContent = u ? (u.enabled ? '停用上游' : '启用上游') : '启用或停用';
-}
-(function bindUpstreams() {
-  const box = document.getElementById('upstreamsBox');
-  if (box) {
-    const pick = el => {
-      const id = el.getAttribute('data-up-id') || '';
-      UPSTREAM_SEL = UPSTREAM_SEL === id ? '' : id;
-      syncUpstreamActionBar();
-    };
-    box.addEventListener('click', e => {
-      const el = e.target && e.target.closest ? e.target.closest('.up-row[data-up-id]') : null;
-      if (el) pick(el);
-    });
-    box.addEventListener('keydown', e => {
-      if (e.key !== 'Enter' && e.key !== ' ') return;
-      const el = e.target && e.target.closest ? e.target.closest('.up-row[data-up-id]') : null;
-      if (el && e.target === el) { e.preventDefault(); pick(el); }
-    });
-  }
-  const bar = document.getElementById('upstreamActionBar');
-  if (bar) bar.addEventListener('click', async e => {
-    const b = e.target && e.target.closest ? e.target.closest('[data-up-act]') : null;
-    if (!b || b.disabled || UPSTREAM_BUSY) return;
-    const u = (window._UPSTREAMS || []).find(x => String(x.id) === UPSTREAM_SEL);
-    if (!u) return;
-    const act = b.getAttribute('data-up-act');
-    if (act === 'edit') { openUpstreamModal(u); return; }
-    UPSTREAM_BUSY = true;
-    syncUpstreamActionBar();
-    try {
-      if (act === 'refresh') await refreshUpstream(String(u.id));
-      else if (act === 'toggle') await toggleUpstream(String(u.id), !u.enabled);
-      else if (act === 'delete') await deleteUpstream(String(u.id));
-    } finally { UPSTREAM_BUSY = false; syncUpstreamActionBar(); }
-  });
-})();
-function syncUpstreamFormFields() {
-  const scope = document.getElementById('upAccessScope').value;
-  const outMode = document.getElementById('upOutboundMode').value;
-  document.getElementById('upWhitelistWrap').classList.toggle('hidden', scope !== 'whitelist');
-  document.getElementById('upFlclashGrpWrap').classList.toggle('hidden', outMode !== 'flclash');
-  document.getElementById('upCustomProxyWrap').classList.toggle('hidden', outMode !== 'custom_proxy');
-}
-function applyClaudeOAuthPreset() {
-  document.getElementById('upName').value = 'Claude Code OAuth';
-  document.getElementById('upPrefix').value = 'claude-';
-  document.getElementById('upMaxConc').value = '1';
-  document.getElementById('upMinInterval').value = '15';
-  document.getElementById('upAccessScope').value = 'admin_only';
-  document.getElementById('upOutboundMode').value = 'flclash';
-  document.getElementById('upProtectionNote').value = '单并发 + 15s 间隔冷却 + 固定纯净节点防跳 IP';
-  syncUpstreamFormFields();
-  toast('已填入 Claude Code OAuth 防封保护预设，请补充 Base URL、Token 与锁定策略组');
-}
-async function populateFcGroupDatalist() {
-  const dl = document.getElementById('fcGroupsDatalist');
-  if (!dl) return;
-  let groups = (window._FL_STATE.data && window._FL_STATE.data.groups) || [];
-  if (!groups.length) {
-    try {
-      const st = await api('/__zy/admin/mihomo/status');
-      window._FL_STATE.data = st;
-      groups = st.groups || [];
-    } catch {}
-  }
-  dl.innerHTML = groups.map(g => `<option value="${escAttr(g.name)}">${escAttr(g.type || '')}</option>`).join('');
-}
-function openUpstreamModal(u = null) {
-  document.getElementById('upId').value = u ? (u.id || '') : '';
-  document.getElementById('upModalTitle').textContent = u ? '编辑独立上游' : '新增独立上游';
-  document.getElementById('upName').value = u ? (u.name || '') : '';
-  document.getElementById('upPrefix').value = u ? (u.prefix || '') : 'bonus-';
-  document.getElementById('upBaseUrl').value = u ? (u.base_url || '') : '';
-  document.getElementById('upApiKey').value = '';
-  document.getElementById('upApiKey').placeholder = u ? '留空保持原 API Key / Token 不变' : 'sk-... 或 OAuth Token';
-  document.getElementById('upMaxConc').value = u ? (u.max_concurrency ?? 1) : 1;
-  document.getElementById('upMinInterval').value = u ? (u.min_interval_sec ?? 0) : 0;
-  document.getElementById('upAccessScope').value = u ? (u.access_scope || 'public') : 'public';
-  const wl = u && u.whitelist_discord_ids;
-  document.getElementById('upWhitelistIds').value = Array.isArray(wl) ? wl.join(', ') : (wl || '');
-  document.getElementById('upOutboundMode').value = u ? (u.outbound_mode || 'direct') : 'direct';
-  document.getElementById('upFlclashGroup').value = u ? (u.flclash_group || '') : '';
-  document.getElementById('upCustomProxyUrl').value = u ? (u.custom_proxy_url || '') : '';
-  document.getElementById('upProtectionNote').value = u ? (u.protection_note || '') : '';
-  syncUpstreamFormFields();
-  populateFcGroupDatalist();
-  openModal('modalUpstream');
-}
-async function saveUpstream() {
-  const id = document.getElementById('upId').value.trim();
-  const name = document.getElementById('upName').value.trim();
-  const prefix = document.getElementById('upPrefix').value.trim();
-  const base_url = document.getElementById('upBaseUrl').value.trim();
-  const api_key = document.getElementById('upApiKey').value.trim();
-  const max_concurrency = Math.max(1, Number(document.getElementById('upMaxConc').value || 1));
-  const min_interval_sec = Math.max(0, Number(document.getElementById('upMinInterval').value || 0));
-  const access_scope = document.getElementById('upAccessScope').value;
-  const whitelist_discord_ids = document.getElementById('upWhitelistIds').value.split(/[\s,]+/).map(s => s.trim()).filter(Boolean);
-  const outbound_mode = document.getElementById('upOutboundMode').value;
-  const flclash_group = document.getElementById('upFlclashGroup').value.trim();
-  const custom_proxy_url = document.getElementById('upCustomProxyUrl').value.trim();
-  const protection_note = document.getElementById('upProtectionNote').value.trim();
-  if (!prefix || !base_url) return toast('请填写模型前缀与 Base URL');
-  const payload = {
-    name: name || prefix, prefix, base_url, max_concurrency, min_interval_sec,
-    access_scope, whitelist_discord_ids, outbound_mode, flclash_group, custom_proxy_url, protection_note,
-  };
-  if (api_key || !id) payload.api_key = api_key;
-  try {
-    const url = id ? `/__zy/admin/upstreams/${encodeURIComponent(id)}` : '/__zy/admin/upstreams';
-    const r = await api(url, {
-      method: id ? 'PUT' : 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(payload),
-    });
-    renderUpstreamsList(r.upstreams || []);
-    closeModal('modalUpstream');
-    toast(id ? '已更新独立上游' : '已添加独立上游');
-  } catch (e) { toast(e.message); }
-}
-async function toggleUpstream(id, enabled) {
-  try {
-    const r = await api(`/__zy/admin/upstreams/${encodeURIComponent(id)}`, {
-      method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ enabled })
-    });
-    renderUpstreamsList(r.upstreams || []);
-  } catch (e) { toast(e.message); }
-}
-async function refreshUpstream(id) {
-  toast('正在拉取该上游模型列表...');
-  try {
-    const r = await api(`/__zy/admin/upstreams/${encodeURIComponent(id)}/refresh`, { method: 'POST' });
-    if (r.upstreams) renderUpstreamsList(r.upstreams);
-    else loadModelsTab();
-    toast(r.ok === false ? ('拉取失败: ' + (r.error || '')) : '已同步上游模型');
-  } catch (e) { toast(e.message); }
-}
-async function deleteUpstream(id) {
-  if (!confirm('确认删除该独立上游？')) return;
-  try {
-    const r = await api(`/__zy/admin/upstreams/${encodeURIComponent(id)}`, { method: 'DELETE' });
-    renderUpstreamsList(r.upstreams || []);
-    toast('已删除');
-  } catch (e) { toast(e.message); }
-}
-
 function editBucket(b) {
   document.getElementById('bkId').value = b.id || '';
   document.getElementById('bkName').value = b.display_name || '';
@@ -777,3 +639,5 @@ async function saveBucket() {
   } catch (e) { toast(e.message); }
 }
 
+/* 0ms 预渲染：不等网络返回即渲染开窗时长 / 投放比例胶囊与默认开窗时刻芯片 */
+syncLotUi();

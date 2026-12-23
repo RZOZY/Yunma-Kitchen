@@ -83,12 +83,11 @@
 </div>
 
 <div class="modal-bg" id="modalPrimaryRoles" onclick="if(event.target===this)closeModal('modalPrimaryRoles')">
-  <div class="modal pr-modal" role="dialog" aria-label="主身份组字典">
-    <h3><span>主身份组字典</span><button class="btn btn-ghost btn-sm" type="button" onclick="closeModal('modalPrimaryRoles')" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
-    <div class="pr-head" aria-hidden="true"><span>Role ID</span><span>名称</span><span>优先级</span><span>准入</span><span></span></div>
+  <div class="modal pr-modal" role="dialog" aria-label="身份组">
+    <h3><span>身份组</span><button class="btn btn-ghost btn-sm" type="button" onclick="closeModal('modalPrimaryRoles')" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
     <div id="prRolesList"></div>
-    <button type="button" class="btn btn-ghost btn-sm pr-add" onclick="addPrimaryRoleRow()">新增身份组</button>
-    <div class="row-flex" style="justify-content:flex-end; margin-top:14px;">
+    <div class="pr-foot">
+      <button type="button" class="btn btn-tonal pr-add" id="btnAddPrimaryRole" onclick="addPrimaryRoleRow()">新增</button>
       <button class="btn btn-ghost" type="button" onclick="closeModal('modalPrimaryRoles')">取消</button>
       <button class="btn btn-primary" type="button" id="prSaveBtn" onclick="savePrimaryRoles()">保存</button>
     </div>
@@ -145,64 +144,6 @@
     <div class="row-flex" style="justify-content:flex-end; margin-top:14px;">
       <button class="btn btn-ghost" onclick="closeModal('modalGrantDirect')">取消</button>
       <button class="btn btn-primary" onclick="submitGrantDirect()">确认直发</button>
-    </div>
-  </div>
-</div>
-
-<div class="modal-bg" id="modalUpstream" onclick="if(event.target===this)closeModal('modalUpstream')">
-  <div class="modal" style="max-width:650px; max-height:90vh; overflow:auto;">
-    <h3>
-      <span id="upModalTitle">新增独立上游</span>
-      <div class="row-flex">
-        <button class="btn btn-tonal btn-sm" type="button" onclick="applyClaudeOAuthPreset()"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></svg>一键填入 Claude Code OAuth 防封保护预设</button>
-        <button class="btn btn-ghost btn-sm" onclick="closeModal('modalUpstream')" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
-      </div>
-    </h3>
-    <input type="hidden" id="upId" />
-    <div class="grid-2" style="gap:10px;">
-      <div><label class="fld">上游名称</label><input id="upName" placeholder="如 Claude Code OAuth" /></div>
-      <div><label class="fld">模型路由前缀 <span class="tip" tabindex="0" data-tip="如 claude-，该前缀模型走此上游">?</span></label><input id="upPrefix" class="mono" placeholder="如 claude-" /></div>
-      <div style="grid-column: 1 / -1;"><label class="fld">接口 Base URL（OpenAI 兼容地址）</label><input id="upBaseUrl" class="mono" placeholder="https://api.example.com/v1" /></div>
-      <div><label class="fld">API Key / OAuth Token</label><input id="upApiKey" type="password" class="mono" placeholder="sk-... 或 OAuth Token" /></div>
-      <div><label class="fld">最大并发数 (max_concurrency)</label><input id="upMaxConc" type="number" min="1" value="1" /></div>
-      <div><label class="fld">最小请求冷却间隔秒数 (min_interval_sec)</label><input id="upMinInterval" type="number" min="0" step="0.5" value="0" placeholder="如 15" /></div>
-      <div>
-        <label class="fld">访问权限范围 (access_scope)</label>
-        <select id="upAccessScope" onchange="syncUpstreamFormFields()">
-          <option value="public">public — 全站公开</option>
-          <option value="whitelist">whitelist — 指定 Discord 白名单</option>
-          <option value="admin_only">admin_only — 仅管理员 / 手动 Key 自用</option>
-        </select>
-      </div>
-      <div id="upWhitelistWrap" class="hidden" style="grid-column: 1 / -1;">
-        <label class="fld">放行 Discord ID 白名单（逗号或换行分隔）</label>
-        <input id="upWhitelistIds" class="mono" placeholder="123456789012345678, 987654321098765432" />
-      </div>
-      <div>
-        <label class="fld">出站代理模式 (outbound_mode)</label>
-        <select id="upOutboundMode" onchange="syncUpstreamFormFields()">
-          <option value="direct">direct — VPS 直连</option>
-          <option value="flclash">flclash — 走内置 FlClash 并锁定策略组</option>
-          <option value="custom_proxy">custom_proxy — 自定义固定代理 URL</option>
-        </select>
-      </div>
-      <div id="upFlclashGrpWrap" class="hidden">
-        <label class="fld">锁定 FlClash 策略组 <span class="tip" tabindex="0" data-tip="自动写入分流规则，锁定纯净节点">?</span></label>
-        <input id="upFlclashGroup" list="fcGroupsDatalist" placeholder="选择或输入纯净节点策略组名" />
-        <datalist id="fcGroupsDatalist"></datalist>
-      </div>
-      <div id="upCustomProxyWrap" class="hidden">
-        <label class="fld">自定义代理 URL</label>
-        <input id="upCustomProxyUrl" class="mono" placeholder="http://127.0.0.1:7890 或 socks5://..." />
-      </div>
-      <div style="grid-column: 1 / -1;">
-        <label class="fld">防封与运维备注 (protection_note)</label>
-        <input id="upProtectionNote" placeholder="如 单并发 + 15s 间隔冷却 + 固定纯净节点防跳 IP" />
-      </div>
-    </div>
-    <div class="row-flex" style="justify-content:flex-end; margin-top:14px;">
-      <button class="btn btn-ghost" onclick="closeModal('modalUpstream')">取消</button>
-      <button class="btn btn-primary" onclick="saveUpstream()">保存上游</button>
     </div>
   </div>
 </div>

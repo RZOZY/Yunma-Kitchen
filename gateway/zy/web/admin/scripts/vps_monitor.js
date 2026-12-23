@@ -28,18 +28,6 @@ function vmSortNodes(list, byId) {
     return ka.localeCompare(kb);
   });
 }
-function syncLogNodeOptions(nodeIds) {
-  const sel = document.getElementById('logNodeSel');
-  if (!sel) return;
-  const ids = Array.from(new Set((nodeIds || []).map(x => String(x || '').trim()).filter(x => x && x !== '本机')));
-  const prev = sel.value;
-  const wanted = [''].concat(ids);
-  if (prev && !wanted.includes(prev)) wanted.push(prev);
-  const curOpts = Array.from(sel.options).map(o => o.value);
-  if (curOpts.length === wanted.length && curOpts.every((v, i) => v === wanted[i])) return;
-  sel.innerHTML = wanted.map(v => `<option value="${escAttr(v)}">${escAttr(v || '当前节点')}</option>`).join('');
-  sel.value = prev;
-}
 function nodeBar(label, percent, text, sub) {
   const p = Math.max(0, Math.min(100, vmNum(percent)));
   const cls = p >= 90 ? ' err' : (p >= 75 ? ' warn' : '');
@@ -65,7 +53,6 @@ function renderDualNodes(d) {
   const ps = window._ADM_PS || {};
   const primaryNode = vmPrimaryNodeId(byId);
   const ordered = vmSortNodes(Object.keys(byId), byId).map(k => byId[k]);
-  syncLogNodeOptions(ordered.map(n => n.node_id));
   grid.innerHTML = ordered.map(n => {
     const id = String(n.node_id || '未知节点');
     const v = n.vps || {};
@@ -73,11 +60,9 @@ function renderDualNodes(d) {
     const title = id;
     const isPrimary = n.is_primary != null ? Boolean(n.is_primary) : Boolean(primaryNode && id === primaryNode);
     const tunnelState = n.tunnel_state || ps.tunnel_state || '';
-    let roleBadge = isPrimary
-      ? '<span class="badge b-primary">主站 · 承接公网</span>'
-      : (tunnelState === 'failover' ? '<span class="badge b-warn">应急接管中</span>' : '<span class="badge b-standby">热备待命</span>');
-    if (n.is_current) roleBadge += '<span class="badge b-dim">当前命中</span>';
-    const promoteBtn = isPrimary ? '' : `<button type="button" class="btn btn-ghost btn-sm nd-promote" data-node="${escAttr(id)}" onclick="setClusterPrimary(this.dataset.node, this)">设为主站</button>`;
+    const roleCtl = isPrimary
+      ? '<span class="badge b-primary">当前主站</span>'
+      : `${tunnelState === 'failover' ? '<span class="badge b-warn">应急接管中</span>' : ''}<button type="button" class="btn btn-tonal btn-sm nd-promote" data-node="${escAttr(id)}" onclick="setClusterPrimary(this.dataset.node, this)">设为主站</button>`;
     const st = online
       ? '<span class="dot-st dot-ok">在线</span>'
       : `<span class="dot-st nd-off">离线 · ${escAttr(peerAgo(n.last_seen_at))}</span>`;
@@ -87,8 +72,8 @@ function renderDualNodes(d) {
     const cpuBarP = quotaScale ? Math.min(100, (cpuP / cpuQuota) * 100) : cpuP;
     const cpuText = quotaScale ? `${cpuP.toFixed(1)}% / ${cpuQuota}%` : `${cpuP.toFixed(1)}%`;
     const cpuSub = v.is_container_quota && v.cpu_quota_percent
-      ? `容器配额 ${vmNum(v.cpu_quota_percent)}%${v.cpu_cores ? ' · ' + v.cpu_cores + ' 核' : ''}`
-      : (v.cpu_cores ? `${v.cpu_cores} 核心` : '');
+      ? `容器配额 ${vmNum(v.cpu_quota_percent)}%${vmNum(v.cpu_cores) ? ' · ' + vmNum(v.cpu_cores) + ' 核' : ''}`
+      : (vmNum(v.cpu_cores) ? `${vmNum(v.cpu_cores)} 核心` : '');
     const memP = v.mem_percent != null ? vmNum(v.mem_percent) : (vmNum(v.mem_total_mb) ? vmNum(v.mem_used_mb) / vmNum(v.mem_total_mb) * 100 : 0);
     const diskP = v.disk_percent != null ? vmNum(v.disk_percent) : (vmNum(v.disk_total_gb) ? vmNum(v.disk_used_gb) / vmNum(v.disk_total_gb) * 100 : 0);
     const svcs = n.services || {};
@@ -101,7 +86,7 @@ function renderDualNodes(d) {
     return `<div class="card nd-card${online ? '' : ' offline'}${n.is_current ? ' current' : ''}">
       <div class="nd-head">
         <div class="nd-title"><b>${escAttr(title)}</b>${v.hostname ? `<span class="muted mono" style="font-size:0.72rem;">${escAttr(v.hostname)}</span>` : ''}</div>
-        <div class="nd-badges">${roleBadge}${st}</div>
+        <div class="nd-badges">${st}${roleCtl}</div>
       </div>
       <div class="nd-bars">
         ${nodeBar('CPU', cpuBarP, cpuText, cpuSub)}
@@ -114,7 +99,6 @@ function renderDualNodes(d) {
         <span>运行 <b class="tnum">${fmtUptimeSec(v.gateway_uptime_sec)}</b></span>
       </div>
       <div class="nd-svcs">${svcHtml}</div>
-      ${promoteBtn ? `<div class="nd-actions">${promoteBtn}</div>` : ''}
     </div>`;
   }).join('');
 }
@@ -289,27 +273,17 @@ async function loadMonitorTab(silent = false) {
     else renderVpsHistory();
     const v = d.vps || {};
     const s = d.summary || {};
-    document.getElementById('vpsKpis').innerHTML = `
-      <div class="kpi surface"><div class="lbl">CPU 负载</div><div class="val">${v.cpu_percent}%</div><div class="kpi-sub">${v.is_container_quota ? `配额 ${v.cpu_quota_percent}% (${v.cpu_cores} 核)` : `${v.cpu_cores} 核心`}</div></div>
-      <div class="kpi surface"><div class="lbl">内存占用</div><div class="val">${v.mem_used_mb} MB</div><div class="kpi-sub">总计 ${v.mem_total_mb} MB</div></div>
-      <div class="kpi surface"><div class="lbl">磁盘占用</div><div class="val">${v.disk_used_gb} GB</div><div class="kpi-sub">总计 ${v.disk_total_gb} GB</div></div>
-      <div class="kpi surface"><div class="lbl">实时网速 (↓ / ↑)</div><div class="val">${v.net_rx_kbps} / ${v.net_tx_kbps}</div><div class="kpi-sub">KB/s</div></div>
-      <div class="kpi surface"><div class="lbl">社区成员</div><div class="val">${s.discord_users_total || 0}</div><div class="kpi-sub">已验证身份</div></div>
-      <div class="kpi surface"><div class="lbl">活跃密钥</div><div class="val">${s.keys_active || 0} / ${s.keys_total || 0}</div><div class="kpi-sub">启用 / 总数</div></div>
-      <div class="kpi surface"><div class="lbl">今日成功</div><div class="val" style="color:var(--primary-ink);">${s.today_success || 0}</div><div class="kpi-sub">北京时间 ${escAttr(s.bjt_date || fmtBjtDate())}</div></div>
-      <div class="kpi surface"><div class="lbl">今日异常</div><div class="val">${s.today_errors || 0}</div><div class="kpi-sub">非 200 响应</div></div>
+    const kpis = document.getElementById('vpsKpis');
+    if (kpis) kpis.innerHTML = `
+      <div class="kpi surface"><div class="lbl">CPU 负载</div><div class="val">${vmNum(v.cpu_percent)}%</div><div class="kpi-sub">${v.is_container_quota ? `配额 ${vmNum(v.cpu_quota_percent)}% (${vmNum(v.cpu_cores)} 核)` : `${vmNum(v.cpu_cores)} 核心`}</div></div>
+      <div class="kpi surface"><div class="lbl">内存占用</div><div class="val">${vmNum(v.mem_used_mb)} MB</div><div class="kpi-sub">总计 ${vmNum(v.mem_total_mb)} MB</div></div>
+      <div class="kpi surface"><div class="lbl">磁盘占用</div><div class="val">${vmNum(v.disk_used_gb)} GB</div><div class="kpi-sub">总计 ${vmNum(v.disk_total_gb)} GB</div></div>
+      <div class="kpi surface"><div class="lbl">实时网速 (↓ / ↑)</div><div class="val">${vmNum(v.net_rx_kbps)} / ${vmNum(v.net_tx_kbps)}</div><div class="kpi-sub">KB/s</div></div>
+      <div class="kpi surface"><div class="lbl">社区成员</div><div class="val">${vmNum(s.discord_users_total)}</div><div class="kpi-sub">已验证身份</div></div>
+      <div class="kpi surface"><div class="lbl">活跃密钥</div><div class="val">${vmNum(s.keys_active)} / ${vmNum(s.keys_total)}</div><div class="kpi-sub">启用 / 总数</div></div>
+      <div class="kpi surface"><div class="lbl">今日成功</div><div class="val" style="color:var(--primary-ink);">${vmNum(s.today_success)}</div><div class="kpi-sub">北京时间 ${escAttr(s.bjt_date || fmtBjtDate())}</div></div>
+      <div class="kpi surface"><div class="lbl">今日异常</div><div class="val">${vmNum(s.today_errors)}</div><div class="kpi-sub">非 200 响应</div></div>
     `;
-    const svcs = d.services || {};
-    document.getElementById('svcHealth').innerHTML = Object.entries(svcs).map(([k, info]) => `
-      <div class="kpi">
-        <div class="lbl">${escAttr(k)}</div>
-        <div class="val" style="font-size:0.96rem;">
-          <span class="dot-st ${info.online ? 'dot-ok' : 'dot-err'}">${info.online ? '在线' : '离线'}</span>
-        </div>
-        <div class="kpi-sub mono" title="${escAttr(info.detail || '')}">${escAttr(info.detail || '--')}</div>
-      </div>
-    `).join('');
-
   } catch (e) { if (!silent) toast(e.message); }
 }
 async function saveStrategy() {
@@ -414,7 +388,7 @@ function renderAppealsList(items) {
     return `<div class="appeal-item${on ? ' selected' : ''}${a.status === 'pending' ? '' : ' is-closed'}" data-appeal-id="${escHtml(id)}" role="option" tabindex="0" aria-selected="${on}">
       <div class="appeal-head">
         <div class="row-flex">
-          <b>${escHtml(a.global_name || a.username || '成员')}</b>
+          <span class="appeal-user">${admAvatarHtml(a, a.global_name || a.username || '成员')}<b>${escHtml(a.global_name || a.username || '成员')}</b></span>
           ${typeBadge}
           <span class="badge ${cls}">${escHtml(txt)}</span>
         </div>

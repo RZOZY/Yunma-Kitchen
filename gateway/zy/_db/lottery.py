@@ -10,7 +10,7 @@ class LotteryMixin:
     # ------------------------------------------------------------------ 4-Window Weighted Lottery, Rollover, Waste Audit & Appeals
 
     def is_lottery_mode_enabled(self) -> bool:
-        return self.get_setting("lottery_mode_enabled", "1").strip() != "0"
+        return True
 
     def get_lottery_config(self) -> dict[str, Any]:
         def _f(key: str, default: float, lo: float, hi: float) -> float:
@@ -31,9 +31,9 @@ class LotteryMixin:
             "window_times_bjt": self.get_setting("lottery_window_times_bjt", db.DEFAULT_WINDOW_TIMES_BJT) or db.DEFAULT_WINDOW_TIMES_BJT,
             "window_minutes": _i("lottery_window_minutes", db.DEFAULT_WINDOW_MINUTES, 1, 360),
             "pool_safety_ratio": _f("lottery_pool_safety_ratio", db.DEFAULT_POOL_SAFETY_RATIO, 0.1, 1.0),
-            "weight_alpha": _f("lottery_weight_alpha", db.DEFAULT_WEIGHT_ALPHA, 0.2, 4.0),
-            "pity_multiplier": _f("lottery_pity_multiplier", db.DEFAULT_PITY_MULTIPLIER, 1.0, 3.0),
-            "penalty_factor": _f("lottery_penalty_factor", db.DEFAULT_PENALTY_FACTOR, 0.05, 1.0),
+            "weight_alpha": db.DEFAULT_WEIGHT_ALPHA,
+            "pity_multiplier": db.DEFAULT_PITY_MULTIPLIER,
+            "penalty_factor": db.DEFAULT_PENALTY_FACTOR,
             "freeze_stacks": db.FREEZE_PENALTY_STACKS,
             "waste_threshold_pct": int(db.WASTE_THRESHOLD_RATIO * 100),
         }
@@ -653,6 +653,7 @@ class LotteryMixin:
     def tick_lottery_and_audits(self, *, now: float | None = None, peer_ready: bool = False) -> dict[str, Any]:
         """Idempotently audit yesterday's expired grants and settle any closed lottery windows."""
         ts = db.time.time() if now is None else float(now)
+        self._maybe_prune_logs(ts)
         pt_today = db.pt_date_key(ts)
         cfg = self.get_lottery_config()
         buckets = [b for b in self.list_buckets() if b.get("enabled", True)]
@@ -1139,6 +1140,8 @@ class LotteryMixin:
         discord_id: str | None = None,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
+        from ..discord_auth import build_discord_avatar_url
+
         clauses: list[str] = []
         params: list[Any] = []
         if status and status != "all":
@@ -1154,7 +1157,8 @@ class LotteryMixin:
             try:
                 rows = conn.execute(
                     f"""
-                    SELECT a.*, u.username, u.global_name, u.penalty_stacks AS current_stacks, u.application_frozen AS current_frozen
+                    SELECT a.*, u.username, u.global_name, u.avatar,
+                           u.penalty_stacks AS current_stacks, u.application_frozen AS current_frozen
                     FROM penalty_appeals a
                     LEFT JOIN discord_users u ON u.discord_id = a.discord_id
                     {where}
@@ -1169,6 +1173,8 @@ class LotteryMixin:
                         "discord_id": r["discord_id"],
                         "username": r["username"] or "",
                         "global_name": r["global_name"] or r["discord_id"],
+                        "avatar": r["avatar"] or "",
+                        "avatar_url": build_discord_avatar_url(r["discord_id"], r["avatar"]) if r["discord_id"] else "",
                         "appeal_type": r["appeal_type"],
                         "ban_reason_snapshot": r["ban_reason_snapshot"],
                         "stacks_at_submit": int(r["stacks_at_submit"]),
@@ -1654,6 +1660,8 @@ class LotteryMixin:
                     peer_band=peer_band)
     def get_admin_lottery_activity(self, *, now: float | None = None) -> dict[str, Any]:
         """Return today's lottery state plus recent applications and active grants for Admin inspection."""
+        from ..discord_auth import build_discord_avatar_url
+
         ts = db.time.time() if now is None else float(now)
         state = self.get_portal_lottery_state(None, now=ts)
         pt_today = state["pt_date"]
@@ -1662,7 +1670,7 @@ class LotteryMixin:
             try:
                 apps = conn.execute(
                     """
-                    SELECT a.*, u.username, u.global_name, u.penalty_stacks
+                    SELECT a.*, u.username, u.global_name, u.avatar, u.penalty_stacks
                     FROM lottery_applications a
                     LEFT JOIN discord_users u ON u.discord_id = a.discord_id
                     WHERE a.pt_date = ?
@@ -1673,7 +1681,7 @@ class LotteryMixin:
                 ).fetchall()
                 grants = conn.execute(
                     """
-                    SELECT g.*, u.username, u.global_name
+                    SELECT g.*, u.username, u.global_name, u.avatar
                     FROM quota_grants g
                     LEFT JOIN discord_users u ON u.discord_id = g.discord_id
                     WHERE g.pt_date = ?
@@ -1693,6 +1701,8 @@ class LotteryMixin:
                     "discord_id": r["discord_id"],
                     "username": r["username"] or "",
                     "global_name": r["global_name"] or r["discord_id"],
+                    "avatar": r["avatar"] or "",
+                    "avatar_url": build_discord_avatar_url(r["discord_id"], r["avatar"]) if r["discord_id"] else "",
                     "penalty_stacks": int(r["penalty_stacks"] or 0),
                     "bucket_id": r["bucket_id"],
                     "requested_quota": int(r["requested_quota"]),
@@ -1711,6 +1721,8 @@ class LotteryMixin:
                     "discord_id": r["discord_id"],
                     "username": r["username"] or "",
                     "global_name": r["global_name"] or r["discord_id"],
+                    "avatar": r["avatar"] or "",
+                    "avatar_url": build_discord_avatar_url(r["discord_id"], r["avatar"]) if r["discord_id"] else "",
                     "bucket_id": r["bucket_id"],
                     "granted_quota": int(r["granted_quota"]),
                     "used_valid": int(r["used_valid"]),
