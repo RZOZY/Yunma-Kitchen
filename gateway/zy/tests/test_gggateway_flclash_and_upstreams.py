@@ -859,7 +859,7 @@ def test_round8_ultra_tier_protection_concurrency_slot_401_guard_and_hot_reload(
 
         async def _worker() -> None:
             nonlocal active_now, peak_seen
-            async with account_orchestrator.acquire_account_generation_slot(ultra.id):
+            async with account_orchestrator.acquire_account_generation_slot(pro1.id):
                 active_now += 1
                 peak_seen = max(peak_seen, active_now)
                 await asyncio.sleep(0.02)
@@ -867,7 +867,7 @@ def test_round8_ultra_tier_protection_concurrency_slot_401_guard_and_hot_reload(
 
         await asyncio.gather(*(_worker() for _ in range(5)))
         assert peak_seen == 4
-        assert rotator.get_in_flight(ultra.id) == 0
+        assert rotator.get_in_flight(pro1.id) == 0
 
         # 4. 401 secondary disk verification refuses to mark healthy Ultra account session_expired!
         monkeypatch.setattr(

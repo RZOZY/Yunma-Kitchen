@@ -1115,7 +1115,6 @@ class AccountRotator:
             cfg = get_configured_rotator_settings()
             from aistudio_api.application.account_orchestrator import account_concurrency_limit
 
-            max_slot = account_concurrency_limit()
             strategy = str(cfg.get("strategy") or "per_model_round_robin").strip().lower()
             protect_ultra = bool(cfg.get("protect_ultra_tier", True))
 
@@ -1136,6 +1135,7 @@ class AccountRotator:
                 ultra_has_free_slot = False
                 for item in valid_candidates:
                     acc, st = item
+                    max_slot = account_concurrency_limit(account_id=acc.id, tier=acc.tier)
                     is_ultra = normalize_benefit_tier(acc.tier).lower() in {
                         "ultra",
                         "ultra_20x",
@@ -1236,7 +1236,10 @@ class AccountRotator:
                 # Resume at the next sorted ID if the cursor account became unavailable.
                 start = next((n for n, aid in enumerate(pool) if aid >= (cursor or "")), 0)
                 ordered = pool[start:] + pool[:start]
-                chosen_id = next((aid for aid in ordered if self.get_in_flight(aid) < max_slot), None)
+                chosen_id = next((
+                    aid for aid in ordered if self.get_in_flight(aid) <
+                    account_concurrency_limit(account_id=aid, tier=by_id[aid].tier)
+                ), None)
                 if chosen_id is None:
                     chosen_id = min(ordered, key=self.get_in_flight)
                 chosen = by_id[chosen_id]

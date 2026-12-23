@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import logging
+import re
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -9,7 +12,7 @@ if TYPE_CHECKING:
 
 from dataclasses import dataclass
 
-from aistudio_api.infrastructure.gateway.model_defaults import resolve_model_defaults
+from aistudio_api.infrastructure.gateway.model_defaults import get_pool_capacity_settings, resolve_model_defaults
 from aistudio_api.infrastructure.gateway.wire_codec import build_tools_from_names
 from aistudio_api.infrastructure.gateway.wire_spec import JspbArray, SchemaIndex
 from aistudio_api.infrastructure.gateway.wire_types import (
@@ -704,6 +707,47 @@ def _normalize_gemini_safety_settings(
     return normalized
 
 
+logger = logging.getLogger(__name__)
+_CJK = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf\U00020000-\U0002ebe0\u3040-\u30ff\uac00-\ud7af\uff00-\uffef]")
+
+
+def estimate_tokens_cjk(text: str) -> int:
+    count = 0 if text.isascii() else sum(1 for _ in _CJK.finditer(text))
+    return (len(text) + 2 * count + 2) // 4
+
+
+def _guard_carbon_thinking(model, system_instruction, contents, tools, overrides):
+    if "carbon" not in model.lower() or not overrides:
+        return
+    wire = overrides.get("thinking_config")
+    if not isinstance(wire, list):
+        return
+    high = len(wire) > 3 and wire[3] in (ThinkingLevel.HIGH, ThinkingLevel.XHIGH)
+    large = len(wire) > 1 and isinstance(wire[1], (float, int)) and wire[1] > 12288
+    if not (high or large):
+        return
+    thresh = int(get_pool_capacity_settings().get("carbon_long_context_token_threshold", 60000))
+    texts = [
+        part.text for content in (system_instruction, *contents) if content
+        for part in content.parts if part.text
+    ]
+    if tools:
+        texts.append(json.dumps(tools, ensure_ascii=False))
+    est_tokens = estimate_tokens_cjk("".join(texts))
+    if est_tokens <= thresh:
+        return
+    capped = wire.copy()
+    if high:
+        capped[3] = int(ThinkingLevel.MEDIUM)
+    if large:
+        capped[1] = 8192
+    overrides["thinking_config"] = capped
+    logger.info(
+        "4C 超长上下文自适应护栏生效: model=%s, est_input_tokens=%d (>%d), thinking -> medium",
+        model, est_tokens, thresh,
+    )
+
+
 def normalize_gemini_request(
     req: GeminiGenerateContentRequest, requested_model: str
 ) -> NormalizedGeminiRequest:
@@ -1121,6 +1165,8 @@ def normalize_gemini_request(
         # 纯语音生成时，上游 AI Studio 严格禁止携带 thinking_config 与通用 max_output_tokens
         generation_config_overrides["thinking_config"] = None
         generation_config_overrides["max_tokens"] = None
+    elif not is_tts_model:
+        _guard_carbon_thinking(model, system_instruction, contents, tools, generation_config_overrides)
     return NormalizedGeminiRequest(
         model=model,
         contents=contents,

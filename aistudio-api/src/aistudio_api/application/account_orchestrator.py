@@ -36,7 +36,23 @@ _switch_lock_loop: asyncio.AbstractEventLoop | None = None
 _last_switch_time: float = 0.0
 
 
-def account_concurrency_limit() -> int:
+def is_ultra_account(account_id: str | None = None, tier: str | None = None) -> bool:
+    from aistudio_api.infrastructure.account.cookie_parser import normalize_benefit_tier
+
+    if not tier and account_id:
+        for source in (runtime_state.account_service, getattr(runtime_state.rotator, "_store", None)):
+            lookup = getattr(source, "get_account", None)
+            if lookup:
+                tier = getattr(lookup(account_id), "tier", None)
+                if tier:
+                    break
+    return bool(tier) and normalize_benefit_tier(tier).lower() in {"ultra", "ultra_20x"}
+
+
+def account_concurrency_limit(account_id: str | None = None, tier: str | None = None) -> int:
+    if is_ultra_account(account_id, tier):
+        default = max(1, int(get_pool_capacity_settings().get("ultra_per_account_concurrency", 1)))
+        return _env_int("AISTUDIO_ULTRA_PER_ACCOUNT_CONCURRENCY", default)
     if PER_ACCOUNT_CONCURRENCY != 4 or os.getenv("AISTUDIO_PER_ACCOUNT_CONCURRENCY"):
         return PER_ACCOUNT_CONCURRENCY
     return max(1, int(get_pool_capacity_settings()["per_account_concurrency"]))
@@ -74,14 +90,19 @@ async def acquire_account_generation_slot(account_id: str | None) -> AsyncIterat
         _queues.clear()
         _queue_loop = loop
     queue = _queues.setdefault(account_id, _GenerationQueue())
-    timeout = float(get_pool_capacity_settings()["queue_timeout_sec"])
+    ultra = is_ultra_account(account_id)
+    settings = get_pool_capacity_settings()
+    timeout = float(settings.get("ultra_queue_timeout_sec", 35) if ultra else settings["queue_timeout_sec"])
     try:
         async with asyncio.timeout(timeout):
-            while queue.active >= account_concurrency_limit():
+            while queue.active >= account_concurrency_limit(account_id=account_id):
                 await queue.changed.wait()
     except TimeoutError as exc:
         raise HTTPException(429, detail={
-            "message": "当前模型并发队列繁忙，请稍后重试。",
+            "message": (
+                "当前唯一 4C Ultra 灶台正由其他成员深思占用中，请约 1~2 分钟后再试（本次不扣饭票）。"
+                if ultra else "当前模型并发队列繁忙，请稍后重试。"
+            ),
             "type": "rate_limit_exceeded",
         }) from exc
     check_region_emergency()
