@@ -161,23 +161,87 @@ function renderQuotaBoxes(containerId, snap) {
   }).join('');
 }
 
-async function rotateKey() {
-  if (!confirm('确认重置你的专属 Key？旧 Key 会立即失效，今日已用次数不变。')) return;
-  try {
-    const r = await fetch('/api/portal/rotate-key', { method: 'POST' });
-    const j = await r.json().catch(() => ({}));
-    if (r.status === 401 || r.status === 403) {
-      showGateView(STATE.lastGate, j.reason || j.error || 'guild_revoked', j.message || '登录态已失效，请重新登录。');
-      return;
-    }
-    if (!r.ok || !j.ok) return showToast(j.message || '重置失败');
-    STATE.rawKey = j.key.key_value;
-    STATE.maskedKey = j.key.key_preview;
-    STATE.showKey = true;
-    document.getElementById('myKeyDisplay').textContent = STATE.rawKey;
-    showToast('已生成新 Key，请同步更新酒馆配置');
-  } catch {
-    showToast('网络错误，请重试');
+const KEY_DESTROYED_TEXT = '已销毁（空窗保护中 · 旧 Key 已全节点失效，额度与饭票安全保留）';
+function setKeyBtnState(id, show) {
+  const b = document.getElementById(id);
+  if (!b) return;
+  b.classList.toggle('hidden', !show);
+  b.disabled = !show;
+  b.setAttribute('aria-disabled', show ? 'false' : 'true');
+}
+function renderKeyStateUI() {
+  const destroyed = STATE.keyDestroyed === true;
+  const disp = document.getElementById('myKeyDisplay');
+  if (disp) disp.textContent = destroyed ? KEY_DESTROYED_TEXT : (STATE.showKey ? STATE.rawKey : STATE.maskedKey);
+  setKeyBtnState('keyToggleBtn', !destroyed);
+  setKeyBtnState('keyCopyBtn', !destroyed);
+  const regen = document.getElementById('keyRegenBtn');
+  if (regen) {
+    regen.className = destroyed ? 'btn btn-primary btn-sm' : 'btn btn-tonal btn-sm';
+    regen.textContent = '重新生成';
+    regen.disabled = false;
+    regen.classList.remove('hidden');
+  }
+  const badge = document.getElementById('keyStatusBadge');
+  if (badge) {
+    badge.className = destroyed ? 'badge b-warn' : 'badge b-primary';
+    badge.textContent = destroyed ? '空窗保护' : '隐私隔离';
   }
 }
+let KEY_OP_BUSY = false;
+async function portalKeyRequest(path, failMsg) {
+  if (KEY_OP_BUSY) return null;
+  KEY_OP_BUSY = true;
+  try {
+    const r = await fetch(path, { method: 'POST', headers: { 'Accept': 'application/json' } });
+    const j = await r.json().catch(() => ({}));
+    if (r.status === 401) {
+      showGateView(STATE.lastGate, j.reason || 'unauthenticated', j.message || '登录态已失效，请重新登录。');
+      return null;
+    }
+    if (r.status === 403 && j.error === 'account_banned') {
+      await loadPortal();
+      return null;
+    }
+    if (!r.ok || !j.ok || !j.key) {
+      showToast(j.message || j.detail || failMsg);
+      return null;
+    }
+    return j;
+  } catch {
+    showToast('网络错误，请重试');
+    return null;
+  } finally {
+    KEY_OP_BUSY = false;
+  }
+}
+async function destroyKey() {
+  if (STATE.keyDestroyed) return;
+  if (!confirm('确认销毁你的专属 Key？旧 Key 将在全部节点立即失效，进入空窗保护；今日额度与饭票保留，可随时重新生成。')) return;
+  const j = await portalKeyRequest('/api/portal/destroy-key', '销毁失败，请稍后重试');
+  if (!j) return;
+  STATE.keyDestroyed = true;
+  STATE.rawKey = '';
+  STATE.maskedKey = j.key.key_preview || '';
+  STATE.showKey = false;
+  renderKeyStateUI();
+  showToast('Key 已销毁，需要时可重新生成');
+}
+async function regenerateKey() {
+  const tip = STATE.keyDestroyed
+    ? '确认重新生成专属 Key？生成后请同步更新酒馆配置。'
+    : '确认重新生成专属 Key？旧 Key 会立即失效，今日已用次数不变。';
+  if (!confirm(tip)) return;
+  const j = await portalKeyRequest('/api/portal/regenerate-key', '重新生成失败，请稍后重试');
+  if (!j) return;
+  STATE.keyDestroyed = Boolean(j.key.destroyed);
+  STATE.rawKey = j.key.key_value || '';
+  STATE.maskedKey = j.key.key_preview || 'sk-••••••••';
+  STATE.showKey = true;
+  renderKeyStateUI();
+  showToast('已生成新 Key，请同步更新酒馆配置');
+}
+window.destroyKey = destroyKey;
+window.regenerateKey = regenerateKey;
+window.rotateKey = regenerateKey;
 

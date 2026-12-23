@@ -1,8 +1,38 @@
 from __future__ import annotations
 
+from datetime import date, timedelta
 from typing import Any
 
 from .. import db
+
+
+_LOG_FROM = "FROM request_logs l LEFT JOIN discord_users u ON u.discord_id = l.discord_id"
+_LOG_OK = "l.status_code >= 200 AND l.status_code < 400"
+_LOG_ERR = "l.status_code >= 400 OR l.status_code <= 0"
+_LOG_SEARCH_FIELDS = (
+    "l.discord_id", "u.username", "u.global_name", "l.key_name", "l.model",
+    "l.error_message", "l.upstream_account", "l.client_ua",
+)
+
+
+def _log_filters(*, model=None, status=None, search=None, member=None, key_id=None,
+                 discord_id=None, pt_date=None) -> tuple[str, list[Any]]:
+    clauses = []
+    params = []
+    for field, value in (("key_id", key_id), ("discord_id", discord_id), ("model", model), ("pt_date", pt_date)):
+        if value:
+            clauses.append(f"l.{field} = ?")
+            params.append(value)
+    kind = (status or "all").strip().lower()
+    if kind in ("ok", "success"):
+        clauses.append(f"({_LOG_OK})")
+    elif kind in ("err", "failure"):
+        clauses.append(f"({_LOG_ERR})")
+    for term in (member, search):
+        if term and term.strip():
+            clauses.append("(" + " OR ".join(f"{f} LIKE ?" for f in _LOG_SEARCH_FIELDS) + ")")
+            params.extend([f"%{term.strip()}%"] * len(_LOG_SEARCH_FIELDS))
+    return " AND ".join(clauses) or "1", params
 
 
 class LogsVpsMixin:
@@ -166,6 +196,29 @@ class LogsVpsMixin:
 
     # ------------------------------------------------------------------ Privacy-Isolated Request Logs
 
+    def prune_old_logs(self, *, days: int = 7, now: float | None = None) -> int:
+        ts = db.time.time() if now is None else float(now)
+        cutoff = ts - max(1, int(days)) * 86400
+        with self._lock, db.closing(self._connect()) as conn, conn:
+            return conn.execute("DELETE FROM request_logs WHERE ts < ?", (cutoff,)).rowcount
+
+    def _maybe_prune_logs(self, ts: float) -> None:
+        with self._lock:
+            if abs(ts - getattr(self, "_last_logs_prune", -1e18)) >= 600:
+                self.prune_old_logs(now=ts)
+                self._last_logs_prune = ts
+
+    def delete_logs(self, *, pt_date: str | None = None, clear_all: bool = False) -> int:
+        if pt_date:
+            if clear_all or date.fromisoformat(pt_date).isoformat() != pt_date:
+                raise ValueError("请选择单个日期或全部清空")
+        elif not clear_all:
+            raise ValueError("请指定日期 YYYY-MM-DD 或 all=true")
+        with self._lock, db.closing(self._connect()) as conn, conn:
+            if clear_all:
+                return conn.execute("DELETE FROM request_logs").rowcount
+            return conn.execute("DELETE FROM request_logs WHERE pt_date = ?", (pt_date,)).rowcount
+
     def record_log(
         self,
         *,
@@ -192,6 +245,7 @@ class LogsVpsMixin:
         now: float | None = None,
     ) -> int:
         ts = db.time.time() if now is None else float(now)
+        self._maybe_prune_logs(ts)
         pt_day = db.pt_date_key(ts)
         bid = bucket_id or db.resolve_bucket(model, self.list_buckets())
         pt_tok = int((usage or {}).get("prompt_tokens") or 0)
@@ -356,31 +410,25 @@ class LogsVpsMixin:
         discord_id: str | None = None,
         model: str | None = None,
         search: str | None = None,
+        status: str | None = None,
+        member: str | None = None,
+        pt_date: str | None = None,
         limit: int = 100,
         include_payload: bool = False,
     ) -> list[dict[str, Any]]:
-        clauses: list[str] = []
-        params: list[Any] = []
-        if key_id:
-            clauses.append("key_id = ?")
-            params.append(key_id)
-        if discord_id:
-            clauses.append("discord_id = ?")
-            params.append(discord_id)
-        if model:
-            clauses.append("model = ?")
-            params.append(model)
-        if search:
-            q = f"%{search.strip()}%"
-            clauses.append("(key_name LIKE ? OR model LIKE ? OR error_message LIKE ? OR upstream_account LIKE ? OR client_ua LIKE ?)")
-            params.extend([q, q, q, q, q])
-        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        from ..discord_auth import build_discord_avatar_url
+
+        where, params = _log_filters(
+            key_id=key_id, discord_id=discord_id, model=model, status=status,
+            member=member, search=search, pt_date=pt_date,
+        )
         lim = max(1, min(int(limit), 500))
         with self._lock:
             conn = self._connect()
             try:
                 rows = conn.execute(
-                    f"SELECT * FROM request_logs {where} ORDER BY ts DESC LIMIT ?",
+                    f"""SELECT l.*, u.username, u.global_name, u.avatar {_LOG_FROM}
+                        WHERE {where} ORDER BY l.ts DESC, l.id DESC LIMIT ?""",
                     (*params, lim),
                 ).fetchall()
                 out = []
@@ -392,6 +440,11 @@ class LogsVpsMixin:
                         "key_id": r["key_id"],
                         "key_name": r["key_name"],
                         "discord_id": r["discord_id"],
+                        "username": r["username"] or "",
+                        "global_name": r["global_name"] or "",
+                        "display_name": r["global_name"] or r["username"] or r["key_name"] or r["discord_id"] or "",
+                        "avatar": r["avatar"] or "",
+                        "avatar_url": build_discord_avatar_url(r["discord_id"], r["avatar"]) if r["discord_id"] else "",
                         "protocol": r["protocol"],
                         "model": r["model"],
                         "bucket_id": r["bucket_id"],
@@ -417,6 +470,23 @@ class LogsVpsMixin:
                 return out
             finally:
                 conn.close()
+
+    def get_logs_daily_summary(
+        self, *, days: int = 7, model: str | None = None, status: str | None = None,
+        search: str | None = None, member: str | None = None, now: float | None = None,
+    ) -> dict[str, Any]:
+        today = db.pt_date_key(now)
+        first = date.fromisoformat(today) - timedelta(days=max(1, min(7, int(days))) - 1)
+        where, params = _log_filters(model=model, status=status, search=search, member=member)
+        with self._lock, db.closing(self._connect()) as conn:
+            rows = conn.execute(
+                f"""SELECT l.pt_date, COUNT(*) AS total, COUNT(*) FILTER (WHERE {_LOG_OK}) AS ok,
+                           COUNT(*) FILTER (WHERE {_LOG_ERR}) AS err
+                    {_LOG_FROM} WHERE l.pt_date BETWEEN ? AND ? AND {where}
+                    GROUP BY l.pt_date ORDER BY l.pt_date DESC""",
+                (first.isoformat(), today, *params),
+            ).fetchall()
+        return {"today_date": today, "daily_groups": [dict(row) for row in rows]}
 
     def get_dashboard_summary(self, *, now: float | None = None) -> dict[str, Any]:
         ts = db.time.time() if now is None else float(now)

@@ -109,15 +109,13 @@ function renderLotteryHall(lot) {
   STATE.lotWindowRemSec = openW ? Math.max(0, Number(openW.remaining_seconds || 0)) : 0;
   STATE.lotNextOpenSec = nextW ? Math.max(0, Number(nextW.seconds_until_open || 0)) : 0;
   if (lot.reset_bjt_hm || lot.seconds_until_reset) { STATE.resetHm = getBjtResetHm(lot); syncResetHmLabels(); }
-  document.getElementById('lotPtDateLabel').textContent = `北京时间 ${lot.bjt_date || fmtBjtDate(new Date())} · 6秒同步`;
 
   // 1) Timeline pills
   document.getElementById('lotTimeline').innerHTML = wins.map(w => {
     const cls = w.state === 'open' ? 'w-open' : (w.settled || w.state === 'settled' ? 'w-settled' : 'w-upcoming');
     const stTxt = w.state === 'open' ? '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 11h16v3a6 6 0 0 1-6 6h-4a6 6 0 0 1-6-6z"/><path d="M2 11h20M9 7c0-1 1-1 1-2M14 7c0-1 1-1 1-2"/></svg>报名中' : (w.settled || w.state === 'settled' ? '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 5 5 9-10"/></svg>已开奖' : '待开放');
     const namePrefix = w.is_bonus ? '加开锅' : `第${w.window_idx}锅`;
-    const seedTip = w.server_seed ? `已公布种子: ${w.server_seed}` : (w.seed_hash ? `封印 SHA-256: ${w.seed_hash}` : '');
-    return `<div class="lot-win-pill ${cls}" title="${escHtml(seedTip)}">
+    return `<div class="lot-win-pill ${cls}">
       <div class="lot-win-title">${escHtml(namePrefix)} · ${escHtml(w.label_bjt || '')}</div>
       <div class="lot-win-sub">${stTxt}</div>
     </div>`;
@@ -141,16 +139,6 @@ function renderLotteryHall(lot) {
   renderLotteryClockOnly();
 
   const metaChips = [];
-  if (openW && openW.seed_hash) {
-    const shortHash = String(openW.seed_hash).slice(0, 12);
-    metaChips.push(`<span class="seed-pill mono" onclick="copyText('${escHtml(openW.seed_hash)}', '已复制本锅 SHA-256 种子封印')" title="本锅公平摇号种子封印 SHA-256: ${escHtml(openW.seed_hash)}"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>种子封印 ${escHtml(shortHash)}…</span>`);
-  } else {
-    const lastSettled = [...wins].reverse().find(w => w.server_seed);
-    if (lastSettled) {
-      const shortSeed = String(lastSettled.server_seed).slice(0, 12);
-      metaChips.push(`<span class="seed-pill mono" onclick="copyText('${escHtml(lastSettled.server_seed)}', '已复制上锅公开种子')" title="第${lastSettled.window_idx}锅公开 server_seed: ${escHtml(lastSettled.server_seed)}"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.8-1.2"/></svg>上锅种子 ${escHtml(shortSeed)}…</span>`);
-    }
-  }
   const streak = Number(my.daily_loss_streak || 0);
   const pityMult = Number(cfg.pity_multiplier ?? 1.25);
   if (streak > 0) {
@@ -203,8 +191,8 @@ function renderLotteryHall(lot) {
     bowlEl.innerHTML = `<div class="empty-state">
       <div class="empty-cat-pad">__SLEEPY_CAT_SVG__</div>
       <div class="empty-title">碗里还没有中签饭票</div>
-      <div class="empty-sub">前往开锅摇号大厅选择心仪的标准 pg-* 模型并调节份数，申请越少中签权重越高。</div>
-      <button class="btn btn-primary btn-sm" type="button" style="margin-top:6px;" onclick="switchPortalPage('lottery')">前往开锅摇号厅</button>
+      <div class="empty-sub">前往休栖厅选择心仪的标准 pg-* 模型并调节份数，申请越少中签权重越高。</div>
+      <button class="btn btn-primary btn-sm" type="button" style="margin-top:6px;" onclick="switchPortalPage('lottery')">前往休栖厅</button>
     </div>`;
   }
 
@@ -397,19 +385,6 @@ function renderLotteryHall(lot) {
     </div>`;
   }).join('') : '<div class="muted" style="text-align:center;padding:8px 0;">今日暂无个人摇号记录</div>';
 
-  const seedsEl = document.getElementById('lotSeedsList');
-  if (seedsEl) {
-    const settledWins = wins.filter(w => w.seed_hash || w.server_seed);
-    seedsEl.innerHTML = settledWins.length ? settledWins.map(w => `
-      <div class="pen-item" style="margin-bottom:6px;">
-        <div style="min-width:0;flex:1;">
-          <span class="badge ${w.settled ? 'b-ok' : 'b-primary'}">${w.is_bonus ? '加开锅' : '第' + w.window_idx + '锅'} · ${escHtml(w.label_bjt || '')}</span>
-          ${w.seed_hash ? `<div class="muted mono" style="font-size:0.72rem;margin-top:3px;word-break:break-all;">SHA-256 封印：${escHtml(w.seed_hash)}</div>` : ''}
-          ${w.server_seed ? `<div class="mono" style="font-size:0.72rem;color:var(--primary-ink);margin-top:2px;word-break:break-all;">公开 Server Seed：${escHtml(w.server_seed)}</div>` : '<div class="muted" style="font-size:0.72rem;margin-top:2px;">开奖后自动公开明文种子</div>'}
-        </div>
-        ${w.server_seed ? `<button class="btn btn-ghost btn-sm" type="button" onclick="copyText('${escHtml(w.server_seed)}', '已复制公开种子')">复制种子</button>` : ''}
-      </div>`).join('') : '<div class="muted" style="text-align:center;padding:8px 0;">暂无本周期种子记录</div>';
-  }
   syncNavBadges();
 }
 

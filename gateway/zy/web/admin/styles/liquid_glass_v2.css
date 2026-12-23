@@ -50,7 +50,7 @@
     main, .main, .panel, .card, .aas-grid, .aas-sec, .aas-row, .aas-head-badges, .page-head, .row-flex, .card h3 {
       min-width: 0; max-width: 100%; box-sizing: border-box;
     }
-    .aas-grid, .grid-2, .lot-adv-grid, .peer-grid { grid-template-columns: minmax(0, 1fr); }
+    .aas-grid, .grid-2, .lot-adv-grid { grid-template-columns: minmax(0, 1fr); }
     .grid-4 > *, .grid-3 > *, .grid-2 > *, .aas-grid > * { min-width: 0; max-width: 100%; box-sizing: border-box; }
     .aas-row { flex-wrap: wrap; }
     .aas-row input { flex: 1 1 180px; width: 100%; min-width: 0; }

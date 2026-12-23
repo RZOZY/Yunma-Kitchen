@@ -1,11 +1,90 @@
 from __future__ import annotations
 
+import base64
+import json
+import random
 from typing import Any
 
 from .. import db
 
 
+_WEBP_PREFIX = "data:image/webp;base64,"
+_MAX_WEBP_BYTES = 65536
+
+
+def _validate_webp(value: str) -> None:
+    if not value.startswith(_WEBP_PREFIX):
+        raise ValueError("公告图片必须使用 WebP 数据链接")
+    encoded = value[len(_WEBP_PREFIX):]
+    if len(encoded) > ((_MAX_WEBP_BYTES + 2) // 3) * 4:
+        raise ValueError("公告图片不能超过 64 KB")
+    try:
+        data = base64.b64decode(encoded, validate=True)
+    except ValueError as exc:
+        raise ValueError("公告图片 Base64 编码无效") from exc
+    if not (12 <= len(data) <= _MAX_WEBP_BYTES and data[:4] == b"RIFF" and data[8:12] == b"WEBP"):
+        raise ValueError("公告图片必须为不超过 64 KB 的 WebP")
+
+
+def normalize_announcements(raw: Any) -> list[dict[str, Any]]:
+    if isinstance(raw, str):
+        raw = json.loads(raw)
+    if not isinstance(raw, list) or len(raw) > 12:
+        raise ValueError("公告必须为列表且最多 12 条")
+    items = []
+    fields = ("id", "text", "mood_type", "mood_value", "image_webp")
+    for item in raw:
+        if not isinstance(item, dict) or any(not isinstance(item.get(k, ""), str) for k in fields):
+            raise ValueError("公告格式无效")
+        item_id = item.get("id", "").strip()
+        if len(item_id) > 64:
+            raise ValueError("公告 ID 最多 64 字")
+        enabled = item.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise ValueError("公告启用状态必须为布尔值")
+        text = item.get("text", "").strip()
+        mood = item.get("mood_type", "none").strip()
+        value = item.get("mood_value", "").strip()
+        image = item.get("image_webp", "").strip()
+        if mood not in ("none", "svg", "kaomoji"):
+            raise ValueError("公告心情类型无效")
+        if len(value) > 64 or "<" in value or ">" in value:
+            raise ValueError("公告心情内容无效")
+        if len(text) > 500 or not (text or image):
+            raise ValueError("公告需包含文字或图片，文字最多 500 字")
+        if image:
+            _validate_webp(image)
+        items.append({
+            "id": item_id or db.secrets.token_hex(12), "text": text,
+            "mood_type": mood, "mood_value": "" if mood == "none" else value,
+            "image_webp": image, "enabled": enabled,
+        })
+    return items
+
+
 class AdminSettingsMixin:
+    normalize_announcements = staticmethod(normalize_announcements)
+
+    def get_announcements(self, *, enabled_only: bool = False) -> list[dict[str, Any]]:
+        try:
+            items = normalize_announcements(self.get_setting("site_announcements_json", "[]"))
+        except ValueError:
+            return []
+        return [item for item in items if item["enabled"]] if enabled_only else items
+
+    def pick_active_announcement(
+        self, *, enabled_items: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any] | None:
+        if enabled_items is None:
+            enabled_items = self.get_announcements(enabled_only=True)
+        if enabled_items:
+            return random.choice(enabled_items)
+        legacy = self.get_setting("site_announcement", "").strip()
+        if not legacy:
+            return None
+        return {"id": "legacy", "text": legacy, "mood_type": "none", "mood_value": "",
+                "image_webp": "", "enabled": True}
+
     def admin_state(self) -> dict[str, str]:
         with db.closing(self._connect()) as conn:
             return dict(conn.execute("SELECT key,value FROM system_settings WHERE key GLOB 'admin_*' "

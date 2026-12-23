@@ -306,3 +306,174 @@
     .aab-actions { flex-wrap: nowrap; overflow-x: auto; justify-content: flex-start; -webkit-overflow-scrolling: touch; padding-bottom: 2px; }
     .aab-actions > * { flex-shrink: 0; }
   }
+
+  /* ==================== 调用日志：今日主视区 + 历史手风琴 + 底部操控条 ==================== */
+  .logs-workspace { display: flex; flex-direction: column; gap: 14px; }
+  .logs-workspace > .card { margin-bottom: 0; min-width: 0; }
+  .logs-today-scroll { max-height: 54vh; overflow: auto; -webkit-overflow-scrolling: touch; overscroll-behavior: contain; }
+  .logs-acc-list { display: flex; flex-direction: column; gap: 8px; }
+  .logs-acc-item {
+    border-radius: 14px; overflow: hidden;
+    background: var(--liquid-sheen), var(--glass-bg);
+    border: 1px solid var(--glass-border);
+    box-shadow: inset 0 1px 0 var(--glass-rim);
+    transition: border-color .2s ease;
+  }
+  .logs-acc-item.open { border-color: var(--primary-border); }
+  .logs-acc-head {
+    display: flex; align-items: center; justify-content: center; gap: 8px 12px; flex-wrap: wrap;
+    padding: 10px 14px; cursor: pointer; text-align: center; user-select: none;
+    transition: background-color .18s ease;
+  }
+  .logs-acc-head:hover, .logs-acc-head:focus-visible { background: var(--primary-soft); outline: none; }
+  .logs-acc-chev { width: 16px; height: 16px; flex-shrink: 0; color: var(--muted); transition: transform .22s ease, color .22s ease; }
+  .logs-acc-item.open .logs-acc-chev { transform: rotate(90deg); color: var(--primary-ink); }
+  .logs-acc-body { padding: 0 10px 10px; border-top: 1px solid var(--glass-border); }
+  .logs-acc-body[hidden] { display: none; }
+  .logs-acc-scroll { max-height: 36vh; overflow: auto; -webkit-overflow-scrolling: touch; overscroll-behavior: contain; }
+  #tab-logs table th, #tab-logs table td { text-align: center; vertical-align: middle; }
+  .logs-control-bar .du-left { min-width: 0; }
+  .logs-control-bar select, .logs-control-bar input[type="search"] { min-width: 0; box-sizing: border-box; }
+  #logsFilterMember { flex: 1 1 180px; }
+  @media (max-width: 820px) {
+    .logs-control-bar { bottom: calc(84px + env(safe-area-inset-bottom)); }
+  }
+  @media (max-width: 768px) {
+    .logs-acc-head { padding: 9px 10px; }
+    .logs-today-scroll { max-height: 50vh; }
+    .logs-control-bar .du-left, .logs-control-bar .du-actions { flex: 1 1 100%; flex-wrap: wrap; justify-content: center; }
+    .logs-control-bar .du-left > select { flex: 1 1 calc(50% - 4px); width: auto; max-width: 100%; height: 32px; line-height: 30px; }
+    .logs-control-bar #logsFilterMember { flex: 1 1 100%; width: 100%; height: 32px; line-height: 30px; }
+    .logs-control-bar .du-actions > * { flex: 1 1 auto; justify-content: center; }
+  }
+
+  /* ==================== 站点设置：居中卡片 + 公告编辑器 ==================== */
+  .settings-center-card h3 { justify-content: center; text-align: center; gap: 8px; }
+  .settings-center-card .maint-sub { text-align: center; }
+  #set_site_tagline, #set_site_maintenance_message { text-align: center; }
+  .ann-editor { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }
+  .ann-editor-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 0.78rem; }
+  .ann-editor-list { display: flex; flex-direction: column; gap: 10px; }
+  .ann-item {
+    display: flex; flex-direction: column; gap: 8px; padding: 12px; border-radius: 14px; min-width: 0;
+    background: var(--liquid-sheen), var(--glass-bg);
+    border: 1px solid var(--glass-border);
+    box-shadow: inset 0 1px 0 var(--glass-rim);
+    transition: opacity .2s ease, border-color .2s ease;
+  }
+  .ann-item:focus-within { border-color: var(--primary-border); }
+  .ann-item.is-off { opacity: 0.6; }
+  .ann-item-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; font-size: 0.78rem; }
+  .ann-item-no { font-weight: 700; color: var(--primary-ink); }
+  .ann-text { width: 100%; box-sizing: border-box; resize: vertical; min-height: 52px; text-align: center; }
+  .ann-mood { display: flex; flex-direction: column; align-items: center; gap: 8px; text-align: center; }
+  .ann-mood-seg { margin: 0 auto; max-width: 100%; }
+  .ann-mood-picker { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 6px; max-width: 100%; }
+  .ann-mood-opt {
+    appearance: none; display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+    min-height: 30px; min-width: 34px; padding: 0 10px; border-radius: 999px; cursor: pointer;
+    background: var(--surface-low); color: var(--text); border: 1px solid var(--glass-border);
+    font-size: 0.78rem; line-height: 1; transition: background-color .18s ease, border-color .18s ease, color .18s ease;
+  }
+  .ann-mood-opt:hover { border-color: var(--primary-border); }
+  .ann-mood-opt.active { background: var(--primary-soft); border-color: var(--primary-border); color: var(--primary-ink); }
+  .ann-mood-opt svg { width: 16px; height: 16px; }
+  .ann-kaomoji { white-space: nowrap; font-size: 0.74rem; }
+  .ann-image { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px; text-align: center; }
+  .ann-img-preview { display: block; flex: 0 0 100%; max-width: 100%; max-height: 110px; margin: 0 auto; border-radius: 10px; object-fit: contain; }
+  .ann-img-size { font-size: 0.72rem; }
+
+  /* ==================== 配额上限：分段器与标题居中补充 ==================== */
+  .tq-seg { margin: 0 auto 10px; }
+  .tq-pool-stat, .tq-sub-head { text-align: center; }
+
+  /* ==================== 全站下拉框：统一单色线性箭头 + 文字垂直居中 ==================== */
+  select {
+    appearance: none !important;
+    -webkit-appearance: none !important;
+    -moz-appearance: none !important;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%2356706d' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'%3E%3C/polyline%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 10px center;
+    background-size: 12px 12px;
+    padding-right: 28px !important;
+    vertical-align: middle;
+    line-height: 1.35;
+  }
+  select:focus {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%2356706d' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'%3E%3C/polyline%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 10px center;
+    background-size: 12px 12px;
+  }
+  html[data-theme-mode="dark"] select,
+  html[data-theme-mode="dark"] select:focus {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%238aa5a1' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'%3E%3C/polyline%3E%3C/svg%3E");
+  }
+  select option {
+    background: var(--surface);
+    color: var(--text);
+  }
+
+  /* 桌面 Chromium 新版 select 选择器图标：屏蔽原生箭头（分开书写，避免不识别的伪元素使整条规则失效） */
+  select::picker-icon { display: none !important; content: none !important; }
+  select::-ms-expand { display: none !important; content: none !important; }
+
+  /* ==================== 公告情绪图标：框内几何正中 + 每行最多 4 个（不满 4 个均匀分布） ==================== */
+  .ann-mood-opt .ico, .ann-mood-opt svg {
+    margin: 0 !important; vertical-align: middle !important; display: block;
+  }
+  .ann-mood-picker.ann-mood-svg-grid {
+    display: flex; flex-wrap: wrap; justify-content: space-evenly; align-items: center;
+    gap: 8px; width: 100%; max-width: 300px; margin: 0 auto;
+  }
+  .ann-mood-svg-grid .ann-mood-opt {
+    flex: 0 0 calc((100% - 24px) / 4); width: calc((100% - 24px) / 4);
+    min-width: 0; min-height: 34px; padding: 0;
+  }
+  /* 颜文字较长：保持 2 列网格保证可读宽度 */
+  .ann-mood-picker:not(.ann-mood-svg-grid) {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px; width: 100%; max-width: 240px; margin: 0 auto; justify-items: stretch; align-items: center;
+  }
+  .ann-mood-picker:not(.ann-mood-svg-grid) .ann-mood-opt { width: 100%; min-width: 0; }
+  .ann-mood-picker .ann-kaomoji { padding: 0 6px; overflow: hidden; text-overflow: ellipsis; }
+
+  /* ==================== 申诉工单：圆形头像 + 昵称 ==================== */
+  .appeal-user { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+  .appeal-user .du-avatar { width: 30px; height: 30px; flex: 0 0 30px; font-size: 0.8rem; }
+  .appeal-user b { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  /* ==================== 今日摇号明细：同锅折叠收纳 ==================== */
+  .lot-fold-list { display: flex; flex-direction: column; gap: 8px; }
+  .lot-fold-empty { padding: 10px 0; font-size: 0.8rem; }
+  .lot-fold {
+    border-radius: 14px; overflow: hidden;
+    background: var(--liquid-sheen), var(--glass-bg);
+    border: 1px solid var(--glass-border);
+    box-shadow: inset 0 1px 0 var(--glass-rim);
+    transition: border-color .2s ease;
+  }
+  .lot-fold.open { border-color: var(--primary-border); }
+  .lot-fold-head {
+    appearance: none; width: 100%; cursor: pointer; border: 0; background: transparent; color: var(--text);
+    display: flex; align-items: center; justify-content: center; gap: 8px 10px; flex-wrap: wrap;
+    padding: 9px 14px; font: inherit; text-align: center; transition: background-color .18s ease;
+  }
+  .lot-fold-head:hover, .lot-fold-head:focus-visible { background: var(--primary-soft); outline: none; }
+  .lot-fold-chev { width: 15px; height: 15px; margin: 0 !important; color: var(--muted); transition: transform .22s ease, color .22s ease; }
+  .lot-fold.open .lot-fold-chev { transform: rotate(90deg); color: var(--primary-ink); }
+  .lot-fold-stat { font-size: 0.76rem; }
+  .lot-fold-body { padding: 0 8px 8px; border-top: 1px solid var(--glass-border); }
+  .lot-fold-body[hidden] { display: none; }
+  .lot-fold-scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  .lot-fold-scroll table { width: 100%; }
+  .lot-fold-scroll th, .lot-fold-scroll td { text-align: center; vertical-align: middle; }
+  .lot-member .du-avatar { width: 30px; height: 30px; flex: 0 0 30px; font-size: 0.8rem; }
+  .lot-member .du-member-name { max-width: 120px; white-space: nowrap; }
+
+  /* ==================== 账号蓄池手机端：收起添加居左 / 测活居右 ==================== */
+  @media (max-width: 768px) {
+    #tab-accounts > .page-head { width: 100%; justify-content: space-between !important; }
+    #tab-accounts > .page-head > .row-flex { width: 100%; display: flex; justify-content: space-between !important; align-items: center; flex-wrap: nowrap !important; gap: 8px; }
+  }

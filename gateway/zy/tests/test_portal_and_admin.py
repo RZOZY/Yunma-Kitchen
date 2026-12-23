@@ -93,7 +93,7 @@ def test_portal_sillytavern_only_and_mihomo_hardening_and_migration(tmp_path: Pa
     with TestClient(gw.app) as client:
         r_portal = client.get("/portal")
         assert r_portal.status_code == 200
-        assert "SillyTavern" in r_portal.text
+        assert "酒馆接入" in r_portal.text
         assert "Cherry Studio" not in r_portal.text
         assert "ChatBox" not in r_portal.text
 
@@ -199,10 +199,11 @@ def test_unified_pale_teal_theme_and_three_mode_switcher() -> None:
         assert "跟随系统" not in html_doc
         assert "500G" not in html_doc
 
-    # Verify split-brain /upstream/ links are eliminated from Admin UI and native upstreams CRUD is wired
+    # The accounts console replaces the retired upstream links and CRUD endpoint.
+    assert "/__zy/admin/accounts" in ADMIN_ZY_HTML
     assert "/upstream/" not in ADMIN_ZY_HTML
     assert "上游原版高级页" not in ADMIN_ZY_HTML
-    assert "/__zy/admin/upstreams" in ADMIN_ZY_HTML
+    assert "/__zy/admin/upstreams" not in ADMIN_ZY_HTML
 
 
 def test_flclash_subscription_userinfo_providers_and_yaml_import(tmp_path: Path, monkeypatch) -> None:

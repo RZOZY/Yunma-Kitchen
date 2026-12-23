@@ -1,7 +1,9 @@
 
+<!-- ==================== 假人沙盒预览条（独立于所有视图） ==================== -->
+<div id="portalMockBar" class="p-mock-bar hidden" role="region" aria-label="假人沙盒预览"></div>
+
 <!-- ==================== 0. 门禁握手过渡态 ==================== -->
 <div id="bootView" class="gate-shell">
-  <div class="gate-theme-float">__THEME_SWITCHER_HTML____ACCENT_PICKER_HTML__</div>
   <div class="boot-box">
     <div class="boot-cat-pad" aria-hidden="true">
       <span class="cat-img boot-cat-img"></span>
@@ -13,8 +15,9 @@
 
 <!-- ==================== 1. 未登录全屏大门（HTTP 401 原地渲染） ==================== -->
 <div id="gateView" class="gate-shell hidden">
-  <div class="gate-theme-float">__THEME_SWITCHER_HTML____ACCENT_PICKER_HTML__</div>
   <main class="gate-card" aria-labelledby="gateTitle">
+    <div id="gateAnnouncementBox" class="ann-card hidden" role="status"></div>
+
     <div class="gate-hero">
       <div class="gate-cat-pad" aria-hidden="true">
         <span class="cat-img gate-cat-img"></span>
@@ -25,9 +28,8 @@
     </div>
 
     <div id="gateMaintenanceBox" class="maint-banner hidden" role="status">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
       <div class="maint-banner-body">
-        <div class="maint-banner-title"><span>技术性闭站维护中</span><span class="badge b-warn">维护</span></div>
+        <div class="maint-banner-title"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg><span>技术性闭站维护中</span><span class="badge b-warn">维护</span></div>
         <div class="maint-banner-msg" id="gateMaintenanceMsg"></div>
       </div>
     </div>
@@ -37,15 +39,15 @@
     <div class="gate-rules">
       <div class="gate-rule">
         <span class="gate-rule-ic" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg></span>
-        <span>仅限 <b id="gateGuildName">类脑ΟΔΥΣΣΕΙΑ</b> 在群且通过筛查的成员进入，防脚本与非社区滥用。</span>
+        <span>仅限 <b id="gateGuildName">类脑ΟΔΥΣΣΕΙΑ</b> 成员通过</span>
       </div>
       <div class="gate-rule">
         <span class="gate-rule-ic" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg></span>
-        <span>仅核验成员身份组，不读取私信与对话内容，全程隐私隔离。</span>
+        <span>将核验成员身份组</span>
       </div>
       <div class="gate-rule">
         <span class="gate-rule-ic" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg></span>
-        <span id="gateCycleRule">每次 Discord 登录赋予 7 天有效租约，到期或复核失格后重新登录即可恢复，不改变个人配置。</span>
+        <span id="gateCycleRule">每次登录仅7天有效</span>
       </div>
     </div>
 
@@ -62,7 +64,6 @@
 
 <!-- ==================== 2. 封禁申诉期全屏视图（7 天倒计时 + 申诉工单） ==================== -->
 <div id="bannedView" class="gate-shell hidden">
-  <div class="gate-theme-float">__THEME_SWITCHER_HTML____ACCENT_PICKER_HTML__</div>
   <main class="gate-card ban-card" aria-labelledby="banTitle">
     <div class="gate-hero">
       <div class="gate-cat-pad" aria-hidden="true">

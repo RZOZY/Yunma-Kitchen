@@ -19,9 +19,31 @@
   .prof-seg { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); width: 100%; margin-bottom: 14px; }
   .prof-seg button { min-width: 0; padding: 8px 4px; font-size: 0.82rem; }
   .prof-view-note { font-size: 0.78rem; margin: 0 0 10px; }
-  .prof-rec-head { justify-content: flex-end; margin-bottom: 10px; }
+  /* 个人卡片右侧：纯图标圆形液态玻璃刷新按钮 */
+  .prof-refresh-btn {
+    flex: 0 0 36px; width: 36px; height: 36px; min-height: 36px; border-radius: 50%; padding: 0; box-sizing: border-box;
+    border: 1px solid var(--glass-border, var(--outline-variant, var(--border)));
+    background: var(--liquid-sheen), var(--surface-low); color: var(--primary-ink);
+    display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+    transition: background .18s ease, transform .12s ease;
+  }
+  .prof-refresh-btn:hover { background: var(--liquid-sheen), var(--primary-soft); }
+  .prof-refresh-btn:active { transform: scale(0.94); }
+  .prof-refresh-btn svg { margin: 0 !important; display: block; width: 17px; height: 17px; }
+  @keyframes profSpin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+  .prof-refresh-btn.is-spinning svg { animation: profSpin 0.55s cubic-bezier(0.4, 0, 0.2, 1) infinite; }
+  @media (min-width: 769px) {
+    .prof-card { display: grid; grid-template-columns: 36px minmax(0, 1fr) 36px; align-items: center; gap: 12px; }
+    .prof-card .prof-main { grid-column: 2; justify-self: center; }
+    .prof-card .prof-refresh-btn { grid-column: 3; justify-self: end; }
+  }
   @media (max-width: 768px) {
-    .prof-card { padding: 12px 14px; }
+    .prof-card { display: flex; align-items: center; justify-content: space-between; flex-wrap: nowrap; gap: 10px; padding: 12px 14px; }
+    .prof-card .prof-main { flex: 1 1 auto; min-width: 0; justify-content: flex-start; }
+    .prof-card .prof-refresh-btn { flex: 0 0 36px; }
     .prof-avatar { width: 44px; height: 44px; font-size: 1.12rem; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .prof-refresh-btn.is-spinning svg { animation-duration: 1.6s; }
   }
 

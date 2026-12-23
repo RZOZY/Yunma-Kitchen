@@ -8,6 +8,13 @@ from ..ua_security import UAVerdict
 from .standing import PermanentBanError, StandingMixin, WEEK
 
 
+DESTROYED_KEY_PREVIEW = "已销毁（空窗保护中）"
+
+
+def is_destroyed_key_value(val: str | None) -> bool:
+    return not (val or "").strip() or str(val).startswith("destroyed:")
+
+
 class UsersKeysMixin(StandingMixin):
     # ------------------------------------------------------------------ Discord Users & Keys
 
@@ -137,15 +144,17 @@ class UsersKeysMixin(StandingMixin):
         return user
 
     def _row_to_key(self, r: sqlite3.Row) -> dict[str, Any]:
+        destroyed = is_destroyed_key_value(r["key_value"])
         return {
             "id": int(r["id"]),
-            "key_value": r["key_value"],
-            "key_preview": db.mask_api_key(r["key_value"]),
+            "destroyed": destroyed,
+            "key_value": "" if destroyed else r["key_value"],
+            "key_preview": DESTROYED_KEY_PREVIEW if destroyed else db.mask_api_key(r["key_value"]),
             "key_id": r["key_id"],
             "owner_type": r["owner_type"],
             "discord_id": r["discord_id"],
             "name": r["name"],
-            "enabled": bool(r["enabled"]),
+            "enabled": not destroyed and bool(r["enabled"]),
             "allow_web_search": bool(r["allow_web_search"]),
             "expires_at": float(r["expires_at"]) if r["expires_at"] is not None else None,
             "total_limit": int(r["total_limit"]),
@@ -498,33 +507,35 @@ class UsersKeysMixin(StandingMixin):
             finally:
                 conn.close()
 
+    def destroy_discord_key(self, discord_id: str) -> dict[str, Any] | None:
+        # Keep the row and quota history. Peers require a unique value and its matching key ID.
+        return self._replace_discord_key(discord_id, f"destroyed:{db.secrets.token_hex(16)}")
+
     def rotate_discord_key(self, discord_id: str) -> dict[str, Any] | None:
-        """Replace a Discord user's API key value while keeping today's daily_usage intact."""
+        return self._replace_discord_key(discord_id, self._generate_key_value())
+
+    def _replace_discord_key(self, discord_id: str, value: str) -> dict[str, Any] | None:
         did = str(discord_id).strip()
-        now = db.time.time()
-        with self._lock:
-            conn = self._connect()
-            try:
-                key_row = conn.execute(
-                    "SELECT * FROM api_keys WHERE owner_type='discord' AND discord_id=? ORDER BY id ASC LIMIT 1",
-                    (did,),
-                ).fetchone()
-                if key_row is None:
-                    return None
-                new_val = self._generate_key_value("sk-egg-")
-                new_kid = db.compute_key_id(new_val)
-                conn.execute(
-                    "UPDATE api_keys SET key_value=?, key_id=?, updated_at=? WHERE id=?",
-                    (new_val, new_kid, now, key_row["id"]),
-                )
-                self.peer.rotate(conn, key_row["key_id"], new_kid, now)
-                updated = conn.execute(
-                    "SELECT * FROM api_keys WHERE id = ?", (key_row["id"],)
-                ).fetchone()
-                conn.commit()
-                return self._row_to_key(updated) if updated else None
-            finally:
-                conn.close()
+        kid = db.compute_key_id(value)
+        with self._lock, db.closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT id, key_id FROM api_keys WHERE owner_type='discord' AND discord_id=? ORDER BY id LIMIT 1",
+                (did,),
+            ).fetchone()
+            if not row:
+                return None
+            now = db.time.time()
+            conn.execute(
+                """UPDATE api_keys SET key_value=?, key_id=?, updated_at=?,
+                   enabled=CASE WHEN ? OR EXISTS(
+                       SELECT 1 FROM discord_users WHERE discord_id=? AND is_banned=1
+                   ) THEN 0 ELSE 1 END WHERE id=?""",
+                (value, kid, now, is_destroyed_key_value(value), did, row["id"]),
+            )
+            self.peer.rotate(conn, row["key_id"], kid, now)
+            updated = conn.execute("SELECT * FROM api_keys WHERE id=?", (row["id"],)).fetchone()
+            return self._row_to_key(updated)
 
     def get_discord_user(self, discord_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -621,9 +632,13 @@ class UsersKeysMixin(StandingMixin):
             if g:
                 active = {field: g[field] for field in ("bucket_id", "granted_quota", "used_valid")}
                 active["remaining"] = g["granted_quota"] - g["used_valid"] - g["returned_quota"]
+            raw_kv = u.pop("key_value")
+            destroyed = is_destroyed_key_value(raw_kv)
             u.update(primary_role=primary, avatar_url=build_discord_avatar_url(did, u["avatar"]),
-                     key_preview=db.mask_api_key(u.pop("key_value") or ""), is_banned=bool(u["is_banned"]),
-                     key_enabled=bool(u["key_enabled"]), save_payload=bool(u["save_payload"]), active_grant=active)
+                     key_preview=DESTROYED_KEY_PREVIEW if destroyed else db.mask_api_key(raw_kv),
+                     is_banned=bool(u["is_banned"]), key_destroyed=destroyed,
+                     key_enabled=not destroyed and bool(u["key_enabled"]),
+                     save_payload=bool(u["save_payload"]), active_grant=active)
             users.append(u)
         return dict(buckets=self.list_buckets(), primary_roles=roles, counts=counts, discord_users=users)
 
@@ -819,7 +834,9 @@ class UsersKeysMixin(StandingMixin):
                 r = conn.execute(
                     "SELECT * FROM api_keys WHERE key_value = ?", (full,)
                 ).fetchone()
-                return self._row_to_key(r) if r else None
+                if r is None or is_destroyed_key_value(r["key_value"]):
+                    return None
+                return self._row_to_key(r)
             finally:
                 conn.close()
 
@@ -835,7 +852,7 @@ class UsersKeysMixin(StandingMixin):
                 if "name" in patch and patch["name"] is not None:
                     k["name"] = str(patch["name"]).strip() or k["name"]
                 if "enabled" in patch:
-                    k["enabled"] = bool(patch["enabled"]) and not bool(conn.execute(
+                    k["enabled"] = not k["destroyed"] and bool(patch["enabled"]) and not bool(conn.execute(
                         "SELECT 1 FROM discord_users WHERE discord_id=? AND is_banned=1", (k["discord_id"],)
                     ).fetchone())
                 if "allow_web_search" in patch:

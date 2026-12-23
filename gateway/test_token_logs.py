@@ -980,7 +980,8 @@ class TestNativeAdminUi(unittest.TestCase):
             client.cookies.set("gw_admin", "adm-native", domain=domain)
             ok = client.get(f"{ADMIN_HOST}/admin")
             self.assertEqual(ok.status_code, 200)
-            self.assertIn("/__zy/admin/upstreams", ok.text)
+            self.assertIn("/__zy/admin/accounts", ok.text)
+            self.assertNotIn("/__zy/admin/upstreams", ok.text)
             self.assertIn("Egg Relay", client.get(f"{ADMIN_HOST}/admin-legacy").text)
         finally:
             gateway._ADMIN_SESSIONS.pop("adm-native", None)

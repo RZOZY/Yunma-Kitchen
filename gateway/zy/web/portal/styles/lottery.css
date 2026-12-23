@@ -1,14 +1,13 @@
   /* ==================== 4-Window Lottery Hall (FlClash M3 Mint Teal) ==================== */
   .lot-timeline {
-    display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-    gap: 8px; margin-bottom: 14px;
+    display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; margin-bottom: 14px;
   }
   .lot-win-pill {
     border-radius: 14px; padding: 10px 12px; text-align: center;
     background: var(--surface-low); border: 1px solid var(--outline-variant, var(--border));
     transition: background .18s ease, border-color .18s ease;
     display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
-    min-width: 0;
+    flex: 0 1 calc((100% - 20px) / 3); min-width: 180px; max-width: 340px; box-sizing: border-box;
   }
   .lot-win-pill.w-open {
     background: var(--primary-soft); border-color: var(--primary-border);
@@ -62,7 +61,12 @@
   .bowl-actions { display: flex; align-items: center; justify-content: center; gap: 10px; flex-wrap: wrap; margin-top: 2px; }
 
   /* Standard pg-* Model Pool Heat & Application Grid */
-  .lot-pool-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(236px, 1fr)); gap: 10px; }
+  .lot-pool-grid { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; }
+  .lot-pool-grid > .lot-pool-card { flex: 0 1 calc((100% - 20px) / 3); min-width: 220px; max-width: 340px; box-sizing: border-box; }
+  .lot-pool-grid > .card { width: 100%; flex: 1 1 100%; box-sizing: border-box; }
+  @media (max-width: 859px) {
+    .lot-pool-grid > .lot-pool-card { flex: 0 1 calc((100% - 10px) / 2); min-width: 200px; max-width: none; }
+  }
   .lot-pool-card {
     background: var(--surface); border: 1px solid var(--outline-variant, var(--border)); border-radius: 16px;
     padding: 14px 14px; cursor: pointer; box-shadow: var(--shadow-card);
@@ -160,6 +164,8 @@
   }
 
   @media (max-width: 640px) {
+    .lot-win-pill { flex: 1 1 calc(50% - 5px); min-width: 130px; max-width: none; }
+    .lot-pool-grid > .lot-pool-card { flex: 1 1 100%; min-width: 0; max-width: 100%; }
     .gate-card { padding: 28px 20px 22px; border-radius: 18px; }
     .wrap { padding: 16px 12px 48px; }
     .ep-url { font-size: 1.02rem; }

@@ -443,12 +443,13 @@ def test_flclash_5_module_workbench_and_gggateway_ui_contracts() -> None:
     ):
         assert endpoint in ADMIN_ZY_HTML, f"Missing FlClash endpoint {endpoint} in ADMIN_ZY_HTML"
     assert "zy_fc_accent" in ADMIN_ZY_HTML and "zy_fc_accent" in PORTAL_HTML
-    assert "Claude Code OAuth" in ADMIN_ZY_HTML
-    assert "min_interval_sec" in ADMIN_ZY_HTML
+    assert "Claude Code OAuth" not in ADMIN_ZY_HTML
+    assert "min_interval_sec" not in ADMIN_ZY_HTML
+    assert "/__zy/admin/upstreams" not in ADMIN_ZY_HTML
     assert "thinking_levels" in ADMIN_ZY_HTML
-    assert "-xhigh" in PORTAL_HTML
-    for nav_label in ("开锅摇号", "我的饭票", "酒馆接入", "信誉与申诉"):
-        assert nav_label in PORTAL_HTML, f"Missing 4-page portal nav {nav_label}"
+    assert "-xhigh" not in PORTAL_HTML
+    for nav_label in ("大厅", "我的饭票", "酒馆接入", "信誉与申诉"):
+        assert nav_label in PORTAL_HTML, f"Missing portal nav {nav_label}"
     assert "本锅暂无可申配额" in PORTAL_HTML and "lotApplyModal" in PORTAL_HTML
 
 

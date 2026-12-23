@@ -51,7 +51,8 @@ class StandingMixin:
         conn.execute("""UPDATE discord_users SET is_banned=0,ban_reason='',banned_at=0,ban_expires_at=0,
             code_strike_count=0,last_code_strike_at=0,ua_flag_count=0,last_flagged_ua='',last_risk_reason='',
             updated_at=? WHERE discord_id=?""", (ts, did))
-        conn.execute("UPDATE api_keys SET enabled=1,updated_at=? WHERE discord_id=?", (ts, did))
+        conn.execute("""UPDATE api_keys SET enabled=1,updated_at=? WHERE discord_id=?
+                        AND key_value NOT LIKE 'destroyed:%' AND key_value != ''""", (ts, did))
         conn.execute("""UPDATE penalty_appeals SET status='approved',resolved_at=?
             WHERE discord_id=? AND appeal_type='ban' AND status='pending'""", (ts, did))
 

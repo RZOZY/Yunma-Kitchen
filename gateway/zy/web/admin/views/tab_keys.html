@@ -2,10 +2,7 @@
   <section id="tab-keys" class="panel">
     <div class="page-head du-page-head">
       <div class="seg-ctrl" id="duStateSeg" role="tablist" aria-label="成员状态"></div>
-      <div class="row-flex">
-        <button type="button" class="btn btn-tonal" onclick="openPrimaryRolesModal()">主身份组字典</button>
-        <button type="button" class="btn btn-ghost" onclick="loadKeysTab()">刷新</button>
-      </div>
+      <button type="button" class="btn btn-tonal du-roles-btn" onclick="openPrimaryRolesModal()">身份组</button>
     </div>
 
     <div class="card du-card">
@@ -14,19 +11,23 @@
         <div class="du-left">
           <select id="duRoleSel" aria-label="主身份组" onchange="onDuRoleChange(this.value)"><option value="">全部身份组</option></select>
           <input id="duSearchInput" type="search" aria-label="搜索成员" placeholder="昵称或纯数字 Discord ID..." oninput="onDuSearchInput(this.value)" />
-          <button type="button" class="btn btn-ghost btn-sm" onclick="openPrimaryRolesModal()">主身份组字典</button>
           <span id="duSelText" class="du-sel-text hidden"></span>
           <button type="button" id="duClearBtn" class="du-clear hidden" onclick="duClearSelection()">清空</button>
         </div>
         <div class="du-actions">
-          <button type="button" class="btn btn-tonal btn-sm" data-du-act onclick="duBatch('reverify')" title="向 Discord 立即复核在群状态">复核</button>
-          <button type="button" class="btn btn-ghost btn-sm" data-du-act onclick="duBatch('clear_risk')">清风险</button>
-          <button type="button" class="btn btn-ghost btn-sm" data-du-act onclick="duBatch('clear_penalties')">清DEBUFF</button>
-          <button type="button" class="btn btn-ghost btn-sm" data-du-act onclick="duBatch('reset_key')">重置Key</button>
-          <button type="button" class="btn btn-tonal btn-sm" data-du-act data-du-single onclick="duGrantDirect()" title="仅选中 1 人时可用">直发饭票</button>
-          <button type="button" class="btn btn-red btn-sm" data-du-act onclick="duBatch('ban')">封禁</button>
-          <button type="button" class="btn btn-ghost btn-sm" data-du-act onclick="duBatch('unban')">解封</button>
-          <button type="button" class="btn btn-red btn-sm" data-du-act onclick="duBatch('kick_delete')">踢出重登</button>
+          <button type="button" class="btn btn-tonal btn-sm" data-du-act data-du-key="reverify" onclick="duBatch('reverify')" title="向 Discord 立即复核在群状态">复核</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-du-act data-du-key="clear_risk" onclick="duBatch('clear_risk')">清风险</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-du-act data-du-key="clear_penalties" onclick="duBatch('clear_penalties')">清DEBUFF</button>
+          <button type="button" class="btn btn-tonal btn-sm" data-du-act data-du-single data-du-key="grant" onclick="duGrantDirect()" title="仅选中 1 人时可用">直发饭票</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-du-act data-du-key="unban" onclick="duBatch('unban')">解封</button>
+          <div class="du-manage-wrap" id="duManageWrap">
+            <button type="button" class="btn btn-red btn-sm" id="duManageBtn" data-du-act aria-haspopup="menu" aria-expanded="false" aria-controls="duManageMenu" onclick="toggleDuManageMenu(event)">管控 ▾</button>
+            <div class="du-manage-menu hidden" id="duManageMenu" role="menu" aria-label="管控操作">
+              <button type="button" role="menuitem" class="du-manage-item danger" data-du-act data-du-key="ban" onclick="duManagePick('ban')">封禁</button>
+              <button type="button" role="menuitem" class="du-manage-item" data-du-act data-du-key="reset_key" onclick="duManagePick('reset_key')">重置Key</button>
+              <button type="button" role="menuitem" class="du-manage-item danger" data-du-act data-du-key="kick_delete" onclick="duManagePick('kick_delete')">踢出重登</button>
+            </div>
+          </div>
         </div>
       </div>
     </div>

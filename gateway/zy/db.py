@@ -152,6 +152,8 @@ class ZyStore(
 
     def __init__(self, db_path: str | Path | None = None, *, peer_config: PeerConfig | None = None,
                  data_dir: Path | None = None) -> None:
+        self.mock_sandbox_enabled: bool = False
+        self.mock_portal_scene: str = "lobby"
         self.db_path = Path(db_path) if db_path is not None else default_db_path()
         self._lock = threading.RLock()
         self._inflight: dict[tuple[str, str, str], int] = {}

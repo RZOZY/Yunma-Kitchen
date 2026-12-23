@@ -1,21 +1,14 @@
   <!-- ==================== 3. 模型与配额 ==================== -->
   <section id="tab-quotas" class="panel">
-    <div class="page-head">
-      <div class="row-flex">
-        <button class="btn btn-tonal" onclick="loadModelsTab()">同步实时模型</button>
-      </div>
-    </div>
-
-    <!-- 四锅调控 -->
+    <!-- 摇号调控 -->
     <div class="card" id="lotCtlCard">
       <h3>
-        <span class="h-title"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 11h16v3a6 6 0 0 1-6 6h-4a6 6 0 0 1-6-6z"/><path d="M2 11h20M9 7c0-1 1-1 1-2M14 7c0-1 1-1 1-2"/></svg>四锅调控 <span class="tip" tabindex="0" data-tip="北京时间开窗报名，关窗按权重公平开奖">?</span></span>
+        <span class="h-title"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 11h16v3a6 6 0 0 1-6 6h-4a6 6 0 0 1-6-6z"/><path d="M2 11h20M9 7c0-1 1-1 1-2M14 7c0-1 1-1 1-2"/></svg>摇号调控 <span class="tip" tabindex="0" data-tip="北京时间开窗报名，关窗按权重公平开奖">?</span></span>
         <div class="row-flex">
           <span class="lot-hint hidden" id="lotSettleHint">当前无正在报名的锅次</span>
           <button class="btn btn-tonal btn-sm" type="button" id="lotBonusBtn" aria-expanded="false" aria-controls="lotBonusPicker" onclick="toggleLotBonusPicker()"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></svg>临时加锅</button>
           <button class="btn btn-ghost btn-sm" type="button" id="lotSettleBtn" onclick="settleLotteryNow()"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="M8 8h.01M16 8h.01M12 12h.01M8 16h.01M16 16h.01"/></svg>立即开奖</button>
           <button class="btn btn-ghost btn-sm" onclick="openGrantDirectModal()"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8a2 2 0 0 0 2-2h14a2 2 0 0 0 2 2v2a2 2 0 0 0 0 4v2a2 2 0 0 0-2 2H5a2 2 0 0 0-2-2v-2a2 2 0 0 0 0-4z"/><path d="M13 6v12"/></svg>直发饭票</button>
-          <button class="btn btn-primary btn-sm" onclick="saveLotteryConfig()">保存配置</button>
         </div>
       </h3>
       <div class="lot-bonus-picker hidden" id="lotBonusPicker">
@@ -29,20 +22,7 @@
       </div>
 
       <div class="lot-ctl">
-        <div class="lot-ctl-row">
-          <span class="lot-ctl-lbl">抽签模式</span>
-          <div class="lot-ctl-body">
-            <div class="fc-view-seg" role="group" aria-label="抽签模式">
-              <button type="button" id="lotModeOnBtn" class="active" onclick="setLotMode(true)">四锅摇号</button>
-              <button type="button" id="lotModeOffBtn" disabled aria-disabled="true" title="固定直扣已下线" onclick="setLotMode(false)">固定直扣</button>
-            </div>
-            <input type="hidden" id="lot_enabled" value="1" />
-            <span class="lot-gap"></span>
-            <span class="muted tnum" id="lotAdminStatusSummary" style="font-size:0.79rem;">同步中...</span>
-          </div>
-        </div>
-        <div class="lot-notice hidden" id="lotFixedNotice">固定直扣已下线，保存后统一按四锅摇号生效</div>
-
+        <input type="hidden" id="lot_enabled" value="1" />
         <div class="lot-params" id="lotParamsSection">
           <div class="lot-ctl-row">
             <span class="lot-ctl-lbl">开窗时刻</span>
@@ -51,8 +31,8 @@
               <input type="hidden" id="lot_window_times_bjt" value="16:00,20:00,00:00,10:00" />
               <span class="lot-gap"></span>
               <button type="button" class="lot-pill" onclick="addLotTime()">+ 加一锅</button>
-              <button type="button" class="lot-pill" onclick="applyLotTimePreset('16:00,20:00,00:00,10:00')">默认四锅</button>
-              <button type="button" class="lot-pill" onclick="applyLotTimePreset('09:00,14:00,19:00,23:00')">均衡四锅</button>
+              <button type="button" class="lot-pill" onclick="applyLotTimePreset('16:00,20:00,00:00,10:00')">默认排期</button>
+              <button type="button" class="lot-pill" onclick="applyLotTimePreset('09:00,14:00,19:00,23:00')">均衡排期</button>
             </div>
           </div>
           <div class="lot-ctl-row">
@@ -69,60 +49,26 @@
           </div>
           <div class="lot-ctl-row">
             <span class="lot-ctl-lbl">投放比例</span>
-            <div class="lot-ctl-body"><div class="lot-chips" id="lotPills_safety"></div></div>
-          </div>
-          <div class="lot-ctl-row">
-            <span class="lot-ctl-lbl">权重系数</span>
-            <div class="lot-ctl-body"><div class="lot-chips" id="lotPills_alpha"></div></div>
-          </div>
-          <div class="lot-ctl-row">
-            <span class="lot-ctl-lbl">保底倍率</span>
-            <div class="lot-ctl-body"><div class="lot-chips" id="lotPills_pity"></div></div>
-          </div>
-          <div class="lot-ctl-row">
-            <span class="lot-ctl-lbl">惩罚衰减</span>
-            <div class="lot-ctl-body"><div class="lot-chips" id="lotPills_penalty"></div></div>
-          </div>
-          <details class="lot-adv">
-            <summary><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>高级微调</summary>
-            <div class="lot-adv-grid">
-              <div>
-                <label class="fld">号池安全投放系数 (0.1~1.0)</label>
-                <input id="lot_pool_safety_ratio" type="number" step="0.05" min="0.1" max="1" value="1.0" oninput="syncLotUi()" />
-              </div>
-              <div>
-                <label class="fld">反比权重指数 alpha</label>
-                <input id="lot_weight_alpha" type="number" step="0.1" min="0" max="5" value="1.2" oninput="syncLotUi()" />
-              </div>
-              <div>
-                <label class="fld">连黑保底倍率 (每锅)</label>
-                <input id="lot_pity_multiplier" type="number" step="0.05" min="1" max="3" value="1.25" oninput="syncLotUi()" />
-              </div>
-              <div>
-                <label class="fld">每层 DEBUFF 权重系数</label>
-                <input id="lot_penalty_factor" type="number" step="0.05" min="0.1" max="1" value="0.5" oninput="syncLotUi()" />
-              </div>
+            <div class="lot-ctl-body">
+              <div class="lot-chips" id="lotPills_safety"></div>
+              <div class="lot-stepper" title="自定义投放比例 (10~100%)"><button type="button" aria-label="减少 5%" onclick="stepLotSafety(-5)">&minus;</button><input id="lot_safety_pct" type="number" min="10" max="100" step="5" value="100" oninput="onLotSafetyPctInput(this.value)" /><span class="unit">%</span><button type="button" aria-label="增加 5%" onclick="stepLotSafety(5)">+</button></div>
+              <input type="hidden" id="lot_pool_safety_ratio" value="1.0" />
             </div>
-          </details>
+          </div>
         </div>
       </div>
-      <div class="grid-4" id="lotAdminWindowsGrid" style="margin-bottom:0;"></div>
+      <div class="lot-cards-grid" id="lotAdminWindowsGrid" style="margin-bottom:0;"></div>
     </div>
 
     <div class="card">
       <h3>
-        <span class="h-title">模型池配置 <span class="tip" tabindex="0" data-tip="选中卡片后在下方编辑池参数">?</span></span>
-        <button class="btn btn-tonal btn-sm" onclick="openModal('modalBucket')">新增模型池</button>
+        <span class="h-title">模型池配置 <span class="tip" tabindex="0" data-tip="选中卡片后点右上角编辑池参数">?</span></span>
+        <div class="row-flex">
+          <button type="button" class="btn btn-tonal btn-sm" id="bucketEditBtn" disabled onclick="editSelectedBucket()">编辑</button>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="openModal('modalBucket')">新增</button>
+        </div>
       </h3>
-      <div class="grid-4" id="bucketsGrid" style="margin-bottom:0;"></div>
-      <div class="du-action-bar" id="bucketActionBar" role="toolbar" aria-label="模型池操作">
-        <div class="du-left">
-          <span id="bucketSelText" class="du-sel-text hidden"></span>
-        </div>
-        <div class="du-actions">
-          <button type="button" class="btn btn-tonal btn-sm" id="bucketEditBtn" disabled onclick="editSelectedBucket()">编辑池参数</button>
-        </div>
-      </div>
+      <div class="lot-cards-grid" id="bucketsGrid" style="margin-bottom:0;"></div>
     </div>
 
     <div class="card">
@@ -132,11 +78,11 @@
       </h3>
       <div style="margin-bottom:14px;">
         <div class="muted" style="font-size:0.78rem;margin-bottom:6px;font-weight:600;">本轮 / 今日报名队列</div>
-        <div style="overflow-x:auto;"><table id="lotAppsTable"></table></div>
+        <div id="lotAppsTable" class="lot-fold-list"></div>
       </div>
       <div>
         <div class="muted" style="font-size:0.78rem;margin-bottom:6px;font-weight:600;">今日已发放饭票</div>
-        <div style="overflow-x:auto;"><table id="lotGrantsTable"></table></div>
+        <div id="lotGrantsTable" class="lot-fold-list"></div>
       </div>
     </div>
 
@@ -155,41 +101,16 @@
       <div id="tierRefTable" class="tq-list"></div>
     </div>
 
-    <!-- 外部上游 -->
-    <div class="card">
-      <h3>
-        <span class="h-title">外部上游 <span class="tip" tabindex="0" data-tip="按模型前缀路由到外部兼容上游">?</span></span>
-        <button class="btn btn-tonal btn-sm" onclick="openUpstreamModal()">新增上游</button>
-      </h3>
-      <div id="upstreamsBox" class="muted">加载中...</div>
-      <div class="du-action-bar" id="upstreamActionBar" role="toolbar" aria-label="外部上游操作">
-        <div class="du-left">
-          <span id="upstreamSelText" class="du-sel-text hidden"></span>
-        </div>
-        <div class="du-actions">
-          <button type="button" class="btn btn-tonal btn-sm" data-up-act="refresh" disabled>刷新模型</button>
-          <button type="button" class="btn btn-ghost btn-sm" data-up-act="toggle" id="upToggleBtn" disabled>启用或停用</button>
-          <button type="button" class="btn btn-ghost btn-sm" data-up-act="edit" disabled>编辑</button>
-          <button type="button" class="btn btn-red btn-sm" data-up-act="delete" disabled>删除</button>
-        </div>
-      </div>
-    </div>
     <style>
       #bucketsGrid .bucket-card { cursor: pointer; text-align: center; transition: border-color .18s ease, box-shadow .18s ease; }
       #bucketsGrid .bucket-card .lbl { justify-content: center; }
-      #bucketsGrid .bucket-card:focus-visible, #upstreamsBox .up-row:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
-      #bucketsGrid .bucket-card.selected, #upstreamsBox .up-row.selected {
+      #bucketsGrid .bucket-card:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+      #bucketsGrid .bucket-card.selected {
         border-color: var(--primary-border);
         background: var(--liquid-sheen), var(--primary-soft);
         box-shadow: inset 0 0 0 1px var(--primary-border), inset 0 1.5px 0.5px var(--glass-rim);
       }
-      #upstreamsBox .up-row { cursor: pointer; justify-content: center; text-align: center; border-radius: 14px; transition: border-color .18s ease, background .18s ease; }
-      #upstreamsBox .up-row .up-main { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: center; gap: 4px; }
-      #upstreamsBox .up-row .row-flex { justify-content: center; }
-      #upstreamsBox .up-url { font-size: 0.76rem; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-      #upstreamsBox .up-note { font-size: 0.74rem; display: flex; align-items: center; gap: 2px; }
       #lotAppsTable th, #lotAppsTable td, #lotGrantsTable th, #lotGrantsTable td { text-align: center; vertical-align: middle; }
-      #lotModeOffBtn:disabled { opacity: 0.45; cursor: not-allowed; }
     </style>
   </section>
 

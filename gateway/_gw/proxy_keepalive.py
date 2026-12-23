@@ -18,9 +18,11 @@ __all__ = (
 
 
 async def proxy(request: Request, path: str) -> Response:
-    if path.startswith(("__zy/admin/", "admin/", "upstream/")) and not gw()._is_admin_entry(request):
+    # Registered gateway routes run first. Unmatched internal paths never need an upstream.
+    if path.startswith("__zy/") or (
+        path.startswith(("admin/", "upstream/")) and not gw()._is_admin_entry(request)
+    ):
         return gw().admin_auth.missing()
-    assert gw()._client is not None
     gw()._stats["requests"] += 1
 
     body = await request.body()
@@ -66,6 +68,7 @@ async def proxy(request: Request, path: str) -> Response:
             return gw().RedirectResponse(url="/login", status_code=302)
         return gw().JSONResponse({"error": "not found"}, status_code=404)
 
+    assert gw()._client is not None
     wants_stream = is_gemini_stream
     if is_chat and body:
         try:

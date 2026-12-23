@@ -97,3 +97,9 @@
   @media (prefers-reduced-motion: reduce) {
     .arena-prob-big.pulse-up, .arena-prob-big.pulse-down { animation: none; }
   }
+
+  /* ==================== 博弈台胜率框：全居中对称 + 底部指标均匀分布 ==================== */
+  .arena-prob-box { align-items: center; text-align: center; }
+  .arena-prob-box .arena-meta { justify-content: center; text-align: center; width: 100%; }
+  .arena-prob-box .arena-prob-row { justify-content: center; text-align: center; width: 100%; }
+  .arena-prob-box .arena-kv { width: 100%; justify-content: space-evenly; align-items: center; text-align: center; }

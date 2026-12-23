@@ -2,7 +2,6 @@
       <section id="p-page-connect" class="p-page">
         <div class="p-page-head">
           <h2>酒馆接入</h2>
-          <span class="muted" style="font-size:0.79rem;">SillyTavern · OpenAI 兼容</span>
         </div>
 
         <section class="card">
@@ -12,7 +11,6 @@
                 <svg viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
                 <span>Base URL</span>
               </div>
-              <button class="btn btn-tonal btn-sm" type="button" onclick="copyText(document.getElementById('oaiBaseUrl').textContent, '已复制 OpenAI Base URL')">复制地址</button>
             </div>
             <div class="endpoint-click" onclick="copyText(document.getElementById('oaiBaseUrl').textContent, '已复制 OpenAI 兼容接口地址')" title="点击复制接口地址">
               <div class="ep-url mono tnum" id="heroEndpointDisplay">--</div>
@@ -34,14 +32,14 @@
                 <div class="muted tnum" id="userMeta"></div>
               </div>
               <div style="display:flex; gap:6px; flex-wrap:wrap;">
-                <button class="btn btn-ghost btn-sm" type="button" onclick="toggleKeyMask()">显示 / 隐藏</button>
-                <button class="btn btn-tonal btn-sm" type="button" onclick="copyText(STATE.rawKey, '已复制个人 API Key')">复制 Key</button>
-                <button class="btn btn-danger btn-sm" type="button" onclick="rotateKey()">重置 Key</button>
+                <button class="btn btn-ghost btn-sm" type="button" id="keyToggleBtn" onclick="toggleKeyMask()">显示 / 隐藏</button>
+                <button class="btn btn-tonal btn-sm" type="button" id="keyCopyBtn" onclick="copyText(STATE.rawKey, '已复制个人 API Key')">复制 Key</button>
+                <button class="btn btn-tonal btn-sm" type="button" id="keyRegenBtn" onclick="regenerateKey()">重新生成</button>
               </div>
             </div>
             <div class="code-bar mono">
               <span class="code-txt" id="myKeyDisplay">sk-••••••••</span>
-              <span class="badge b-primary">隐私隔离</span>
+              <span class="badge b-primary" id="keyStatusBadge">隐私隔离</span>
             </div>
           </div>
 

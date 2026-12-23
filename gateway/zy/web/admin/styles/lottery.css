@@ -95,3 +95,15 @@
   .lot-seed-sum b { font-size: 0.86rem; font-variant-numeric: tabular-nums; }
   .lot-seed-sum span { font-size: 0.66rem; color: var(--muted); }
 
+  /* ==================== 四锅窗口 / 桶位卡片：每行最多 3 卡居中换行 ==================== */
+  .lot-cards-grid { display: flex; flex-wrap: wrap; justify-content: center; gap: 11px; }
+  .lot-cards-grid > .kpi { flex: 0 1 calc((100% - 22px) / 3); min-width: 225px; max-width: 340px; box-sizing: border-box; }
+  @media (max-width: 768px) {
+    .lot-cards-grid > .kpi { flex: 1 1 calc(50% - 6px); min-width: 145px; max-width: none; }
+  }
+  @media (max-width: 420px) {
+    .lot-cards-grid > .kpi { flex: 1 1 100%; }
+  }
+  /* 配额上限：分段器与标题双端居中 */
+  .tq-seg { margin: 0 auto 10px; }
+  .tq-pool-stat, .tq-sub-head { text-align: center; }

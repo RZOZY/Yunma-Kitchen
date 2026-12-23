@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from gateway.zy import backup_mgr, token_crypto
+from gateway.zy import backup_mgr, discord_auth, token_crypto
 from gateway.zy.buckets import is_model_allowed, normalize_base_model, resolve_bucket
 from gateway.zy.db import ZyStore
 from gateway.zy.time_utils import pt_date_key, seconds_until_pt_midnight
@@ -122,6 +122,63 @@ def test_default_buckets_and_model_matching(tmp_path: Path) -> None:
     assert is_model_allowed("pg-gemini-4-carbon-high", ["pg-gemini-4-carbon"], buckets) is True
     assert is_model_allowed("pg-gemini-4-neon-low", ["pg-gemini-4-carbon"], buckets) is False
     assert is_model_allowed("gemini-4-carbon-high", ["gemini-4-carbon"], buckets) is True
+
+
+def test_site_announcement_default_and_migration(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("SITE_MAINTENANCE_CLOSED", "1")
+    store = ZyStore(tmp_path / "egg.db")
+    assert store.get_setting("site_announcement", "missing") == ""
+    assert store.pick_active_announcement() is None
+
+    for legacy in (
+        "欢迎来到雲妈小锅饭！请通过 Discord 验证目标服务器成员身份领取专属 Key，每日北京时间 15:00 或 16:00 自动刷新。",
+        "欢迎来到雲妈小锅饭！请通过 Discord 验证目标服务器成员身份领取专属 Key，每日太平洋时间 00:00 自动刷新。",
+        "欢迎来到公益站！请通过 Discord 验证目标服务器成员身份领取专属 Key。",
+    ):
+        store.set_settings({"site_announcement": legacy})
+        store._init_db()
+        assert store.get_setting("site_announcement", "missing") == ""
+        assert store.pick_active_announcement() is None
+
+    with closing(sqlite3.connect(store.db_path)) as conn:
+        query = "SELECT updated_at FROM system_settings WHERE key='site_announcement'"
+        migrated_at = conn.execute(query).fetchone()
+        store._init_db()
+        assert conn.execute(query).fetchone() == migrated_at
+
+    custom = "今日维护，恢复时间另行通知。"
+    store.set_settings({"site_announcement": custom})
+    store._init_db()
+    assert store.pick_active_announcement()["text"] == custom
+    assert store.is_maintenance_closed()
+
+
+def test_appeal_and_lottery_activity_avatars(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("SITE_MAINTENANCE_CLOSED", "1")
+    store = ZyStore(tmp_path / "egg.db")
+    store.issue_or_get_discord_key(discord_id="1001", username="alice", avatar="a_abc123")
+    now = time.time()
+    day = pt_date_key(now)
+    # Records can outlive the corresponding Discord user.
+    avatars = {"1001": "a_abc123", "1002": ""}
+    with closing(store._connect()) as conn, conn:
+        for did in avatars:
+            conn.execute("INSERT INTO penalty_appeals (discord_id, user_reason) VALUES (?, 'Review')", (did,))
+            conn.execute("""
+                INSERT INTO lottery_applications (pt_date, window_idx, discord_id, bucket_id, requested_quota, status)
+                VALUES (?, 1, ?, 'pg-gemini-4-carbon', 10, 'won')
+            """, (day, did))
+            conn.execute("""
+                INSERT INTO quota_grants (pt_date, window_idx, discord_id, bucket_id, granted_quota)
+                VALUES (?, 1, ?, 'pg-gemini-4-carbon', 10)
+            """, (day, did))
+
+    activity = store.get_admin_lottery_activity(now=now)
+    for rows in (store.list_penalty_appeals(), activity["today_applications"], activity["today_grants"]):
+        assert {row["discord_id"]: row["avatar"] for row in rows} == avatars
+        for row in rows:
+            did = row["discord_id"]
+            assert row["avatar_url"] == discord_auth.build_discord_avatar_url(did, avatars[did])
 
 
 def test_init_db_retires_pg_general(tmp_path: Path) -> None:

@@ -12,13 +12,6 @@ from .context import RouteContext
 def register_routes(router: APIRouter, deps: RouteContext) -> None:
     # ------------------------------------------------------------------ Native Upstream Account Pool
 
-    def _up_headers() -> dict[str, str]:
-        hdrs: dict[str, str] = {"X-Relay-Source": "yunma-kitchen"}
-        tok = deps.get_upstream_admin_token()
-        if tok:
-            hdrs["Authorization"] = f"Bearer {tok}"
-        return hdrs
-
     @router.get("/__zy/admin/pool-capacity")
     @router.put("/__zy/admin/pool-capacity")
     async def admin_pool_capacity(request: Request) -> Response:
@@ -39,7 +32,7 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         try:
             response = await client.request(
                 request.method, f"{deps.get_upstream_url().rstrip('/')}/rotation/capacity",
-                headers=_up_headers(), json=payload, timeout=20.0,
+                headers=deps.upstream_headers(), json=payload, timeout=20.0,
             )
             result = response.json()
         except (routes.httpx.HTTPError, ValueError, TimeoutError):
@@ -67,12 +60,12 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         try:
             r_acc = await client.get(
                 f"{deps.get_upstream_url().rstrip('/')}/api/accounts",
-                headers=_up_headers(),
+                headers=deps.upstream_headers(),
                 timeout=5.0,
             )
             r_rot = await client.get(
                 f"{deps.get_upstream_url().rstrip('/')}/rotation",
-                headers=_up_headers(),
+                headers=deps.upstream_headers(),
                 timeout=5.0,
             )
             accounts = r_acc.json() if r_acc.status_code == 200 else []
@@ -135,7 +128,7 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         try:
             r = await client.post(
                 f"{deps.get_upstream_url().rstrip('/')}/api/accounts/probe-import",
-                headers=_up_headers(),
+                headers=deps.upstream_headers(),
                 json=up_payload,
                 timeout=35.0,
             )
@@ -161,7 +154,7 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         base = deps.get_upstream_url().rstrip("/")
         try:
             response = await client.post(
-                f"{base}/api/accounts/probe-pong", headers=_up_headers(), json=body, timeout=90.0,
+                f"{base}/api/accounts/probe-pong", headers=deps.upstream_headers(), json=body, timeout=90.0,
             )
             return routes.JSONResponse(response.json(), status_code=response.status_code)
         except (routes.httpx.HTTPError, ValueError, TimeoutError):
@@ -180,15 +173,15 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         base = deps.get_upstream_url().rstrip("/")
         try:
             if action == "toggle":
-                r = await client.post(f"{base}/api/accounts/{account_id}/toggle", headers=_up_headers(), timeout=10.0)
+                r = await client.post(f"{base}/api/accounts/{account_id}/toggle", headers=deps.upstream_headers(), timeout=10.0)
             elif action == "probe_pong":
                 r = await client.post(
-                    f"{base}/api/accounts/{account_id}/probe-pong", headers=_up_headers(), timeout=45.0,
+                    f"{base}/api/accounts/{account_id}/probe-pong", headers=deps.upstream_headers(), timeout=45.0,
                 )
             elif action == "detect_tier":
-                r = await client.post(f"{base}/api/accounts/{account_id}/detect-tier", headers=_up_headers(), timeout=20.0)
+                r = await client.post(f"{base}/api/accounts/{account_id}/detect-tier", headers=deps.upstream_headers(), timeout=20.0)
             elif action == "rotate_cookies":
-                r = await client.post(f"{base}/api/accounts/{account_id}/rotate-cookies", headers=_up_headers(), timeout=20.0)
+                r = await client.post(f"{base}/api/accounts/{account_id}/rotate-cookies", headers=deps.upstream_headers(), timeout=20.0)
             elif action in {"clear_cooldown", "unlock_verification", "clear_emergency_stop"}:
                 payload = {"account_id": account_id}
                 if action == "unlock_verification":
@@ -199,12 +192,12 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
                     payload["model"] = body["model"]
                 r = await client.post(
                     f"{base}/api/rotation/clear-cooldown",
-                    headers=_up_headers(),
+                    headers=deps.upstream_headers(),
                     json=payload,
                     timeout=10.0,
                 )
             elif action == "delete":
-                r = await client.delete(f"{base}/api/accounts/{account_id}", headers=_up_headers(), timeout=10.0)
+                r = await client.delete(f"{base}/api/accounts/{account_id}", headers=deps.upstream_headers(), timeout=10.0)
                 if 200 <= r.status_code < 300:
                     clean_id = account_id.removesuffix(".json")
                     peer = routes.get_store().peer
@@ -284,7 +277,7 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         try:
             r = await client.post(
                 f"{deps.get_upstream_url().rstrip('/')}/api/accounts/probe-import",
-                headers=_up_headers(),
+                headers=deps.upstream_headers(),
                 json=up_payload,
                 timeout=40.0,
             )
@@ -318,34 +311,20 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         await ws.close(code=4410)
 
     @router.get("/__zy/admin/tier-reference")
-    async def admin_tier_reference(request: Request) -> Any:
+    async def admin_tier_reference(request: Request, refresh: bool = False) -> Any:
         deny = deps.require_admin_api(request)
         if deny is not None:
             return deny
-        matrix = await deps.fetch_upstream_matrix()
+        store = routes.get_store()
+        cached = await deps.tier_reference(store, refresh=refresh)
+        matrix = cached.matrix
         # 100% aligned with GGGateway ModelQuotaStore & standardized pg-<upstreamModel> 1:1 entries
         live_rows: list[dict[str, Any]] = [
             {"model_id": "pg-gemini-4-carbon", "upstream_id": "gemini-4-carbon", "family": "pg-gemini-4-carbon", "thinking_levels": "low / medium / high", "min_tier": "Ultra (付费)", "free": "—", "plus": "—", "pro": "—", "ultra": "150 次 / 20M tok"},
             {"model_id": "pg-gemini-4-neon", "upstream_id": "gemini-4-neon", "family": "pg-gemini-4-neon", "thinking_levels": "low / medium / high / xhigh", "min_tier": "Pro+ (付费)", "free": "—", "plus": "—", "pro": "50 次 / 15M tok", "ultra": "100 次 / 15M tok"},
             {"model_id": "pg-gemini-3.1-pro-preview", "upstream_id": "gemini-3.1-pro-preview", "family": "pg-gemini-3.1-pro-preview", "thinking_levels": "low / medium / high", "min_tier": "Pro+", "free": "—", "plus": "—", "pro": "50 次 / 13M tok", "ultra": "100 次 / 16M tok"},
         ]
-        # Probe live discovered models from upstream /v1beta/models to mark live availability
-        live_ids: set[str] = set()
-        client = deps.get_http_client()
-        if client is not None:
-            try:
-                r = await client.get(
-                    f"{deps.get_upstream_url().rstrip('/')}/v1beta/models",
-                    headers=_up_headers(),
-                    timeout=5.0,
-                )
-                if r.status_code == 200:
-                    for item in (r.json() or {}).get("models") or []:
-                        raw_n = str(item.get("name") or "").removeprefix("models/")
-                        if raw_n and not raw_n.startswith(("抗截断-", "流式扛截断-")):
-                            live_ids.add(routes.normalize_base_model(raw_n))
-            except Exception:
-                pass
+        live_ids = cached.live_ids
         account_tier_counts = {"Ultra": 0, "Pro": 0, "Free": 0}
         for account in (matrix or {}).get("accounts") or []:
             if not isinstance(account, dict) or not account.get("enabled", True):
@@ -361,121 +340,15 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
                 k: {"text": row[k.lower()], "available": row[k.lower()] != "—"}
                 for k in tiers
             }
-        live_ids.intersection_update(row["upstream_id"] for row in live_rows)
+        live_count = sum(row["live_discovered"] is True for row in live_rows)
         return {
             "account_tier_counts": account_tier_counts,
-            "buckets": routes.get_store().list_buckets(),
-            "tier_quotas": (matrix or {}).get("tier_quotas") or {},
-            "live_model_count": len(live_ids),
+            "buckets": store.list_buckets(),
+            "upstream_caps": store._load_cached_upstream_caps(),
+            "tier_quotas": matrix.get("tier_quotas") or {},
+            "live_model_count": live_count,
             "reference_rows": live_rows,
         }
-
-    # ------------------------------------------------------------------ Native Independent Upstreams (赠金 / 外部 API)
-
-    async def _proxy_upstreams_req(
-        request: Request, method: str, path: str, *, json_body: Any = None, timeout: float = 15.0
-    ) -> Response:
-        deny = deps.require_admin_api(request)
-        if deny is not None:
-            return deny
-        client = deps.get_http_client()
-        if client is None:
-            return routes.JSONResponse({"detail": "client not ready"}, status_code=503)
-        try:
-            r = await client.request(
-                method,
-                f"{deps.get_upstream_url().rstrip('/')}{path}",
-                headers=_up_headers(),
-                json=json_body,
-                timeout=timeout,
-            )
-            data = r.json() if r.content else {"ok": r.status_code < 400}
-            return routes.JSONResponse(data, status_code=r.status_code)
-        except Exception as exc:
-            return routes.JSONResponse({"detail": f"独立上游请求失败: {exc}"}, status_code=502)
-
-    @router.get("/__zy/admin/upstreams")
-    async def admin_list_upstreams(request: Request) -> Response:
-        return await _proxy_upstreams_req(request, "GET", "/api/upstreams")
-
-    async def _sync_upstream_flclash_pin(body: Any) -> None:
-        """If an independent upstream binds `outbound_mode == 'flclash'` + `flclash_group`, pin its host in FlClash rules."""
-        if not isinstance(body, dict):
-            return
-        if str(body.get("outbound_mode") or "").strip().lower() != "flclash":
-            return
-        grp = str(body.get("flclash_group") or "").strip()
-        burl = str(body.get("base_url") or "").strip()
-        if not grp or "://" not in burl:
-            return
-        host = burl.split("://", 1)[1].split("/", 1)[0].split(":", 1)[0].strip().lower()
-        if not host or host in ("127.0.0.1", "localhost"):
-            return
-        cur_rules = routes.mihomo_mgr.load_override_rules()
-        filtered = [r for r in cur_rules if not r.lower().startswith(f"domain,{host},")]
-        new_rule = f"DOMAIN,{host},{grp}"
-        if [new_rule, *filtered] != cur_rules:
-            client = deps.get_http_client()
-            if client is not None:
-                try:
-                    await routes.mihomo_mgr.update_override_rules_and_reload(client, [new_rule, *filtered])
-                except Exception:
-                    routes.mihomo_mgr.save_override_rules([new_rule, *filtered])
-
-    @router.post("/__zy/admin/upstreams")
-    async def admin_create_upstream(request: Request) -> Response:
-        body = await request.json()
-        resp = await _proxy_upstreams_req(request, "POST", "/api/upstreams", json_body=body, timeout=25.0)
-        if resp.status_code < 400:
-            await _sync_upstream_flclash_pin(body)
-        return resp
-
-    @router.put("/__zy/admin/upstreams/{upstream_id}")
-    async def admin_update_upstream(request: Request, upstream_id: str) -> Response:
-        body = await request.json()
-        resp = await _proxy_upstreams_req(request, "PUT", f"/api/upstreams/{routes.quote(upstream_id, safe='')}", json_body=body, timeout=25.0)
-        if resp.status_code < 400:
-            await _sync_upstream_flclash_pin(body)
-        return resp
-
-    @router.delete("/__zy/admin/upstreams/{upstream_id}")
-    async def admin_delete_upstream(request: Request, upstream_id: str) -> Response:
-        return await _proxy_upstreams_req(request, "DELETE", f"/api/upstreams/{routes.quote(upstream_id, safe='')}")
-
-    @router.post("/__zy/admin/upstreams/{upstream_id}/refresh")
-    async def admin_refresh_upstream(request: Request, upstream_id: str) -> Response:
-        return await _proxy_upstreams_req(request, "POST", f"/api/upstreams/{routes.quote(upstream_id, safe='')}/refresh", timeout=25.0)
-
-    # ------------------------------------------------------------------ Ops & Migration Backup
-
-    @router.get("/__zy/admin/ops/logs")
-    async def admin_ops_logs(request: Request, component: str = "gateway", lines: int = 120, node: str = "") -> Any:
-        if deny := deps.require_admin_api(request):
-            return deny
-        peer = routes.get_store().peer
-        component = component.strip().lower()
-        if component not in routes.vps_monitor.LOG_COMPONENTS:
-            return routes.JSONResponse({"detail": "未知的日志组件"}, status_code=400)
-        if not node or node == peer.config.node_id:
-            content = await routes.asyncio.to_thread(routes.vps_monitor.tail_component_log, component, lines, root=peer.root)
-            return {"component": component, "node": peer.config.node_id, "content": content}
-        if peer.enabled:
-            try:
-                data = await peer.fetch_remote_ops_logs(component, lines=lines)
-                if node == data["node"]:
-                    return data
-            except (ValueError, routes.httpx.HTTPError, TimeoutError, KeyError):
-                return routes.JSONResponse({"detail": "对端日志暂不可用"}, status_code=502)
-        return routes.JSONResponse({"detail": "未知的节点"}, status_code=404)
-
-    @router.post("/__zy/admin/ops/restart")
-    async def admin_ops_restart(request: Request) -> Any:
-        deny = deps.require_admin_api(request)
-        if deny is not None:
-            return deny
-        body = await request.json()
-        ok, msg = routes.vps_monitor.restart_systemd_service(str((body or {}).get("component") or ""))
-        return routes.JSONResponse({"ok": ok, "message": msg}, status_code=200 if ok else 400)
 
     @router.get("/__zy/admin/backup/export")
     async def admin_backup_export(request: Request) -> Response:
