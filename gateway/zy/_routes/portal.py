@@ -123,9 +123,11 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         did = user["discord_id"]
         identity = {k: user[k] for k in ("discord_id", "username", "global_name", "avatar", "is_admin",
                                           "user_state", "is_banned", "penalty_stacks")}
-        identity["avatar_url"] = routes.discord_auth.build_discord_avatar_url(did, user["avatar"])
+        notice = store.standing_notice(did)
+        identity.update({k: notice[k] for k in ("application_frozen", "penalty_stacks", "code_strike_count") if k in notice})
         if user["is_banned"]:
-            return {"logged_in": True, "user_state": "banned", "user": identity, "ban_info": user["ban_info"]}
+            return {"logged_in": True, "user_state": "banned", "standing_notice": notice,
+                    "user": identity, "ban_info": user["ban_info"]}
         key_row = store.get_discord_key(did)
         if not key_row:
             user, key_row = store.issue_or_get_discord_key(
@@ -140,6 +142,7 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         if not store.has_complete_upstream_caps():
             await deps.fetch_upstream_matrix()
         return {
+            "standing_notice": notice,
             "logged_in": True,
             "user_state": user["user_state"],
             "ban_info": store.ban_info(user),
@@ -151,7 +154,7 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
                 "roles": user["roles"],
                 "tier_id": user["tier_id"],
                 "tier_name": tier.get("name", user["tier_id"]),
-                "application_frozen": user.get("application_frozen", False),
+                "application_frozen": notice.get("application_frozen", False),
                 "freeze_reason": user.get("freeze_reason", ""),
                 "daily_loss_streak": user.get("daily_loss_streak", 0),
             },
@@ -178,6 +181,7 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         except ValueError as exc:
             return routes.JSONResponse({"detail": str(exc)}, status_code=400)
 
+    @router.get("/api/portal/lottery/state")
     @router.get("/api/portal/lottery")
     async def portal_get_lottery(request: Request) -> Any:
         user, deny = await deps.require_portal_user(request)
@@ -199,25 +203,14 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
                                               sim_bucket=sim_bucket.strip(), sim_quota=sim_quota)
         return routes.JSONResponse(data, headers={"Cache-Control": "private, no-store"})
 
+    @router.get("/api/portal/avatar/{avatar}")
     @router.get("/api/portal/lottery/arena/avatar/{avatar}")
     async def portal_arena_avatar(request: Request, avatar: str):
         user, deny = await deps.require_portal_user(request)
         if deny is not None or user is None:
             return deny
-        client = deps.get_http_client()
-        if client is None or not routes.re.fullmatch(r"(?:a_)?[0-9a-f]{32}", avatar):
-            return routes.Response(status_code=404)
-        url = routes.get_store().arena_avatar_url(avatar)
-        if url:
-            try:
-                image = await client.get(url, timeout=4, follow_redirects=False)
-                mime = image.headers.get("content-type", "").split(";")[0]
-                if image.status_code == 200 and mime in {"image/png", "image/webp", "image/gif", "image/jpeg"}:
-                    return routes.Response(image.content, media_type=mime, headers={
-                        "Cache-Control": "private, max-age=3600", "X-Content-Type-Options": "nosniff"})
-            except routes.httpx.HTTPError:
-                pass
-        return routes.Response(status_code=404)
+        from ..identity import avatar_response
+        return await avatar_response(routes.get_store(), deps.get_http_client(), avatar)
 
     @router.post("/api/portal/lottery/apply")
     async def portal_lottery_apply(request: Request) -> Any:
@@ -261,6 +254,7 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         store = routes.get_store()
         try:
             res = store.release_active_grant(user["discord_id"])
+            store.peer.schedule_notify()
             return {**res, "lottery": store.get_portal_lottery_state(user["discord_id"])}
         except ValueError as exc:
             return routes.JSONResponse({"ok": False, "message": str(exc)}, status_code=400)

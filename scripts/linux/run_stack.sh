@@ -1,10 +1,30 @@
 #!/usr/bin/env bash
-# Native stack for containers without an init/service manager.
+# Native launcher and systemd entry point.
 set -euo pipefail
 umask 077
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SCRIPT="$ROOT_DIR/scripts/linux/run_stack.sh"
 cd "$ROOT_DIR"
+systemd_managed() {
+  [[ -d /run/systemd/system && -f /etc/systemd/system/yunma-kitchen.target ]] &&
+    systemctl is-enabled yunma-kitchen.target >/dev/null 2>&1
+}
+
+control() {
+  if (( EUID )); then sudo -n /usr/bin/systemctl "$@"; else systemctl "$@"; fi
+}
+
+cmd=${1:-status}
+if [[ ${YUNMA_SYSTEMD_INTERNAL:-0} != 1 ]] && systemd_managed; then
+  case "$cmd" in
+    start|restart) control "$cmd" yunma-kitchen.target; cmd=systemd-wait ;;
+    stop) control stop yunma-kitchen.target; exit ;;
+    reload-app) control restart yunma-aistudio.service yunma-gateway.service; exit ;;
+    status) cmd=systemd-status ;;
+  esac
+  set -- "$cmd" "${@:2}"
+fi
+
 DATA_OWNER="$(stat -c '%U' "$ROOT_DIR/data" 2>/dev/null || true)"
 if [[ $(id -u) == 0 && -n "$DATA_OWNER" && "$DATA_OWNER" != root ]] && id "$DATA_OWNER" &>/dev/null; then
   if [[ -f .env && ! -L .env && $(stat -c %u .env) == 0 ]]; then
@@ -44,6 +64,7 @@ export AISTUDIO_ROTATOR_STATE_FILE="$AISTUDIO_DATA_DIR/rotator_state.json"
 export AISTUDIO_CONFIG_FILE="$AISTUDIO_DATA_DIR/config.yaml"
 export AISTUDIO_PORT="${AISTUDIO_PORT:-8080}" AISTUDIO_HOST=127.0.0.1
 export GATEWAY_PORT="${GATEWAY_PORT:-3001}" GATEWAY_HOST=127.0.0.1
+export GATEWAY_GRACE="${GATEWAY_GRACE:-60}"
 export GATEWAY_UPSTREAM="http://127.0.0.1:$AISTUDIO_PORT"
 export GOMEMLIMIT="${GOMEMLIMIT:-48MiB}"
 PY="$ROOT_DIR/.venv/bin/python"
@@ -103,9 +124,10 @@ enabled() {
   case "$1" in
     mihomo) [[ -x "$ROOT_DIR/bin/mihomo" ]] ;;
     aistudio) [[ -f "$ROOT_DIR/aistudio-api/main.py" ]] ;;
-    gateway) return 0 ;;
+    gateway|watchdog) return 0 ;;
     cloudflared) [[ -x "$ROOT_DIR/bin/cloudflared" && "$MODE" == *Tunnel ]] && ! tunnel_standby ;;
     cloudflared_peer) [[ -x "$ROOT_DIR/bin/cloudflared" && -n ${CLOUDFLARE_PEER_TUNNEL_TOKEN:-} ]] ;;
+    *) return 1 ;;
   esac
 }
 
@@ -131,18 +153,23 @@ running() {
 record_pid() {
   local name=$1 pid=$2 tick
   tick=$(process_tick "$pid") || return 1
-  echo "$tick" > "$PID_DIR/$name.tick"
-  echo "$pid" > "$PID_DIR/$name.pid"
+  echo "$tick" > "$PID_DIR/$name.tick.$$" && mv -f "$PID_DIR/$name.tick.$$" "$PID_DIR/$name.tick" &&
+    echo "$pid" > "$PID_DIR/$name.pid.$$" && mv -f "$PID_DIR/$name.pid.$$" "$PID_DIR/$name.pid"
 }
 
 start_one() {
   local name=$1
   local -a command
   enabled "$name" || return 0
-  running "$name" && return 0
+  if [[ $cmd != systemd-run-unit ]]; then running "$name" && return 0; fi
   case "$name" in
     mihomo) command=("$ROOT_DIR/bin/mihomo" -d "$EGG_DATA_DIR/mihomo") ;;
     aistudio)
+      if [[ $cmd == systemd-run-unit ]]; then
+        cd "$ROOT_DIR/aistudio-api"
+        record_pid aistudio "$$"
+        exec "$AI_PY" main.py server --port "$AISTUDIO_PORT"
+      fi
       command=(bash -c 'cd "$1" && exec "$2" main.py server --port "$3"' _ "$ROOT_DIR/aistudio-api" "$AI_PY" "$AISTUDIO_PORT")
       ;;
     gateway)
@@ -169,8 +196,12 @@ start_one() {
       fi
       ;;
   esac
+  if [[ $cmd == systemd-run-unit ]]; then
+    record_pid "$name" "$$"
+    exec "${command[@]}"
+  fi
   # Neither the CLI lock nor the watchdog lock may follow a long-lived child.
-  nohup "${command[@]}" 8>&- 9>&- </dev/null >> "$LOG_DIR/$name.log" 2>&1 &
+  nohup "${command[@]}" 6>&- 8>&- 9>&- </dev/null >> "$LOG_DIR/$name.log" 2>&1 &
   local pid=$!
   started[$name]=$SECONDS
   failures[$name]=0
@@ -252,7 +283,30 @@ backup_if_due() (
   fi
 )
 
+unit() { echo "yunma-${1//_/-}.service"; }
+
+main_pid() {
+  systemctl show -p MainPID --value "$(unit "$1")"
+}
+
+sync_pid() {
+  local name=$1 pid
+  pid=$(main_pid "$name") || return 1
+  [[ $pid =~ ^[1-9][0-9]*$ && $pid != 1 ]] || return 1
+  if ! running "$name" || [[ $(<"$PID_DIR/$name.pid") != "$pid" ]]; then
+    record_pid "$name" "$pid" || return 1
+  fi
+  if [[ ${last_pid[$name]:-} != "$pid" ]]; then
+    last_pid[$name]=$pid
+    started[$name]=$SECONDS
+    failures[$name]=0
+  fi
+}
+
 watchdog() {
+  local managed=0
+  local -A last_pid=()
+  if [[ ${YUNMA_SYSTEMD_MANAGED:-0} == 1 ]] || systemd_managed; then managed=1; fi
   exec 9>"$PID_DIR/watchdog.lock"
   flock -n 9 || exit 0
   local name interval threshold sleeper next_maintenance=0 stopping=0
@@ -267,15 +321,31 @@ watchdog() {
   set +e
   while (( !stopping )); do
     interval=$((SECONDS+5))
-    if tunnel_standby && running cloudflared; then
+    if (( managed )) && tunnel_standby; then
+      if systemctl is-active --quiet yunma-cloudflared.service; then
+        control stop yunma-cloudflared.service
+      fi
+    elif tunnel_standby && running cloudflared; then
       echo "[standby] parking public cloudflared (primary node active)"
       stop_one cloudflared || true
+    fi
+    if (( !managed )); then
+      exec 6>"$PID_DIR/reload.lock"
+      flock 6
     fi
     for name in "${components[@]}"; do
       (( stopping )) && break
       enabled "$name" || continue
-      if ! running "$name"; then
-        # One attempt per cycle bounds even instant failures to four starts/minute.
+      if (( managed )); then
+        if ! sync_pid "$name"; then
+          if [[ $name == cloudflared ]] && ! systemctl is-failed --quiet "$(unit "$name")"; then
+            control start "$(unit "$name")"
+          else
+            control restart "$(unit "$name")"
+          fi
+          continue
+        fi
+      elif ! running "$name"; then
         start_one "$name"
         continue
       fi
@@ -289,10 +359,15 @@ watchdog() {
       failures[$name]=$((failures[$name]+1))
       echo "[health] $name HTTP 000 (${failures[$name]}/$threshold)"
       if (( failures[$name] >= threshold && !stopping )); then
-        stop_one "$name" && (( !stopping )) && start_one "$name"
+        if (( managed )); then
+          control restart "$(unit "$name")"
+        else
+          stop_one "$name" && (( !stopping )) && start_one "$name"
+        fi
       fi
     done
     (( stopping )) && break
+    exec 6>&-
     publish_quick_url
     if (( SECONDS >= next_maintenance )); then
       next_maintenance=$((SECONDS+600))
@@ -308,12 +383,16 @@ watchdog() {
   done
 }
 
-start_stack() {
-  local name i
+prepare_data() {
   mkdir -p "$AISTUDIO_DATA_DIR" "$EGG_DATA_DIR/mihomo"
   if [[ ! -f "$AISTUDIO_CONFIG_FILE" && -f "$ROOT_DIR/aistudio-api/config.yaml" ]]; then
     cp "$ROOT_DIR/aistudio-api/config.yaml" "$AISTUDIO_CONFIG_FILE"
   fi
+}
+
+start_stack() {
+  local name i
+  prepare_data
   if [[ $MODE == "Named Tunnel" ]]; then
     rm -f "$URL_FILE" "$PID_DIR/quick.offset"
   fi
@@ -346,18 +425,83 @@ stop_stack() {
   exec 9>&-
 }
 
-cmd=${1:-status}
-if [[ $cmd != watchdog ]]; then
-  exec 8>"$PID_DIR/stack.lock"
-  flock -w 120 8 || { echo "Stack operation already in progress" >&2; exit 1; }
-fi
+check_units() {
+  local name code failed=0
+  for name in "${components[@]}" watchdog; do
+    if ! enabled "$name"; then
+      if [[ $name == cloudflared && $MODE == "Configuration error" ]]; then failed=1; fi
+      continue
+    fi
+    if ! running "$name" || [[ $(<"$PID_DIR/$name.pid") != "$(main_pid "$name")" ]]; then
+      failed=1
+    elif [[ $1 == health && $name != watchdog ]]; then
+      code=$(probe "$name")
+      [[ $code =~ ^[234][0-9][0-9]$ ]] || failed=1
+    fi
+  done
+  return "$failed"
+}
+
+case "$cmd" in
+  systemd-run-unit|systemd-check-enabled|systemd-cleanup-pid)
+    name=${2:-}
+    case "$name" in mihomo|aistudio|gateway|cloudflared|cloudflared_peer|watchdog) ;; *) exit 2 ;; esac
+    if [[ $cmd == systemd-cleanup-pid ]]; then
+      running "$name" || rm -f "$PID_DIR/$name.pid" "$PID_DIR/$name.tick"
+      exit 0
+    fi
+    resolve_tunnel
+    if [[ $cmd == systemd-check-enabled ]]; then enabled "$name"; exit; fi
+    enabled "$name" || exit 0
+    # A daemon invoking this CLI later must go through the public bridge.
+    unset YUNMA_SYSTEMD_INTERNAL
+    exec >>"$LOG_DIR/$name.log" 2>&1
+    case "$name" in
+      watchdog) watchdog; exit ;;
+      mihomo) mkdir -p "$EGG_DATA_DIR/mihomo" ;;
+      aistudio) prepare_data ;;
+    esac
+    start_one "$name"
+    exit ;;
+  systemd-wait|systemd-status|systemd-verify|watchdog) ;;
+  *)
+    exec 8>"$PID_DIR/stack.lock"
+    flock -w 120 8 || { echo "Stack operation already in progress" >&2; exit 1; } ;;
+esac
 if [[ $cmd != stop ]]; then resolve_tunnel; fi
 case "$cmd" in
   start) start_stack ;;
   watchdog) watchdog ;;
   stop) stop_stack ;;
   restart) stop_stack; start_stack ;;
-  status)
+  reload-app)
+    exec 6>"$PID_DIR/reload.lock"
+    flock -w 60 6
+    stop_one gateway
+    stop_one aistudio
+    prepare_data
+    start_one aistudio
+    start_one gateway ;;
+  status|systemd-status|systemd-wait|systemd-verify)
+    result=0
+    if [[ $cmd != status ]]; then
+      components=(mihomo aistudio gateway cloudflared cloudflared_peer)
+      echo "Mode: systemd (yunma-kitchen.target)"
+      if [[ $cmd == systemd-wait || $cmd == systemd-verify ]]; then
+        deadline=$((SECONDS+10))
+        level=pid
+        if [[ $cmd == systemd-verify ]]; then deadline=$((SECONDS+60)); level=health; fi
+        until check_units "$level"; do
+          if (( SECONDS >= deadline )); then
+            echo "Timed out waiting for systemd $level checks" >&2
+            result=1
+            break
+          fi
+          sleep 0.25
+        done
+      fi
+      systemctl show yunma-aistudio.service -p MemoryCurrent -p MemoryHigh -p MemorySwapCurrent
+    fi
     echo "Tunnel: $MODE"
     for name in "${components[@]}" watchdog; do
       if running "$name"; then
@@ -367,6 +511,7 @@ case "$cmd" in
       fi
       if [[ $name != watchdog ]]; then echo "  ${urls[$name]} HTTP $(probe "$name")"; fi
     done
+    exit "$result"
     ;;
-  *) echo "Usage: $0 {start|stop|restart|status}" >&2; exit 1 ;;
+  *) echo "Usage: $0 {start|stop|restart|reload-app|status}" >&2; exit 1 ;;
 esac

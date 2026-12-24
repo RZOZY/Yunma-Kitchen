@@ -156,11 +156,11 @@ def test_site_announcement_default_and_migration(tmp_path: Path, monkeypatch) ->
 def test_appeal_and_lottery_activity_avatars(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("SITE_MAINTENANCE_CLOSED", "1")
     store = ZyStore(tmp_path / "egg.db")
-    store.issue_or_get_discord_key(discord_id="1001", username="alice", avatar="a_abc123")
+    store.issue_or_get_discord_key(discord_id="1001", username="alice", avatar="a_" + "1" * 32)
     now = time.time()
     day = pt_date_key(now)
     # Records can outlive the corresponding Discord user.
-    avatars = {"1001": "a_abc123", "1002": ""}
+    avatars = {"1001": "a_" + "1" * 32, "1002": ""}
     with closing(store._connect()) as conn, conn:
         for did in avatars:
             conn.execute("INSERT INTO penalty_appeals (discord_id, user_reason) VALUES (?, 'Review')", (did,))
@@ -178,7 +178,7 @@ def test_appeal_and_lottery_activity_avatars(tmp_path: Path, monkeypatch) -> Non
         assert {row["discord_id"]: row["avatar"] for row in rows} == avatars
         for row in rows:
             did = row["discord_id"]
-            assert row["avatar_url"] == discord_auth.build_discord_avatar_url(did, avatars[did])
+            assert row["avatar_url"] == (f"/__zy/admin/avatar/{avatars[did]}" if avatars[did] else "")
 
 
 def test_init_db_retires_pg_general(tmp_path: Path) -> None:

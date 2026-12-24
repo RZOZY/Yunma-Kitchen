@@ -38,12 +38,17 @@ class StandingMixin:
     @staticmethod
     def _sync_standing_locked(conn, did, ts):
         conn.execute("""INSERT INTO user_standing_ledger
-            (discord_id,username,global_name,penalty_stacks,application_frozen,freeze_reason,updated_at)
-            SELECT discord_id,username,global_name,penalty_stacks,application_frozen,freeze_reason,?
+            (discord_id,username,global_name,penalty_stacks,application_frozen,freeze_reason,updated_at,
+             avatar,roles_json,last_violation_at,last_decay_at,freeze_source)
+            SELECT discord_id,username,global_name,penalty_stacks,application_frozen,freeze_reason,?,
+                   avatar,roles_json,last_violation_at,last_decay_at,freeze_source
             FROM discord_users WHERE discord_id=?
             ON CONFLICT(discord_id) DO UPDATE SET username=excluded.username,
             global_name=excluded.global_name,penalty_stacks=excluded.penalty_stacks,
             application_frozen=excluded.application_frozen,freeze_reason=excluded.freeze_reason,
+            avatar=excluded.avatar,roles_json=excluded.roles_json,expired_at=0,
+            last_violation_at=excluded.last_violation_at,last_decay_at=excluded.last_decay_at,
+            freeze_source=excluded.freeze_source,
             updated_at=excluded.updated_at""", (ts, did))
 
     @staticmethod
@@ -72,6 +77,8 @@ class StandingMixin:
         if not user or (count_ban and not user["is_banned"]):
             return False
         self._sync_standing_locked(conn, did, ts)
+        if reason == "lease_expired":
+            conn.execute("UPDATE user_standing_ledger SET expired_at=? WHERE discord_id=?", (ts, did))
         if count_ban:
             conn.execute("""UPDATE user_standing_ledger SET ban_count=ban_count+1,
                 permanent_banned=MAX(permanent_banned,ban_count+1>=3),last_ban_reason=?

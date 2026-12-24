@@ -22,7 +22,7 @@
 [Home Node: Windows PC]
    ├─ tailscale          <HOME_TS_IP>    (--unattended 模式常驻)
    ├─ ts_forward.py     <HOME_TS_IP>:8080 ──▶ 127.0.0.1:8080
-   ├─ instabox_scheduler.py               (按固定时间重启/拉起沙箱，不进行高频保活 Ping)
+   ├─ (旧 keeper/ 已于 V2.3 彻底清理，由 Linux systemd 统一接管)
    └─ aistudio-api       127.0.0.1:8080
         ├─ Cookie 账号池 ──▶ 本地住宅代理 (如 http://127.0.0.1:17897) ──▶ Google AI Studio
         └─ 独立上游模块  ──▶ 直连/系统网络 (按前缀路由 + 独立并发信号量) ──▶ 第三方 OpenAI 上游
@@ -121,7 +121,7 @@
    ```
 
 3. **Windows 无窗口独立进程拉起模板（脱离宿主 Job Object）**：
-   所有本地常驻进程（`aistudio-api`、`keeper/ts_forward.py`、`keeper/instabox_scheduler.py`）均用 `Win32_Process.Create` + `ShowWindow = 0` + `pythonw.exe` 启动，避免 IDE/终端重启连带杀掉子进程，且桌面无黑框：
+   所有本地常驻进程（`aistudio-api`）均用 `Win32_Process.Create` + `ShowWindow = 0` + `pythonw.exe` 启动，避免 IDE/终端重启连带杀掉子进程，且桌面无黑框：
    ```powershell
    $si = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]0 } -ClientOnly
    Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
@@ -188,22 +188,14 @@ ingress:
 > 若无 `/data/relay/cloudflared/config.yml`（且未设 `AUTO_QUICK_TUNNEL=0`），`start.sh` 会自动拉起 `cloudflared tunnel --url http://127.0.0.1:3001 --protocol http2 --edge-ip-version 4 --no-autoupdate`，将 `https://<slug>.trycloudflare.com` 写入 `cloudflared/current-url.txt`，并打印管理员私密入口 `https://<slug>.trycloudflare.com/portal-<token>`（未持有效私密口令或管理 Cookie 访问 Quick Tunnel 的 `/login`、`/admin`、`/upstream/*` 一律返回 `404`）。
 > 若本机 Windows 有代理软件（Clash）且也在跑 `cloudflared`，启动前必须清空 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` 并设 `NO_PROXY=*`，并将 `*.argotunnel.com` 与 `cloudflared.exe` 设为 `DIRECT` + 加入 `fake-ip-filter`。
 
-### 4.4 云端一键启动脚本（`/data/relay/start.sh`，仓库源 `scripts/linux/start.sh`）
+### 4.4 云端一键启动脚本（`/data/relay/run_stack.sh`，仓库源 `scripts/linux/run_stack.sh`）
 每次 InstaBox 实例恢复运行后幂等检查并拉起各组件：`tailscaled` → `aistudio-api`（如本地一体部署）→ `gateway/gateway.py`（无 `config.yml` 时默认监听 `0.0.0.0` 并对齐 `GATEWAY_QUICK_URL_FILE`/`GATEWAY_QUICK_LOG_FILE`）→ 固定 `cloudflared tunnel run <tunnel>` 或自动拉起 Quick Tunnel，并在末尾输出 Tailscale 管理面板、私密 `/portal-<token>` 入口、朋友 `/v1` 地址与 `.admin_password` 路径。
 
 ---
 
-## 5. InstaBox 免费版固定时间重启与拉起（`keeper/instabox_scheduler.py`）
+## 5. 云端与 VPS 服务自启托管（`scripts/linux/install_systemd_units.sh`）
 
-InstaBox 免费实例存在 `autoSuspendAfterSeconds: 1800`（30 分钟无活动休眠）与 `maxRunMinutes: 120` 限制，且服务条款第 `2(e)(ii)` 条禁止人为通过连续保活/Ping 阻止沙盒空闲。调度脚本采用**固定时间重启**策略代替高频保活：
-1. **调度模式（二选一，非执行时段完全静默休眠，零轮询/零 Ping）**：
-   - **每日固定时刻（默认）**：`INSTABOX_RESTART_TIMES=09:00,14:00,20:00`，按本地/指定时区（`INSTABOX_SCHEDULE_TZ`）计算下一次触发时刻后直接 `sleep` 等待；
-   - **固定周期重启（可选）**：设置 `INSTABOX_RESTART_INTERVAL`（如 `4h`、`120m`、`7200s`）时优先按固定间隔重启；
-   - **单次触发模式**：支持 `python keeper/instabox_scheduler.py --once` 供系统 `cron` 或任务计划程序调用。
-2. **重启与拉起动作**：
-   - 到达固定时间时查询一次 `GET /v1/machines/{id}`；若在 `cooldownUntil` 中则等待冷却；
-   - 若 `state == "running"`，执行 `POST /pause` → 等待 `paused`/`stopped` → `POST /resume`（若设置 `INSTABOX_RESTART_ACTION=restart` 则优先调 `/restart`，404/405 自动降级 `pause -> resume`）；若为 `paused`/`suspended`/`stopped`/`off` 则直接 `resume`/`start`；
-   - 等待 `state == "running"` 且 `runtime.ready == true` 后，执行一次 `exec bash /data/relay/start.sh` 拉起各服务，随后直接休眠至下一个固定时刻。
+V2.3 起已彻底清理旧版 InstaBox 外部调度脚本（`keeper/`）。Linux VPS 生产环境统一采用 systemd cgroup v2 单元托管服务自启与崩溃拉起，详见 `scripts/linux/install_systemd_units.sh` 与 `scripts/linux/run_stack.sh`。
 
 ---
 

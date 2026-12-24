@@ -42,7 +42,8 @@ async function api(url, opts = {}, _stepUpRetried = false, _csrfRetried = false)
 }
 function toast(msg) {
   const el = document.getElementById('toast');
-  el.textContent = msg; el.classList.add('show');
+  const clean = typeof admScrubText === 'function' ? admScrubText(msg) : String(msg ?? '').replace(/(^|[^\d])\d{15,22}(?!\d)/g, '$1***');
+  el.textContent = clean; el.classList.add('show');
   clearTimeout(toast._t);
   toast._t = setTimeout(() => el.classList.remove('show'), 2500);
 }
@@ -69,6 +70,7 @@ document.addEventListener('keydown', e => {
     const top = open[open.length - 1];
     if (top) {
       if (top.id === 'modalStepUp') cancelStepUp();
+      else if (top.id === 'modalAdmReason' && typeof admReasonDone === 'function') admReasonDone(false);
       else { top.classList.remove('open'); syncModalScrollLock(); }
     }
   }
@@ -676,14 +678,20 @@ function renderAdminAuth(cfg) {
       : (cfg.has_custom_password ? '修改密码属于高危操作，提交时可能需要完成二次验证。' : '当前使用部署时的初始密码，建议尽快设置自定义密码。');
   }
 
+  const adminUname = cfg.admin_discord_username || cfg.admin_username || '';
+  const adminHandle = adminUname ? (adminUname.startsWith('@') ? adminUname : '@' + adminUname) : '';
   const dEl = document.getElementById('aasDiscordStatus');
   if (dEl) {
     dEl.innerHTML = cfg.admin_discord_id
-      ? `<span class="badge b-ok">已绑定</span> <b>@${escAttr(cfg.admin_discord_username || '未知用户')}</b> <span class="mono muted">(${escAttr(cfg.admin_discord_id)})</span>`
+      ? `<span class="badge b-ok">已绑定</span> <b>${escAttr(adminHandle || '已绑定成员')}</b>`
       : '<span class="badge b-dim">未绑定</span> 绑定后可在登录页使用本人 Discord 一键验证进入后台。';
   }
   const dIn = document.getElementById('aasDiscordId');
-  if (dIn && document.activeElement !== dIn) dIn.value = cfg.admin_discord_id || '';
+  /* 禁止回填 18 位原始 admin_discord_id，仅展示 @username */
+  if (dIn && document.activeElement !== dIn) {
+    dIn.value = '';
+    dIn.placeholder = adminHandle ? `已绑定 ${adminHandle}（留空保持，输入新 @username 修改）` : '输入 @username（兼容 Discord 数字 ID）';
+  }
   const unb = document.getElementById('aasDiscordUnbindBtn');
   if (unb) unb.disabled = !cfg.admin_discord_id;
 
@@ -755,7 +763,7 @@ async function postAdminDiscord(id, okMsg) {
 }
 function saveAdminDiscord() {
   const id = String(document.getElementById('aasDiscordId').value || '').trim();
-  if (!/^[0-9]{15,22}$/.test(id)) { toast('请输入有效的 Discord User ID（15~22 位数字）'); return; }
+  if (!id) { toast('请输入要绑定的目标成员（@username 或 Discord 数字 ID）'); return; }
   postAdminDiscord(id, '管理员 Discord 绑定已保存');
 }
 function unbindAdminDiscord() {

@@ -1,6 +1,7 @@
 """Offline gateway contract checks for two signed peers, service probes and user actions."""
 import asyncio
 import json
+import re
 from contextlib import closing
 import time
 from urllib.parse import parse_qs, urlsplit
@@ -12,9 +13,16 @@ from fastapi.testclient import TestClient
 
 from gateway import gateway as gw
 from gateway.zy import db, discord_auth, mihomo_mgr, peer_sync, vps_monitor
+from gateway.zy.identity import member_token, resolve
 
 ROOT = "/__zy/admin/"
 HOST = "admin.charity.example.org"
+
+
+def assert_private(data):
+    text = json.dumps(data) if not isinstance(data, str) else data
+    assert "#u_" not in text
+    assert not re.search(r"(?<!\d)\d{17,20}(?!\d)", text)
 
 
 @pytest.fixture
@@ -308,7 +316,7 @@ def test_beijing_clock_and_blacklist(pair):
     assert {u["discord_id"] for u in data["banned_users"]} == {"102", "103", "104"}
     assert "sk-egg-" not in str(data["banned_users"])
     overview = c.get(ROOT+"keys-overview").json()
-    assert overview["counts"] == {"all": 4, "normal": 1, "risk": 0, "banned": 3}
+    assert overview["counts"] == {"all": 4, "normal": 1, "risk": 0, "banned": 3, "expired": 0, "frozen": 0, "total_all": 4}
     assert overview["primary_roles"] == a.primary_roles()
     assert len(overview["discord_users"]) == 4
     for user in overview["discord_users"]:
@@ -596,12 +604,19 @@ def test_primary_roles_and_keys_filters(pair):
 
     assert users() == {"101": {"role_id": "1", "name": "role1"},
                        "102": {"role_id": "2", "name": "role2"}, "103": None}
-    assert set(users(role_id="2")) == {"102"} and not users(role_id="99")
+    assert set(users(role_id="2")) == {"101", "102"} and set(users(role_id="99")) == {"101", "103"}
     assert set(users(state="risk")) == {"102"}
     assert set(users(state="banned")) == {"103"}
     assert set(users(q="LIC")) == {"101"}
     assert set(users(state="normal", role_id="1", q="101")) == {"101"}
     assert not users(state="risk", role_id="1", q="Alice")
+
+    roles[0]["access"] = "required"
+    assert c.put(path, json={"roles": roles}).status_code == 200
+    a.set_settings({"admin_discord_id": "102"})
+    a.issue_or_get_discord_key(discord_id="104", username="NoRole", roles=[])
+    assert set(users()) == set(users(role_id="1")) == {"101", "102", "104"}
+    assert set(users(role_id="99")) == {"101", "103"}
 
 
 def test_seven_day_ban_appeals_and_permanent_oauth_denial(pair):
@@ -817,3 +832,140 @@ def test_round4_admin_accounts_matrix_tier_reference_and_retired_endpoints(pair,
         assert c.post(ROOT + "weblogin/start").status_code == 410
     finally:
         asyncio.run(uclient.aclose())
+
+
+def test_v23_member_panel_grants_and_appeals(pair):
+    store, _ = pair
+    first, second = "123456789012345678", "223456789012345678"
+    for did in (first, second):
+        store.issue_or_get_discord_key(discord_id=did, username="same", global_name="12345", roles=["1", "2"])
+    client = admin()
+    ref = member_token(first)
+    grant = dict(target="@same", bucket_id="4C", quota=10)
+    for target in ("@same", "SAME"):
+        error = client.post(ROOT+"lottery/grant-direct", json=dict(grant, target=target))
+        assert error.status_code == 400 and "同名冲突" in error.json()["detail"]
+        assert "member_ref" in error.text and "18 位数字 ID" in error.text
+        assert_private(error.json())
+    result = client.post(ROOT+"lottery/grant-direct", json=dict(grant, target=first))
+    assert result.status_code == 200 and result.json()["display_name"] == "12345"
+    assert_private(result.json())
+    gid = result.json()["grant"]["id"]
+    for q in ("12345", "@same", "SAME", first):
+        data = client.get(ROOT+"keys-overview", params=dict(q=q, role_id="2", ticket_filter="active_ticket")).json()
+        assert data["counts"]["total_all"] == data["pagination"]["filtered_total"] == 1
+        user = data["items"][0]
+        assert user["member_ref"] == user["sub_label"] == user["handle"] == "@same"
+        assert_private(data)
+    for q in ("12345", "@same", "SAME", first, ref):
+        items = client.get(ROOT+"lottery/items", params=dict(q=q, source="manual")).json()
+        assert items["pagination"]["total"] == 1 and items["items"][0]["id"] == gid
+        assert_private(items)
+    for action in ("revoke_grants", "compensate_direct"):
+        result = client.post(ROOT+"lottery/batch", json=dict(action=action, ids=[gid, gid], quota=7)).json()
+        assert (result["succeeded"], result["skipped"]) == (1, 1)
+    result = client.post(ROOT+"discord-users/batch", json=dict(targets=[ref], action="add_debuff", reason="test reason"))
+    assert result.json()["succeeded"] == 1
+    assert_private(result.json())
+    assert store.standing_notice(first)["events"][0]["title"] == "test reason"
+    penalties = client.get(ROOT+"security/penalties", params={"filter": "has_debuff", "q": ref}).json()
+    assert penalties["items"][0]["member_ref"] == "@same"
+    assert_private(penalties)
+    appeal = store.submit_penalty_appeal(first, "please review this")
+    data = client.get(ROOT+"appeals", params=dict(q=ref, appeal_type="penalty")).json()
+    assert data["pagination"]["total"] == 1
+    assert_private(data)
+    batch = dict(appeal_ids=[appeal["appeal_id"]]*2, decision="approve", admin_note="verified")
+    result = client.post(ROOT+"appeals/batch", json=batch).json()
+    assert result["succeeded"] == result["skipped"] == 1
+    assert store.get_standing(first)["penalty_stacks"] == 0
+
+
+def test_v23_standing_clock_archive_and_portal(pair):
+    store, peer = pair
+    did = "123456789012345678"
+    store.issue_or_get_discord_key(discord_id=did, username="tester", avatar="b"*32, roles=["7"])
+    client = admin()
+    for _ in range(5):
+        data = client.post(ROOT+"security/penalties/batch", json=dict(targets=["@tester"], action="add_debuff"))
+        assert data.json()["succeeded"] == 1
+    ledger = store.get_standing(did)
+    assert ledger["penalty_stacks"] == 4 and ledger["freeze_source"] == "auto_stacks"
+    portal = TestClient(gw.app, base_url="https://charity.example.org")
+    portal.cookies.set(discord_auth.PORTAL_COOKIE_NAME, discord_auth.issue_portal_session(did))
+    me = portal.get("/api/portal/me")
+    assert me.status_code == 200
+    assert_private(me.json())
+    user = me.json()["user"]
+    assert user["display_name"] == "tester"
+    assert user["avatar_url"] == "/api/portal/avatar/" + "b" * 32
+    assert {"discord_id", "username", "avatar", "handle", "sub_label", "member_ref"}.isdisjoint(user)
+    assert me.json()["standing_notice"]["penalty_cap"] == 4
+    assert portal.get("/api/portal/lottery/state").status_code == 200
+    base = ledger["last_violation_at"]
+    for hours, stacks in ((71, 4), (72, 3), (72, 3), (96, 2)):
+        store.tick_lottery_and_audits(now=base + hours*3600)
+        current = store.get_standing(did)
+        assert current["penalty_stacks"] == stacks
+        assert bool(current["application_frozen"]) == (stacks >= 3)
+    store.update_discord_user(did, {"application_frozen": True})
+    store.tick_lottery_and_audits(now=base + 120*3600)
+    assert store.get_standing(did)["freeze_source"] == "admin_manual"
+    store.tick_lottery_and_audits(now=base + 8*86400)
+    assert store.get_discord_user(did) is None
+    assert asyncio.run(peer.peer.pull())
+    for node in pair:
+        row, = node.keys_overview(state="expired", role_id="7", q="@tester")["items"]
+        assert row["is_expired_archived"] and row["avatar_url"].endswith("b"*32)
+        assert not node.get_discord_user(did)
+        assert resolve(node, "TESTER") == resolve(node, member_token(did)) == did
+        required = [dict(role_id="8", name="Verified", priority=1, access="required")]
+        node.set_settings({"discord_primary_roles_json": json.dumps(required)})
+        assert node.keys_overview(state="expired")["items"][0]["member_ref"] == "@tester"
+
+
+@pytest.mark.parametrize("elapsed,used,allowed", [(10800, 0, True), (10801, 3, False), (10801, 4, True)])
+def test_v23_release_boundaries(pair, elapsed, used, allowed):
+    store, _ = pair
+    did, ts = "246813579123456789", time.time()
+    store.issue_or_get_discord_key(discord_id=did, username="test")
+    grant = store.grant_direct_ticket(did, "4C", 20, window_idx=1, now=ts, duration_minutes=300)
+    with closing(store._connect()) as conn, conn:
+        conn.execute("UPDATE quota_grants SET used_valid=? WHERE id=?", (used, grant["id"]))
+        row = conn.execute("SELECT * FROM quota_grants WHERE id=?", (grant["id"],)).fetchone()
+    preview = store.release_preview(row, ts + elapsed)
+    assert preview["can_release"] == preview["is_exempt"] == allowed
+    if not allowed:
+        with pytest.raises(ValueError, match="20%"):
+            store.release_active_grant(did, now=ts+elapsed)
+        return
+    store.release_active_grant(did, now=ts+elapsed)
+    with closing(store._connect()) as conn:
+        saved = conn.execute("SELECT * FROM quota_grants WHERE id=?", (grant["id"],)).fetchone()
+        assert saved["audit_status"] == "exempt_returned"
+        assert saved["returned_eligible"] == 20-used
+
+
+def test_v23_18_digit_config_whitelist_and_avatar_proxy(pair):
+    store, _ = pair
+    c = admin()
+    role_18 = "100000000000000001"
+    did_18 = "200000000000000002"
+    avatar_hash = "c" * 32
+    roles = [dict(role_id=role_18, name="SuperVIP", priority=1, access="normal")]
+    c.put(ROOT + "primary-roles", json={"roles": roles})
+    assert c.get(ROOT + "primary-roles").json()["roles"][0]["role_id"] == role_18
+    _, key = store.issue_or_get_discord_key(discord_id=did_18, username="real_vip", avatar=avatar_hash, roles=[role_18])
+    overview = c.get(ROOT + "keys-overview", params={"role_id": role_18}).json()
+    assert overview["primary_roles"][0]["role_id"] == role_18
+    assert overview["pagination"]["filtered_total"] == 1
+    assert did_18 not in str(overview) and "#u_" not in str(overview)
+    store.record_log(key_id=key["key_id"], discord_id=did_18, model="carbon", duration_ms=10, status_code=200, key_name="vip_key")
+    logs = c.get(ROOT + "logs", params={"limit": 10}).json()
+    assert_private(logs)
+    assert "cdn.discordapp.com" not in str(logs)
+    target = next(item for item in logs["items"] if item["member_ref"] == "@real_vip")
+    assert target["handle"] == target["sub_label"] == "@real_vip"
+    assert target["display_name"] == "real_vip"
+    assert target["avatar_url"] == f"/__zy/admin/avatar/{avatar_hash}"
+    assert c.get(target["avatar_url"]).status_code == 404

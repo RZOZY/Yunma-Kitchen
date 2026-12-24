@@ -23,6 +23,7 @@
 
 from __future__ import annotations
 
+import tempfile
 import hashlib
 import json
 import os
@@ -92,6 +93,35 @@ def _slot(api_key: str, model: str) -> str:
 # ------------------------------------------------------------------ 持久化
 
 
+def _bodies():
+    return storage_path().with_name(storage_path().name + ".bodies")
+
+
+def _store_body(slot, text):
+    folder = _bodies()
+    folder.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=folder, delete=False) as stream:
+        stream.write(text.encode("utf8"))
+    return {"body": Path(stream.name).name, "chars": len(text), "preview": text[:120]}
+
+
+def _read_body(item):
+    name = item.get("body", "")
+    if not name or Path(name).name != name:
+        return None
+    try:
+        return dict(item, text=(_bodies() / name).read_text("utf8"))
+    except (OSError, UnicodeError):
+        return None
+
+
+def _prune_bodies(index):
+    keep = {item.get("body") for item in index.values()}
+    for path in _bodies().glob("tmp*"):
+        if path.name not in keep and path.is_file():
+            path.unlink(missing_ok=True)
+
+
 def _persist() -> None:
     if not enabled():
         return
@@ -110,6 +140,7 @@ def _persist() -> None:
         except OSError:
             pass
         os.replace(tmp, path)
+        _prune_bodies(_CACHE)
     except Exception:
         pass
 
@@ -132,8 +163,13 @@ def load() -> int:
     if isinstance(data, dict):
         with _LOCK:
             for slot, item in data.items():
-                if isinstance(item, dict) and isinstance(item.get("text"), str):
+                if not isinstance(item, dict):
+                    continue
+                if isinstance(item.get("text"), str):
+                    item.update(_store_body(slot, item.pop("text")))
+                if item.get("body"):
                     _CACHE[str(slot)] = item
+            _persist()
     return len(_CACHE)
 
 
@@ -163,8 +199,7 @@ def save(
         _CACHE[slot] = {
             "key_id": key_id(api_key),
             "model": model,
-            "text": text,
-            "chars": len(text),
+            **_store_body(slot, text),
             "finish_reason": finish_reason,
             "usage": usage,
             "request_hash": request_hash,
@@ -241,16 +276,18 @@ def take(api_key: str, model: str) -> dict[str, Any] | None:
         item["armed_at"] = None
         _persist()
         out = _public(item)
-        out["armed"] = False
+        if out is not None:
+            out["armed"] = False
         return out
 
 
 # ------------------------------------------------------------------ 读
 
 
-def _public(item: dict[str, Any]) -> dict[str, Any]:
-    out = dict(item)
-    out["armed"] = _armed(item)
+def _public(item: dict[str, Any]) -> dict[str, Any] | None:
+    out = _read_body(item)
+    if out is not None:
+        out["armed"] = _armed(item)
     return out
 
 
@@ -258,10 +295,8 @@ def list_all() -> list[dict[str, Any]]:
     with _LOCK:
         items = []
         for slot, item in _CACHE.items():
-            row = _public(item)
-            row["slot"] = slot
-            row["preview"] = (item.get("text") or "")[:120]
-            row.pop("text", None)  # 列表不带全文
+            row = dict(item, slot=slot, armed=_armed(item))
+            row.pop("body", None)
             items.append(row)
     items.sort(key=lambda x: x.get("saved_at") or 0, reverse=True)
     return items
@@ -269,7 +304,7 @@ def list_all() -> list[dict[str, Any]]:
 
 def stats() -> dict[str, Any]:
     with _LOCK:
-        total_chars = sum(len(i.get("text") or "") for i in _CACHE.values())
+        total_chars = sum(i.get("chars", 0) for i in _CACHE.values())
         armed = sum(1 for i in _CACHE.values() if _armed(i))
         models = sorted({i.get("model") or "-" for i in _CACHE.values()})
         keys = {i.get("key_id") for i in _CACHE.values()}

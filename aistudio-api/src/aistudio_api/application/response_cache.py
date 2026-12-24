@@ -18,6 +18,9 @@
 
 from __future__ import annotations
 
+import hashlib
+import tempfile
+from contextvars import ContextVar
 import json
 import os
 import threading
@@ -33,8 +36,18 @@ logger = get_logger("response_cache")
 
 _lock = threading.Lock()
 CACHE_SUFFIX = "-缓存"
-# {model: {"text": str, "finish_reason": str|None, "usage": dict|None,
-#          "entry_id": int|None, "saved_at": float, "armed_at": float|None}}
+_scope = ContextVar("cache_scope", default="")
+
+
+def bind_scope(account_id, credential, session=""):
+    raw = json.dumps([account_id, credential, session])
+    _scope.set(hashlib.sha256(raw.encode()).hexdigest())
+
+
+def _key(model):
+    return _scope.get() + "|" + (model or "-")
+
+
 _cache: dict[str, dict[str, Any]] = {}
 _loaded = False
 
@@ -81,11 +94,41 @@ def storage_path() -> Path:
     return resolve_data_dir() / "response_cache.json"
 
 
+def _bodies():
+    return storage_path().with_name(storage_path().name + ".bodies")
+
+
+def _store_body(slot, text):
+    folder = _bodies()
+    folder.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=folder, delete=False) as stream:
+        stream.write(text.encode("utf8"))
+    return {"body": Path(stream.name).name, "chars": len(text), "preview": text[:120]}
+
+
+def _read_body(item):
+    name = item.get("body", "")
+    if not name or Path(name).name != name:
+        return None
+    try:
+        return dict(item, text=(_bodies() / name).read_text("utf8"))
+    except (OSError, UnicodeError):
+        return None
+
+
+def _prune_bodies(index):
+    keep = {item.get("body") for item in index.values()}
+    for path in _bodies().glob("tmp*"):
+        if path.name not in keep and path.is_file():
+            path.unlink(missing_ok=True)
+
+
 def _persist() -> None:
     if not enabled():
         return
     try:
         atomic_write_json(storage_path(), _cache, compact=True)
+        _prune_bodies(_cache)
     except Exception as exc:  # noqa: BLE001
         logger.warning("保存响应缓存失败 (%s): %s", storage_path(), exc)
 
@@ -110,8 +153,8 @@ def load() -> int:
     if isinstance(data, dict):
         with _lock:
             for model, item in data.items():
-                if isinstance(item, dict) and isinstance(item.get("text"), str):
-                    _cache[str(model)] = item
+                if isinstance(item, dict) and item.get("body") and "|" in model:
+                    _cache[model] = item
     logger.info("已加载响应缓存: path=%s, 模型数=%d", path, len(_cache))
     return len(_cache)
 
@@ -127,11 +170,11 @@ def save(
     """记录某模型最近一次成功响应的正文。"""
     if not enabled() or not text:
         return
-    key = model or "-"
+    key = _key(model)
     with _lock:
         prev = _cache.get(key) or {}
         _cache[key] = {
-            "text": text,
+            **_store_body(key, text),
             "finish_reason": finish_reason or prev.get("finish_reason"),
             "usage": usage or prev.get("usage"),
             "entry_id": entry_id if entry_id is not None else prev.get("entry_id"),
@@ -147,7 +190,7 @@ def arm(model: str, entry_id: int | None = None) -> dict[str, Any] | None:
 
     ``entry_id`` 不为空时，用该记录对应的缓存（仅当它就是这个模型的最新一条）。
     """
-    key = model or "-"
+    key = _key(model)
     with _lock:
         item = _cache.get(key)
         if not item:
@@ -157,11 +200,11 @@ def arm(model: str, entry_id: int | None = None) -> dict[str, Any] | None:
             return None
         item["armed_at"] = time.time()
         _persist()
-        return dict(item)
+        return _read_body(item)
 
 
 def disarm(model: str) -> bool:
-    key = model or "-"
+    key = _key(model)
     with _lock:
         item = _cache.get(key)
         if not item:
@@ -174,7 +217,7 @@ def disarm(model: str) -> bool:
 def clear(model: str | None = None) -> None:
     with _lock:
         if model:
-            _cache.pop(model, None)
+            _cache.pop(_key(model), None)
         else:
             _cache.clear()
         _persist()
@@ -192,12 +235,16 @@ def _armed(item: dict[str, Any]) -> bool:
 
 def peek(model: str) -> dict[str, Any] | None:
     """查看该模型的缓存（不消费 arm）。"""
-    key = model or "-"
+    key = _key(model)
     with _lock:
         item = _cache.get(key)
+        if not item and _scope.get():
+            item = _cache.get("|" + (model or "-"))
         if not item:
             return None
-        out = dict(item)
+        out = _read_body(item)
+        if out is None:
+            return None
         out["armed"] = _armed(item)
         return out
 
@@ -206,14 +253,18 @@ def take(model: str) -> dict[str, Any] | None:
     """若已 arm 且未过期，返回缓存内容并**解除 arm**（一次性）。"""
     if not enabled():
         return None
-    key = model or "-"
+    key = _key(model)
     with _lock:
         item = _cache.get(key)
+        if not item and _scope.get():
+            item = _cache.get("|" + (model or "-"))
         if not item or not _armed(item):
             return None
         item["armed_at"] = None
         _persist()
-        out = dict(item)
+        out = _read_body(item)
+        if out is None:
+            return None
         out["armed"] = False
         return out
 
@@ -223,14 +274,17 @@ def snapshot() -> list[dict[str, Any]]:
     with _lock:
         items = []
         for model, item in _cache.items():
+            scope, _, model = model.partition("|")
+            if scope != _scope.get():
+                continue
             items.append(
                 {
                     "model": model,
-                    "chars": len(item.get("text") or ""),
+                    "chars": item["chars"],
                     "entry_id": item.get("entry_id"),
                     "saved_at": item.get("saved_at"),
                     "armed": _armed(item),
-                    "preview": (item.get("text") or "")[:120],
+                    "preview": item["preview"],
                 }
             )
     items.sort(key=lambda x: x.get("saved_at") or 0, reverse=True)

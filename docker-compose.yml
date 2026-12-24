@@ -86,7 +86,7 @@ services:
       - DISCORD_ALLOWED_GUILD_IDS=${DISCORD_ALLOWED_GUILD_IDS:-}
       - DISCORD_GUILD_NAME=${DISCORD_GUILD_NAME:-类脑服务器}
       - PUBLIC_BASE_URL=${PUBLIC_BASE_URL:-}
-      - GATEWAY_GRACE=${GATEWAY_GRACE:-10}
+      - GATEWAY_GRACE=${GATEWAY_GRACE:-60}
       - GATEWAY_INTERVAL=${GATEWAY_INTERVAL:-10}
 
   # 4. 可选：固定域名 Cloudflare Named Tunnel（启动命令: docker compose --profile tunnel up -d）

@@ -10,6 +10,8 @@ from fastapi.responses import Response
 from .. import routes
 from ..request_origin import _origin_key
 from .context import RouteContext
+from ..identity import avatar_response, identity, resolve
+from .._db.panels import direct, lottery_action, panel
 
 
 def _validate_site_settings(store, updates: dict[str, Any]) -> list[dict[str, Any]] | None:
@@ -172,14 +174,23 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         except Exception as exc:
             return routes.JSONResponse({"detail": f"无法连接上游: {exc}"}, status_code=502)
 
-    @router.get("/__zy/admin/keys-overview")
-    async def admin_keys_overview(request: Request, state: str = "all", role_id: str = "", q: str = "") -> Any:
+    @router.get("/__zy/admin/avatar/{avatar_token}")
+    async def admin_avatar(request: Request, avatar_token: str):
         if deny := deps.require_admin_api(request):
             return deny
-        if state not in ("all", "normal", "risk", "banned"):
+        return await avatar_response(routes.get_store(), deps.get_http_client(), avatar_token)
+
+    @router.get("/__zy/admin/keys-overview")
+    async def admin_keys_overview(request: Request, state: str = "all", role_id: str = "", q: str = "",
+                                  ticket_filter: str = "all", debuff_filter: str = "all", page: int = 1, page_size: int = 100):
+        if deny := deps.require_admin_api(request):
+            return deny
+        if (state not in ("all", "normal", "risk", "banned", "expired", "frozen")
+                or ticket_filter not in ("all", "active_ticket", "won_today", "no_ticket")
+                or debuff_filter not in ("all", "0", "1_2", "3_plus")):
             return routes.JSONResponse({"detail": "未知的用户状态"}, status_code=400)
         store = routes.get_store()
-        return store.keys_overview(state, role_id, q)
+        return store.keys_overview(state, role_id, q, ticket_filter, debuff_filter, page, page_size)
 
     @router.get("/__zy/admin/primary-roles")
     async def admin_get_roles(request: Request):
@@ -295,14 +306,15 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
     async def admin_lottery_grant_direct(request: Request) -> Any:
         if (deny := deps.require_admin_api(request)) is not None:
             return deny
+        store = routes.get_store()
         try:
             body = await request.json()
             if not isinstance(body, dict):
                 raise ValueError("请求必须为 JSON 对象")
-            did = str(body.get("discord_id") or "").strip()
+            did = resolve(store, body.get("target") or body.get("member_ref") or body.get("discord_id"))
             bid = str(body.get("bucket_id") or "").strip()
-            if not did or not bid:
-                raise ValueError("缺少 discord_id 或 bucket_id")
+            if not bid:
+                raise ValueError("缺少 bucket_id")
             quota = int(body.get("quota") or 10)
             ts = time.time()
             mode = body.get("expire_mode", "cycle")
@@ -316,21 +328,76 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
                         raise ValueError("有效期必须为 1 至 10080 分钟")
                     deadline = deadline or ts + int(minutes) * 60.0
                 mode = "custom"
-            res = routes.get_store().grant_direct_ticket(
+            res = store.grant_direct_ticket(
                 did, bid, quota, expires_at=deadline, expire_mode=mode, duration_minutes=minutes, now=ts,
             )
         except (TypeError, ValueError, OverflowError) as exc:
             return routes.JSONResponse({"detail": str(exc)}, status_code=400)
-        routes.get_store().peer.schedule_notify()
-        return {"ok": True, "grant": res}
+        store.peer.schedule_notify()
+        member = identity(store.get_discord_user(did) or {"discord_id": did}, admin=True)
+        grant_out = {**res, **member}
+        grant_out.pop("discord_id", None)
+        return {"ok": True, "grant": grant_out, **member}
 
     @router.get("/__zy/admin/appeals")
-    async def admin_list_appeals(request: Request, status: str = "all") -> Any:
+    async def admin_list_appeals(request: Request, status: str = "pending", appeal_type: str = "",
+                                 q: str = "", page: int = 1, page_size: int = 100) -> Any:
         deny = deps.require_admin_api(request)
         if deny is not None:
             return deny
         store = routes.get_store()
-        return {"ok": True, "items": store.list_penalty_appeals(status=status)}
+        return panel(store, "appeals", page, page_size, q, status, appeal_type=appeal_type)
+
+    @router.get("/__zy/admin/lottery/items")
+    async def lottery_items(request: Request, kind: str = "grants", bucket_id: str = "", status: str = "",
+                            source: str = "", q: str = "", page: int = 1, page_size: int = 100):
+        if deny := deps.require_admin_api(request):
+            return deny
+        if kind not in ("applications", "grants") or source not in ("", "lottery", "manual"):
+            return routes.JSONResponse({"detail": "筛选条件无效"}, status_code=400)
+        return panel(routes.get_store(), kind, page, page_size, q, status, bucket_id, source)
+
+    @router.get("/__zy/admin/security/penalties")
+    async def penalties(request: Request, filter: str = "all", q: str = "", page: int = 1, page_size: int = 100):
+        if deny := deps.require_admin_api(request):
+            return deny
+        if filter not in ("all", "frozen", "has_debuff", "has_code_strike", "banned"):
+            return routes.JSONResponse({"detail": "筛选条件无效"}, status_code=400)
+        return panel(routes.get_store(), "penalties", page, page_size, q, risk=filter)
+
+    @router.post("/__zy/admin/appeals/batch")
+    @router.post("/__zy/admin/lottery/batch")
+    async def review_batch(request: Request, body: dict):
+        if deny := deps.require_admin_api(request):
+            return deny
+        appeals = request.url.path.endswith("/appeals/batch")
+        ids = body.get("appeal_ids" if appeals else "ids")
+        decision = body.get("decision")
+        if (not isinstance(ids, list) or not 1 <= len(ids) <= 200 or
+                (appeals and decision not in ("approve", "reject")) or
+                (not appeals and body.get("action") not in ("revoke_grants", "cancel_applications", "compensate_direct"))):
+            return routes.JSONResponse({"detail": "批量操作参数无效"}, status_code=400)
+        store = routes.get_store()
+        results = []
+        for raw in ids:
+            result = {"id": raw, "ok": False, "skipped": False}
+            try:
+                if isinstance(raw, bool) or not str(raw).isdecimal():
+                    raise ValueError("记录编号无效")
+                if appeals:
+                    store.resolve_penalty_appeal(int(raw), decision="clear" if decision == "approve" else "reject",
+                                                 admin_reply=str(body.get("admin_note") or ""))
+                elif not lottery_action(store, body, int(raw)):
+                    result["skipped"] = True
+                result["ok"] = not result["skipped"]
+            except (TypeError, ValueError, KeyError, OverflowError) as exc:
+                result.update(message=str(exc), skipped="已处理" in str(exc))
+            results.append(result)
+        succeeded = sum(r["ok"] for r in results)
+        skipped = sum(r["skipped"] for r in results)
+        if succeeded:
+            store.peer.schedule_notify()
+        return dict(ok=True, succeeded=succeeded, skipped=skipped, failed=len(ids)-succeeded-skipped, results=results)
 
     @router.post("/__zy/admin/appeals/{appeal_id}/resolve")
     async def admin_resolve_appeal(request: Request, appeal_id: int) -> Any:
@@ -372,6 +439,7 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             return deny
         return routes.JSONResponse({"ok": False, "error": "endpoint_retired"}, status_code=410)
 
+    @router.post("/__zy/admin/security/penalties/batch")
     @router.post("/__zy/admin/discord-users/batch")
     async def admin_batch_users(request: Request) -> Any:
         if (deny := deps.require_admin_api(request)) is not None:
@@ -380,7 +448,7 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             body = await request.json()
         except ValueError:
             body = None
-        raw = body.get("discord_ids") if isinstance(body, dict) else None
+        raw = (body.get("targets") or body.get("discord_ids")) if isinstance(body, dict) else None
         if not isinstance(raw, list) or not raw or any(
             not isinstance(did, str) or not did.strip() for did in raw
         ):
@@ -390,14 +458,27 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             return routes.JSONResponse({"detail": "每次最多操作 200 名成员"}, status_code=400)
         store = routes.get_store()
         action = body.get("action")
+        try:
+            ids = list(dict.fromkeys(resolve(store, target) for target in ids))
+        except ValueError as exc:
+            return routes.JSONResponse({"detail": str(exc)}, status_code=400)
+        reason = str(body.get("reason") or "管理员调整")
+        if request.url.path.endswith("/penalties/batch") and action not in (
+                "sub_debuff", "clear_debuff", "add_debuff", "clear_code_strikes", "unfreeze", "unban"):
+            return routes.JSONResponse({"detail": "未知的批量操作"}, status_code=400)
         patches = {
+            "add_debuff": {"delta_stacks": 1, "reason": reason},
+            "sub_debuff": {"delta_stacks": -1, "reason": reason},
+            "clear_debuff": {"clear_penalties": True, "reason": reason},
+            "clear_code_strikes": {"clear_code_strikes": True},
+            "unfreeze": {"application_frozen": False, "reason": reason},
             "clear_risk": {"clear_risk": True},
             "clear_penalties": {"clear_penalties": True},
             "ban": {"is_banned": True, "ban_reason": str(body.get("ban_reason") or "").strip() or "管理员批量封禁"},
             "unban": {"is_banned": False, "ban_reason": ""},
             "clear_ua_flags": {"clear_ua_flags": True},
         }
-        if action not in (*patches, "reset_key", "reverify", "kick_delete"):
+        if action not in (*patches, "reset_key", "reverify", "kick_delete", "grant_direct"):
             return routes.JSONResponse({"detail": "未知的批量操作"}, status_code=400)
         client = deps.get_http_client()
         if action == "reverify" and client is None:
@@ -413,7 +494,9 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
                             client=client, store=store, discord_id=did, force=True)
                         return {"discord_id": did, "ok": bool(rev.ok), "active": rev.active,
                                 "reason_code": rev.reason_code, "message": rev.message}
-                    if action == "kick_delete":
+                    if action == "grant_direct":
+                        changed = await routes.asyncio.to_thread(direct, store, did, body)
+                    elif action == "kick_delete":
                         changed = await routes.asyncio.to_thread(store.kick_delete, did)
                     elif action == "reset_key":
                         changed = await routes.asyncio.to_thread(store.rotate_discord_key, did)
@@ -436,21 +519,30 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
     async def admin_patch_discord_user(request: Request, discord_id: str) -> Any:
         if (deny := deps.require_admin_api(request)) is not None:
             return deny
+        store = routes.get_store()
+        try:
+            discord_id = resolve(store, discord_id)
+        except ValueError as exc:
+            return routes.JSONResponse({"detail": str(exc)}, status_code=400)
         body = await request.json()
-        updated = routes.get_store().update_discord_user(discord_id, body or {})
+        updated = store.update_discord_user(discord_id, body or {})
         if not updated:
             return routes.JSONResponse({"detail": "用户不存在"}, status_code=404)
-        routes.get_store().peer.schedule_notify()
+        store.peer.schedule_notify()
         return {"ok": True, "user": updated}
 
     @router.post("/__zy/admin/discord-users/{discord_id}/reverify")
     async def admin_reverify_discord_user(request: Request, discord_id: str) -> Any:
         if (deny := deps.require_admin_api(request)) is not None:
             return deny
+        store = routes.get_store()
+        try:
+            discord_id = resolve(store, discord_id)
+        except ValueError as exc:
+            return routes.JSONResponse({"detail": str(exc)}, status_code=400)
         client = deps.get_http_client()
         if client is None:
             return routes.JSONResponse({"detail": "HTTP 客户端尚未就绪"}, status_code=503)
-        store = routes.get_store()
         rev = await routes.discord_auth.reverify_discord_user(
             client=client,
             store=store,
@@ -526,6 +618,11 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
     async def admin_model_security_user_action(request: Request, discord_id: str) -> Any:
         if (deny := deps.require_admin_api(request)) is not None:
             return deny
+        store = routes.get_store()
+        try:
+            discord_id = resolve(store, discord_id)
+        except ValueError as exc:
+            return routes.JSONResponse({"detail": str(exc)}, status_code=400)
         body = await request.json()
         action = str((body or {}).get("action") or "").strip().lower()
         reason = str((body or {}).get("reason") or "").strip()
@@ -541,25 +638,19 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         elif action == "clear_penalties":
             patch = {"clear_penalties": True}
         elif action == "add_debuff":
-            cur_u = routes.get_store().get_discord_user(discord_id)
-            if not cur_u:
-                return routes.JSONResponse({"detail": "用户不存在"}, status_code=404)
-            patch = {
-                "penalty_stacks": int(cur_u.get("penalty_stacks", 0)) + 1,
-                "freeze_reason": reason or cur_u.get("freeze_reason", ""),
-            }
+            patch = {"delta_stacks": 1, "reason": reason}
         elif action == "freeze_apply":
             patch = {"application_frozen": True, "freeze_reason": reason or "管理员手动关闭申请窗口"}
         elif action == "unfreeze_apply":
-            cur_u = routes.get_store().get_discord_user(discord_id)
+            cur_u = store.get_discord_user(discord_id)
             new_st = min(2, int((cur_u or {}).get("penalty_stacks", 0)))
             patch = {"penalty_stacks": new_st, "application_frozen": False, "freeze_reason": ""}
         else:
             return routes.JSONResponse({"detail": f"不支持的操作: {action}"}, status_code=400)
-        updated = routes.get_store().update_discord_user(discord_id, patch)
+        updated = store.update_discord_user(discord_id, patch)
         if not updated:
             return routes.JSONResponse({"detail": "用户不存在"}, status_code=404)
-        routes.get_store().peer.schedule_notify()
+        store.peer.schedule_notify()
         return {"ok": True, "user": updated}
 
     @router.get("/__zy/admin/logs")

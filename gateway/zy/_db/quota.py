@@ -451,15 +451,15 @@ class QuotaMixin:
                         """
                         UPDATE quota_grants
                         SET used_valid = used_valid + 1,
-                            returned_quota = CASE WHEN status='released' THEN MAX(0,returned_quota-1) ELSE returned_quota END,
-                            returned_eligible = CASE WHEN status='released' THEN MAX(0,returned_eligible-1) ELSE returned_eligible END,
+                            returned_quota = CASE WHEN (status IN ('released','returned') OR status GLOB 'revoked_*') THEN MAX(0,returned_quota-1) ELSE returned_quota END,
+                            returned_eligible = CASE WHEN (status IN ('released','returned') OR status GLOB 'revoked_*') THEN MAX(0,returned_eligible-1) ELSE returned_eligible END,
                             status = CASE
                                 WHEN status = 'active' AND (used_valid + 1) >= (granted_quota - returned_quota)
                                 THEN 'exhausted'
                                 ELSE status
                             END,
                             updated_at = ?
-                        WHERE id = ? AND (? OR status='released' OR used_valid < granted_quota - returned_quota)
+                        WHERE id = ? AND (? OR (status IN ('released','returned') OR status GLOB 'revoked_*') OR used_valid < granted_quota - returned_quota)
                         """,
                         # A peer may have charged a call since this successful request was reserved.
                         (now, res.grant_id, self.peer.enabled),

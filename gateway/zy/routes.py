@@ -48,6 +48,8 @@ def build_zy_router(
 ) -> APIRouter:
     router = APIRouter()
     register_peer_routes(router, get_store)
+    from .identity import BrowserRoute
+    router.route_class = BrowserRoute
 
     deps = _RouteContext(
         get_http_client=get_http_client,

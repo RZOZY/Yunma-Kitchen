@@ -343,3 +343,23 @@ async def test_openai_stream_preflight_timeout_continues_streaming_200(
 
     assert resp.status_code == 200
     assert "slow ok" in resp.text
+
+
+def test_terminal_prefill_is_text_only():
+    from aistudio_api.application.openai_compat import openai_to_gemini_request
+
+    def last(content, model="models/gemini-4-carbon", **extra):
+        _, payload, _ = openai_to_gemini_request({
+            "model": model,
+            "messages": [{"role": "user", "content": "go"},
+                         {"role": "assistant", "content": content, **extra}],
+        })
+        return payload["contents"][-1]
+
+    assert last("   ") == {"role": "user", "parts": [{"text": "go"}]}
+    tail = last(["foo", " ", {"type": "text", "text": "bar"}])
+    assert tail["role"] == "user" and tail["parts"][-1]["text"].endswith("foo bar")
+    assert last("foo", "gemini-2.5-pro")["role"] == "model"
+    assert last("foo", thought_signature="sig")["role"] == "model"
+    assert last([{"type": "image_url", "image_url": "data:image/png;base64,AA=="}])["parts"][0]["inlineData"]
+    assert last(None, tool_calls=[{"function": {"name": "run", "arguments": "{}"}}])["parts"][0]["functionCall"]

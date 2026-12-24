@@ -440,6 +440,24 @@ func (lease *workerLease) Release() {
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		lease.entry.lastUsed = time.Now()
+		entry, key, released := lease.entry, lease.key, lease.entry.lastUsed
+		time.AfterFunc(10*time.Second, func() {
+			p.mu.Lock()
+			if p.entries[key] != entry || entry.lastUsed != released || !entry.mu.TryLock() {
+				p.mu.Unlock()
+				return
+			}
+			p.mu.Unlock()
+			defer func() {
+				entry.mu.Unlock()
+				p.mu.Lock()
+				p.notifyLocked()
+				p.mu.Unlock()
+			}()
+			if worker, ok := entry.workerSnapshot().(interface{ IdleGC() }); ok {
+				worker.IdleGC()
+			}
+		})
 		if lease.entry.workerSnapshot() == nil && p.entries[lease.key] == lease.entry {
 			delete(p.entries, lease.key)
 		}

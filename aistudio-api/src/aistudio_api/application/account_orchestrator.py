@@ -258,177 +258,181 @@ async def _try_switch_account_with_context(
         else set()
     )
 
-    async with _get_switch_lock():
-        check_region_emergency()
-        rotator = runtime_state.rotator
-        account_service = runtime_state.account_service
-        client = runtime_state.client
+    wait = 0.0
+    for phase in range(2):
+        if wait:
+            await asyncio.sleep(wait)
+        async with _get_switch_lock():
+            check_region_emergency()
+            rotator = runtime_state.rotator
+            account_service = runtime_state.account_service
+            client = runtime_state.client
 
-        if rotator is None or account_service is None:
-            _clear_gateway_context()
-            return False, None
+            if rotator is None or account_service is None:
+                _clear_gateway_context()
+                return False, None
 
-        current_active = account_service.get_active_account()
-        current_id = current_active.id if current_active else None
+            current_active = account_service.get_active_account()
+            current_id = current_active.id if current_active else None
 
-        # 等待切号锁期间可能已重新导入，旧认证结果不得处罚新代际。
-        if (
-            failed_account_id
-            and expected_cookie_id is not None
-            and not account_service.is_cookie_generation_current(
-                failed_account_id, expected_cookie_id
-            )
-        ):
-            logger.info(
-                "忽略等待切号锁期间过期的认证结果: account=%s", failed_account_id
-            )
+            # 等待切号锁期间可能已重新导入，旧认证结果不得处罚新代际。
             if (
-                current_active is not None
+                failed_account_id
+                and expected_cookie_id is not None
+                and not account_service.is_cookie_generation_current(
+                    failed_account_id, expected_cookie_id
+                )
+            ):
+                logger.info(
+                    "忽略等待切号锁期间过期的认证结果: account=%s", failed_account_id
+                )
+                if (
+                    current_active is not None
+                    and current_id
+                    and (
+                        not allowed_tier_keys
+                        or normalize_benefit_tier(current_active.tier).lower()
+                        in allowed_tier_keys
+                    )
+                    and rotator.is_account_available(current_id, model=model)
+                ):
+                    ok = await _ensure_bound_account(current_id)
+                    return ok, (_clone_active_session_context() if ok else None)
+                # 忽略旧代际处罚，但仍须选择并绑定一个当前可用账号。
+                failed_account_id = None
+                is_session_expired = False
+
+            # 当前代际的失效必须先记到失败账号，随后才能复用并发已切换的健康会话。
+            if failed_account_id and is_session_expired:
+                rotator.record_session_expired(failed_account_id, model=model)
+
+            if client is None or client.session is None:
+                return False, None
+
+            # 双重检查 1：如果已有并发协程在 entry_time 之后完成切号或在位自愈刷新，且当前账号对该模型可用，则直接复用
+            if (
+                _last_switch_time >= entry_time
                 and current_id
+                and (not (immediate or is_session_expired) or current_id != failed_account_id)
                 and (
                     not allowed_tier_keys
-                    or normalize_benefit_tier(current_active.tier).lower()
-                    in allowed_tier_keys
+                    or (
+                        current_active
+                        and normalize_benefit_tier(current_active.tier).lower()
+                        in allowed_tier_keys
+                    )
+                )
+                and rotator.is_account_available(current_id, model=model)
+            ):
+                logger.info(
+                    "复用并发已切换账号: account=%s, model=%s",
+                    current_id,
+                    model,
+                )
+                ok = await _ensure_bound_account(current_id)
+                return ok, (_clone_active_session_context() if ok else None)
+            # 双重检查 2：如果已经由并发协程切换到了新账号，且新账号对当前 model 可用，则直接复用
+            if (
+                failed_account_id
+                and current_id
+                and current_id != failed_account_id
+                and (
+                    not allowed_tier_keys
+                    or (
+                        current_active
+                        and normalize_benefit_tier(current_active.tier).lower()
+                        in allowed_tier_keys
+                    )
+                )
+                and rotator.is_account_available(current_id, model=model)
+            ):
+                logger.info(
+                    "复用并发已切换账号: account=%s, model=%s",
+                    current_id,
+                    model,
+                )
+                ok = await _ensure_bound_account(current_id)
+                return ok, (_clone_active_session_context() if ok else None)
+            if phase == 0 and not is_session_expired and not immediate:
+                interval = float(get_pool_capacity_settings()["min_switch_interval_sec"])
+                wait = min(5.0, interval - (time.time() - _last_switch_time))
+                if wait > 0:
+                    continue
+            next_account = await rotator.get_next_account(
+                model=model,
+                current_account_id=current_id,
+                failed_account_id=failed_account_id,
+                required_tiers=required_tiers,
+                is_session_expired=is_session_expired,
+            )
+            check_region_emergency()
+            if immediate and next_account and next_account.id == failed_account_id:
+                return False, None
+            if next_account is None:
+                if is_session_expired:
+                    logger.error(
+                        "账号 %s 登录态失效且无备用账号可用",
+                        failed_account_id,
+                    )
+                else:
+                    logger.warning(
+                        "无可用备用账号: model=%s, failed=%s",
+                        model,
+                        failed_account_id,
+                    )
+                _clear_gateway_context()
+                return False, None
+
+            if (
+                current_id is None
+                or next_account.id != current_id
+                or not _is_session_bound_to_account(next_account.id)
+            ):
+                activated = await _ensure_bound_account(next_account.id, force_refresh=True)
+                if activated:
+                    _last_switch_time = time.time()
+                    logger.info(
+                        "切换账号: %s -> %s (tier=%s), model=%s",
+                        current_id,
+                        next_account.id,
+                        next_account.tier,
+                        model,
+                    )
+                return activated, (_clone_active_session_context() if activated else None)
+            # 登录态失效严禁在原账号原地重试
+            if is_session_expired and (
+                failed_account_id == current_id or next_account.id == failed_account_id
+            ):
+                logger.error("账号 %s 登录态已失效，跳过原地重试", failed_account_id)
+                _clear_gateway_context()
+                return False, None
+
+            # 单账号模式或所有其他账号均不可用时（非登录态失效，如偶发 403 鉴权波动），如果指定了 failed_account_id，强制刷新当前会话
+            if failed_account_id and failed_account_id == current_id:
+                logger.info(
+                    "无其他备用账号，重置当前会话: account=%s",
+                    current_id,
+                )
+                activated = await _ensure_bound_account(current_id, force_refresh=True)
+                if activated:
+                    _last_switch_time = time.time()
+                return activated, (_clone_active_session_context() if activated else None)
+            if (
+                current_id
+                and (
+                    not allowed_tier_keys
+                    or (
+                        current_active
+                        and normalize_benefit_tier(current_active.tier).lower()
+                        in allowed_tier_keys
+                    )
                 )
                 and rotator.is_account_available(current_id, model=model)
             ):
                 ok = await _ensure_bound_account(current_id)
                 return ok, (_clone_active_session_context() if ok else None)
-            # 忽略旧代际处罚，但仍须选择并绑定一个当前可用账号。
-            failed_account_id = None
-            is_session_expired = False
-
-        # 当前代际的失效必须先记到失败账号，随后才能复用并发已切换的健康会话。
-        if failed_account_id and is_session_expired:
-            rotator.record_session_expired(failed_account_id, model=model)
-
-        if client is None or client.session is None:
-            return False, None
-
-        # 双重检查 1：如果已有并发协程在 entry_time 之后完成切号或在位自愈刷新，且当前账号对该模型可用，则直接复用
-        if (
-            _last_switch_time >= entry_time
-            and current_id
-            and (not (immediate or is_session_expired) or current_id != failed_account_id)
-            and (
-                not allowed_tier_keys
-                or (
-                    current_active
-                    and normalize_benefit_tier(current_active.tier).lower()
-                    in allowed_tier_keys
-                )
-            )
-            and rotator.is_account_available(current_id, model=model)
-        ):
-            logger.info(
-                "复用并发已切换账号: account=%s, model=%s",
-                current_id,
-                model,
-            )
-            ok = await _ensure_bound_account(current_id)
-            return ok, (_clone_active_session_context() if ok else None)
-        # 双重检查 2：如果已经由并发协程切换到了新账号，且新账号对当前 model 可用，则直接复用
-        if (
-            failed_account_id
-            and current_id
-            and current_id != failed_account_id
-            and (
-                not allowed_tier_keys
-                or (
-                    current_active
-                    and normalize_benefit_tier(current_active.tier).lower()
-                    in allowed_tier_keys
-                )
-            )
-            and rotator.is_account_available(current_id, model=model)
-        ):
-            logger.info(
-                "复用并发已切换账号: account=%s, model=%s",
-                current_id,
-                model,
-            )
-            ok = await _ensure_bound_account(current_id)
-            return ok, (_clone_active_session_context() if ok else None)
-        if not is_session_expired and not immediate:
-            interval = float(get_pool_capacity_settings()["min_switch_interval_sec"])
-            remaining = interval - (time.time() - _last_switch_time)
-            if interval > 0 and remaining > 0:
-                await asyncio.sleep(min(5.0, remaining))
-        next_account = await rotator.get_next_account(
-            model=model,
-            current_account_id=current_id,
-            failed_account_id=failed_account_id,
-            required_tiers=required_tiers,
-            is_session_expired=is_session_expired,
-        )
-        check_region_emergency()
-        if immediate and next_account and next_account.id == failed_account_id:
-            return False, None
-        if next_account is None:
-            if is_session_expired:
-                logger.error(
-                    "账号 %s 登录态失效且无备用账号可用",
-                    failed_account_id,
-                )
-            else:
-                logger.warning(
-                    "无可用备用账号: model=%s, failed=%s",
-                    model,
-                    failed_account_id,
-                )
             _clear_gateway_context()
             return False, None
-
-        if (
-            current_id is None
-            or next_account.id != current_id
-            or not _is_session_bound_to_account(next_account.id)
-        ):
-            activated = await _ensure_bound_account(next_account.id, force_refresh=True)
-            if activated:
-                _last_switch_time = time.time()
-                logger.info(
-                    "切换账号: %s -> %s (tier=%s), model=%s",
-                    current_id,
-                    next_account.id,
-                    next_account.tier,
-                    model,
-                )
-            return activated, (_clone_active_session_context() if activated else None)
-        # 登录态失效严禁在原账号原地重试
-        if is_session_expired and (
-            failed_account_id == current_id or next_account.id == failed_account_id
-        ):
-            logger.error("账号 %s 登录态已失效，跳过原地重试", failed_account_id)
-            _clear_gateway_context()
-            return False, None
-
-        # 单账号模式或所有其他账号均不可用时（非登录态失效，如偶发 403 鉴权波动），如果指定了 failed_account_id，强制刷新当前会话
-        if failed_account_id and failed_account_id == current_id:
-            logger.info(
-                "无其他备用账号，重置当前会话: account=%s",
-                current_id,
-            )
-            activated = await _ensure_bound_account(current_id, force_refresh=True)
-            if activated:
-                _last_switch_time = time.time()
-            return activated, (_clone_active_session_context() if activated else None)
-        if (
-            current_id
-            and (
-                not allowed_tier_keys
-                or (
-                    current_active
-                    and normalize_benefit_tier(current_active.tier).lower()
-                    in allowed_tier_keys
-                )
-            )
-            and rotator.is_account_available(current_id, model=model)
-        ):
-            ok = await _ensure_bound_account(current_id)
-            return ok, (_clone_active_session_context() if ok else None)
-        _clear_gateway_context()
-        return False, None
 
 
 async def try_switch_account(
@@ -500,6 +504,8 @@ def _cooldown_rate_limit_exception(
         return None
 
     now = time.time()
+    bjt = ZoneInfo("Asia/Shanghai")
+    now_dt = datetime.fromtimestamp(now, bjt)
     cooling_deadlines = []
     for acc in list_accounts():
         if not getattr(acc, "enabled", True):
@@ -524,22 +530,26 @@ def _cooldown_rate_limit_exception(
                 stats._check_date_reset(get_pacific_date_key(now))
             except TypeError:
                 stats._check_date_reset()
+        until = getattr(stats, "cooldown_until", 0)
+        if getattr(stats, "quota_exhausted", False):
+            midnight = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+            until = max(until, midnight.timestamp() + 86400)
         siblings = (
             stats._quota_siblings(model)
             if hasattr(stats, "_quota_siblings")
             else (model, model.removeprefix("models/"))
         )
         for sibling in siblings:
-            m_stats = stats.daily_models.get(sibling)
+            m_stats = getattr(stats, "daily_models", {}).get(sibling)
             if m_stats is not None and m_stats.cooldown_until > now:
-                cooling_deadlines.append(m_stats.cooldown_until)
+                until = max(until, m_stats.cooldown_until)
+        if until > now:
+            cooling_deadlines.append(until)
 
     if not cooling_deadlines:
         return None
     earliest_deadline = min(cooling_deadlines)
     rem_sec = max(1, math.ceil(earliest_deadline - now))
-    bjt = ZoneInfo("Asia/Shanghai")
-    now_dt = datetime.fromtimestamp(now, bjt)
     deadline_dt = datetime.fromtimestamp(earliest_deadline, bjt)
     bjt_str = deadline_dt.strftime("%H:%M" if deadline_dt.date() == now_dt.date() else "%m-%d %H:%M")
     rem_hint = f"约 {max(1, round(rem_sec / 60))} 分钟" if rem_sec >= 60 else f"约 {rem_sec} 秒"
@@ -553,7 +563,11 @@ def _cooldown_rate_limit_exception(
         status_code=429,
         headers={"Retry-After": str(rem_sec)},
         detail={
-            "message": f"当前 {label} 上游配额已耗尽冷却中，预计北京时间 {bjt_str} 自动恢复（剩余{rem_hint}，本次不扣饭票）。",
+            "message": (
+                "所有 Ultra 账号均处于冷却或配额用尽中，请于次日 00:00 BJT 重试（本次不扣饭票）。"
+                if allowed_tiers and allowed_tiers <= {"ultra", "ultra_20x"}
+                else f"当前 {label} 上游配额已耗尽冷却中，预计北京时间 {bjt_str} 自动恢复（剩余{rem_hint}，本次不扣饭票）。"
+            ),
             "type": "rate_limit_exceeded",
         },
     )
@@ -612,6 +626,12 @@ async def ensure_active_account(
                     if cooldown is not None:
                         logger.warning("切换订阅账号失败: %s", cooldown.detail["message"])
                         raise cooldown
+                    list_accounts = getattr(account_svc, "list_accounts", None)
+                    if list_accounts is None or any(
+                        normalize_benefit_tier(a.tier).lower() in allowed_tiers
+                        for a in list_accounts()
+                    ):
+                        raise HTTPException(503, detail="订阅账号探活或认证刷新暂不可用，请稍后重试。")
                     logger.warning(
                         "模型 %s 要求 %s 订阅，当前无可用对应等级账号",
                         model,

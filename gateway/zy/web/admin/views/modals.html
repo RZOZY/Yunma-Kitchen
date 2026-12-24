@@ -94,26 +94,6 @@
   </div>
 </div>
 
-<div class="modal-bg" id="modalEditUser" onclick="if(event.target===this)closeModal('modalEditUser')">
-  <div class="modal">
-    <h3><span id="editUserTitle">调整用户额度</span><button class="btn btn-ghost btn-sm" onclick="closeModal('modalEditUser')" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
-    <input type="hidden" id="euDiscordId" />
-    <div class="modal-grid-2">
-      <div><label class="fld">4-carbon 日额</label><input id="eu4C" type="number" value="25" /></div>
-      <div><label class="fld">4-neon 日额</label><input id="eu4N" type="number" value="25" /></div>
-      <div><label class="fld">helium 日额</label><input id="eu4He" type="number" value="50" /></div>
-      <div><label class="fld">4-hydrogen 日额</label><input id="eu4H" type="number" value="50" /></div>
-      <div><label class="fld">3.1-pro 日额</label><input id="euPro" type="number" value="25" /></div>
-      <div><label class="fld">3.8-flash 日额</label><input id="euFlash" type="number" value="50" /></div>
-      <div style="grid-column: 1 / -1;"><label class="fld">每分钟限速 (RPM)</label><input id="euRpm" type="number" value="10" /></div>
-    </div>
-    <div class="row-flex" style="justify-content:flex-end; margin-top:14px;">
-      <button class="btn btn-ghost" onclick="closeModal('modalEditUser')">取消</button>
-      <button class="btn btn-primary" onclick="saveUserQuota()">保存覆写</button>
-    </div>
-  </div>
-</div>
-
 <div class="modal-bg" id="modalBucket" onclick="if(event.target===this)closeModal('modalBucket')">
   <div class="modal">
     <h3><span>编辑标准 pg-* 模型池参数</span><button class="btn btn-ghost btn-sm" onclick="closeModal('modalBucket')" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
@@ -137,7 +117,7 @@
   <div class="modal">
     <h3><span>手动直发单模型饭票</span><button class="btn btn-ghost btn-sm" onclick="closeModal('modalGrantDirect')" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
     <div class="grid-2" style="gap:10px;">
-      <div><label class="fld">目标 Discord ID</label><input id="gdDiscordId" class="mono" placeholder="123456789012345678" /></div>
+      <div><label class="fld">目标成员</label><input id="gdDiscordId" class="mono" placeholder="输入 @username（兼容 Discord 数字 ID）" /></div>
       <div><label class="fld">模型池</label><select id="gdBucketId"></select></div>
       <div style="grid-column: 1 / -1;"><label class="fld">直发额度（次）</label><input id="gdQuota" type="number" min="1" value="20" /></div>
     </div>
@@ -164,6 +144,18 @@
     <div class="row-flex" style="justify-content:flex-end; margin-top:14px;">
       <button class="btn btn-ghost" onclick="closeModal('modalGrantDirect')">取消</button>
       <button class="btn btn-primary" onclick="submitGrantDirect()">确认直发</button>
+    </div>
+  </div>
+</div>
+<div class="modal-bg" id="modalAdmReason" onclick="if(event.target===this)admReasonDone(false)">
+  <div class="modal">
+    <h3><span id="admReasonTitle">填写原因</span><button class="btn btn-ghost btn-sm" onclick="admReasonDone(false)" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
+    <div id="admReasonTarget" class="muted" style="margin-bottom:8px;font-size:0.82rem;"></div>
+    <div class="ban-pills" id="admReasonPills" style="margin-bottom:8px;"></div>
+    <input id="admReasonInput" class="fld" style="width:100%;box-sizing:border-box;" onkeydown="if(event.key==='Enter')admReasonDone(true)" />
+    <div class="row-flex" style="justify-content:flex-end; margin-top:14px; gap:8px;">
+      <button class="btn btn-ghost" onclick="admReasonDone(false)">取消</button>
+      <button class="btn btn-primary" id="admReasonConfirmBtn" onclick="admReasonDone(true)">确认</button>
     </div>
   </div>
 </div>

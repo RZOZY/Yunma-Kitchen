@@ -295,6 +295,21 @@ def _collect_vps_metrics() -> dict[str, Any]:
         except Exception:
             pass
 
+    if os.name == "nt" and not out["mem_total_mb"]:
+        import ctypes
+
+        class MemoryStatus(ctypes.Structure):
+            _fields_ = [("length", ctypes.c_uint32), ("load", ctypes.c_uint32),
+                        ("total", ctypes.c_uint64), ("available", ctypes.c_uint64),
+                        ("other", ctypes.c_uint64 * 5)]
+
+        status = MemoryStatus()
+        status.length = ctypes.sizeof(status)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            out["mem_total_mb"] = status.total >> 20
+            out["mem_used_mb"] = (status.total - status.available) >> 20
+            out["mem_percent"] = status.load
+
     try:
         if hasattr(os, "getloadavg"):
             out["load_avg"] = [round(x, 2) for x in os.getloadavg()]

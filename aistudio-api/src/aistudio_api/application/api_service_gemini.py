@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-import random
 import json
 import os
+import random
 import re
 import time
+from asyncio import get_running_loop, timeout, timeout_at
 from collections.abc import AsyncGenerator, Callable
 from contextlib import aclosing
 from pathlib import Path
@@ -550,6 +551,11 @@ async def handle_attempt_exception(
     Returns True if the operation should be retried, or raises HTTPException / re-raises.
     """
     retry_limit = _retry_limit()
+    if has_yielded_data:
+        if isinstance(exc, HTTPException):
+            raise exc
+        code, msg, _ = classify_gemini_error_payload(exc)
+        raise HTTPException(code, detail=msg) from exc
     _check_region_error(exc)
     target_model = normalized_model or model_path
     if isinstance(exc, HTTPException):
@@ -704,11 +710,11 @@ async def handle_attempt_exception(
             account_usable = True
             if rotator is not None and failed_id:
                 account_usable = rotator.is_account_available(failed_id, model=target_model)
-            if account_usable and attempt < 2:
-                delay = min(6.0, 2.0 * (2 ** attempt) + random.uniform(0.2, 1.0))
+            if account_usable and attempt == 0:
+                delay = random.uniform(1.5, 2.0)
                 logger.warning(
                     "503 服务暂不可用且无其他可用账号切换，执行原地退避重试 (%d/%d): model=%s, account=%s, delay=%.2fs",
-                    attempt + 1, min(2, retry_limit - 1), target_model, failed_id, delay,
+                    attempt + 1, 1, target_model, failed_id, delay,
                 )
                 await asyncio.sleep(delay)
                 return True
@@ -855,7 +861,23 @@ async def handle_attempt_exception(
     ) from exc
 
 
+GENERATION_TIMEOUT_SEC = 180
+
+
 async def _do_generate_content(
+    model_path: str,
+    req: GeminiGenerateContentRequest,
+    client: AIStudioClient,
+) -> GeminiGenerateContentResponse:
+    # Native Gemini and OpenAI share one deadline across all attempts.
+    try:
+        async with timeout(GENERATION_TIMEOUT_SEC):
+            return await _generate_with_retries(model_path, req, client)
+    except TimeoutError as exc:
+        raise HTTPException(504, detail="Generation deadline exceeded") from exc
+
+
+async def _generate_with_retries(
     model_path: str,
     req: GeminiGenerateContentRequest,
     client: AIStudioClient,
@@ -1442,8 +1464,23 @@ def _build_gemini_streaming_response(
             logger.warning("流式生成异常: model=%s, error=%s", model_path, exc)
             yield format_sse_error(exc)
 
+    async def bounded_stream():
+        deadline = get_running_loop().time() + GENERATION_TIMEOUT_SEC
+        stream = stream_with_retries()
+        try:
+            while True:
+                async with timeout_at(deadline):
+                    chunk = await anext(stream, None)
+                if chunk is None:
+                    break
+                yield chunk
+        except TimeoutError:
+            yield format_sse_error(HTTPException(504, detail="Generation deadline exceeded"))
+        finally:
+            await stream.aclose()
+
     return _RequestStreamingResponse(
-        stream_with_retries(),
+        bounded_stream(),
         media_type="text/event-stream",
     )
 

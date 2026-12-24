@@ -4,6 +4,7 @@ from datetime import date, timedelta
 from typing import Any
 
 from .. import db
+from ..identity import identity
 
 
 _LOG_FROM = "FROM request_logs l LEFT JOIN discord_users u ON u.discord_id = l.discord_id"
@@ -416,8 +417,6 @@ class LogsVpsMixin:
         limit: int = 100,
         include_payload: bool = False,
     ) -> list[dict[str, Any]]:
-        from ..discord_auth import build_discord_avatar_url
-
         where, params = _log_filters(
             key_id=key_id, discord_id=discord_id, model=model, status=status,
             member=member, search=search, pt_date=pt_date,
@@ -433,6 +432,14 @@ class LogsVpsMixin:
                 ).fetchall()
                 out = []
                 for r in rows:
+                    id_info = identity(r, admin=True) if r["discord_id"] else {
+                        "display_name": r["key_name"] or "",
+                        "username": "",
+                        "handle": "",
+                        "sub_label": "",
+                        "member_ref": "",
+                        "avatar_url": "",
+                    }
                     item = {
                         "id": int(r["id"]),
                         "ts": float(r["ts"]),
@@ -440,11 +447,14 @@ class LogsVpsMixin:
                         "key_id": r["key_id"],
                         "key_name": r["key_name"],
                         "discord_id": r["discord_id"],
+                        "member_ref": id_info["member_ref"],
                         "username": r["username"] or "",
                         "global_name": r["global_name"] or "",
-                        "display_name": r["global_name"] or r["username"] or r["key_name"] or r["discord_id"] or "",
+                        "display_name": id_info["display_name"],
+                        "handle": id_info.get("handle", ""),
+                        "sub_label": id_info.get("sub_label", ""),
                         "avatar": r["avatar"] or "",
-                        "avatar_url": build_discord_avatar_url(r["discord_id"], r["avatar"]) if r["discord_id"] else "",
+                        "avatar_url": id_info["avatar_url"],
                         "protocol": r["protocol"],
                         "model": r["model"],
                         "bucket_id": r["bucket_id"],

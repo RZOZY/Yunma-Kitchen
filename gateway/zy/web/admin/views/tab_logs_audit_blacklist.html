@@ -46,44 +46,65 @@
     <div class="card" id="auditAppealsView">
       <h3>
         <span class="h-title"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.5 5h13l3.5 7v6a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-6z"/></svg>申诉工单 <span class="tip" tabindex="0" data-tip="审批封禁与 DEBUFF 申诉">?</span></span>
-        <div class="row-flex">
-          <select id="appealFilterSel" style="width:130px;" onchange="loadAppealsList()">
-            <option value="pending">仅待审核</option>
-            <option value="all">全部历史申诉</option>
-          </select>
-          <span class="badge b-warn tnum" id="secPendingAppealsBadge">0 待审</span>
-        </div>
+        <span class="badge b-warn tnum" id="secPendingAppealsBadge">0 待审</span>
       </h3>
+      <div class="du-left audit-filter-bar" role="toolbar" aria-label="申诉筛选">
+        <input type="checkbox" id="appealSelectAll" class="du-cb" aria-label="全选待审工单" />
+        <select id="appealFilterSel" aria-label="申诉状态" onchange="onAppealFilterChange()">
+          <option value="pending">仅待审核</option>
+          <option value="all">全部历史申诉</option>
+        </select>
+        <select id="appealTypeSel" aria-label="申诉类型" onchange="onAppealFilterChange()">
+          <option value="">全部类型</option>
+          <option value="ban">封禁申诉</option>
+          <option value="penalty">DEBUFF 申诉</option>
+        </select>
+        <input id="appealSearchInput" type="search" aria-label="搜索申诉" placeholder="搜成员 / 理由" oninput="onAppealSearchInput(this.value)" />
+      </div>
       <div id="secAppealsBox" class="appeal-list"></div>
+      <div class="du-pagination" id="appealPager" role="navigation" aria-label="申诉分页"></div>
       <div class="audit-action-bar" id="auditAppealActionBar" role="toolbar" aria-label="申诉工单操作">
         <div class="aab-left">
-          <span id="appealSelText" class="aab-sel hidden"></span>
-          <input id="appealReplyInput" class="hidden" placeholder="审核备注（选填，展示给该成员）" maxlength="200" />
+          <span id="appealSelText" class="aab-sel hidden"></span><button type="button" id="appealClearBtn" class="du-clear hidden" onclick="appealClearSelection()">清空</button><input id="appealReplyInput" class="hidden" placeholder="审核备注（选填，展示给该成员）" maxlength="200" />
         </div>
         <div class="aab-actions">
-          <button type="button" class="btn btn-green btn-sm" data-appeal-act="unban" disabled onclick="resolveAppeal('unban')">解封恢复</button>
-          <button type="button" class="btn btn-green btn-sm" data-appeal-act="clear" disabled onclick="resolveAppeal('clear')">通过清零</button>
+          <button type="button" class="btn btn-green btn-sm" data-appeal-act="approve" disabled onclick="batchResolveAppeals('approve')">批量通过</button>
           <button type="button" class="btn btn-tonal btn-sm" data-appeal-act="reduce" disabled onclick="resolveAppeal('reduce')">减免 1 层</button>
-          <button type="button" class="btn btn-red btn-sm" data-appeal-act="reject" title="封禁申诉驳回将直接清退成员" disabled onclick="resolveAppeal('reject')">驳回</button>
+          <button type="button" class="btn btn-red btn-sm" data-appeal-act="reject" disabled onclick="batchResolveAppeals('reject')">批量驳回</button>
         </div>
       </div>
     </div>
 
     <div class="card hidden" id="auditPenaltyView">
       <h3>
-        <span class="h-title"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/></svg>违规调控 <span class="tip" tabindex="0" data-tip="带 DEBUFF 或被冻结申领的成员">?</span></span>
+        <span class="h-title"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/></svg>违规调控 <span class="tip" tabindex="0" data-tip="带 DEBUFF、防码告警、被冻结或封禁的成员">?</span></span>
       </h3>
+      <div class="du-left audit-filter-bar" role="toolbar" aria-label="违规筛选">
+        <div class="seg-ctrl" id="penFilterSeg" role="tablist" aria-label="违规状态"></div>
+        <input id="penSearchInput" type="search" aria-label="搜索违规成员" placeholder="搜成员 / @username / 原因" oninput="onPenSearchInput(this.value)" />
+      </div>
       <div style="overflow-x:auto;"><table id="secPenalizedTable"></table></div>
+      <div class="du-pagination" id="penPager" role="navigation" aria-label="违规调控分页"></div>
       <div class="audit-action-bar" id="auditPenaltyActionBar" role="toolbar" aria-label="违规调控操作">
         <div class="aab-left">
-          <span id="penaltySelText" class="aab-sel hidden"></span>
+          <span id="penaltySelText" class="aab-sel hidden"></span><button type="button" id="penClearBtn" class="du-clear hidden" onclick="SEC_PEN.sel.clear(); syncPenaltyActionBar();">清空</button>
         </div>
         <div class="aab-actions">
-          <button type="button" class="btn btn-green btn-sm" data-pen-act="clear_penalties" disabled onclick="secPenaltyAct('clear_penalties')">清 DEBUFF</button>
-          <button type="button" class="btn btn-ghost btn-sm" data-pen-act="add_debuff" disabled onclick="secPenaltyAct('add_debuff')">加 1 层</button>
-          <button type="button" class="btn btn-tonal btn-sm" data-pen-act="toggle_freeze" id="penFreezeBtn" disabled onclick="secPenaltyAct('toggle_freeze')">冻结或解冻</button>
-          <button type="button" class="btn btn-red btn-sm" data-pen-act="ban" disabled onclick="secPenaltyAct('ban')">封禁</button>
+          <button type="button" class="btn btn-green btn-sm" data-pen-act="sub_debuff" disabled onclick="secPenaltyAct('sub_debuff')">-1 层</button>
+          <button type="button" class="btn btn-green btn-sm" data-pen-act="clear_debuff" disabled onclick="secPenaltyAct('clear_debuff')">清 DEBUFF</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-pen-act="add_debuff" disabled onclick="secPenaltyAct('add_debuff')">+1 层</button>
+          <button type="button" class="btn btn-tonal btn-sm" data-pen-act="clear_code_strikes" disabled onclick="secPenaltyAct('clear_code_strikes')">清防码 Strike</button>
+          <button type="button" class="btn btn-tonal btn-sm" data-pen-act="unfreeze" disabled onclick="secPenaltyAct('unfreeze')">解冻</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-pen-act="unban" disabled onclick="secPenaltyAct('unban')">解封</button>
+          <button type="button" class="btn btn-red btn-sm" data-pen-act="ban" data-pen-single disabled onclick="secPenaltyAct('ban')">封禁</button>
         </div>
       </div>
     </div>
+    <style>
+      #tab-audit .audit-filter-bar { flex: 0 0 auto; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+      #tab-audit .audit-filter-bar .seg-ctrl { flex: 0 0 auto; }
+      #tab-audit .audit-filter-bar input.du-cb { flex: 0 0 16px; min-width: 16px; max-width: 16px; height: 16px; padding: 0; border-radius: 4px; }
+      #tab-audit .du-pagination { display: flex; justify-content: center; margin-top: 10px; }
+      #tab-audit .du-pagination:empty { display: none; }
+    </style>
   </section>

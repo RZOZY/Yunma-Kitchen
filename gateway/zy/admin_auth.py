@@ -21,6 +21,7 @@ from fastapi.responses import JSONResponse, RedirectResponse, Response
 
 from . import db, token_crypto
 from .discord_auth import get_discord_api_base, get_discord_authorize_url, is_oauth_prefetch
+from .identity import identity
 from .request_origin import same_origin_write
 
 TOTP_AAD = "admin_totp_v1"
@@ -467,9 +468,12 @@ class AdminAuth:
             return deny
         store = db.get_store()
         state = store.admin_state()
+        from .identity import member_token
+        admin_ref = f"@{state['admin_discord_username']}" if state["admin_discord_username"] else (member_token(state["admin_discord_id"]) if state["admin_discord_id"] else "")
         return JSONResponse(dict(
             admin_host=self.gw.GATEWAY_ADMIN_HOST or self.gw._host_of(request),
-            has_custom_password=bool(state["admin_password_hash"]), admin_discord_id=state["admin_discord_id"],
+            has_custom_password=bool(state["admin_password_hash"]),
+            admin_discord_id=admin_ref,
             admin_discord_username=state["admin_discord_username"], totp_enabled="totp" in methods(state),
             passkeys=store.list_admin_passkeys(), two_fa_active=bool(methods(state)),
             stepup_valid_until=stepup_until(request, self.gw._admin_secret()),
@@ -561,10 +565,19 @@ class AdminAuth:
             ver = store.admin_change(ver, {"admin_password_hash": digest}, bump=True)
             return self.refresh(request, success(), ver, mfa=bool(methods(state)))
         if route == "discord":
-            did = str(body["admin_discord_id"]).strip()
+            from .identity import resolve
+            try:
+                target_raw = body.get("target") or body.get("member_ref") or body.get("admin_discord_id") or body.get("public_code") or ""
+                did = resolve(store, target_raw)
+            except ValueError as exc:
+                return failure(str(exc), 400)
             if did and not re.fullmatch(r"[1-9][0-9]{0,19}", did):
                 return failure("Discord ID 格式错误", 400)
             name = str(body.get("admin_discord_username") or "").strip()[:128] if did else ""
+            if did and not name:
+                u = store.get_discord_user(did)
+                if u:
+                    name = u.get("username") or ""
             store.admin_change(ver, {"admin_discord_id": did, "admin_discord_username": name})
             return success()
         if route == "totp/setup":

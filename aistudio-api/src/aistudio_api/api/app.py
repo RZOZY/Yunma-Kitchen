@@ -722,6 +722,11 @@ async def logging_and_dump_middleware(request, call_next):
 
     start_time = time.perf_counter()
     path = request.url.path
+    from aistudio_api.application import response_cache
+    credential = (request.headers.get("authorization") or request.headers.get("x-goog-api-key")
+                  or request.headers.get("x-api-key") or request.query_params.get("key", ""))
+    session_key = request.headers.get("x-session-id", "")
+    response_cache.bind_scope(_attributed_account(None)[0], credential, session_key)
 
     is_static = path.startswith(("/static", "/assets")) or path in ("/favicon.ico",)
     is_gen_api = not is_static and _is_generation_log_path(path, request.method)
@@ -923,6 +928,7 @@ async def logging_and_dump_middleware(request, call_next):
                     finish_reason=_fr or _cache_finish,
                 )
                 if _req_source == "本地直连" and not is_cache_hit and _cache_text and _base_model:
+                    response_cache.bind_scope(_attributed_account(acct_slot)[0], credential, session_key)
                     response_cache.save(
                         _base_model,
                         _cache_text,
@@ -1059,6 +1065,7 @@ async def logging_and_dump_middleware(request, call_next):
                                 and _cache_text
                                 and _base_model
                             ):
+                                response_cache.bind_scope(_attributed_account(acct_slot)[0], credential, session_key)
                                 response_cache.save(
                                     _base_model,
                                     _cache_text,

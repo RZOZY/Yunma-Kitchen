@@ -493,3 +493,16 @@ func (runtime *Runtime) Close() {
 		}
 	})
 }
+
+func (runtime *Runtime) IdleGC() {
+	done := make(chan struct{})
+	if runtime.loop.post(func() {
+		defer close(done)
+		runtime.agent.cx.GC()
+	}) {
+		select {
+		case <-done:
+		case <-runtime.loop.exited:
+		}
+	}
+}

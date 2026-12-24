@@ -4,12 +4,15 @@ const duSelectedIds = new Set();
 let DU_USERS = new Map();
 let DU_BUSY = false;
 let DU_LAST = null;
-const DU_STATE = { state: 'normal', role: '', q: '', roleInitialized: false };
+const DU_STATE = { state: 'all', role: '', q: '', ticket_filter: 'all', debuff_filter: 'all', page: 1 };
+const DU_PAGE_SIZE = 100;
+const DU_PAGE = { page: 1, pages: 1, total: 0 };
+let _duLoadSeq = 0;
 let _duSearchTimer = null;
-const DU_STATES = [['normal', '正常'], ['risk', '风险'], ['banned', '封禁'], ['all', '全部']];
+const DU_STATES = [['all', '全部'], ['normal', '正常'], ['risk', '风险'], ['banned', '封禁'], ['expired', '到期归档']];
 const DU_ACTION_LABELS = {
   reverify: '复核', clear_risk: '清风险', clear_penalties: '清DEBUFF', reset_key: '重置Key',
-  ban: '封禁', unban: '解封', kick_delete: '踢出重登',
+  ban: '封禁', unban: '解封', kick_delete: '踢出重登', add_debuff: '加 1 层 DEBUFF',
 };
 const DU_DEFAULT_BUCKETS = ['pg-gemini-4-carbon', 'pg-gemini-4-neon', 'pg-gemini-3.1-pro-preview'];
 
@@ -42,22 +45,64 @@ function duEpoch(v) { const n = duNum(v); return n > 1e12 ? n / 1000 : n; }
 /* ---------- 行渲染 ---------- */
 function duStateOf(u) {
   const s = String(u.state || u.user_state || '').toLowerCase();
-  if (s === 'normal' || s === 'risk' || s === 'banned') return s;
+  if (s === 'normal' || s === 'risk' || s === 'banned' || s === 'expired') return s;
   if (u.is_banned) return 'banned';
   if (duNum(u.code_strike_count) > 0 || duNum(u.penalty_stacks) > 0 || u.last_risk_reason) return 'risk';
   return 'normal';
 }
-function duName(u) { return String(u.global_name || u.username || '成员'); }
+function duName(u) {
+  if (!u) return '成员';
+  const nm = (typeof admDisplayName === 'function') ? admDisplayName(u) : String(u.display_name || u.global_name || u.username || '成员');
+  if (/^\d{15,22}$/.test(nm)) return '成员';
+  return (typeof admScrubText === 'function') ? admScrubText(nm) : nm;
+}
+/* 行引用：不透明 member_ref 优先，其次 @username；两者皆无时分配带前缀的临时唯一标识。
+   临时标识按对象缓存，保证同一对象多次调用结果一致（Map 键与 DOM data-ref 对齐），
+   且绝不使用纯数字 discord_id，避免原始 ID 进入 DOM 属性。 */
+const DU_ANON_REFS = new WeakMap();
+let DU_ANON_SEQ = 0;
+function duRef(u) {
+  if (!u) return '';
+  const code = admClean(u.member_ref);
+  if (code) return code;
+  const uname = admClean(u.username).replace(/^@/, '');
+  if (uname && !ADM_RAW_ID_RE.test(uname) && !admHasInlineRawId(uname)) return '@' + uname;
+  if (typeof u === 'object') {
+    let ref = DU_ANON_REFS.get(u);
+    if (!ref) {
+      ref = '_anon_' + (++DU_ANON_SEQ).toString(36) + Math.random().toString(36).slice(2, 8);
+      DU_ANON_REFS.set(u, ref);
+    }
+    return ref;
+  }
+  return '_anon_' + Math.random().toString(36).slice(2);
+}
+/* 选中引用 -> 后端所需 discord_id（仅从内存数据取，不经 DOM） */
+function duTargetOf(ref) {
+  const u = DU_USERS.get(ref);
+  if (!u) return '';
+  const code = admClean(u.member_ref) || (admClean(u.username) ? '@' + admClean(u.username).replace(/^@/, '') : '');
+  return code || (u.discord_id ? String(u.discord_id) : '');
+}
+function duTargetsOf(refs) {
+  return (Array.isArray(refs) ? refs : []).map(duTargetOf).filter(Boolean);
+}
 function duAvatarHtml(u, cls) {
+  if (typeof admAvatarHtml === 'function') return admAvatarHtml(u, duName(u), cls);
   const name = duName(u);
-  const url = String(u.avatar_url || '');
-  const inner = /^https:\/\//i.test(url)
-    ? `<img src="${duEsc(url)}" alt="" loading="lazy" referrerpolicy="no-referrer" />`
-    : duEsc(name.slice(0, 1).toUpperCase());
-  return `<span class="du-avatar ${cls || ''}">${inner}</span>`;
+  const raw = String(u && u.avatar_url || '').trim();
+  const url = ((raw.startsWith('/__zy/admin/avatar/') || raw.startsWith('/api/portal/avatar/')) && !raw.includes('..') && !raw.includes('\\')) ? raw : '';
+  const ini = (Array.from(String(name).replace(/^[@#]+/, '').trim())[0] || '未').toUpperCase();
+  const fb = `<span class="du-avatar-ini">${duEsc(ini)}</span>`;
+  const img = url ? `<img src="${duEsc(url)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="this.remove()" />` : '';
+  return `<span class="du-avatar${cls ? ' ' + cls : ''}" aria-hidden="true">${fb}${img}</span>`;
 }
 function duMemberCell(u) {
-  return `<div class="du-member">${duAvatarHtml(u)}<span class="du-member-name" title="${duEsc(duName(u))}">${duEsc(duName(u))}</span></div>`;
+  const nm = (typeof admDisplayName === 'function') ? admDisplayName(u) : duName(u);
+  const main = /^\d{15,22}$/.test(nm) ? '未命名成员' : (typeof admScrubText === 'function' ? admScrubText(nm) : nm);
+  const sub = (typeof admSubLabel === 'function') ? admSubLabel(u) : '';
+  return `<div class="du-member">${duAvatarHtml(u)}<span class="du-member-name" title="${duEsc(main)}">${duEsc(main)}</span>` +
+    (sub ? `<span class="du-member-sub mono muted" title="${duEsc(sub)}">${duEsc(sub)}</span>` : '') + '</div>';
 }
 function duBanLeft(u) {
   const end = duEpoch(u.ban_expires_at);
@@ -71,18 +116,25 @@ function duDetailCell(u, st) {
   if (st === 'banned') {
     return `<div class="du-detail">
       <span class="badge b-err">封禁</span>
-      <span class="du-detail-main">${duEsc(u.ban_reason || '未填理由')}</span>
+      <span class="du-detail-main">${duEsc(admScrubText(u.ban_reason || '未填理由'))}</span>
       <span class="du-detail-sub tnum">${duEsc(duBanLeft(u))} · 前科 ${duNum(u.ban_count)}/3</span>
     </div>`;
   }
   if (st === 'risk') {
     return `<div class="du-detail">
       <span class="badge b-warn">风险</span>
-      <span class="du-detail-main">${duEsc(u.last_risk_reason || '无最近原因')}</span>
+      <span class="du-detail-main">${duEsc(admScrubText(u.last_risk_reason || '无最近原因'))}</span>
       <span class="du-detail-sub tnum">防码区 ${duNum(u.code_strike_count)}/3 · DEBUFF ${duNum(u.penalty_stacks)} 层</span>
     </div>`;
   }
   const until = u.activated_until ? fmtBjtTs(u.activated_until) : '未激活';
+  if (st === 'expired') {
+    return `<div class="du-detail">
+      <span class="badge b-dim">到期归档</span>
+      <span class="du-detail-main tnum">租约已于 ${duEsc(until)} 结束</span>
+      <span class="du-detail-sub mono">${duEsc(u.key_preview || '--')}</span>
+    </div>`;
+  }
   return `<div class="du-detail">
     <span class="badge b-ok">正常</span>
     <span class="du-detail-main tnum">租约至 ${duEsc(until)}</span>
@@ -107,7 +159,7 @@ function duGrantCell(u) {
 function syncDuSelectionUi() {
   const n = duSelectedIds.size;
   document.querySelectorAll('#dcUsersTable tr.du-row').forEach(tr => {
-    const on = duSelectedIds.has(tr.dataset.did);
+    const on = duSelectedIds.has(tr.dataset.ref);
     tr.classList.toggle('selected', on);
     tr.setAttribute('aria-selected', on ? 'true' : 'false');
     const cb = tr.querySelector('.du-row-cb');
@@ -143,7 +195,7 @@ function syncDuSelectionUi() {
 const DU_ACTION_HIDE = {
   normal: ['unban', 'clear_risk'],
   risk: ['unban'],
-  banned: ['grant', 'ban'],
+  banned: ['grant', 'grant_batch', 'ban'],
   all: [],
 };
 function syncDuActionsByState() {
@@ -210,7 +262,7 @@ function duClearSelection() {
       else duSelectedIds.clear();
       syncDuSelectionUi();
     } else if (t.classList && t.classList.contains('du-row-cb')) {
-      if (t.checked) duSelectedIds.add(t.dataset.did); else duSelectedIds.delete(t.dataset.did);
+      if (t.checked) duSelectedIds.add(t.dataset.ref); else duSelectedIds.delete(t.dataset.ref);
       syncDuSelectionUi();
     }
   });
@@ -222,7 +274,7 @@ function duClearSelection() {
     if (!tr) return;
     const sel = window.getSelection ? String(window.getSelection()) : '';
     if (sel && sel.trim()) return;
-    const id = tr.dataset.did;
+    const id = tr.dataset.ref;
     if (e.ctrlKey || e.metaKey || e.shiftKey) {
       if (duSelectedIds.has(id)) duSelectedIds.delete(id); else duSelectedIds.add(id);
     } else if (duSelectedIds.size === 1 && duSelectedIds.has(id)) {
@@ -237,19 +289,63 @@ function duClearSelection() {
 
 /* ---------- 三态 / 搜索 / 主身份组 ---------- */
 function setDuState(st) {
-  DU_STATE.state = DU_STATES.some(([k]) => k === st) ? st : 'normal';
+  DU_STATE.state = DU_STATES.some(([k]) => k === st) ? st : 'all';
+  DU_STATE.page = 1;
   duSelectedIds.clear();
   loadKeysTab();
 }
 function onDuRoleChange(v) {
   DU_STATE.role = String(v || '');
+  DU_STATE.page = 1;
   duSelectedIds.clear();
   loadKeysTab();
 }
+const DU_FILTER_OPTS = {
+  ticket_filter: ['all', 'active_ticket', 'won_today', 'no_ticket'],
+  debuff_filter: ['all', '0', '1_2', '3_plus'],
+};
+function onDuFilterChange(key, v) {
+  const opts = DU_FILTER_OPTS[key];
+  if (!opts) return;
+  DU_STATE[key] = opts.includes(String(v)) ? String(v) : 'all';
+  DU_STATE.page = 1;
+  duSelectedIds.clear();
+  loadKeysTab();
+}
+function duGoPage(pg) {
+  const n = Math.min(DU_PAGE.pages, Math.max(1, Number(pg) || 1));
+  if (n === DU_STATE.page) return;
+  DU_STATE.page = n;
+  duSelectedIds.clear();
+  loadKeysTab();
+}
+function renderDuPagination(p, shown) {
+  const host = document.getElementById('duPagination');
+  const o = p && typeof p === 'object' ? p : {};
+  const size = Math.max(1, Number(o.page_size) || DU_PAGE_SIZE);
+  const total = Math.max(0, Number(o.filtered_total ?? o.total ?? shown) || 0);
+  const pages = Math.max(1, Math.ceil(total / size));
+  const page = Math.min(pages, Math.max(1, Number(o.page) || DU_STATE.page || 1));
+  Object.assign(DU_PAGE, { page, pages, total });
+  DU_STATE.page = page;
+  if (!host) return;
+  host.innerHTML = `<button type="button" class="btn btn-ghost btn-sm" data-du-page="${page - 1}" aria-label="上一页"${page <= 1 ? ' disabled' : ''}>上一页</button>
+    <span class="du-page-txt tnum">${page} / ${pages} 页 · 筛选共 ${total} 人</span>
+    <button type="button" class="btn btn-ghost btn-sm" data-du-page="${page + 1}" aria-label="下一页"${page >= pages ? ' disabled' : ''}>下一页</button>`;
+}
+(function bindDuPagination() {
+  const host = document.getElementById('duPagination');
+  if (!host) return;
+  host.addEventListener('click', e => {
+    const b = e.target && e.target.closest ? e.target.closest('[data-du-page]') : null;
+    if (b && !b.disabled) duGoPage(b.getAttribute('data-du-page'));
+  });
+})();
 function onDuSearchInput(v) {
   clearTimeout(_duSearchTimer);
   _duSearchTimer = setTimeout(() => {
     DU_STATE.q = String(v || '').trim();
+    DU_STATE.page = 1;
     duSelectedIds.clear();
     loadKeysTab();
   }, 300);
@@ -262,16 +358,35 @@ function renderDuStateSeg(counts) {
     `<button type="button" role="tab" class="${DU_STATE.state === k ? 'active' : ''}" aria-selected="${DU_STATE.state === k}" data-du-state="${k}">${label} <span class="tnum du-seg-cnt">${duNum(c[k])}</span></button>`
   ).join('');
 }
+function findDefaultRoleId(roles) {
+  const list = (Array.isArray(roles) ? roles : []).filter(r => r && r.access !== 'blocked');
+  if (!list.length) return '';
+  const req = list.find(r => r.access === 'required');
+  if (req) return String(req.role_id || req.id || '');
+  const last = list[list.length - 1];
+  return last ? String(last.role_id || last.id || '') : '';
+}
 function renderDuRoleSelect(roles) {
   const sel = document.getElementById('duRoleSel');
   if (!sel) return;
-  const list = Array.isArray(roles) ? roles : [];
-  sel.innerHTML = '<option value="">全部身份组</option>' + list.map(r => {
+  const list = (Array.isArray(roles) ? roles : []).filter(r => r && r.access !== 'blocked');
+  if (!list.length) {
+    sel.innerHTML = '<option value="">无可用身份组</option>';
+    sel.value = '';
+    DU_STATE.role = '';
+    return;
+  }
+  sel.innerHTML = list.map(r => {
     const id = String(r.role_id || r.id || '');
     return id ? `<option value="${duEsc(id)}">${duEsc(r.name || id)}</option>` : '';
   }).join('');
-  if (DU_STATE.role && list.some(r => String(r.role_id || r.id) === DU_STATE.role)) sel.value = DU_STATE.role;
-  else { sel.value = ''; DU_STATE.role = ''; }
+  const defRole = findDefaultRoleId(list);
+  if (DU_STATE.role && list.some(r => String(r.role_id || r.id) === DU_STATE.role)) {
+    sel.value = DU_STATE.role;
+  } else {
+    sel.value = defRole;
+    DU_STATE.role = defRole;
+  }
 }
 (function bindDuStateSeg() {
   const seg = document.getElementById('duStateSeg');
@@ -283,49 +398,53 @@ function renderDuRoleSelect(roles) {
 })();
 
 async function loadKeysTab() {
-  const qs = new URLSearchParams({ state: DU_STATE.state });
-  if (DU_STATE.role) qs.set('role_id', DU_STATE.role);
-  if (DU_STATE.q) qs.set('q', DU_STATE.q);
+  const seq = ++_duLoadSeq;
+  const url = `/__zy/admin/keys-overview?state=${encodeURIComponent(DU_STATE.state)}&role_id=${encodeURIComponent(DU_STATE.role)}` +
+    `&ticket_filter=${encodeURIComponent(DU_STATE.ticket_filter)}&debuff_filter=${encodeURIComponent(DU_STATE.debuff_filter)}` +
+    `&q=${encodeURIComponent(DU_STATE.q)}&page=${DU_STATE.page}&page_size=${DU_PAGE_SIZE}`;
   try {
-    const d = await api(`/__zy/admin/keys-overview?${qs.toString()}`);
-    if (!DU_STATE.roleInitialized) {
-      const roles = Array.isArray(d && d.primary_roles) ? d.primary_roles : null;
-      if (roles) {
-        DU_STATE.roleInitialized = true;
-        if (!DU_STATE.role) {
-          const reqRole = roles.find(r => r && r.access === 'required' && String(r.role_id || r.id || ''));
-          if (reqRole) {
-            DU_STATE.role = String(reqRole.role_id || reqRole.id);
-            return loadKeysTab();
-          }
-        }
-      }
-    }
+    const d = await api(url);
+    if (seq !== _duLoadSeq) return;
     DU_LAST = d;
     renderKeysOverview(d);
   } catch (e) { toast(e.message); }
 }
 function renderKeysOverview(d) {
   try {
-    const users = Array.isArray(d.users) ? d.users : (Array.isArray(d.discord_users) ? d.discord_users : []);
-    const list = DU_STATE.state === 'all' ? users : users.filter(u => duStateOf(u) === DU_STATE.state);
+    const users = Array.isArray(d.users) ? d.users : (Array.isArray(d.discord_users) ? d.discord_users : (Array.isArray(d.items) ? d.items : []));
+    /* 服务端已按 state / role / ticket / debuff / q 过滤并分页 */
+    const list = users;
     const counts = d.counts || {
       normal: users.filter(u => duStateOf(u) === 'normal').length,
       risk: users.filter(u => duStateOf(u) === 'risk').length,
       banned: users.filter(u => duStateOf(u) === 'banned').length,
+      expired: users.filter(u => duStateOf(u) === 'expired').length,
       all: users.length,
     };
     renderDuStateSeg(counts);
+    const prevRole = DU_STATE.role;
     renderDuRoleSelect(d.primary_roles);
+    /* 默认身份组被自动选中时，按新身份组重新拉取，保证列表与下拉一致 */
+    if (DU_STATE.role !== prevRole) {
+      DU_STATE.page = 1;
+      duSelectedIds.clear();
+      loadKeysTab();
+      return;
+    }
+    renderDuPagination(d.pagination, list.length);
+    const tf = document.getElementById('duTicketFilter');
+    if (tf) tf.value = DU_STATE.ticket_filter;
+    const df = document.getElementById('duDebuffFilter');
+    if (df) df.value = DU_STATE.debuff_filter;
     syncDuActionsByState();
-    DU_USERS = new Map(list.map(u => [String(u.discord_id), u]));
+    DU_USERS = new Map(list.map(u => [duRef(u), u]));
     duSelectedIds.forEach(id => { if (!DU_USERS.has(id)) duSelectedIds.delete(id); });
     const rows = list.map(u => {
-      const did = String(u.discord_id);
+      const ref = duRef(u);
       const st = duStateOf(u);
-      const isSel = duSelectedIds.has(did);
-      return `<tr class="du-row du-st-${st}${isSel ? ' selected' : ''}" data-did="${duEsc(did)}" aria-selected="${isSel}">
-        <td class="du-cb-col"><input type="checkbox" class="du-row-cb du-cb" data-did="${duEsc(did)}" aria-label="选择 ${duEsc(duName(u))}"${isSel ? ' checked' : ''} /></td>
+      const isSel = duSelectedIds.has(ref);
+      return `<tr class="du-row du-st-${st}${isSel ? ' selected' : ''}" data-ref="${duEsc(ref)}" aria-selected="${isSel}">
+        <td class="du-cb-col"><input type="checkbox" class="du-row-cb du-cb" data-ref="${duEsc(ref)}" aria-label="选择 ${duEsc(duName(u))}"${isSel ? ' checked' : ''} /></td>
         <td>${duMemberCell(u)}</td>
         <td>${duDetailCell(u, st)}</td>
         <td>${duGrantCell(u)}</td>
@@ -334,7 +453,7 @@ function renderKeysOverview(d) {
     document.getElementById('dcUsersTable').innerHTML =
       '<colgroup><col style="width:56px" /><col style="width:24%" /><col /><col style="width:28%" /></colgroup>' +
       '<thead><tr><th class="du-cb-col"><input type="checkbox" id="duSelectAll" class="du-cb" aria-label="全选成员" /></th><th>成员</th><th>状态与详情</th><th>当锅额度 / 今日已用</th></tr></thead><tbody>' +
-      (rows || '<tr><td colspan="4" class="muted">当前筛选下暂无成员</td></tr>') + '</tbody>';
+      (rows || `<tr><td colspan="4" class="muted">${DU_PAGE.total ? '本页暂无成员' : '当前筛选下暂无成员'}</td></tr>`) + '</tbody>';
     syncDuSelectionUi();
   } catch (e) { toast(e.message); }
 }
@@ -347,17 +466,20 @@ function duBatchResultText(r, n, okText) {
   const processed = num(r && r.processed) ?? n;
   const msg = r && typeof r.message === 'string' ? r.message.trim() : '';
   if ((failed != null && failed > 0) || succeeded === 0) {
-    return msg || `已完成 ${succeeded ?? 0}/${processed} 人操作，${failed ?? (processed - (succeeded ?? 0))} 人失败`;
+    return admScrubText(msg || `已完成 ${succeeded ?? 0}/${processed} 人操作，${failed ?? (processed - (succeeded ?? 0))} 人失败`);
   }
-  if (msg) return msg;
+  if (msg) return admScrubText(msg);
   if (succeeded != null) return `${okText}（成功 ${succeeded}/${processed}）`;
   return okText;
 }
 async function duBatch(action) {
   const n = duSelectedIds.size;
   if (!n || DU_BUSY || !DU_ACTION_LABELS[action]) return;
-  const body = { discord_ids: [...duSelectedIds], action };
+  const ids = duTargetsOf([...duSelectedIds]);
+  if (!ids.length) { toast('选中的成员缺少有效目标标识'); return; }
+  const body = { discord_ids: ids, action };
   if (action === 'ban') { openBanReasonModal(); return; }
+  if (action === 'add_debuff') { duAddDebuff(); return; }
   if (action === 'reset_key' && !confirm(`确认为选中的 ${n} 位成员重置 Key？旧 Key 将立即失效，今日已用次数保留。`)) return;
   if (action === 'kick_delete' && !confirm(`确认踢出选中的 ${n} 位成员？其登录与 Key 将被清除，需重新登录门户。`)) return;
   DU_BUSY = true;
@@ -374,9 +496,86 @@ async function duBatch(action) {
     syncDuSelectionUi();
   }
 }
+async function duRunTargetsBatch(body, n, okText) {
+  const targets = duTargetsOf(body.targets || body.discord_ids || []);
+  if (!targets.length) { toast('选中的成员缺少有效目标标识，无法提交批量操作'); return; }
+  body.targets = targets;
+  body.discord_ids = targets;
+  DU_BUSY = true;
+  syncDuSelectionUi();
+  try {
+    const r = await api('/__zy/admin/discord-users/batch', {
+      method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body)
+    });
+    toast(duBatchResultText(r, targets.length, okText));
+    await loadKeysTab();
+  } catch (e) { toast(e.message); }
+  finally {
+    DU_BUSY = false;
+    syncDuSelectionUi();
+  }
+}
+async function duAddDebuff() {
+  const refs = [...duSelectedIds];
+  const n = refs.length;
+  if (!n || DU_BUSY) return;
+  const presets = ['违规刷量', '水字滥用', '共享 Key', '管理员调整'];
+  const reason = typeof admAskReason === 'function'
+    ? await admAskReason({ title: '加 1 层 DEBUFF', text: `将为选中的 ${n} 位成员各增加 1 层 DEBUFF`, presets, required: true, danger: true, confirmText: '确认加层' })
+    : prompt(`为选中的 ${n} 位成员各增加 1 层 DEBUFF，请输入原因：`, '管理员调整');
+  if (reason == null) return;
+  const why = String(reason).trim();
+  if (!why) { toast('请填写原因'); return; }
+  await duRunTargetsBatch({ targets: refs, action: 'add_debuff', reason: why }, n, `已为 ${n} 位成员加 1 层 DEBUFF`);
+}
+function duBucketChoices() {
+  const fromLast = DU_LAST && Array.isArray(DU_LAST.buckets) && DU_LAST.buckets.length
+    ? DU_LAST.buckets.filter(b => !(b && typeof b === 'object' && b.enabled === false))
+      .map(b => String((b && (b.bucket_id || b.id)) || b || '')).filter(Boolean)
+    : [];
+  return fromLast.length ? fromLast : DU_DEFAULT_BUCKETS.slice();
+}
+async function duBatchGrantDirect() {
+  const refs = [...duSelectedIds];
+  const n = refs.length;
+  if (!n || DU_BUSY) return;
+  const buckets = duBucketChoices();
+  const listTxt = buckets.map((b, i) => `${i + 1}. ${b}`).join('\n');
+  const pick = prompt(`批量直发 · 第 1 步：选择模型池（输入序号或池 ID）\n${listTxt}`, '1');
+  if (pick == null) return;
+  const pk = String(pick).trim();
+  const idx = /^\d+$/.test(pk) ? Number(pk) - 1 : -1;
+  const bucket_id = idx >= 0 && idx < buckets.length ? buckets[idx] : pk;
+  if (!bucket_id) { toast('未选择模型池'); return; }
+  const qRaw = prompt(`批量直发 · 第 2 步：每人额度（次数，正整数）\n模型池：${bucket_id}`, '10');
+  if (qRaw == null) return;
+  const quota = Number(String(qRaw).trim());
+  if (!Number.isInteger(quota) || quota < 1) { toast('额度必须为正整数'); return; }
+  const eRaw = prompt('批量直发 · 第 3 步：过期策略\n留空或输入 cycle = 跟随本周期重置\n输入分钟数（1~10080）= 自定义时长', 'cycle');
+  if (eRaw == null) return;
+  const ev = String(eRaw).trim().toLowerCase();
+  const body = { targets: refs, action: 'grant_direct', bucket_id, quota, expire_mode: 'cycle' };
+  let expTxt = '跟随本周期';
+  if (ev && ev !== 'cycle') {
+    const mins = Number(ev);
+    if (!Number.isInteger(mins) || mins < 1 || mins > 10080) { toast('有效期必须为 1 至 10080 分钟'); return; }
+    body.expire_mode = 'custom';
+    body.duration_minutes = mins;
+    expTxt = `${mins} 分钟`;
+  }
+  const validTargets = duTargetsOf([...duSelectedIds]);
+  const count = validTargets.length;
+  if (!count) { toast('选中的成员缺少有效目标标识'); return; }
+  if (!confirm(`确认为选中的 ${count} 位成员直发饭票？\n模型池：${bucket_id}\n每人额度：${quota}\n有效期：${expTxt}`)) return;
+  await duRunTargetsBatch(body, count, '已为 ' + count + ' 位成员直发 ' + bucket_id + ' × ' + quota);
+}
 function duGrantDirect() {
   if (duSelectedIds.size !== 1) { toast('直发饭票仅支持单选 1 位成员'); return; }
-  const did = [...duSelectedIds][0];
+  const selU = DU_USERS.get([...duSelectedIds][0]) || {};
+  const uname = admClean(selU.username).replace(/^@/, '');
+  const targetCode = (uname && !ADM_RAW_ID_RE.test(uname) && !admHasInlineRawId(uname))
+    ? '@' + uname
+    : (admClean(selU.member_ref) || '');
   /* 统一入口：openGrantDirectModal 会重置有效期为「本周期」并刷新到期预估 */
   if (typeof openGrantDirectModal === 'function') openGrantDirectModal();
   else {
@@ -391,7 +590,7 @@ function duGrantDirect() {
     sel.innerHTML = (lastBuckets.length ? lastBuckets : DU_DEFAULT_BUCKETS).map(b => `<option value="${duEsc(b)}">${duEsc(b)}</option>`).join('');
   }
   const inp = document.getElementById('gdDiscordId');
-  if (inp) inp.value = did;
+  if (inp) inp.value = targetCode;
 }
 
 /* ---------- 封禁理由弹窗 ---------- */
@@ -425,8 +624,10 @@ function banSyncPills() {
 async function confirmBan() {
   const ids = [...duSelectedIds];
   if (!ids.length || DU_BUSY) return;
+  const targets = duTargetsOf(ids);
+  if (!targets.length) { toast('选中的成员缺少有效目标标识，无法提交封禁'); return; }
   const reason = String((document.getElementById('banReasonInput') || {}).value || '').trim();
-  const body = { discord_ids: ids, action: 'ban' };
+  const body = { discord_ids: targets, targets, action: 'ban' };
   if (reason) body.ban_reason = reason;
   const btn = document.getElementById('banConfirmBtn');
   if (btn) btn.disabled = true;
@@ -438,12 +639,12 @@ async function confirmBan() {
     });
     closeModal('modalBanReason');
     ids.forEach(id => duSelectedIds.delete(id));
-    toast(duBatchResultText(r, ids.length, `已封禁 ${ids.length} 人`));
+    toast(duBatchResultText(r, targets.length, `已封禁 ${targets.length} 人`));
     await loadKeysTab();
   } catch (e) { toast(e.message); }
   finally {
-    if (btn) btn.disabled = false;
     DU_BUSY = false;
+    if (btn) btn.disabled = false;
     syncDuSelectionUi();
   }
 }
@@ -555,35 +756,4 @@ async function savePrimaryRoles() {
     loadKeysTab();
   } catch (e) { toast(e.message); }
   finally { if (btn) btn.disabled = !PR_LOADED; }
-}
-
-/* ---------- 单人额度（保留弹窗能力） ---------- */
-function openEditUser(did, name) {
-  document.getElementById('euDiscordId').value = did;
-  document.getElementById('editUserTitle').textContent = `调整「${name}」个人额度`;
-  openModal('modalEditUser');
-}
-async function saveUserQuota() {
-  const did = document.getElementById('euDiscordId').value;
-  const proVal = Number(document.getElementById('euPro').value || 25);
-  const flashVal = Number(document.getElementById('euFlash').value || 50);
-  try {
-    await api(`/__zy/admin/discord-users/${encodeURIComponent(did)}`, {
-      method: 'PATCH', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({
-        custom_bucket_limits: {
-          'pg-gemini-4-carbon': Number(document.getElementById('eu4C').value || 25),
-          'pg-gemini-4-neon': Number(document.getElementById('eu4N').value || 25),
-          'pg-gemini-helium': Number(document.getElementById('eu4He').value || 50),
-          'pg-gemini-4-hydrogen': Number(document.getElementById('eu4H').value || 50),
-          'pg-gemini-3.1-pro-preview': proVal,
-          'pg-gemini-3.8-flash': flashVal,
-        },
-        custom_rpm_limit: Number(document.getElementById('euRpm').value || 10),
-      })
-    });
-    toast('已保存单人额度覆写');
-    closeModal('modalEditUser');
-    loadKeysTab();
-  } catch (e) { toast(e.message); }
 }

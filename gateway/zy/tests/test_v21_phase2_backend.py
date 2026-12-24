@@ -67,7 +67,7 @@ def portal(store):
 
 
 def sign_in(store, portal):
-    user, key = store.issue_or_get_discord_key(discord_id=DID, username="alice", global_name="小云", avatar="abc123")
+    user, key = store.issue_or_get_discord_key(discord_id=DID, username="alice", global_name="小云", avatar="a" * 32)
     session = discord_auth.issue_portal_session(DID, session_ver=user["session_ver"])
     portal.cookies.set(discord_auth.PORTAL_COOKIE_NAME, session)
     return key
@@ -330,7 +330,7 @@ def test_log_filters_avatar_daily_groups_and_clear(store, admin, portal, monkeyp
                                      "search": "pool empty", "pt_date": today}).json()
     item, = result["items"]
     assert item["id"] == failed and item["username"] == "alice" and item["display_name"] == "小云"
-    assert item["avatar"] == "abc123" and item["avatar_url"] == discord_auth.build_discord_avatar_url(DID, "abc123")
+    assert item["avatar"] == "a" * 32 and item["avatar_url"] == f"/__zy/admin/avatar/{'a'*32}"
     assert "request_payload" not in item and "response_payload" not in item
     assert result["daily_groups"] == [{"pt_date": today, "total": 1, "ok": 0, "err": 1}]
     for params, expected in (

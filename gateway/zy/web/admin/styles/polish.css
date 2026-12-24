@@ -439,10 +439,12 @@
   .ann-mood-picker:not(.ann-mood-svg-grid) .ann-mood-opt { width: 100%; min-width: 0; }
   .ann-mood-picker .ann-kaomoji { padding: 0 6px; overflow: hidden; text-overflow: ellipsis; }
 
-  /* ==================== 申诉工单：圆形头像 + 昵称 ==================== */
-  .appeal-user { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
-  .appeal-user .du-avatar { width: 30px; height: 30px; flex: 0 0 30px; font-size: 0.8rem; }
-  .appeal-user b { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  /* ==================== 申诉工单：上头像 · 中昵称 · 下 @username 三层居中 ==================== */
+  .appeal-head-main { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .appeal-member.du-member { flex-direction: column; align-items: center; text-align: center; gap: 3px; min-width: 0; }
+  .appeal-member .du-avatar { width: 32px; height: 32px; flex: 0 0 32px; font-size: 0.82rem; }
+  .appeal-member .du-member-name { max-width: 130px; font-size: 0.82rem; }
+  .appeal-member .du-member-sub { font-size: 0.7rem; max-width: 130px; }
 
   /* ==================== 今日摇号明细：同锅折叠收纳 ==================== */
   .lot-fold-list { display: flex; flex-direction: column; gap: 8px; }

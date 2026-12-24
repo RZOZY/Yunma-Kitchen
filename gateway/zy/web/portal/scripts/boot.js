@@ -54,6 +54,123 @@ function renderStatus(stRes) {
   if (ppEl) ppEl.textContent = pctValues.length
     ? Math.round(pctValues.reduce((a, b) => a + b, 0) / pctValues.length) + '%'
     : '--%';
+
+  /* status 若携带信誉数据则同步刷新横幅；仅在已登录门户内生效 */
+  if (stRes.standing_notice && typeof stRes.standing_notice === 'object') {
+    try { renderStandingNotice(stRes.standing_notice); } catch {}
+  } else if (STATE.lastUser && STATE.standingNotice !== undefined) {
+    try { renderStandingNotice(); } catch {}
+  }
+}
+
+const STANDING_FOLD_KEY = 'egg_standing_folded_uid';
+
+function fmtStandingCountdown(sec) {
+  sec = Math.max(0, Math.floor(Number(sec) || 0));
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  return h > 0 ? `${h} 小时 ${m} 分` : `${m} 分`;
+}
+
+function openStandingAppeal() {
+  switchPortalPage('profile');
+  if (typeof setProfSubTab === 'function') setProfSubTab('reputation');
+  else if (typeof setProfileView === 'function') setProfileView('reputation');
+}
+
+function toggleStandingBanner() {
+  const el = document.getElementById('standingNoticeBanner');
+  if (!el) return;
+  const folded = !el.classList.contains('folded');
+  el.classList.toggle('folded', folded);
+  const uid = el.dataset.latestUid || '';
+  try {
+    if (folded && uid) localStorage.setItem(STANDING_FOLD_KEY, uid);
+    else localStorage.removeItem(STANDING_FOLD_KEY);
+  } catch {}
+  const btn = document.getElementById('standingFoldBtn');
+  if (btn) {
+    btn.textContent = folded ? '展开' : '收起';
+    btn.setAttribute('aria-expanded', folded ? 'false' : 'true');
+  }
+}
+
+/* 头像仅允许站内代理路径（如 /api/portal/avatar/...），禁止外部直连 */
+function portalSafeAvatar(url) {
+  const u = String(url || '').trim();
+  if ((u.startsWith('/api/portal/avatar/') || u.startsWith('/__zy/admin/avatar/')) && !u.includes('..') && !u.includes('\\')) return u;
+  return '';
+}
+
+/* 无参调用时复用最近一次信誉数据，并合并最新摇号状态（冻结/层数），供轮询刷新横幅 */
+function standingNoticeFromState() {
+  const base = Object.assign({}, STATE.standingNotice || {});
+  const my = STATE.lottery && STATE.lottery.my_status;
+  if (my && typeof my === 'object') {
+    if (my.standing_notice && typeof my.standing_notice === 'object') Object.assign(base, my.standing_notice);
+    if (my.application_frozen != null) base.application_frozen = Boolean(my.application_frozen);
+    if (my.penalty_stacks != null) base.penalty_stacks = my.penalty_stacks;
+  }
+  return base;
+}
+
+function renderStandingNotice(sn) {
+  const el = document.getElementById('standingNoticeBanner');
+  if (!el) return;
+  if (sn === undefined) sn = standingNoticeFromState();
+  else STATE.standingNotice = sn || null;
+  sn = sn || {};
+  const stacks = Number(sn.penalty_stacks || 0);
+  const strikes = Number(sn.code_strike_count || 0);
+  const junk = Number(sn.active_junk_strikes || 0);
+  const events = Array.isArray(sn.events) ? sn.events : [];
+  const show = stacks > 0 || strikes > 0 || junk > 0 || Boolean(sn.application_frozen) || events.length > 0;
+  if (!show) {
+    el.classList.add('hidden');
+    el.classList.remove('folded', 'is-warn');
+    el.innerHTML = '';
+    delete el.dataset.latestUid;
+    return;
+  }
+  const latest = events[0] || null;
+  const latestUid = latest && latest.event_uid ? String(latest.event_uid) : '';
+  let foldedUid = '';
+  try { foldedUid = localStorage.getItem(STANDING_FOLD_KEY) || ''; } catch {}
+  const folded = Boolean(latestUid) && foldedUid === latestUid;
+  const warn = stacks > 0 || strikes > 0 || junk > 0 || Boolean(sn.application_frozen);
+
+  const chips = [];
+  chips.push(`<span class="p-standing-chip ${stacks > 0 ? 'is-warn' : ''} tnum">DEBUFF ${stacks}/${Number(sn.penalty_cap ?? 4)} 层</span>`);
+  chips.push(`<span class="p-standing-chip ${junk > 0 ? 'is-warn' : ''} tnum">水字告警 ${junk}/${Number(sn.junk_strike_limit ?? 4)}</span>`);
+  chips.push(`<span class="p-standing-chip ${strikes > 0 ? 'is-warn' : ''} tnum">防码拦截 ${strikes}/${Number(sn.code_strike_limit ?? 3)}</span>`);
+  const decayAt = Number(sn.next_auto_decay_at || 0);
+  if (stacks > 0 && decayAt > 0) {
+    const left = decayAt - Math.floor(Date.now() / 1000);
+    chips.push(`<span class="p-standing-chip tnum" title="连续 72 小时无新违规后自动减免一层">72h 自愈 ${left > 0 ? fmtStandingCountdown(left) : '即将生效'}</span>`);
+  }
+  if (sn.application_frozen) chips.push('<span class="p-standing-chip is-err">申请已冻结</span>');
+
+  const evHtml = latest ? `
+      <div class="p-standing-event">
+        <div class="p-standing-title">${escHtml(portalScrubText(latest.title || latest.kind || '信誉变动'))}</div>
+        ${latest.detail ? `<div class="p-standing-detail">${escHtml(portalScrubText(latest.detail || ''))}</div>` : ''}
+        ${Number(latest.created_at) > 0 && typeof fmtLocalTime === 'function' ? `<div class="p-standing-time muted tnum">${escHtml(fmtLocalTime(latest.created_at))}</div>` : ''}
+      </div>` : '';
+
+  el.dataset.latestUid = latestUid;
+  el.classList.toggle('is-warn', warn);
+  el.classList.toggle('folded', folded);
+  el.innerHTML = `
+    <div class="p-standing-head">
+      <span class="p-standing-label">信誉与风控</span>
+      <div class="p-standing-chips">${chips.join('')}</div>
+      <div class="p-standing-actions">
+        <button class="btn btn-tonal btn-sm" type="button" onclick="openStandingAppeal()">信誉申诉</button>
+        <button class="btn btn-ghost btn-sm" type="button" id="standingFoldBtn" aria-expanded="${folded ? 'false' : 'true'}" onclick="toggleStandingBanner()">${folded ? '展开' : '收起'}</button>
+      </div>
+    </div>
+    <div class="p-standing-body">${evHtml}</div>`;
+  el.classList.remove('hidden');
 }
 
 async function loadPortal(preferredPage) {
@@ -123,22 +240,24 @@ async function loadPortal(preferredPage) {
   if (meRes.quota && (meRes.quota.reset_bjt_hm || meRes.quota.seconds_until_reset)) { STATE.resetHm = getBjtResetHm(meRes.quota); syncResetHmLabels(); }
 
   renderKeyStateUI();
-  const uname = meRes.user.global_name || meRes.user.username || '社区成员';
+  const rawUname = meRes.user.display_name || meRes.user.global_name || meRes.user.username || '社区成员';
+  const uname = /^\d{15,22}$/.test(rawUname) ? '社区成员' : (typeof portalScrubText === 'function' ? portalScrubText(rawUname) : rawUname);
   const tierName = (meRes.quota && meRes.quota.tier_name) || meRes.user.tier_name || '默认档';
   const rpm = (meRes.quota && meRes.quota.rpm_limit) ?? '--';
   const isAdmin = meRes.user.is_admin === true;
   const adminBadgeHtml = isAdmin ? '<span class="badge b-ultra admin-badge" title="免闭站与摇号直通特权">管理员直通</span>' : '';
   document.getElementById('userMeta').innerHTML = `${escHtml(`${uname} · 档位 ${tierName} · 限速 ${rpm} 次/分`)}${adminBadgeHtml ? ` ${adminBadgeHtml}` : ''}`;
-  renderProfileCard(uname, tierName, meRes.user.avatar_url);
+  const safeAvatar = portalSafeAvatar(meRes.user.avatar_url);
+  renderProfileCard(uname, tierName, safeAvatar);
 
-  const avatarEl = meRes.user.avatar_url
-    ? `<img class="user-avatar" src="${escHtml(meRes.user.avatar_url)}" alt="" />`
-    : `<span class="user-avatar">${escHtml(String(uname).slice(0, 1).toUpperCase())}</span>`;
+  const iniChar = escHtml(String(uname).replace(/^[@#]+/, '').trim().slice(0, 1).toUpperCase() || '社');
+  const avatarEl = `<span class="user-avatar" aria-hidden="true"><span class="user-avatar-ini">${iniChar}</span>${safeAvatar ? `<img src="${escHtml(safeAvatar)}" alt="" referrerpolicy="no-referrer" onerror="this.remove()" />` : ''}</span>`;
   document.getElementById('headerActions').innerHTML = `
     <span class="user-chip" title="${escHtml(uname)}">${avatarEl}<span class="user-chip-name">${escHtml(uname)}</span></span>${adminBadgeHtml}
     <button class="btn btn-ghost btn-sm" type="button" onclick="logoutPortal()">退出</button>`;
 
   renderQuotaBoxes('myQuotaGrid', meRes.quota);
+  renderStandingNotice(meRes.standing_notice || (meRes.lottery && meRes.lottery.my_status && meRes.lottery.my_status.standing_notice) || null);
   renderActivationCard();
   syncCountdownText();
 
@@ -198,7 +317,7 @@ function renderBanAppealBlock() {
     const tsStr = ts ? fmtBjtDateTime(ts) : '';
     if (statusEl) {
       statusEl.innerHTML = `<div><span class="badge b-info">审核中</span> 申诉已提交，管理员将在封禁期内处理。</div>
-        <div class="muted" style="margin-top:6px;">申诉理由：${escHtml(ap.user_reason || ap.reason || '--')}</div>
+        <div class="muted" style="margin-top:6px;">申诉理由：${escHtml(portalScrubText(ap.user_reason || ap.reason || '--'))}</div>
         ${tsStr ? `<div class="muted tnum" style="margin-top:4px;">提交时间：北京时间 ${escHtml(tsStr)}</div>` : ''}`;
       statusEl.classList.remove('hidden');
     }
@@ -214,7 +333,7 @@ function renderBannedView(meRes) {
   STATE.banInfo = bi;
   STATE.banRemSec = Math.max(0, Math.floor(Number(bi.remaining_seconds || 0)));
   const reasonEl = document.getElementById('banReasonText');
-  if (reasonEl) reasonEl.textContent = String(bi.ban_reason || '').trim() || '管理员未填写具体原因';
+  if (reasonEl) reasonEl.textContent = portalScrubText(String(bi.ban_reason || '').trim() || '管理员未填写具体原因');
   const banCount = Number(bi.ban_count || 0);
   const countEl = document.getElementById('banCountText');
   if (countEl) countEl.textContent = `累计封禁前科 ${banCount} / 3 次（满 3 次永久禁入；7 天内未申诉或驳回自动计入 +1）`;
@@ -291,4 +410,3 @@ setInterval(() => {
 }, 1000);
 
 loadPortal();
-

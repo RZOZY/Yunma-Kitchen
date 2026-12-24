@@ -42,6 +42,8 @@ cloudflared/current-url.txt
 sim/
 tmp/
 .phase6-*/
+.pytest-local-*/
+.task*tmp/
 pids/
 *.tmp
 *.bak

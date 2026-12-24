@@ -1,116 +1,367 @@
-/* ==================== 6.5. 用户审计（申诉工单 + 违规调控） ==================== */
-let SEC_PENALIZED = new Map();
-let SEC_PEN_SEL = '';
-let SEC_BUSY = false;
-/* 头像 URL 白名单：https://、站内绝对路径、data:image/(svg+xml|webp|png|jpeg) */
+/* ==================== 共享：脱敏成员身份（display_name / sub_label / member_ref / 本地头像代理） ==================== */
+/* 契约 2.1：页面文字、DOM 属性、输入框、Toast 中 0 处出现 15~22 位纯数字 Discord ID */
+const ADM_RAW_ID_RE = /^\d{15,22}$/;
+const ADM_RAW_ID_INLINE_RE = /(^|[^\d])\d{15,22}(?!\d)/g;
+function admClean(v) {
+  const s = String(v == null ? '' : v).trim();
+  return ADM_RAW_ID_RE.test(s) ? '' : s;
+}
+/* 兜底：把任意文本中夹带的 15~22 位纯数字串遮蔽，防止后端旧文案透出真实 ID */
+function admScrubText(s) {
+  return String(s == null ? '' : s).replace(ADM_RAW_ID_INLINE_RE, (m, pre) => `${pre}***`);
+}
+function admDisplayName(u) {
+  if (!u) return '未命名成员';
+  const uname = admClean(u.username).replace(/^@/, '');
+  const raw = admClean(u.display_name) || admClean(u.global_name) || (uname && !ADM_RAW_ID_RE.test(uname) ? uname : '') || admClean(u.key_name) || '未命名成员';
+  if (/^\d{15,22}$/.test(raw)) return '未命名成员';
+  return admScrubText(raw);
+}
+function admSubLabel(u) {
+  if (!u) return '';
+  const uname = admClean(u.username).replace(/^@/, '');
+  if (!uname || ADM_RAW_ID_RE.test(uname)) return '';
+  const cleanUname = admScrubText(uname);
+  return cleanUname ? '@' + cleanUname : '';
+}
+/* 行选择 / 批量 / 直发统一使用不透明引用：member_ref 优先，其次 @username */
+/* ADM_RAW_ID_INLINE_RE 带 g 标志，.test() 会累积 lastIndex；每次检测前复位，避免对不同字符串出现漏判 */
+function admHasInlineRawId(s) {
+  ADM_RAW_ID_INLINE_RE.lastIndex = 0;
+  const hit = ADM_RAW_ID_INLINE_RE.test(String(s == null ? '' : s));
+  ADM_RAW_ID_INLINE_RE.lastIndex = 0;
+  return hit;
+}
+const ADM_ANON_REFS = new WeakMap();
+let ADM_ANON_SEQ = 0;
+function admRef(u) {
+  if (!u) return '';
+  const ref = admClean(u.member_ref);
+  if (ref) return ref;
+  const uname = admClean(u.username).replace(/^@/, '');
+  if (uname && !ADM_RAW_ID_RE.test(uname) && !admHasInlineRawId(uname)) return '@' + uname;
+  if (typeof u === 'object') {
+    let r = ADM_ANON_REFS.get(u);
+    if (!r) {
+      r = '_anon_' + (++ADM_ANON_SEQ).toString(36) + Math.random().toString(36).slice(2, 8);
+      ADM_ANON_REFS.set(u, r);
+    }
+    return r;
+  }
+  return '_anon_' + Math.random().toString(36).slice(2);
+}
+/* 头像仅允许站内代理路径（/__zy/admin/avatar/... 或 /api/portal/avatar/...），禁止直连 Discord CDN（URL 内含真实 ID） */
 function admSafeAvatar(url) {
   const u = String(url || '').trim();
-  if (/^https:\/\//i.test(u)) return u;
-  /* 站内相对路径：拒绝协议相对 // 与浏览器会当作 // 处理的反斜杠变体 */
-  if (u.startsWith('/') && !u.startsWith('//') && !u.includes('\\')) return u;
-  if (/^data:image\/(?:svg\+xml|webp|png|jpeg)[;,]/i.test(u)) return u;
+  if ((u.startsWith('/__zy/admin/avatar/') || u.startsWith('/api/portal/avatar/')) && !u.includes('..') && !u.includes('\\')) return u;
   return '';
 }
-function admAvatarHtml(u, name) {
+function admInitial(name) {
+  const s = String(name || '').trim().replace(/^[@#]+/, '').trim();
+  return (Array.from(s)[0] || '未').toUpperCase();
+}
+function admAvatarHtml(u, name, cls) {
   const url = admSafeAvatar(u && u.avatar_url);
-  const nm = String(name || (u && (u.global_name || u.username)) || '成员');
-  const inner = url
-    ? `<img src="${escAttr(url)}" alt="" loading="lazy" referrerpolicy="no-referrer" />`
-    : escAttr(nm.slice(0, 1).toUpperCase());
-  return `<span class="du-avatar">${inner}</span>`;
+  const ini = admInitial(name || admDisplayName(u));
+  const fb = `<span class="du-avatar-ini">${escAttr(ini)}</span>`;
+  /* 加载失败直接移除 <img>，露出下层浅青圆底首字 */
+  const img = url ? `<img src="${escAttr(url)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="this.remove()" />` : '';
+  return `<span class="du-avatar${cls ? ' ' + cls : ''}" aria-hidden="true">${fb}${img}</span>`;
 }
-function admMemberHtml(u, name, extraCls) {
-  const nm = String(name || (u && (u.global_name || u.username)) || '成员');
-  return `<div class="du-member${extraCls ? ' ' + extraCls : ''}">${admAvatarHtml(u, nm)}<span class="du-member-name" title="${escAttr(nm)}">${escAttr(nm)}</span></div>`;
+function admMemberHtml(u, name, extraCls, opts) {
+  const rawNm = String(name || admDisplayName(u));
+  const nm = /^\d{15,22}$/.test(rawNm) ? '未命名成员' : admScrubText(rawNm);
+  const sub = opts && opts.noSub ? '' : admSubLabel(u);
+  return `<div class="du-member${extraCls ? ' ' + extraCls : ''}">${admAvatarHtml(u, nm)}<span class="du-member-name" title="${escAttr(nm)}">${escAttr(nm)}</span>${sub ? `<span class="du-member-sub mono" title="${escAttr(sub)}">${escAttr(sub)}</span>` : ''}</div>`;
 }
-function secAvatarHtml(u) {
-  return admMemberHtml(u, String(u.global_name || u.username || '成员'));
+
+/* ---------- 共享：批量结果文案 ---------- */
+function admBatchSummary(r, n, okText) {
+  const num = v => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  const succeeded = num(r && r.succeeded);
+  const failed = num(r && r.failed);
+  const skipped = num(r && r.skipped) ?? (Array.isArray(r && r.skipped) ? r.skipped.length : null);
+  const processed = num(r && r.processed) ?? n;
+  const msg = r && typeof r.message === 'string' ? admScrubText(r.message.trim()) : '';
+  const skipTxt = skipped ? `，${skipped} 项已处理跳过` : '';
+  if ((failed != null && failed > 0) || succeeded === 0) {
+    return msg || `已完成 ${succeeded ?? 0}/${processed} 项，${failed ?? (processed - (succeeded ?? 0))} 项失败${skipTxt}`;
+  }
+  if (msg) return msg;
+  if (succeeded != null) return `${okText}（成功 ${succeeded}/${processed}${skipTxt}）`;
+  return okText;
 }
+function admPostJson(url, body) {
+  return api(url, { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
+}
+
+/* ---------- 共享：分页条（data-pager 委托点击） ---------- */
+const ADM_PAGERS = {};
+function admPageMeta(p, fallbackSize) {
+  const o = p && typeof p === 'object' ? p : {};
+  const size = Math.max(1, Number(o.page_size) || fallbackSize || 100);
+  const total = Math.max(0, Number(o.total ?? o.filtered_total ?? 0) || 0);
+  const pages = Math.max(1, Math.ceil(total / size));
+  const page = Math.min(pages, Math.max(1, Number(o.page) || 1));
+  return { page, size, total, pages };
+}
+function renderAdmPager(hostId, key, meta, onGo) {
+  const host = document.getElementById(hostId);
+  if (!host) return;
+  ADM_PAGERS[key] = onGo;
+  const m = meta || { page: 1, pages: 1, total: 0 };
+  host.innerHTML = `<div class="adv-pager" data-pager="${escAttr(key)}">
+    <button type="button" class="btn btn-ghost btn-sm" data-page-go="${m.page - 1}" aria-label="上一页"${m.page <= 1 ? ' disabled' : ''}><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg></button>
+    <span class="adv-pager-txt tnum">${m.page} / ${m.pages} 页 · 共 ${m.total} 条</span>
+    <button type="button" class="btn btn-ghost btn-sm" data-page-go="${m.page + 1}" aria-label="下一页"${m.page >= m.pages ? ' disabled' : ''}><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></button>
+  </div>`;
+}
+document.addEventListener('click', e => {
+  const b = e.target && e.target.closest ? e.target.closest('[data-pager] [data-page-go]') : null;
+  if (!b || b.disabled) return;
+  const fn = ADM_PAGERS[b.closest('[data-pager]').getAttribute('data-pager')];
+  const pg = Number(b.getAttribute('data-page-go'));
+  if (typeof fn === 'function' && Number.isInteger(pg) && pg >= 1) fn(pg);
+});
+/* 输入防抖 */
+function admDebounce(fn, ms) {
+  let t = null;
+  return (...args) => { clearTimeout(t); t = setTimeout(() => fn(...args), ms || 300); };
+}
+
+/* ---------- 共享：原因输入弹窗（替代 prompt，液态玻璃） ---------- */
+const ADM_REASON = { resolve: null, required: false };
+function admAskReason(opts) {
+  const o = opts || {};
+  return new Promise(resolve => {
+    if (ADM_REASON.resolve) ADM_REASON.resolve(null);
+    ADM_REASON.resolve = resolve;
+    ADM_REASON.required = !!o.required;
+    const set = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+    set('admReasonTitle', o.title || '填写原因');
+    const t = document.getElementById('admReasonTarget');
+    if (t) t.innerHTML = o.html || escAttr(o.text || '');
+    const pills = document.getElementById('admReasonPills');
+    if (pills) {
+      const list = Array.isArray(o.presets) ? o.presets : [];
+      pills.innerHTML = list.map(p => `<button type="button" class="ban-pill" data-reason="${escAttr(p)}">${escAttr(p)}</button>`).join('');
+      pills.classList.toggle('hidden', !list.length);
+    }
+    const inp = document.getElementById('admReasonInput');
+    if (inp) {
+      inp.value = o.value || '';
+      inp.placeholder = o.placeholder || (o.required ? '请输入原因（必填）' : '原因（选填）');
+    }
+    const btn = document.getElementById('admReasonConfirmBtn');
+    if (btn) {
+      btn.textContent = o.confirmText || '确认';
+      btn.className = 'btn ' + (o.danger ? 'btn-red' : 'btn-primary');
+    }
+    admReasonSyncPills();
+    openModal('modalAdmReason');
+    setTimeout(() => { if (inp) inp.focus(); }, 60);
+  });
+}
+function admReasonSyncPills() {
+  const v = String((document.getElementById('admReasonInput') || {}).value || '').trim();
+  document.querySelectorAll('#admReasonPills .ban-pill').forEach(b => b.classList.toggle('active', b.dataset.reason === v));
+}
+function admReasonDone(ok) {
+  const inp = document.getElementById('admReasonInput');
+  const v = inp ? String(inp.value || '').trim() : '';
+  if (ok && ADM_REASON.required && !v) { toast('请填写原因'); if (inp) inp.focus(); return; }
+  const fn = ADM_REASON.resolve;
+  ADM_REASON.resolve = null;
+  closeModal('modalAdmReason');
+  if (fn) fn(ok ? v : null);
+}
+document.addEventListener('click', e => {
+  const p = e.target && e.target.closest ? e.target.closest('#admReasonPills .ban-pill') : null;
+  if (!p) return;
+  const inp = document.getElementById('admReasonInput');
+  if (inp) inp.value = p.dataset.reason || '';
+  admReasonSyncPills();
+});
+
+/* ==================== 6.5. 用户审计 · 违规调控（复合筛选 + 多选 + 底部浮动批量坞） ==================== */
+const SEC_PEN = { filter: 'all', q: '', page: 1, pageSize: 100, items: new Map(), sel: new Set(), busy: false, seq: 0 };
+const SEC_PEN_FILTERS = [['all', '全部'], ['has_debuff', '有 DEBUFF'], ['frozen', '已冻结'], ['has_code_strike', '防码告警'], ['banned', '已封禁']];
+const SEC_PEN_LABELS = {
+  sub_debuff: '-1 层', clear_debuff: '清零 DEBUFF', add_debuff: '+1 层', clear_code_strikes: '清防码',
+  unfreeze: '解冻', unban: '解封', freeze_apply: '冻结申请', ban: '封禁',
+};
+const SEC_PEN_CAP = 4;
 async function loadSecurityTab() {
+  const penaltyView = document.getElementById('auditPenaltyView');
+  const showPenalty = penaltyView && !penaltyView.classList.contains('hidden');
+  await Promise.all([loadAppealsList(), showPenalty ? loadPenaltiesList() : Promise.resolve()]);
+}
+function renderPenFilterSeg() {
+  const seg = document.getElementById('penFilterSeg');
+  if (!seg) return;
+  seg.innerHTML = SEC_PEN_FILTERS.map(([k, l]) =>
+    `<button type="button" role="tab" class="${SEC_PEN.filter === k ? 'active' : ''}" aria-selected="${SEC_PEN.filter === k}" data-pen-filter="${k}">${l}</button>`
+  ).join('');
+}
+async function loadPenaltiesList(page) {
+  if (page) SEC_PEN.page = page;
+  renderPenFilterSeg();
+  const qs = new URLSearchParams({ filter: SEC_PEN.filter, page: String(SEC_PEN.page), page_size: String(SEC_PEN.pageSize) });
+  if (SEC_PEN.q) qs.set('q', SEC_PEN.q);
+  const seq = ++SEC_PEN.seq;
   try {
-    const d = await api('/__zy/admin/model-security');
-    const selSt = document.getElementById('appealFilterSel') ? document.getElementById('appealFilterSel').value : 'pending';
-    if (selSt === 'pending' && Array.isArray(d.pending_appeals)) renderAppealsList(d.pending_appeals);
-    else await loadAppealsList();
-    renderPenalizedTable(d.penalized_users || []);
+    const r = await api(`/__zy/admin/security/penalties?${qs.toString()}`);
+    if (seq !== SEC_PEN.seq) return;
+    const list = Array.isArray(r && r.items) ? r.items : (Array.isArray(r && r.penalized_users) ? r.penalized_users : []);
+    const meta = admPageMeta(r && r.pagination, SEC_PEN.pageSize);
+    if (!r || !r.pagination) meta.total = list.length;
+    SEC_PEN.page = meta.page;
+    renderPenalizedTable(list);
+    renderAdmPager('penPager', 'penalties', { ...meta, pages: Math.max(1, Math.ceil(meta.total / meta.size)) }, pg => loadPenaltiesList(pg));
   } catch (e) { toast(e.message); }
 }
+function secPenStateBadges(u) {
+  const out = [];
+  if (u.is_banned || u.state === 'banned') out.push('<span class="badge b-err">已封禁</span>');
+  if (u.application_frozen) {
+    const src = u.freeze_source === 'admin_manual' ? '手动' : (u.freeze_source === 'auto_stacks' ? '自动' : '');
+    out.push(`<span class="badge b-err">已冻结${src ? ' · ' + src : ''}</span>`);
+  }
+  if (!out.length) out.push('<span class="badge b-ok">开放</span>');
+  return out.join(' ');
+}
 function renderPenalizedTable(list) {
-  SEC_PENALIZED = new Map(list.map(u => [String(u.discord_id), u]));
-  if (!SEC_PENALIZED.has(SEC_PEN_SEL)) SEC_PEN_SEL = '';
+  SEC_PEN.items = new Map();
   const rows = list.map(u => {
-    const did = String(u.discord_id);
-    const on = did === SEC_PEN_SEL;
+    const ref = admRef(u);
+    if (ref) SEC_PEN.items.set(ref, u);
+    const on = !!ref && SEC_PEN.sel.has(ref);
     const stacks = Number(u.penalty_stacks || 0);
-    return `<tr class="sec-row${on ? ' selected' : ''}" data-did="${escAttr(did)}" aria-selected="${on}">
-      <td>${secAvatarHtml(u)}</td>
-      <td class="tnum nowrap"><span class="badge ${stacks >= 3 ? 'b-err' : 'b-warn'}">${stacks} 层</span></td>
-      <td class="nowrap">${u.application_frozen ? '<span class="badge b-err">已冻结</span>' : '<span class="badge b-ok">开放</span>'}</td>
-      <td class="muted" style="font-size:0.78rem;">${escAttr(u.freeze_reason || '--')}</td>
+    const strikes = Number(u.code_strike_count || 0);
+    const note = admScrubText(u.freeze_reason || u.last_risk_reason || u.last_penalty_reason || '--');
+    return `<tr class="sec-row${on ? ' selected' : ''}" data-ref="${escAttr(ref)}" aria-selected="${on}">
+      <td class="du-cb-col"><input type="checkbox" class="du-cb sec-row-cb" data-ref="${escAttr(ref)}" aria-label="选择 ${escAttr(admDisplayName(u))}"${on ? ' checked' : ''}${ref ? '' : ' disabled'} /></td>
+      <td>${admMemberHtml(u)}</td>
+      <td class="tnum nowrap"><span class="badge ${stacks >= 3 ? 'b-err' : (stacks > 0 ? 'b-warn' : 'b-dim')}">${stacks}/${SEC_PEN_CAP} 层</span></td>
+      <td class="tnum nowrap"><span class="badge ${strikes >= 3 ? 'b-err' : (strikes > 0 ? 'b-warn' : 'b-dim')}">${strikes}/3</span></td>
+      <td class="nowrap">${secPenStateBadges(u)}</td>
+      <td class="muted sec-note" title="${escAttr(note)}">${escAttr(note)}</td>
     </tr>`;
   }).join('');
+  SEC_PEN.sel.forEach(id => { if (!SEC_PEN.items.has(id)) SEC_PEN.sel.delete(id); });
   document.getElementById('secPenalizedTable').innerHTML =
-    '<colgroup><col style="width:26%" /><col style="width:16%" /><col style="width:16%" /><col /></colgroup>' +
-    '<thead><tr><th>成员</th><th>DEBUFF 层数</th><th>申请窗口</th><th>冻结 / 惩罚说明</th></tr></thead><tbody>' +
-    (rows || '<tr><td colspan="4" class="muted">当前无带惩罚或冻结成员</td></tr>') + '</tbody>';
+    '<colgroup><col style="width:46px" /><col style="width:24%" /><col style="width:12%" /><col style="width:11%" /><col style="width:16%" /><col /></colgroup>' +
+    '<thead><tr><th class="du-cb-col"><input type="checkbox" id="penSelectAll" class="du-cb" aria-label="全选本页" /></th><th>成员</th><th>DEBUFF</th><th>防码</th><th>申请窗口</th><th>冻结 / 惩罚说明</th></tr></thead><tbody>' +
+    (rows || '<tr><td colspan="6" class="muted">当前筛选下无成员</td></tr>') + '</tbody>';
   syncPenaltyActionBar();
 }
 function syncPenaltyActionBar() {
-  const u = SEC_PEN_SEL ? SEC_PENALIZED.get(SEC_PEN_SEL) : null;
+  const n = SEC_PEN.sel.size;
   document.querySelectorAll('#secPenalizedTable tr.sec-row').forEach(tr => {
-    const on = tr.dataset.did === SEC_PEN_SEL;
+    const on = SEC_PEN.sel.has(tr.dataset.ref);
     tr.classList.toggle('selected', on);
     tr.setAttribute('aria-selected', on ? 'true' : 'false');
+    const cb = tr.querySelector('.sec-row-cb');
+    if (cb) cb.checked = on;
   });
+  const all = document.getElementById('penSelectAll');
+  if (all) {
+    const total = SEC_PEN.items.size;
+    all.checked = total > 0 && n === total;
+    all.indeterminate = n > 0 && n < total;
+  }
   const bar = document.getElementById('auditPenaltyActionBar');
-  if (bar) bar.classList.toggle('active', !!u);
+  if (bar) bar.classList.toggle('active', n > 0);
   const txt = document.getElementById('penaltySelText');
   if (txt) {
-    txt.classList.toggle('hidden', !u);
-    txt.innerHTML = u ? `已选 <b>${escAttr(u.global_name || u.username || '成员')}</b>` : '';
+    txt.classList.toggle('hidden', !n);
+    if (n === 1) txt.innerHTML = `已选 <b>${escAttr(admDisplayName(SEC_PEN.items.get([...SEC_PEN.sel][0])))}</b>`;
+    else txt.innerHTML = n ? `已选 <b class="tnum">${n}</b> 人` : '';
   }
-  document.querySelectorAll('#auditPenaltyActionBar [data-pen-act]').forEach(b => { b.disabled = !u || SEC_BUSY; });
-  const fb = document.getElementById('penFreezeBtn');
-  if (fb) fb.textContent = u ? (u.application_frozen ? '解冻申请' : '冻结申请') : '冻结或解冻';
+  const clr = document.getElementById('penClearBtn');
+  if (clr) clr.classList.toggle('hidden', !n);
+  document.querySelectorAll('#auditPenaltyActionBar [data-pen-act]').forEach(b => {
+    const single = b.hasAttribute('data-pen-single');
+    b.disabled = SEC_PEN.busy || !n || (single && n !== 1);
+  });
 }
+function penClearSelection() { SEC_PEN.sel.clear(); syncPenaltyActionBar(); }
 (function bindPenalizedTable() {
   const tbl = document.getElementById('secPenalizedTable');
-  if (!tbl) return;
-  tbl.addEventListener('click', e => {
-    const tr = e.target && e.target.closest ? e.target.closest('tr.sec-row') : null;
-    if (!tr) return;
-    SEC_PEN_SEL = SEC_PEN_SEL === tr.dataset.did ? '' : tr.dataset.did;
-    syncPenaltyActionBar();
+  if (tbl) {
+    tbl.addEventListener('change', e => {
+      const t = e.target;
+      if (!t) return;
+      if (t.id === 'penSelectAll') {
+        if (t.checked) SEC_PEN.items.forEach((_, id) => SEC_PEN.sel.add(id)); else SEC_PEN.sel.clear();
+      } else if (t.classList && t.classList.contains('sec-row-cb') && t.dataset.ref) {
+        if (t.checked) SEC_PEN.sel.add(t.dataset.ref); else SEC_PEN.sel.delete(t.dataset.ref);
+      } else return;
+      syncPenaltyActionBar();
+    });
+    tbl.addEventListener('click', e => {
+      const t = e.target;
+      if (!t || !t.closest || t.closest('input, button, a, label')) return;
+      const tr = t.closest('tr.sec-row');
+      if (!tr || !tr.dataset.ref) return;
+      const id = tr.dataset.ref;
+      if (SEC_PEN.sel.has(id)) SEC_PEN.sel.delete(id); else SEC_PEN.sel.add(id);
+      syncPenaltyActionBar();
+    });
+  }
+  const seg = document.getElementById('penFilterSeg');
+  if (seg) seg.addEventListener('click', e => {
+    const b = e.target && e.target.closest ? e.target.closest('[data-pen-filter]') : null;
+    if (!b) return;
+    SEC_PEN.filter = b.getAttribute('data-pen-filter') || 'all';
+    SEC_PEN.sel.clear();
+    loadPenaltiesList(1);
   });
 })();
-async function secPenaltyAct(act) {
-  const u = SEC_PEN_SEL ? SEC_PENALIZED.get(SEC_PEN_SEL) : null;
-  if (!u || SEC_BUSY) return;
-  const action = act === 'toggle_freeze' ? (u.application_frozen ? 'unfreeze_apply' : 'freeze_apply') : act;
-  SEC_BUSY = true;
-  syncPenaltyActionBar();
-  try { await secUserAction(String(u.discord_id), action); }
-  finally { SEC_BUSY = false; syncPenaltyActionBar(); }
-}
-async function secUserAction(did, action) {
+const onPenSearchInput = admDebounce(v => {
+  SEC_PEN.q = String(v || '').trim();
+  SEC_PEN.sel.clear();
+  loadPenaltiesList(1);
+}, 300);
+async function secPenaltyAct(action) {
+  const refs = [...SEC_PEN.sel];
+  const n = refs.length;
+  if (!n || SEC_PEN.busy || !SEC_PEN_LABELS[action]) return;
+  const who = n === 1 ? `「${admDisplayName(SEC_PEN.items.get(refs[0]))}」` : `${n} 位成员`;
   let reason = '';
-  if (action === 'ban') {
-    const r = prompt('请输入封禁原因（可选）：', '违规调控后台手动封禁');
-    if (r === null) return;
-    reason = r.trim();
-  } else if (action === 'freeze_apply') {
-    const r = prompt('请输入冻结申请窗口原因（可选）：', '管理员手动关闭申请窗口');
-    if (r === null) return;
-    reason = r.trim();
-  }
-  try {
-    await api(`/__zy/admin/model-security/users/${encodeURIComponent(did)}/action`, {
-      method: 'POST', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ action, reason })
+  if (action === 'add_debuff') {
+    const r = await admAskReason({
+      title: '批量 +1 层 DEBUFF', text: `将为 ${who} 各叠加 1 层 DEBUFF（封顶 ${SEC_PEN_CAP} 层，写入惩罚事件）。`,
+      presets: ['饭票浪费率超标', '水字刷量', '恶意防码试探', '违反群规'], required: true, confirmText: '确认加层', danger: true,
     });
-    toast('操作已完成');
-    await loadSecurityTab();
+    if (r === null) return;
+    reason = r;
+  } else if (action === 'freeze_apply' || action === 'ban') {
+    const r = await admAskReason({
+      title: action === 'ban' ? '封禁成员' : '冻结申请窗口', text: `目标：${who}`,
+      presets: action === 'ban' ? ['中转盗刷', '异常脚本', '账号共享', '违反群规'] : ['管理员手动关闭申请窗口', '待核实异常用量'],
+      confirmText: action === 'ban' ? '确认封禁' : '确认冻结', danger: true,
+    });
+    if (r === null) return;
+    reason = r;
+  } else if ((action === 'clear_debuff' || action === 'unban') && !confirm(`确认对 ${who} 执行「${SEC_PEN_LABELS[action]}」？`)) return;
+  SEC_PEN.busy = true;
+  syncPenaltyActionBar();
+  try {
+    let r;
+    if (action === 'freeze_apply' || action === 'ban') {
+      /* 冻结 / 封禁为单人高危操作，沿用逐人接口（后端兼容 member_ref 解析） */
+      r = await admPostJson(`/__zy/admin/model-security/users/${encodeURIComponent(refs[0])}/action`, { action, reason });
+    } else {
+      const body = { targets: refs, action };
+      if (reason) body.reason = reason;
+      r = await admPostJson('/__zy/admin/security/penalties/batch', body);
+    }
+    toast(admBatchSummary(r, n, `已对 ${who} 执行「${SEC_PEN_LABELS[action]}」`));
+    SEC_PEN.sel.clear();
+    await loadPenaltiesList();
   } catch (e) { toast(e.message); }
+  finally { SEC_PEN.busy = false; syncPenaltyActionBar(); }
 }
 
 /* ==================== 6. 调用日志：今日 + 近 7 天折叠历史 + 底部筛选栏 ==================== */
@@ -145,13 +396,14 @@ function logsReadFilters() {
 function logsIsOk(code) { const c = Number(code); return c >= 200 && c < 400; }
 function logsSafeAvatar(url) { return admSafeAvatar(url); }
 function logsMemberCell(l) {
-  const name = String(l.display_name || l.global_name || l.username || l.key_name || l.discord_id || '--');
+  /* 兜底链禁止回退到 l.discord_id；所有候选再过一遍纯数字 ID 清洗 */
+  const name = admClean(l.display_name) || admClean(l.global_name) || admClean(l.username) || admClean(l.key_name) || '--';
   return admMemberHtml(l, name, 'logs-member');
 }
 function renderLogsTableHtml(items, emptyMsg) {
   const rows = (Array.isArray(items) ? items : []).map(l => {
     const ok = logsIsOk(l.status_code);
-    const err = !ok && l.error_message ? ` title="${escAttr(l.error_message)}"` : '';
+    const err = !ok && l.error_message ? ` title="${escAttr(admScrubText(l.error_message))}"` : '';
     return `<tr>
       <td class="tc muted nowrap tnum">${escAttr(fmtBjtTs(l.ts))}</td>
       <td class="tc">${logsMemberCell(l)}</td>

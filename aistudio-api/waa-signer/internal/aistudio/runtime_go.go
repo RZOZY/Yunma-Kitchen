@@ -980,3 +980,15 @@ func (runtime *goWAARuntime) Close() error {
 	}
 	return nil
 }
+
+func (worker *NativeWorker) IdleGC() {
+	worker.operationMu.Lock()
+	defer worker.operationMu.Unlock()
+	if rt, ok := worker.runtime.(*goWAARuntime); ok {
+		rt.vmMu.Lock()
+		defer rt.vmMu.Unlock()
+		if !rt.closed && rt.vm != nil {
+			rt.vm.IdleGC()
+		}
+	}
+}
