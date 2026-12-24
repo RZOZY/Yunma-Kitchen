@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import tempfile
 from typing import Any
 
 import httpx
+from starlette.requests import ClientDisconnect
 from fastapi import Request
 from fastapi.responses import Response, StreamingResponse
 
@@ -13,19 +15,22 @@ from .facade import gw
 zy_db = gw().zy_db
 
 __all__ = (
-    'proxy', '_QuotaStream', '_newline_keepalive', '_sse_with_ping',
+    'proxy', '_QuotaStream', '_sse_with_ping',
 )
 
 
 async def proxy(request: Request, path: str) -> Response:
     # Registered gateway routes run first. Unmatched internal paths never need an upstream.
-    if path.startswith("__zy/") or (
+    if path.strip("/") in {"admin-legacy", "my", "quota", "logs", "slug"} or path.startswith("__zy/") or (
         path.startswith(("admin/", "upstream/")) and not gw()._is_admin_entry(request)
     ):
         return gw().admin_auth.missing()
     gw()._stats["requests"] += 1
 
-    body = await request.body()
+    try:
+        body = await request.body()
+    except ClientDisconnect:
+        return Response(status_code=499)
     headers = gw()._fwd_headers(request)
     url = gw()._target(path, request)
     method = request.method
@@ -242,12 +247,13 @@ async def proxy(request: Request, path: str) -> Response:
     # ---------- 流式：透传 + SSE 注释心跳 + 收集正文 ----------
     handed_off = False
     task = None
+    spool = None
     try:
         if wants_stream:
             gw()._stats["keepalive_stream"] += 1
             source = _Events()
             task = asyncio.create_task(source.read(method, url, headers, body))
-            ready = await _wait_first(request, source.first)
+            ready = await _wait_first(request, source.first, timeout=gw().GRACE)
             early_error = source.first.result() if ready else None
             if not ready and source.http_status is not None:
                 early_error = gw()._parse_upstream_error(b"", source.http_status)
@@ -281,29 +287,23 @@ async def proxy(request: Request, path: str) -> Response:
             handed_off = True
             return response
 
-        # ---------- 非流式：先直等 GRACE，超时转 "\\n" 保活 ----------
-        task = gw().asyncio.create_task(gw()._client.request(method, url, headers=headers, content=body))
+        spool = tempfile.SpooledTemporaryFile(max_size=65536)
+
+        async def receive_reply():
+            client = gw()._client
+            if not isinstance(client, httpx.AsyncClient):
+                reply = await client.request(method, url, headers=headers, content=body)
+                spool.write(reply.content)
+                return reply
+            async with client.stream(method, url, headers=headers, content=body) as reply:
+                async for chunk in reply.aiter_bytes(65536):
+                    spool.write(chunk)
+                return reply
+
+        task = asyncio.create_task(receive_reply())
         try:
-            if not await _wait_first(request, task):
-                raise asyncio.TimeoutError
+            await _wait_first(request, task)
             resp = task.result()
-        except gw().asyncio.TimeoutError:
-            gw()._stats["keepalive_nonstream"] += 1
-            response = gw()._QuotaStream(
-                gw()._newline_keepalive(
-                    task, api_key, model, body, _kid, _kname, _t0,
-                    zy_res=zy_res, protocol_name=protocol_name,
-                ),
-                reservation=zy_res, task=task,
-                media_type="application/json",
-                headers={
-                    "Cache-Control": "no-cache",
-                    "X-Accel-Buffering": "no",
-                    "X-Gateway-Mode": "newline-keepalive",
-                },
-            )
-            handed_off = True
-            return response
         except _Disconnected:
             raise
         except Exception as exc:
@@ -321,15 +321,21 @@ async def proxy(request: Request, path: str) -> Response:
                 )
             return gw()._oa_error(502, "网关连接上游失败，请稍后重试", "api_error")
 
-        failure = _failure(resp)
-        status = failure[0] if failure else 200
-        out_body = resp.content
+        spool.seek(0)
+        out_body = spool.read()
+        failure = _failure(resp, out_body)
+        status = failure[0] if failure else resp.status_code
         if failure:
             localized = gw()._localize_error(out_body, status) or gw()._oa_error(status, failure[2], failure[1]).body
             if localized is not None:
-                out_body = localized
+                spool.seek(0)
+                spool.truncate()
+                spool.write(localized)
+        del out_body
 
         def settle():
+            spool.seek(0)
+            out_body = spool.read()
             usage = None
             if not failure:
                 usage = gw()._save_from_response(
@@ -365,10 +371,10 @@ async def proxy(request: Request, path: str) -> Response:
                 )
 
         out_headers = gw()._back_headers(resp)
-        if out_body is not resp.content:
-            out_headers["content-length"] = str(len(out_body))
+        out_headers.pop("content-encoding", None)
+        out_headers["content-length"] = str(spool.seek(0, 2))
         result = _DeliveredResponse(
-            settle=settle, reservation=zy_res, content=out_body,
+            settle=settle, reservation=zy_res, spool=spool,
             status_code=status,
             headers=out_headers,
         )
@@ -384,21 +390,29 @@ async def proxy(request: Request, path: str) -> Response:
                 if not task.done():
                     task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
+            if spool is not None:
+                spool.close()
 
 
 class _DeliveredResponse(Response):
     """Charge fast JSON replies only after the ASGI send succeeds."""
 
-    def __init__(self, *, settle, reservation, **kwargs):
+    def __init__(self, *, settle, reservation, spool, **kwargs):
+        self.spool = spool
         super().__init__(**kwargs)
         self.settle = settle
         self.reservation = reservation
 
     async def __call__(self, scope, receive, send):
         try:
-            await super().__call__(scope, receive, send)
+            await send({"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers})
+            self.spool.seek(0)
+            while chunk := self.spool.read(65536):
+                await send({"type": "http.response.body", "body": chunk, "more_body": True})
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
             self.settle()
         finally:
+            self.spool.close()
             if self.reservation is not None:
                 gw().zy_db.get_store().release_quota_slot(self.reservation)
 
@@ -407,11 +421,11 @@ class _Disconnected(Exception):
     pass
 
 
-async def _wait_first(request, future):
+async def _wait_first(request, future, *, timeout=None):
     # The request body has already been drained. Only one ASGI reader at a time.
     watcher = asyncio.create_task(request.receive())
     try:
-        done, _ = await asyncio.wait((watcher, future), timeout=gw().GRACE,
+        done, _ = await asyncio.wait((watcher, future), timeout=timeout,
                                      return_when=asyncio.FIRST_COMPLETED)
         if watcher in done and watcher.result()["type"] == "http.disconnect":
             raise _Disconnected
@@ -421,10 +435,10 @@ async def _wait_first(request, future):
         await asyncio.gather(watcher, return_exceptions=True)
 
 
-def _failure(resp):
-    if resp.status_code != 200 or gw().cache_store.extract_error(resp.content):
-        return gw()._parse_upstream_error(resp.content, resp.status_code)
-    if not gw()._has_output(resp.content):
+def _failure(resp, payload):
+    if resp.status_code != 200 or gw().cache_store.extract_error(payload):
+        return gw()._parse_upstream_error(payload, resp.status_code)
+    if not gw()._has_output(payload):
         return 502, "empty_response", "Empty upstream response"
     return None
 
@@ -464,114 +478,26 @@ class _QuotaStream(StreamingResponse):
                     gw().zy_db.get_store().release_quota_slot(self.reservation)
 
 
-async def _newline_keepalive(
-    task: "asyncio.Task[httpx.Response]", api_key: str, model: str, body: bytes,
-    kid: str = "", kname: str = "", t0: float = 0.0, *, segmented: bool = False,
-    zy_res: zy_db.QuotaReservation | None = None, protocol_name: str = "openai",
-):
-    """上游慢时用换行撑住连接，最后一次性补上完整 JSON，并顺手存缓存与日志。"""
-    resp: httpx.Response | None = None
-    usage: dict[str, int] | None = None
-    fail = 0
-    fail_type = "api_error"
-    fail_msg = ""
-    cancelled = False
-    try:
-        yield b"\n"
-        while not (await asyncio.wait([task], timeout=gw().INTERVAL))[0]:
-            gw()._stats["ping_sent"] += 1
-            yield b"\n"
-        resp = task.result()
-        out = resp.content
-        error = _failure(resp)
-        if error:
-            fail, fail_type, fail_msg = error
-            out = gw()._localize_error(out, fail) or gw()._oa_error(fail, fail_msg, fail_type).body
-        yield out
-        if not error:
-            usage = gw()._save_from_response(
-                api_key, model, resp, body, is_stream=False, content=out, zy_res=zy_res,
-            )
-    except (gw().asyncio.CancelledError, GeneratorExit):
-        cancelled = True
-        task.cancel()
-        raise
-    except Exception as exc:  # noqa: BLE001
-        fail = 502
-        fail_msg = "网关连接上游失败，请稍后重试"
-        payload = gw().json.dumps(
-            {
-                "error": {
-                    "message": fail_msg,
-                    "type": "api_error",
-                    "code": 502,
-                }
-            },
-            ensure_ascii=False,
-        ).encode("utf-8")
-        yield b"\n" + payload
-    finally:
-        if not task.done():
-            task.cancel()
-        if model:
-            elapsed = ((gw().time.time() - t0) * 1000) if t0 else 0.0
-            if cancelled:
-                status, err_type = 499, "client_closed"
-                err_msg = (
-                    f"下游客户端在 {elapsed/1000:.0f}s 时主动断开（换行保活期间，"
-                    f"上游尚未返回）。常见原因：客户端请求超时、用户手动停止。"
-                )
-            elif fail:
-                status, err_type, err_msg = fail, fail_type, fail_msg
-            elif resp is None:
-                status, err_type, err_msg = 502, "api_error", "上游在连接结束前没有返回任何数据"
-            else:
-                status = resp.status_code
-                err_type, err_msg = gw()._error_fields(status, resp.content)
-            if zy_res is not None:
-                if status == 200 and not cancelled and not fail:
-                    gw().zy_db.get_store().commit_quota_slot(zy_res)
-                else:
-                    gw().zy_db.get_store().release_quota_slot(zy_res, record_error=(status >= 400 and status != 499))
-                gw().zy_db.get_store().record_log(
-                    key_id=kid, key_name=kname, discord_id=zy_res.discord_id,
-                    protocol=protocol_name, model=model, bucket_id=zy_res.bucket_id,
-                    status_code=status, duration_ms=elapsed, is_stream=False, usage=usage,
-                    error_type=err_type, error_message=err_msg,
-                    save_payload=zy_res.save_payload,
-                    request_payload=body.decode("utf-8", "ignore") if zy_res.save_payload else None,
-                    response_payload=(resp.content.decode("utf-8", "ignore") if (resp is not None and zy_res.save_payload) else None),
-                    client_ua=zy_res.client_ua, client_ip=zy_res.client_ip, ua_flagged=zy_res.ua_flagged,
-                )
-            gw().log_store.record(
-                key_id=kid, key_name=kname, model=model,
-                status=status,
-                duration_ms=elapsed,
-                is_cache=False, is_stream=False,
-                error_type=err_type,
-                error_message=err_msg,
-                usage=usage,
-            )
-
-
 class _Events:
     def __init__(self):
         self.first = asyncio.get_running_loop().create_future()
-        self.queue = asyncio.Queue()
+        self.queue = asyncio.Queue(maxsize=16)
         self.buffer = bytearray()
         self.http_status = None
 
-    def put(self, block=None, error=None):
+    async def put(self, block=None, error=None):
         if not self.first.done():
             self.first.set_result(error)
-        self.queue.put_nowait((block, error))
+        await self.queue.put((block, error))
 
-    def feed(self, chunk):
+    async def feed(self, chunk):
         self.buffer.extend(chunk)
         while match := gw().re.search(rb"\r?\n\r?\n", self.buffer):
             end = match.end()
-            self.put(bytes(self.buffer[:end]))
+            await self.put(bytes(self.buffer[:end]))
             del self.buffer[:end]
+        if len(self.buffer) > 8 * 1024 * 1024:
+            raise ValueError("SSE frame exceeds limit")
 
     async def read(self, method, url, headers, body, unwrapper=None):
         try:
@@ -583,23 +509,23 @@ class _Events:
                         raw = await resp.aread()
                     except Exception:
                         raw = b""
-                    self.put(error=gw()._parse_upstream_error(raw, resp.status_code))
+                    await self.put(error=gw()._parse_upstream_error(raw, resp.status_code))
                     return
                 async for chunk in resp.aiter_bytes():
-                    self.feed((unwrapper.feed(chunk) if unwrapper else chunk) or b"")
+                    await self.feed((unwrapper.feed(chunk) if unwrapper else chunk) or b"")
                 if unwrapper:
-                    self.feed(unwrapper.finish() or b"")
+                    await self.feed(unwrapper.finish() or b"")
             # A partial tail must be reported in-band, even if it was the only frame.
             if self.buffer.strip():
                 if not self.first.done():
                     self.first.set_result(None)
-                self.put(error=(502, "api_error", "Truncated upstream SSE event"))
+                await self.put(error=(502, "api_error", "Truncated upstream SSE event"))
             else:
-                self.put()
+                await self.put()
         except Exception:
             if self.buffer.strip() and not self.first.done():
                 self.first.set_result(None)
-            self.put(error=(502, "api_error", "Upstream stream interrupted"))
+            await self.put(error=(502, "api_error", "Upstream stream interrupted"))
 
 
 async def _sse_with_ping(
@@ -610,7 +536,10 @@ async def _sse_with_ping(
     if source is None:
         source = _Events()
         rt = asyncio.create_task(source.read(method, url, headers, body, unwrapper))
-    collected = bytearray()
+    stats = gw()._stream_outcome(b"")
+    payload = tempfile.SpooledTemporaryFile(max_size=65536)
+    text = tempfile.SpooledTemporaryFile(max_size=65536, mode="w+", encoding="utf8")
+    save = zy_res is None or zy_res.save_payload
     pending_done = None
     outcome = None
     try:
@@ -626,14 +555,25 @@ async def _sse_with_ping(
                 continue
             if block is None:
                 break
-            collected.extend(block)
+            frame = gw()._stream_outcome(block)
+            if save and frame["text"] and text.tell() < 800000:
+                text.write(frame["text"])
+            if zy_res and save and payload.tell() < 262144:
+                payload.write(block[:262144 - payload.tell()])
+            if frame["kind"] == "empty" and protocol_name == "gemini" and gw()._has_output(block):
+                frame.update(kind="ok", status=200, type="", msg="")
+            if stats["kind"] != "error" and frame["kind"] != "empty":
+                for key in ("kind", "status", "type", "msg"):
+                    stats[key] = frame[key]
+            for key in ("usage", "finish"):
+                stats[key] = frame.get(key) or stats.get(key)
             if block.strip() in (b"data: [DONE]", b"data:[DONE]"):
                 pending_done = block
             else:
                 yield block
-        outcome = gw()._stream_outcome(bytes(collected))
-        if outcome["kind"] == "empty" and protocol_name == "gemini" and gw()._has_output(bytes(collected)):
-            outcome.update(kind="ok", status=200, type="", msg="")
+        outcome = stats
+        text.seek(0)
+        outcome["text"] = text.read(200000)
         if error or outcome["kind"] == "empty":
             code, kind, msg = error or (
                 502, "empty_response" if pending_done else "api_error", outcome["msg"]
@@ -648,6 +588,10 @@ async def _sse_with_ping(
         raise
     finally:
         rt.cancel()
+        text.close()
+        payload.seek(0)
+        logged = payload.read().decode("utf8", "ignore")[:65536]
+        payload.close()
         if model:
             elapsed = ((gw().time.time() - t0) * 1000) if t0 else 0
             if outcome is None:
@@ -678,7 +622,7 @@ async def _sse_with_ping(
                     error_message="" if stream_ok else outcome["msg"],
                     save_payload=zy_res.save_payload,
                     request_payload=body.decode("utf-8", "ignore") if zy_res.save_payload else None,
-                    response_payload=bytes(collected).decode("utf-8", "ignore") if zy_res.save_payload else None,
+                    response_payload=logged if zy_res.save_payload else None,
                     client_ua=zy_res.client_ua, client_ip=zy_res.client_ip, ua_flagged=zy_res.ua_flagged,
                 )
             if outcome["kind"] == "ok":

@@ -32,6 +32,7 @@ import httpx
 
 from .db import ZyStore, get_store
 from ._db.standing import PermanentBanError
+from .identity import _AVATAR, _AVATAR_TTL, _fetch_avatar
 from .rate_limit import SlidingWindowRateLimiter
 from .token_crypto import get_portal_secret
 
@@ -584,16 +585,33 @@ def build_discord_authorize_url(
 def build_discord_avatar_url(discord_id: str, avatar: str | None) -> str:
     av = (avatar or "").strip()
     did = (discord_id or "").strip()
-    if not did:
+    if not did or not _AVATAR.fullmatch(av):
         return ""
-    if av:
-        ext = "gif" if av.startswith("a_") else "png"
-        return f"https://cdn.discordapp.com/avatars/{did}/{av}.{ext}?size=128"
+    cdn_base = os.environ.get("DISCORD_CDN_BASE", "https://cdn.discordapp.com").rstrip("/")
+    ext = "gif" if av.startswith("a_") else "png"
+    return f"{cdn_base}/avatars/{did}/{av}.{ext}?size=128"
+
+
+async def cache_discord_avatar(client: httpx.AsyncClient | None, discord_id: str, avatar: str) -> bool:
+    """Warm the proxy cache without making login depend on CDN availability."""
+    if client is None:
+        return False
+    avatar = (avatar or "").strip()
+    url = build_discord_avatar_url(discord_id, avatar)
+    if not url:
+        return False
     try:
-        idx = (int(did) >> 22) % 6
-    except ValueError:
-        idx = 0
-    return f"https://cdn.discordapp.com/embed/avatars/{idx}.png"
+        from .db import get_data_dir
+
+        path = get_data_dir() / "avatar_cache" / avatar
+        try:
+            if time.time() - path.stat().st_mtime < _AVATAR_TTL:
+                return True
+        except OSError:
+            pass
+        return await _fetch_avatar(client, url, path) is not None
+    except Exception:
+        return False
 
 
 # ------------------------------------------------------------------ OAuth Code Exchange & Token Persistence
@@ -681,6 +699,12 @@ async def complete_discord_oauth_detailed(
             reason_code="discord_api_error",
             message="无法识别 Discord 用户 ID。",
         )
+
+    if avatar and _AVATAR.fullmatch(avatar):
+        try:
+            await cache_discord_avatar(client, discord_id, avatar)
+        except Exception:
+            pass
 
     standing = store.get_standing(discord_id)
     if standing.get("permanent_banned") or standing.get("ban_count", 0) >= 3:
@@ -985,6 +1009,11 @@ async def reverify_discord_user(
                 )
 
         if auth_res.allowed:
+            if user.get("avatar") and _AVATAR.fullmatch(user["avatar"]):
+                try:
+                    await cache_discord_avatar(client, did, user["avatar"])
+                except Exception:
+                    pass
             updated = store.record_discord_reverify_success(
                 did,
                 guild_id=auth_res.guild_id or user.get("guild_id", ""),

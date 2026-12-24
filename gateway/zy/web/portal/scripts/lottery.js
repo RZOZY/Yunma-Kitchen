@@ -32,9 +32,22 @@ async function refreshLotterySilent() {
     }
     if (r.ok) {
       const lot = await r.json().catch(() => null);
-      if (lot) renderLotteryHall(lot);
+      if (lot) {
+        renderLotteryHall(lot);
+        /* 同步刷新信誉横幅：优先使用最新 standing_notice，否则合并最新 my_status */
+        const my = lot.my_status || {};
+        const sn = lot.standing_notice || my.standing_notice;
+        if (typeof renderStandingNotice === 'function') {
+          try { if (sn && typeof sn === 'object') renderStandingNotice(sn); else renderStandingNotice(); } catch {}
+        }
+      }
     }
   } catch {}
+}
+
+/* 兜底：遮蔽文本中夹带的 15~22 位纯数字 Discord ID */
+function portalScrubText(s) {
+  return String(s == null ? '' : s).replace(/(^|[^\d])\d{15,22}(?!\d)/g, '$1***');
 }
 
 function calcWeightPreview(pool, q, lot) {
@@ -153,6 +166,14 @@ function renderLotteryHall(lot) {
     metaChips.push('<span class="badge b-err"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m5.6 5.6 12.8 12.8"/></svg>申请窗口已冻结</span>');
   }
   document.getElementById('lotBannerMeta').innerHTML = metaChips.join('');
+  const wSumEl = document.getElementById('lotWeightSummary');
+  if (wSumEl) {
+    const pityPart = Math.pow(pityMult, streak);
+    const penPart = Math.pow(penFactor, stacks);
+    const effMult = Number(my.user_weight_multiplier ?? (pityPart * penPart));
+    wSumEl.textContent = `保底倍率 ×${pityPart.toFixed(2)} × 信誉折减系数 ×${penPart.toFixed(2)} = 实际综合权重 ×${effMult.toFixed(2)}`;
+    wSumEl.classList.toggle('hidden', !lot.my_status);
+  }
 
   // 3) Active Bowl Card (Page 2: #ticket)
   renderWinNoticeCard(my.latest_win_notice || null);
@@ -164,9 +185,16 @@ function renderLotteryHall(lot) {
     const gRem = Math.max(0, Number(grant.remaining ?? (gTotal - Number(grant.used_valid || 0))));
     const gUsed = Math.max(0, Number(grant.used_valid || 0));
     const pct = Math.min(100, Math.round((gRem / gTotal) * 100));
-    const exemptHint = grant.early_return_exempt
-      ? '当前退回可并入下锅并免计浪费度'
-      : '今日窗口已全部结束，此时退回不免计浪费度';
+    const relPrev = grant.release_preview || null;
+    const relBlocked = Boolean(relPrev && relPrev.can_release === false);
+    const exemptHint = relPrev && relPrev.hint
+      ? String(relPrev.hint)
+      : (grant.early_return_exempt
+        ? '当前退回可并入下锅并免计浪费度'
+        : '今日窗口已全部结束，此时退回不免计浪费度');
+    const relMeta = relPrev
+      ? `已用 ${Number(relPrev.used_pct || 0)}%${relPrev.can_release !== false ? ` · 可退 ${Number(relPrev.refundable_quota || 0)} 次` : ''}${Number(relPrev.free_deadline_ts) > 0 ? ` · 免责退票截止 ${fmtBjtDateTime(relPrev.free_deadline_ts)}` : ''}`
+      : '';
     const wastePct = Number(cfg.waste_threshold_pct ?? 40);
     const eggQ = Number(grant.easter_egg_quota || 0);
     const isManual = Number(grant.window_idx) === 0 || !!grant.is_manual;
@@ -191,9 +219,12 @@ function renderLotteryHall(lot) {
       ${bowlWarn}
       <div class="bowl-actions">
         <button class="btn btn-primary btn-sm" type="button" onclick="switchPortalPage('connect');copyText(document.getElementById('oaiBaseUrl').textContent, '已复制酒馆接入地址')">复制酒馆地址并接入</button>
-        <button class="btn btn-tonal btn-sm" type="button" onclick="releaseLotteryGrant()">退回剩余额度</button>
+        <button class="btn btn-tonal btn-sm" type="button" onclick="releaseLotteryGrant()"${relBlocked ? ` disabled aria-disabled="true" title="${escHtml(exemptHint)}"` : ` title="${escHtml(exemptHint)}"`}>退回剩余额度</button>
       </div>
-      <div class="muted" style="font-size:0.75rem;">${escHtml(exemptHint)}</div>
+      <div class="bowl-release-hint${relBlocked ? ' blocked' : ''}" role="note">
+        <span>${escHtml(exemptHint)}</span>
+        ${relMeta ? `<span class="muted tnum">${escHtml(relMeta)}</span>` : ''}
+      </div>
     `;
   } else {
     bowlEl.className = 'card';
@@ -238,10 +269,10 @@ function renderLotteryHall(lot) {
   const appeals = my.appeals || [];
   const penHtml = pens.slice(0, 6).map(p => {
     const tsStr = fmtLocalTime(p.created_at);
-    const snapTxt = typeof p.snapshot === 'string' ? p.snapshot : (p.snapshot ? JSON.stringify(p.snapshot) : '');
+    const snapTxt = portalScrubText(typeof p.snapshot === 'string' ? p.snapshot : (p.snapshot ? JSON.stringify(p.snapshot) : ''));
     return `<div class="pen-item">
       <div>
-        <span class="badge b-warn">${escHtml(p.reason_code || 'penalty')}</span>
+        <span class="badge b-warn">${escHtml(portalScrubText(p.reason_code || 'penalty'))}</span>
         <span class="tnum" style="margin-left:6px;font-weight:600;">层数变化 ${p.delta_stacks > 0 ? '+' + p.delta_stacks : p.delta_stacks} → ${p.stacks_after} 层</span>
         ${snapTxt ? `<div class="muted mono" style="font-size:0.72rem;margin-top:3px;">${escHtml(snapTxt.slice(0, 140))}</div>` : ''}
       </div>
@@ -259,8 +290,8 @@ function renderLotteryHall(lot) {
     return `<div class="pen-item">
       <div style="flex:1;min-width:200px;">
         <span class="badge ${cls}">${txt}</span>
-        <span style="margin-left:6px;">${escHtml(a.user_reason || '')}</span>
-        ${a.admin_reply ? `<div class="muted" style="font-size:0.75rem;margin-top:3px;">管理员回复：${escHtml(a.admin_reply)}</div>` : ''}
+        <span style="margin-left:6px;">${escHtml(portalScrubText(a.user_reason || ''))}</span>
+        ${a.admin_reply ? `<div class="muted" style="font-size:0.75rem;margin-top:3px;">管理员回复：${escHtml(portalScrubText(a.admin_reply))}</div>` : ''}
       </div>
       <span class="muted tnum" style="font-size:0.74rem;">${escHtml(fmtLocalTime(a.created_at))}</span>
     </div>`;
@@ -275,7 +306,7 @@ function renderLotteryHall(lot) {
       </div>
       <span class="badge ${my.application_frozen ? 'b-err' : (stacks > 0 ? 'b-warn' : 'b-ok')} tnum">当前 ${stacks} 层 DEBUFF</span>
     </div>
-    ${my.freeze_reason ? `<div class="notice notice-err" style="margin-bottom:10px;"><span>冻结说明：${escHtml(my.freeze_reason)}</span></div>` : ''}
+    ${my.freeze_reason ? `<div class="notice notice-err" style="margin-bottom:10px;"><span>冻结说明：${escHtml(portalScrubText(my.freeze_reason))}</span></div>` : ''}
     ${penHtml ? `<div style="margin-bottom:12px;"><div class="muted" style="font-size:0.77rem;margin-bottom:5px;">最近惩罚记录</div>${penHtml}</div>` : ''}
     ${(stacks > 0 || my.application_frozen) ? `
       <div style="margin-bottom:12px;">
@@ -471,6 +502,12 @@ function renderLotteryApplyBox() {
   const q = insufficient ? ruleMin : Math.min(effMax, Math.max(ruleMin, Number(STATE.selectedQuota || ruleMin)));
   STATE.selectedQuota = q;
   const weight = calcWeightPreview(pool, q, lot);
+  const wCfg = lot.config || {};
+  const wStreak = Number(my.daily_loss_streak || 0);
+  const wStacks = Number(my.penalty_stacks || 0);
+  const pityPart = Math.pow(Number(wCfg.pity_multiplier ?? 1.25), wStreak);
+  const penPart = Math.pow(Number(wCfg.penalty_factor ?? 0.5), wStacks);
+  const effMult = Number(my.user_weight_multiplier ?? (pityPart * penPart));
 
   let rangeBadgeCls = 'b-primary';
   let rangeBadgeTxt = `可申区间 ${ruleMin} ~ ${effMax} 次`;
@@ -535,9 +572,12 @@ function renderLotteryApplyBox() {
         <span class="lot-calc-val" style="color:var(--primary-ink);" id="lotWeightVal">${insufficient ? '--' : weight.toFixed(4)}</span>
       </div>
       <div class="lot-calc-tile">
-        <span class="lot-calc-lbl">个人系数（保底 × 惩罚）</span>
-        <span class="lot-calc-val">×${Number(my.user_weight_multiplier ?? 1).toFixed(2)}</span>
+        <span class="lot-calc-lbl">实际综合权重倍率</span>
+        <span class="lot-calc-val">×${effMult.toFixed(2)}</span>
       </div>
+    </div>
+    <div class="lot-mult-formula muted tnum" id="lotMultFormula">
+      保底倍率 ×${pityPart.toFixed(2)}${wStreak > 0 ? `（连黑 ${wStreak} 锅）` : ''} × 信誉折减系数 ×${penPart.toFixed(2)}${wStacks > 0 ? `（DEBUFF ${wStacks} 层）` : ''} = 实际综合权重 ×${effMult.toFixed(2)}
     </div>
     <div style="display:flex;align-items:center;justify-content:center;gap:10px;flex-wrap:wrap;">
       <button class="btn btn-primary" type="button" onclick="submitLotteryApply()" ${disabledReason ? 'disabled' : ''}>${escHtml(btnText)}</button>
@@ -589,7 +629,16 @@ async function cancelLotteryApply() {
 
 async function releaseLotteryGrant() {
   const grant = STATE.lottery && STATE.lottery.my_status && STATE.lottery.my_status.active_grant;
-  const msg = grant && grant.early_return_exempt
+  const relPrev = grant && grant.release_preview;
+  if (relPrev && relPrev.can_release === false) {
+    showToast(relPrev.hint || '当前暂不可退票，请先有效使用部分额度');
+    return;
+  }
+  const msg = relPrev && relPrev.hint
+    ? `${relPrev.hint}
+
+退回后剩余 ${Number(relPrev.refundable_quota || 0)} 次将并入下一锅，你的今日调用额度将清零。确认退回？`
+    : grant && grant.early_return_exempt
     ? '确认退回碗里剩余额度？退回后剩余次数将并入下一锅且本次免计浪费度，同时你的今日调用额度将清零。'
     : '今日窗口已全部结束，此时退回不免计浪费度。仍确认退回剩余额度吗？';
   if (!confirm(msg)) return;
@@ -624,4 +673,3 @@ async function submitAppeal() {
     showToast('网络错误，请重试');
   }
 }
-

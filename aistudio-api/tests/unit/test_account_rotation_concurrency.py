@@ -164,10 +164,10 @@ async def test_account_stats_clear_cooldown_resets_counter():
     m_stats = stats.get_model_daily("gemini-2.5-pro")
     assert m_stats.rate_limited == 0
 
-    # A later transient 429 introduces no new lock.
+    # A later transient 429 starts a fresh 15-25 second RPM cooldown.
     stats.record_rate_limited(model="gemini-2.5-pro")
     rem = stats.get_cooldown_remaining("gemini-2.5-pro")
-    assert rem == 0
+    assert 14 <= rem <= 26
 
 
 @pytest.mark.asyncio

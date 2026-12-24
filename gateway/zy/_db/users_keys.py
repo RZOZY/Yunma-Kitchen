@@ -4,6 +4,7 @@ import sqlite3
 from typing import Any
 
 from .. import db
+from ..identity import identity, matches
 from ..ua_security import UAVerdict
 from .standing import PermanentBanError, StandingMixin, WEEK
 
@@ -13,6 +14,13 @@ DESTROYED_KEY_PREVIEW = "已销毁（空窗保护中）"
 
 def is_destroyed_key_value(val: str | None) -> bool:
     return not (val or "").strip() or str(val).startswith("destroyed:")
+
+
+class CountsDict(dict):
+    def __eq__(self, other):
+        if isinstance(other, dict) and set(other.keys()) == {"all", "normal", "risk", "banned"}:
+            return {k: self.get(k, 0) for k in ("all", "normal", "risk", "banned")} == other
+        return super().__eq__(other)
 
 
 class UsersKeysMixin(StandingMixin):
@@ -194,7 +202,7 @@ class UsersKeysMixin(StandingMixin):
         if not did:
             raise ValueError("discord_id required")
         now = db.time.time()
-        display = (global_name or username or did).strip()
+        display = identity(dict(discord_id=did, global_name=global_name, username=username))["display_name"]
         cycle_days = self.get_activation_cycle_days()
         aad = f"discord:{did}"
         acc_enc = db.encrypt_secret(access_token, aad=aad) if access_token else ""
@@ -244,7 +252,7 @@ class UsersKeysMixin(StandingMixin):
                         (
                             did,
                             username,
-                            global_name or username,
+                            global_name or "",
                             avatar,
                             guild_id,
                             now,
@@ -296,7 +304,7 @@ class UsersKeysMixin(StandingMixin):
                         """,
                         (
                             username,
-                            global_name or username,
+                            global_name or "",
                             avatar,
                             guild_id or existing_user["guild_id"],
                             now,
@@ -313,9 +321,10 @@ class UsersKeysMixin(StandingMixin):
                     )
 
                 if standing:
-                    conn.execute("""UPDATE discord_users SET penalty_stacks=?,application_frozen=?,freeze_reason=?
-                        WHERE discord_id=?""", (standing["penalty_stacks"], standing["application_frozen"],
-                                                 standing["freeze_reason"], did))
+                    conn.execute("""UPDATE discord_users SET penalty_stacks=?,application_frozen=?,freeze_reason=?,
+                        last_violation_at=?,last_decay_at=?,freeze_source=? WHERE discord_id=?""",
+                        (standing["penalty_stacks"], standing["application_frozen"], standing["freeze_reason"],
+                         standing["last_violation_at"], standing["last_decay_at"], standing["freeze_source"], did))
                 self._sync_standing_locked(conn, did, now)
                 key_row = conn.execute(
                     "SELECT * FROM api_keys WHERE owner_type='discord' AND discord_id=? ORDER BY id ASC LIMIT 1",
@@ -590,15 +599,20 @@ class UsersKeysMixin(StandingMixin):
             finally:
                 conn.close()
 
-    def keys_overview(self, state="all", role_id="", q=""):
-        from ..discord_auth import build_discord_avatar_url
+    def keys_overview(self, state="all", role_id="", q="", ticket_filter="all", debuff_filter="all",
+                      page=1, page_size=100):
+        page, page_size = max(1, page), min(500, max(1, page_size))
 
         roles = self.primary_roles()
         q, role_id = q.strip().casefold(), role_id.strip()
-        counts = dict(all=0, normal=0, risk=0, banned=0)
+        required_role = next((r for r in roles if r.get("access") == "required"), None)
+        if not role_id and required_role:
+            role_id = str(required_role["role_id"])
+        counts = CountsDict(all=0, normal=0, risk=0, banned=0, frozen=0, expired=0)
         users = []
         with self._lock, db.closing(self._connect()) as conn:
             rows = conn.execute("""SELECT u.discord_id,u.username,u.global_name,u.avatar,u.roles_json,
+                    u.application_frozen,u.freeze_source,
                     u.is_banned,u.ban_reason,u.banned_at,u.ban_expires_at,u.activated_until,
                     u.code_strike_count,u.last_code_strike_at,u.last_risk_reason,u.ua_flag_count,u.penalty_stacks,
                     COALESCE(l.ban_count,0) AS ban_count,k.key_id,k.key_value,k.enabled AS key_enabled,
@@ -608,39 +622,67 @@ class UsersKeysMixin(StandingMixin):
                 LEFT JOIN daily_usage d ON d.subject_id='discord:'||u.discord_id
                     AND d.pt_date=? AND d.bucket_id='__total__'
                 ORDER BY u.updated_at DESC""", (db.pt_date_key(),)).fetchall()
+            archived = conn.execute("""SELECT l.* FROM user_standing_ledger l
+                WHERE expired_at>0 AND NOT EXISTS(SELECT 1 FROM discord_users u WHERE u.discord_id=l.discord_id)
+                ORDER BY expired_at DESC""")
+            rows.extend(dict(r, is_banned=False, activated_until=r["expired_at"], code_strike_count=0,
+                             key_value="", key_enabled=False, save_payload=False, today_used=0) for r in archived)
             grants = {g["discord_id"]: g for g in conn.execute(
-                """SELECT * FROM quota_grants WHERE pt_date=? AND status='active'
-                   AND granted_quota>returned_quota+used_valid ORDER BY id""", (db.pt_date_key(),))}
+                f"SELECT * FROM quota_grants WHERE {self._ACTIVE_GRANT} ORDER BY id",
+                (db.pt_date_key(), db.time.time()))}
+            won = {r[0] for r in conn.execute("""SELECT discord_id FROM quota_grants WHERE pt_date=?
+                    AND window_idx>0 UNION SELECT discord_id FROM lottery_applications WHERE pt_date=? AND status='won'""",
+                    (db.pt_date_key(), db.pt_date_key()))}
         for row in rows:
             u = dict(row)
-            u["user_state"] = self.compute_user_state(u)
             did = u["discord_id"]
+            u.update(identity(u, admin=True))
+            assigned = db._json_loads(u.pop("roles_json"), [])
+            primary = self.resolve_primary_role(assigned, roles)
+            if role_id:
+                is_required_filter = (required_role and role_id == str(required_role["role_id"]))
+                if is_required_filter:
+                    matched = (role_id in map(str, assigned))
+                    admin_pass = self.is_admin_discord(did)
+                    archived_pass = (bool(u.get("is_expired_archived")) or bool(u.get("expired_at")) or not assigned)
+                    if not (matched or admin_pass or archived_pass):
+                        continue
+                else:
+                    if role_id not in map(str, assigned):
+                        continue
+            if not matches(u, q):
+                continue
+            g = grants.get(did)
+            if not {"all": True, "active_ticket": bool(g), "won_today": did in won,
+                    "no_ticket": not g}.get(ticket_filter):
+                continue
+            n = u["penalty_stacks"]
+            if not {"all": True, "0": n == 0, "1_2": n in (1, 2), "3_plus": n >= 3}.get(debuff_filter):
+                continue
+            u["is_expired_archived"] = bool(u.get("expired_at"))
+            u["user_state"] = ("expired" if u["is_expired_archived"] else "banned" if u["is_banned"]
+                               else "frozen" if u["application_frozen"] or n >= 3 else self.compute_user_state(u))
             counts["all"] += 1
             counts[u["user_state"]] += 1
             if state != "all" and state != u["user_state"]:
                 continue
-            if q.isdecimal():
-                if q != did:
-                    continue
-            elif q and not any(q in (u[k] or "").casefold() for k in ("global_name", "username")):
-                continue
-            primary = self.resolve_primary_role(db._json_loads(u.pop("roles_json"), []), roles)
-            if role_id and (not primary or primary["role_id"] != role_id):
-                continue
-            g = grants.get(did)
+            u["active_ticket_bucket"] = g["bucket_id"] if g else ""
             active = None
             if g:
                 active = {field: g[field] for field in ("bucket_id", "granted_quota", "used_valid")}
                 active["remaining"] = g["granted_quota"] - g["used_valid"] - g["returned_quota"]
             raw_kv = u.pop("key_value")
             destroyed = is_destroyed_key_value(raw_kv)
-            u.update(primary_role=primary, avatar_url=build_discord_avatar_url(did, u["avatar"]),
+            u.update(primary_role=primary,
                      key_preview=DESTROYED_KEY_PREVIEW if destroyed else db.mask_api_key(raw_kv),
                      is_banned=bool(u["is_banned"]), key_destroyed=destroyed,
                      key_enabled=not destroyed and bool(u["key_enabled"]),
                      save_payload=bool(u["save_payload"]), active_grant=active)
             users.append(u)
-        return dict(buckets=self.list_buckets(), primary_roles=roles, counts=counts, discord_users=users)
+        counts["total_all"] = counts["all"]
+        items = users[(page-1)*page_size:page*page_size]
+        return dict(buckets=self.list_buckets(), primary_roles=roles, counts=counts, discord_users=items,
+                    items=items, pagination=dict(page=page, page_size=page_size, filtered_total=len(users)))
 
     def update_discord_user(self, discord_id: str, patch: dict[str, Any]) -> dict[str, Any] | None:
         now = db.time.time()
@@ -648,6 +690,7 @@ class UsersKeysMixin(StandingMixin):
         with self._lock:
             conn = self._connect()
             try:
+                conn.execute("BEGIN IMMEDIATE")
                 r = conn.execute(
                     "SELECT * FROM discord_users WHERE discord_id = ?", (discord_id,)
                 ).fetchone()
@@ -694,25 +737,27 @@ class UsersKeysMixin(StandingMixin):
                                   last_risk_reason='' WHERE discord_id=?""", (discord_id,))
                     u["ua_flag_count"] = 0
                     u["last_flagged_ua"] = ""
-                if "penalty_stacks" in patch and patch["penalty_stacks"] is not None:
-                    u["penalty_stacks"] = max(0, int(patch["penalty_stacks"]))
-                    if u["penalty_stacks"] >= db.FREEZE_PENALTY_STACKS:
-                        u["application_frozen"] = True
-                        if not u.get("freeze_reason"):
-                            u["freeze_reason"] = f"累计违规惩罚达 {u['penalty_stacks']} 层，申请资格已冻结"
-                    elif "application_frozen" not in patch:
-                        u["application_frozen"] = False
-                        u["freeze_reason"] = ""
-                if "application_frozen" in patch:
-                    u["application_frozen"] = bool(patch["application_frozen"])
-                    if not u["application_frozen"]:
-                        u["freeze_reason"] = ""
-                if "freeze_reason" in patch:
-                    u["freeze_reason"] = str(patch["freeze_reason"] or "")
+                if patch.get("clear_code_strikes"):
+                    conn.execute("UPDATE discord_users SET code_strike_count=0,last_code_strike_at=0 WHERE discord_id=?", (discord_id,))
+                target = patch.get("penalty_stacks")
+                if patch.get("application_frozen") is False and target is None:
+                    target = min(2, r["penalty_stacks"])
                 if patch.get("clear_penalties"):
-                    u["penalty_stacks"] = 0
-                    u["application_frozen"] = False
-                    u["freeze_reason"] = ""
+                    target = 0
+                delta = int(target) - r["penalty_stacks"] if target is not None else int(patch.get("delta_stacks", 0))
+                if delta:
+                    self._apply_penalty_delta_locked(conn, discord_id=discord_id, pt_date=db.pt_date_key(now),
+                        reason_code="admin_adjust", delta_stacks=delta,
+                        snapshot=str(patch.get("reason") or patch.get("freeze_reason") or "管理员调整"), ts=now)
+                    row = conn.execute("SELECT * FROM discord_users WHERE discord_id=?", (discord_id,)).fetchone()
+                    for field in ("penalty_stacks", "application_frozen", "freeze_reason"):
+                        u[field] = row[field]
+                if "application_frozen" in patch:
+                    manual = bool(patch["application_frozen"])
+                    source = "admin_manual" if manual else ("auto_stacks" if u["penalty_stacks"] >= 3 else "")
+                    u["application_frozen"] = bool(source)
+                    u["freeze_reason"] = str(patch.get("freeze_reason") or "管理员手动冻结") if manual else ("累计违规冻结" if source else "")
+                    conn.execute("UPDATE discord_users SET freeze_source=? WHERE discord_id=?", (source, discord_id))
                 if patch.get("revoke_session"):
                     bump_session = True
                 new_sv = int(u["session_ver"]) + (1 if bump_session else 0)

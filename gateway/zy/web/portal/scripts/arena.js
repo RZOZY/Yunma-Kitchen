@@ -58,12 +58,15 @@ function arenaTitleCls(title) {
   return 'neutral';
 }
 function arenaAvatarHtml(item) {
-  const name = String((item && (item.display_name || item.username || item.name)) || '?');
-  const url = String((item && (item.avatar_url || item.avatar)) || '').trim();
-  if (url && (/^https?:\/\//i.test(url) || (url.startsWith('/') && !url.startsWith('//')))) {
-    return `<img class="arena-ava" src="${escHtml(url)}" alt="" loading="lazy" referrerpolicy="no-referrer" />`;
-  }
-  return `<span class="arena-ava" aria-hidden="true">${escHtml(name.slice(0, 1).toUpperCase())}</span>`;
+  const rawName = String((item && (item.display_name || item.global_name || item.username || item.name)) || '社区成员');
+  const name = /^\d{15,22}$/.test(rawName) ? '社区成员' : (typeof portalScrubText === 'function' ? portalScrubText(rawName) : rawName);
+  /* 仅允许站内代理路径，禁止外部 https:// 直连 Discord CDN */
+  const raw = String((item && (item.avatar_url || item.avatar)) || '').trim();
+  const url = (typeof portalSafeAvatar === 'function')
+    ? portalSafeAvatar(raw)
+    : (((raw.startsWith('/api/portal/avatar/') || raw.startsWith('/__zy/admin/avatar/')) && !raw.includes('..') && !raw.includes('\\')) ? raw : '');
+  const iniChar = escHtml(name.replace(/^[@#]+/, '').trim().slice(0, 1).toUpperCase() || '社');
+  return `<span class="arena-ava" aria-hidden="true"><span class="arena-ava-ini">${iniChar}</span>${url ? `<img src="${escHtml(url)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()" />` : ''}</span>`;
 }
 function arenaTitlePill(title) {
   const t = String(title || '').trim();
@@ -176,7 +179,8 @@ function arenaPickActivePool(d) {
 }
 function arenaMyBaseMult(d) {
   const my = (d && d.my_state) || {};
-  const m = arenaNum(my.pity_multiplier_effective ?? my.user_weight_multiplier ?? my.pity_mult ?? my.streak_mult, 0);
+  // effective_weight_multiplier already includes penalty_factor; never multiply it again.
+  const m = arenaNum(my.effective_weight_multiplier ?? my.pity_multiplier_effective ?? my.user_weight_multiplier ?? my.pity_mult ?? my.streak_mult, 0);
   if (m > 0) return m;
   const a = arenaNum(d && d.alpha, 1.2);
   const w = arenaNum(my.weight, 0);
@@ -507,7 +511,8 @@ function arenaRenderHero(d) {
     </div>`;
 }
 function arenaPeerCardHtml(r) {
-  const name = String((r && r.display_name) || '成员');
+  const rawName = String((r && (r.display_name || r.global_name || r.username)) || '成员');
+  const name = /^\d{15,22}$/.test(rawName) ? '成员' : (typeof portalScrubText === 'function' ? portalScrubText(rawName) : rawName);
   const pct = arenaNormProb(r && r.win_probability);
   const q = arenaNum(r && r.requested_quota, 0);
   return `<div class="arena-peer">

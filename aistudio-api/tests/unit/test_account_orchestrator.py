@@ -204,8 +204,10 @@ def test_repeated_rpm_never_escalates_to_daily_quota():
     stats = AccountStats(account_id="acc_test")
     for _ in range(5):
         stats.record_rate_limited(model="gemini-2.5-flash", message="RPM")
-        assert stats.is_available("gemini-2.5-flash")
-        assert stats.get_cooldown_remaining("gemini-2.5-flash") == 0
+        assert not stats.is_available("gemini-2.5-flash")
+        row = stats.get_model_daily("gemini-2.5-flash")
+        assert 15 <= row.cooldown_until - stats.last_rate_limited <= 25
+        assert not row.drip_mode
 
 
 def test_safe_account_dir_path_traversal_rejection(tmp_path):
@@ -640,3 +642,34 @@ async def test_invalid_current_credentials_fail_over_to_healthy_account(
     assert context is not None
     assert context.auth_file == str(service.get_account_auth_path(second.id))
     assert context.cookies["SID"] == "second-cookie"
+
+
+def test_rpm_preserves_long_cooldown():
+    stats = AccountStats(account_id="a")
+    stats.record_rate_limited("gemini-4-carbon", reset_seconds=7200)
+    row = stats.get_model_daily("gemini-4-carbon")
+    deadline = row.cooldown_until
+    stats.record_rate_limited("gemini-4-carbon", message="RPM")
+    assert row.cooldown_until == deadline and row.drip_mode
+
+
+@pytest.mark.asyncio
+async def test_switch_sleep_rechecks_binding_outside_lock(tmp_path, monkeypatch):
+    from aistudio_api.application import account_orchestrator as pool
+
+    service, session, _, first, second = await _prepare_drifting_account_runtime(tmp_path, monkeypatch)
+    await service.activate_account(first.id, session)
+    monkeypatch.setattr(pool, "_last_switch_time", pool.time.time() - 0.1)
+    monkeypatch.setattr(pool, "get_pool_capacity_settings", lambda: {"min_switch_interval_sec": 5})
+
+    async def switch_during_sleep(delay):
+        assert 0 < delay <= 5
+        assert not pool._get_switch_lock().locked()
+        await service.activate_account(second.id, session)
+
+    sleep = AsyncMock(side_effect=switch_during_sleep)
+    monkeypatch.setattr(pool.asyncio, "sleep", sleep)
+    ok, ctx = await pool._try_switch_account_with_context(failed_account_id=first.id)
+    sleep.assert_awaited_once()
+    assert ok and ctx.account_id == second.id
+    assert ctx.cookies is not session.active_context.cookies

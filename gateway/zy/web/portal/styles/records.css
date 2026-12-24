@@ -162,10 +162,16 @@
     font-size: 0.81rem; font-weight: 600; max-width: 100%;
   }
   .user-avatar {
-    width: 24px; height: 24px; border-radius: 50%; object-fit: cover; flex-shrink: 0;
+    position: relative; overflow: hidden; width: 24px; height: 24px; border-radius: 50%; flex-shrink: 0;
     background: var(--primary-soft); color: var(--primary-ink);
     display: inline-flex; align-items: center; justify-content: center;
     font-size: 0.72rem; font-weight: 700;
+  }
+  .user-avatar .user-avatar-ini {
+    position: absolute; inset: 0; width: 100%; height: 100%; display: flex; align-items: center; justify-content: center;
+  }
+  .user-avatar img {
+    position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block;
   }
   .user-chip-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 

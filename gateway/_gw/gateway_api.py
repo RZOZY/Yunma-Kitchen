@@ -11,7 +11,7 @@ __all__ = (
     '_lottery_background_loop', '_peer_files_changed', '_startup', '_shutdown',
     'quota_model_defaults_get', 'quota_model_defaults_set', 'quota_keys', 'quota_get',
     'quota_set_default', 'quota_set_model', 'quota_reset', 'QUOTA_HTML', 'quota_page',
-    'LOGS_HTML', 'logs_page', 'logs_api', 'native_admin_page', 'legacy_admin_page',
+    'LOGS_HTML', 'logs_page', 'logs_api', 'native_admin_page',
     'gateway_liveness', 'health', '_collect_local_ips', 'gateway_access_info',
     'gateway_upstream_status', 'debug_host', 'cache_list', 'cache_one', 'cache_arm',
     'cache_disarm', 'cache_clear', 'api_token_list', 'api_token_create', 'api_token_toggle',
@@ -868,14 +868,6 @@ async def native_admin_page(request: Request) -> Response:
         from zy.admin_zy_ui import ADMIN_ZY_HTML
 
     return gw().HTMLResponse(ADMIN_ZY_HTML, headers={"Cache-Control": "no-store"})
-
-
-async def legacy_admin_page(request: Request) -> Response:
-    if not gw()._is_admin_entry(request):
-        return gw().JSONResponse({"error": "not found"}, status_code=404)
-    if not gw()._admin_cookie_ok(request):
-        return gw().RedirectResponse(url="/login", status_code=302)
-    return gw().HTMLResponse(gw().admin_ui.ADMIN_HTML, headers={"Cache-Control": "no-store"})
 
 
 async def gateway_liveness() -> dict[str, bool]:

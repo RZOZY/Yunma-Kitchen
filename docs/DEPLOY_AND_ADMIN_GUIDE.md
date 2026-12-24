@@ -129,15 +129,14 @@ InstaBox 支持两种部署方式：
 - **方式 A（混合模式，推荐抗风控）**：`aistudio-api` 跑在本地电脑（住宅 IP），InstaBox 只跑 `gateway` + `cloudflared`，通过 Tailscale 互通。
 - **方式 B（纯 InstaBox 一体模式）**：把 `aistudio-api`、`gateway`（`GATEWAY_UPSTREAM=http://127.0.0.1:8080`）和 `cloudflared` 全放进 InstaBox `/data/relay/` 启动；Cookie 可通过 Edge `extension/edge-cookie-sync` 扩展点「复制 Cookie JSON」，再登录统一控制台「本地反代 (`aistudio-api`) → 账号池与 Cookie」粘贴导入（若已开放 Tailscale `:8080` 也可扩展自动同步）。
 
-> **关于 InstaBox 免费套餐规则的说明（重要）**：
-> InstaBox 免费沙盒有 `30 分钟无活动休眠` 与 `单次最长运行 120 分钟` 限制，且服务条款第 `2(e)(ii)` 条**禁止运行持续保活脚本/定时 Ping 人为阻止沙盒进入空闲**（触发后平台会发邮件警告并在 24 小时后自动暂停沙箱）。
-> 因此本仓库已全面移除定时 Ping 探活与连续轮询续命，改用 **`keeper/instabox_scheduler.py` 固定时间重启沙箱**：仅在设定的固定时间点唤醒/重启一次沙盒并执行 `/data/relay/start.sh`，其余时段零轮询、零 Ping，允许沙盒自然空闲休眠。如需 7×24 小时不间断在线，建议使用自有 VPS 或 InstaBox 付费套餐。
+> **关于部署环境的说明**：
+> 本仓库已全面移除历史旧版定时 Ping 探活与连续轮询续命。V2.3 起推荐使用自有 Linux VPS，并通过 `scripts/linux/install_systemd_units.sh` 进行 systemd 服务守护。历史 InstaBox 调度脚本（`keeper/`）已在 V2.3 中彻底归档清理。
 
 按下面配置即可全自动按固定时间运行：
 
 1. **InstaBox 持久化目录（`/data/relay/`）**：
-   - 将仓库中的 `gateway/`（`gateway.py`、`admin_ui.py`、`token_store.py`、`cache_store.py`、`quota_store.py`、`log_store.py`）、`requirements.txt` 与 `scripts/linux/start.sh`（放置为 `/data/relay/start.sh`），连同 `cloudflared/` 与 `tailscale-state/` 放在 `/data/relay/` 下（InstaBox 重启/休眠恢复后 `/data` 数据不丢失）。
-   - 确保沙盒内**未运行**任何定时 `keep-alive` / `curl` 循环保活脚本；执行 `bash /data/relay/start.sh` 只会按顺序幂等拉起业务进程：`tailscaled` → `aistudio-api`（如存在）→ `gateway/gateway.py`（无 `config.yml` 时自动监听 `0.0.0.0:3001`）→ 有 `config.yml` 则启动命名隧道，无 `config.yml` 则自动拉起 Cloudflare Quick Tunnel，并在终端末尾直接打印 **Tailscale 管理入口**、**私密 `/portal-<令牌>` 公网入口**、**朋友 `/v1` 地址** 以及 **`.admin_password` 文件路径**。
+   - 将仓库中的 `gateway/`（`gateway.py`、`token_store.py`、`cache_store.py`、`quota_store.py`、`log_store.py`）、`requirements.txt` 与 `scripts/linux/run_stack.sh`（放置为 `/data/relay/run_stack.sh`），连同 `cloudflared/` 与 `tailscale-state/` 放在 `/data/relay/` 下（InstaBox 重启/休眠恢复后 `/data` 数据不丢失）。
+   - 确保沙盒内**未运行**任何定时 `keep-alive` / `curl` 循环保活脚本；执行 `bash /data/relay/run_stack.sh` 只会按顺序幂等拉起业务进程：`tailscaled` → `aistudio-api`（如存在）→ `gateway/gateway.py`（无 `config.yml` 时自动监听 `0.0.0.0:3001`）→ 有 `config.yml` 则启动命名隧道，无 `config.yml` 则自动拉起 Cloudflare Quick Tunnel，并在终端末尾直接打印 **Tailscale 管理入口**、**私密 `/portal-<令牌>` 公网入口**、**朋友 `/v1` 地址** 以及 **`.admin_password` 文件路径**。
 2. **本地定时重启配置（`.env`）**：
    在仓库根目录 `.env` 中填入：
    ```env
@@ -149,20 +148,14 @@ InstaBox 支持两种部署方式：
    INSTABOX_RESTART_INTERVAL=
    RELAY_PROXY_URL=http://127.0.0.1:7897   # 可选，访问 InstaBox API 用本地代理
    ```
-   > 提示：如果不希望常驻后台守护进程，也可以用系统的 `cron` / Windows 任务计划程序在固定时间执行单次命令：
-   > `python keeper/instabox_scheduler.py --once`
-3. **Windows 一键后台启动**（[scripts/windows/start-relay.ps1](../scripts/windows/start-relay.ps1)）：
-   - 运行后会无窗口后台拉起（并自动清理可能残留的旧版 `instabox_keepalive.py` 进程）：
-     1. **Tailscale**；
-     2. **`keeper/ts_forward.py`**：把 Tailscale IP 的 `8080` 端口转发到本机 `127.0.0.1:8080`（让云端能连上本机 `aistudio-api`）；
-     3. **`keeper/instabox_scheduler.py`**：
-        - 仅在到达 `INSTABOX_RESTART_TIMES`（或每隔 `INSTABOX_RESTART_INTERVAL`）时调用一次 InstaBox API：`running` 执行重启（`pause -> resume` 或 `restart`），`paused`/`stopped` 执行恢复启动，就绪后执行一次 `/data/relay/start.sh`；
-        - 两次固定时间之间完全休眠等待，**不发任何公网 Ping、不轮询机器状态、不在沙盒内执行周期性探测命令**。
+   > 提示：V2.3 起已由 Linux systemd 统一管理守护进程，详见 `scripts/linux/install_systemd_units.sh`。
+3. **Windows 后台启动说明**：
+   - 历史 `scripts/windows/start-relay.ps1` 与 `keeper/` 已随 V2.3 架构升级由 Linux systemd 与 `run_stack.sh` 统一接管；如需在 Windows 本地运行请直接使用根目录 `一键进入控制台.bat`。
 
 ### 6. 管理面板访问方式与 Cloudflare Tunnel（可选公网入口）
 
 #### 方式一：放进 InstaBox / 不用 Cloudflare 域名进入统一管理面板（推荐）
-- **私密临时公网入口（InstaBox 自动就绪）**：无 `cloudflared/config.yml` 时，`bash scripts/linux/start.sh` 会默认监听 `0.0.0.0:3001` 并自动拉起 Cloudflare Quick Tunnel，结束时在终端打印：
+- **私密临时公网入口（InstaBox 自动就绪）**：无 `cloudflared/config.yml` 时，`bash scripts/linux/run_stack.sh` 会默认监听 `0.0.0.0:3001` 并自动拉起 Cloudflare Quick Tunnel，结束时在终端打印：
   - **私密公网管理入口**：`https://xxx.trycloudflare.com/portal-<令牌>`（由 `GATEWAY_ADMIN_PORTAL_TOKEN` 或自动生成的 `gateway/cache/.admin_portal_token` 控制；仅知晓该私密路径的管理员可登录并获取管理 Cookie，朋友直接访问 `/login`、`/admin` 或 `/upstream` 仍返回 `404`；如需关闭自动拉起临时隧道可设 `AUTO_QUICK_TUNNEL=0`）。
   - **密码提示**：首次运行会在 `gateway/cache/.admin_password` 生成随机密码，终端会打印文件路径。
 - **Tailscale / 局域网 / VPS IP 直连**：启用 Tailscale 或使用服务器 IP 时，直接通过 `http://<Tailscale IP 或 服务器 IP>:3001/admin` 登录（控制台「入口与朋友地址」页会自动列出本机检测到的全部直连地址及当前私密公网入口；Docker 部署如需开放外网 IP，在 `.env` 设 `GATEWAY_BIND_HOST=0.0.0.0`）。

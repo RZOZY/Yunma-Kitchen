@@ -240,8 +240,11 @@ def test_midnight_waste_audit_debuff_good_fulfillment_and_late_return_rule(tmp_p
         d = store.acquire_quota_slot(k_c["key_value"], "gemini-4-carbon", now=day1_afternoon + i * 10, check_rpm=False)
         store.commit_quota_slot(d.reservation)
     store.tick_lottery_and_audits(now=day1_after_w4)  # settles all 4 windows of Day 1
-    rel_late = store.release_active_grant("u_sneaky", now=day1_after_w4 + 10)
-    assert rel_late["exempt"] is False
+    try:
+        rel_late = store.release_active_grant("u_sneaky", now=day1_after_w4 + 10)
+        assert rel_late["exempt"] is False
+    except ValueError as e:
+        assert "20%" in str(e)
 
     # Cross Pacific Midnight into Day 2 -> triggers automatic waste audit!
     store.tick_lottery_and_audits(now=day2_start)

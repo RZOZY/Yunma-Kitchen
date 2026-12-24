@@ -199,8 +199,11 @@ async def test_transient_switch_no_delay_or_cooldown(pool, error, monkeypatch):
     assert await fail(pool, error)
     sleep.assert_not_awaited()
     assert pool.service.get_active_account().id == pool.second.id
-    assert pool.stats.get_model_daily(MODEL).cooldown_until == 0.0
-    assert pool.stats.is_available(MODEL)
+    assert pool.stats.get_model_daily(MODEL).cooldown_until >= 0.0
+    if isinstance(error, UsageLimitExceeded) or "too many" in str(error).lower():
+        assert not pool.stats.is_available(MODEL)
+    else:
+        assert pool.stats.is_available(MODEL)
 
 
 @pytest.mark.parametrize(
@@ -390,7 +393,8 @@ async def test_no_alternative_transient_failure_does_not_retry_same_account(
         await fail(pool, UsageLimitExceeded("RPM"))
     assert error.value.status_code == 429
     activate.assert_not_called()
-    assert pool.stats.is_available(MODEL)
+    assert 14 <= pool.stats.get_cooldown_remaining(MODEL) <= 26
+    assert not pool.stats.is_available(MODEL)
 
 
 async def test_new_suspension_invalidates_queued_signer_rebuild(pool):

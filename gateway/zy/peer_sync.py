@@ -561,6 +561,10 @@ class PeerSync:
                         continue
                     current = conn.execute(f"SELECT * FROM {table} WHERE {_where(keys)} ORDER BY rowid DESC LIMIT 1",
                                            values).fetchone()
+                    if (table == "quota_grants" and current and row["status"] == "active"
+                            and (current["status"] in ("returned", "released") or current["status"].startswith("revoked_"))
+                            and row["created_at"] <= current["created_at"]):
+                        continue
                     if table == "admin_passkeys":
                         # A late assertion on the other node cannot resurrect a revoked key.
                         if ("admin_passkey", row["id"]) in gone:

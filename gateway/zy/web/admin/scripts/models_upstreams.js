@@ -211,56 +211,288 @@ function renderLotWindows() {
   }).join('');
 }
 
-/* 今日摇号明细：按锅次分组的液态玻璃折叠卡片（当前开窗锅或最新一锅默认展开） */
-const LOT_FOLD = { apps: new Map(), grants: new Map() };
-function renderLotFoldList(hostId, kind, rows, openIdx, opts) {
-  const host = document.getElementById(hostId);
-  if (!host) return;
-  if (!host.dataset.foldBound) {
-    host.dataset.foldBound = '1';
-    host.addEventListener('click', ev => {
-      const head = ev.target.closest('.lot-fold-head');
-      if (!head || !host.contains(head)) return;
-      const card = head.closest('.lot-fold');
-      const idx = Number(card.dataset.lotIdx);
-      const open = !card.classList.contains('open');
-      card.classList.toggle('open', open);
-      head.setAttribute('aria-expanded', open ? 'true' : 'false');
-      const body = card.querySelector('.lot-fold-body');
-      if (body) body.hidden = !open;
-      LOT_FOLD[kind].set(idx, open);
-    });
+/* 今日摇号明细：服务端分页 + 勾选后底部浮动批量操作坞 */
+const LOT_ITEMS = { kind: 'applications', bucket: '', status: '', source: '', q: '', page: 1, pageSize: 100, items: new Map(), sel: new Set(), busy: false, seq: 0 };
+const LOT_APP_STATUSES = [['', '全部状态'], ['pending', '待开奖'], ['won', '已中签'], ['lost', '未中签'], ['cancelled', '已撤回']];
+const LOT_GRANT_STATUSES = [['', '全部状态'], ['active', '生效中'], ['returned', '已退回'], ['revoked_admin', '管理员吊销'], ['revoked_junk', '水字吊销'], ['expired', '已过期']];
+const LOT_APP_BADGE = { pending: ['b-primary', '待开奖'], won: ['b-ok', '已中签'], lost: ['b-dim', '未中签'], cancelled: ['b-dim', '已撤回'], disqualified: ['b-err', '取消资格'] };
+const LOT_GRANT_BADGE = { active: ['b-ok', '生效中'], returned: ['b-dim', '已退回'], revoked_admin: ['b-err', '管理员吊销'], revoked_junk: ['b-err', '水字吊销'], revoked: ['b-err', '已吊销'], expired: ['b-dim', '已过期'], exhausted: ['b-dim', '已用完'] };
+
+function lotItemsIsGrants() { return LOT_ITEMS.kind === 'grants'; }
+/* 统一走 admDisplayName：display_name 优先，且对所有候选值做原始 ID 清洗 */
+const lotName = x => admDisplayName(x);
+
+function syncLotItemsStatusOptions() {
+  const grants = lotItemsIsGrants();
+  const st = document.getElementById('lotItemsStatus');
+  if (st) {
+    const list = grants ? LOT_GRANT_STATUSES : LOT_APP_STATUSES;
+    if (!list.some(([v]) => v === LOT_ITEMS.status)) LOT_ITEMS.status = '';
+    st.innerHTML = list.map(([v, t]) => `<option value="${escAttr(v)}">${escAttr(t)}</option>`).join('');
+    st.value = LOT_ITEMS.status;
   }
-  if (!rows.length) {
-    host.innerHTML = `<div class="muted tc lot-fold-empty">${escAttr(opts.empty)}</div>`;
+  const src = document.getElementById('lotItemsSource');
+  if (src) {
+    src.classList.toggle('hidden', !grants);
+    if (!grants) LOT_ITEMS.source = '';
+    src.value = LOT_ITEMS.source;
+  }
+  const bk = document.getElementById('lotItemsBucket');
+  const buckets = window._BUCKETS || [];
+  if (bk && bk.options.length <= 1 && buckets.length) {
+    bk.innerHTML = '<option value="">全部模型池</option>' + buckets.map(b =>
+      `<option value="${escAttr(b.id)}">${escAttr(b.display_name || b.id)}</option>`).join('');
+    bk.value = LOT_ITEMS.bucket;
+  }
+  document.querySelectorAll('#lotItemsKindSeg [data-lot-kind]').forEach(b => {
+    const on = b.getAttribute('data-lot-kind') === LOT_ITEMS.kind;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-selected', on ? 'true' : 'false');
+  });
+}
+
+function lotItemsCountsText(summary) {
+  const s = summary || {};
+  const list = lotItemsIsGrants() ? LOT_GRANT_STATUSES : LOT_APP_STATUSES;
+  const badge = lotItemsIsGrants() ? LOT_GRANT_BADGE : LOT_APP_BADGE;
+  const parts = [`共 ${Number(s.total) || 0} 条`];
+  const seen = new Set();
+  list.forEach(([v, t]) => {
+    if (!v) return;
+    seen.add(v);
+    const n = Number(s[v]) || 0;
+    if (n > 0) parts.push(`${t} ${n}`);
+  });
+  Object.keys(s).forEach(k => {
+    if (k === 'total' || seen.has(k)) return;
+    const n = Number(s[k]) || 0;
+    if (n > 0) parts.push(`${(badge[k] || [null, k])[1]} ${n}`);
+  });
+  return parts.join(' · ');
+}
+
+function lotItemRowHtml(it) {
+  const id = String(it.id);
+  const on = LOT_ITEMS.sel.has(id);
+  const nm = lotName(it);
+  const grants = lotItemsIsGrants();
+  const [cls, txt] = (grants ? LOT_GRANT_BADGE : LOT_APP_BADGE)[it.status] || ['b-dim', String(it.status || '--')];
+  let amount;
+  let extra = '';
+  if (grants) {
+    const ret = Number(it.returned_quota) || 0;
+    amount = `${escAttr(Number(it.used_valid) || 0)} / <b>${escAttr(Number(it.granted_quota) || 0)}</b>` +
+      (ret > 0 ? `<div class="muted tnum" style="font-size:0.7rem;">退 ${escAttr(ret)}</div>` : '');
+    const expAt = Number(it.expires_at) > 0 ? gdFmtBjtMdHm(it.expires_at) : '';
+    if (expAt) extra = `<div class="muted tnum" style="font-size:0.7rem;" title="北京时间到期">至 ${escAttr(expAt)}</div>`;
+    if (it.is_manual) extra += '<div class="muted" style="font-size:0.7rem;">手动直发</div>';
+  } else {
+    amount = `${escAttr(Number(it.requested_quota) || 0)} / <b>${escAttr(Number(it.granted_quota) || 0)}</b>`;
+  }
+  return `<tr class="lot-item-row${on ? ' selected' : ''}" data-lot-id="${escAttr(id)}">
+    <td><input type="checkbox" class="lot-item-cb" data-lot-id="${escAttr(id)}" aria-label="选择该行"${on ? ' checked' : ''} /></td>
+    <td>${admMemberHtml(it, nm, 'lot-member')}</td>
+    <td class="nowrap"><span class="badge b-primary mono">${escAttr(it.bucket_id || '--')}</span></td>
+    <td class="tnum nowrap">${amount}</td>
+    <td class="nowrap"><span class="badge ${cls}">${escAttr(txt)}</span>${extra}</td>
+  </tr>`;
+}
+
+function renderLotItemsTable(msg) {
+  const table = document.getElementById('lotItemsTable');
+  if (!table) return;
+  const grants = lotItemsIsGrants();
+  const head = `<colgroup><col style="width:6%" /><col style="width:32%" /><col style="width:24%" /><col style="width:18%" /><col style="width:20%" /></colgroup>
+    <thead><tr><th><input type="checkbox" id="lotItemsSelectAll" aria-label="全选本页" /></th><th>成员</th><th>模型池</th><th>${grants ? '已用 / 发放' : '申请 / 中签'}</th><th>状态</th></tr></thead>`;
+  const rows = [...LOT_ITEMS.items.values()];
+  const empty = msg || (grants ? '暂无符合条件的饭票记录' : '暂无符合条件的报名记录');
+  table.innerHTML = head + '<tbody>' + (rows.length ? rows.map(lotItemRowHtml).join('')
+    : `<tr><td colspan="5" class="muted tc" style="padding:16px 0;">${escAttr(empty)}</td></tr>`) + '</tbody>';
+  syncLotItemsDock();
+}
+
+function syncLotItemsDock() {
+  const n = LOT_ITEMS.sel.size;
+  const dock = document.getElementById('lotItemsDock');
+  if (dock) dock.classList.toggle('hidden', n === 0);
+  const txt = document.getElementById('lotItemsSelText');
+  if (txt) txt.textContent = `已选 ${n} 项`;
+  const grants = lotItemsIsGrants();
+  const show = { revoke_grants: grants, cancel_applications: !grants, compensate_direct: true };
+  document.querySelectorAll('#lotItemsDock [data-lot-act]').forEach(b => {
+    const act = b.getAttribute('data-lot-act');
+    b.classList.toggle('hidden', !show[act]);
+    b.disabled = LOT_ITEMS.busy;
+  });
+  document.querySelectorAll('#lotItemsTable tr.lot-item-row[data-lot-id]').forEach(tr => {
+    const on = LOT_ITEMS.sel.has(tr.getAttribute('data-lot-id'));
+    tr.classList.toggle('selected', on);
+    const cb = tr.querySelector('.lot-item-cb');
+    if (cb) cb.checked = on;
+  });
+  const all = document.getElementById('lotItemsSelectAll');
+  if (all) {
+    const total = LOT_ITEMS.items.size;
+    all.checked = total > 0 && n >= total;
+    all.indeterminate = n > 0 && n < total;
+    all.disabled = total === 0;
+  }
+}
+
+function lotItemsClearSel() {
+  LOT_ITEMS.sel.clear();
+  syncLotItemsDock();
+}
+
+async function loadLotteryItems(page) {
+  if (Number.isInteger(page) && page >= 1) LOT_ITEMS.page = page;
+  const seq = ++LOT_ITEMS.seq;
+  const url = `/__zy/admin/lottery/items?kind=${LOT_ITEMS.kind}&bucket_id=${encodeURIComponent(LOT_ITEMS.bucket)}&status=${encodeURIComponent(LOT_ITEMS.status)}&source=${encodeURIComponent(LOT_ITEMS.source)}&q=${encodeURIComponent(LOT_ITEMS.q)}&page=${LOT_ITEMS.page}&page_size=${LOT_ITEMS.pageSize}`;
+  try {
+    const r = await api(url);
+    if (seq !== LOT_ITEMS.seq) return;
+    const items = Array.isArray(r && r.items) ? r.items : [];
+    LOT_ITEMS.items = new Map(items.map(it => [String(it.id), it]));
+    [...LOT_ITEMS.sel].forEach(id => { if (!LOT_ITEMS.items.has(id)) LOT_ITEMS.sel.delete(id); });
+    const cnt = document.getElementById('lotActivityCounts');
+    if (cnt) cnt.textContent = lotItemsCountsText(r && r.summary);
+    const meta = admPageMeta(r && r.pagination, LOT_ITEMS.pageSize);
+    LOT_ITEMS.page = meta.page;
+    renderLotItemsTable();
+    renderAdmPager('lotItemsPager', 'lotItems', meta, pg => loadLotteryItems(pg));
+  } catch (e) {
+    if (seq !== LOT_ITEMS.seq) return;
+    LOT_ITEMS.items = new Map();
+    LOT_ITEMS.sel.clear();
+    const cnt = document.getElementById('lotActivityCounts');
+    if (cnt) cnt.textContent = '读取失败';
+    renderLotItemsTable('明细读取失败：' + (e && e.message ? e.message : '未知错误'));
+    const pager = document.getElementById('lotItemsPager');
+    if (pager) pager.innerHTML = '';
+    toast(e && e.message ? e.message : '明细读取失败');
+  }
+}
+
+async function lotItemsBatch(action) {
+  if (LOT_ITEMS.busy) return;
+  const picked = [...LOT_ITEMS.sel].map(id => LOT_ITEMS.items.get(id)).filter(Boolean);
+  if (!picked.length) return toast('请先勾选明细记录');
+  const grants = lotItemsIsGrants();
+  let ids = [];
+  let body = null;
+  let okText = '';
+  if (action === 'revoke_grants') {
+    if (!grants) return toast('请切换到已发饭票后再吊销');
+    ids = picked.filter(it => it.status === 'active').map(it => String(it.id));
+    if (!ids.length) return toast('所选饭票中没有生效中的记录');
+    if (!confirm(`确认吊销 ${ids.length} 张生效中的饭票？未用额度将退回且豁免审计。`)) return;
+    body = { action: 'revoke_grants', ids, exempt_audit: true };
+    okText = `已吊销 ${ids.length} 张饭票`;
+  } else if (action === 'cancel_applications') {
+    if (grants) return toast('请切换到报名队列后再取消');
+    ids = picked.filter(it => it.status === 'pending').map(it => String(it.id));
+    if (!ids.length) return toast('所选报名中没有待开奖的记录');
+    if (!confirm(`确认取消 ${ids.length} 条待开奖报名？`)) return;
+    body = { action: 'cancel_applications', ids };
+    okText = `已取消 ${ids.length} 条报名`;
+  } else if (action === 'compensate_direct') {
+    const eligible = grants ? picked : picked.filter(it => it.status === 'won' || it.status === 'lost');
+    ids = eligible.map(it => String(it.id));
+    if (!ids.length) return toast('所选报名中没有已中签或未中签的记录');
+    const buckets = window._BUCKETS || [];
+    const defBucket = String(eligible[0].bucket_id || (buckets[0] && buckets[0].id) || '');
+    const hint = buckets.length ? `\n可用：${buckets.map(b => b.id).join(', ')}` : '';
+    const bRaw = prompt(`为 ${ids.length} 项补发直发票，请输入模型池 ID：${hint}`, defBucket);
+    if (bRaw == null) return;
+    const bucket_id = bRaw.trim();
+    if (!bucket_id) return toast('模型池不能为空');
+    if (buckets.length && !buckets.some(b => String(b.id) === bucket_id)) return toast('模型池不存在：' + bucket_id);
+    const qRaw = prompt('每人补发额度（次数，1 ~ 10000）：', '10');
+    if (qRaw == null) return;
+    const quota = Number(String(qRaw).trim());
+    if (!Number.isInteger(quota) || quota < 1 || quota > 10000) return toast('额度需为 1 ~ 10000 的整数');
+    if (!confirm(`确认向 ${ids.length} 项补发 ${bucket_id} 直发票，每人 ${quota} 次？`)) return;
+    body = { action: 'compensate_direct', ids, kind: LOT_ITEMS.kind, bucket_id, quota };
+    okText = `已补发 ${ids.length} 张直发票`;
+  } else {
     return;
   }
-  const groups = new Map();
-  rows.forEach(r => {
-    const idx = Math.max(0, Number(r.window_idx) || 0);
-    if (!groups.has(idx)) groups.set(idx, []);
-    groups.get(idx).push(r);
-  });
-  /* 新锅在上：第 N 锅 … 第 1 锅，直发（window_idx = 0）垫底 */
-  const keys = [...groups.keys()].sort((a, b) => (a === 0) - (b === 0) || b - a);
-  const numbered = keys.filter(k => k > 0);
-  const defIdx = (openIdx != null && groups.has(openIdx)) ? openIdx : (numbered.length ? numbered[0] : keys[0]);
-  host.innerHTML = keys.map(idx => {
-    const list = groups.get(idx);
-    const memo = LOT_FOLD[kind];
-    const open = memo.has(idx) ? memo.get(idx) : idx === defIdx;
-    const label = idx > 0 ? `第${idx}锅` : '直发';
-    const live = openIdx != null && idx === openIdx ? '<span class="badge b-primary">开窗中</span>' : '';
-    return `<div class="lot-fold${open ? ' open' : ''}" data-lot-idx="${idx}">
-      <button type="button" class="lot-fold-head" aria-expanded="${open ? 'true' : 'false'}">
-        <svg class="ico lot-fold-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
-        <span class="badge b-dim">${escAttr(label)}</span>${live}
-        <span class="muted tnum lot-fold-stat">${escAttr(opts.stat(list))}</span>
-      </button>
-      <div class="lot-fold-body"${open ? '' : ' hidden'}><div class="lot-fold-scroll"><table>${opts.table(list)}</table></div></div>
-    </div>`;
-  }).join('');
+  LOT_ITEMS.busy = true;
+  syncLotItemsDock();
+  try {
+    const r = await admPostJson('/__zy/admin/lottery/batch', body);
+    toast(admBatchSummary(r, ids.length, okText));
+    LOT_ITEMS.sel.clear();
+  } catch (e) {
+    toast(e && e.message ? e.message : '批量操作失败');
+  } finally {
+    LOT_ITEMS.busy = false;
+  }
+  loadLotteryItems();
 }
+
+function onLotItemsFilter(key, val) {
+  if (!['bucket', 'status', 'source'].includes(key)) return;
+  LOT_ITEMS[key] = String(val || '');
+  LOT_ITEMS.sel.clear();
+  loadLotteryItems(1);
+}
+let _lotItemsSearchTimer = null;
+function onLotItemsSearch(val) {
+  clearTimeout(_lotItemsSearchTimer);
+  _lotItemsSearchTimer = setTimeout(() => {
+    LOT_ITEMS.q = String(val || '').trim();
+    LOT_ITEMS.sel.clear();
+    loadLotteryItems(1);
+  }, 300);
+}
+
+/* 视图为异步注入片段，统一用 document 级事件委托 */
+(function bindLotItems() {
+  document.addEventListener('click', e => {
+    const t = e.target && e.target.closest ? e.target : null;
+    if (!t) return;
+    const seg = t.closest('#lotItemsKindSeg [data-lot-kind]');
+    if (seg) {
+      const kind = seg.getAttribute('data-lot-kind') === 'grants' ? 'grants' : 'applications';
+      if (kind === LOT_ITEMS.kind) return;
+      LOT_ITEMS.kind = kind;
+      LOT_ITEMS.status = '';
+      LOT_ITEMS.source = '';
+      LOT_ITEMS.sel.clear();
+      LOT_ITEMS.items = new Map();
+      /* 立即清空旧明细与批量坞，避免切换期间旧行与新类型错位 */
+      const tbl = document.getElementById('lotItemsTable');
+      if (tbl) tbl.innerHTML = '<tr><td colspan="5" class="muted tc">加载中...</td></tr>';
+      const dock = document.getElementById('lotItemsDock');
+      if (dock) dock.classList.add('hidden');
+      syncLotItemsStatusOptions();
+      loadLotteryItems(1);
+      return;
+    }
+    const row = t.closest('#lotItemsTable tr.lot-item-row[data-lot-id]');
+    if (row && !t.closest('input, a, button, label')) {
+      const id = row.getAttribute('data-lot-id');
+      if (LOT_ITEMS.sel.has(id)) LOT_ITEMS.sel.delete(id); else LOT_ITEMS.sel.add(id);
+      syncLotItemsDock();
+    }
+  });
+  document.addEventListener('change', e => {
+    const t = e.target;
+    if (!t) return;
+    if (t.id === 'lotItemsSelectAll') {
+      if (t.checked) LOT_ITEMS.items.forEach((_, id) => LOT_ITEMS.sel.add(id));
+      else LOT_ITEMS.sel.clear();
+      syncLotItemsDock();
+      return;
+    }
+    if (t.classList && t.classList.contains('lot-item-cb')) {
+      const id = t.getAttribute('data-lot-id');
+      if (t.checked) LOT_ITEMS.sel.add(id); else LOT_ITEMS.sel.delete(id);
+      syncLotItemsDock();
+    }
+  });
+})();
 
 function renderAdminLotteryPanel(lot) {
   if (!lot) return;
@@ -287,61 +519,6 @@ function renderAdminLotteryPanel(lot) {
     : (nextW ? `下一锅：第 ${nextW.window_idx} 锅 (${nextW.label_bjt})` : `今日全部已开奖 (北京时间 ${lot.bjt_date || fmtBjtDate()})`);
 
   renderLotWindows();
-
-  const apps = lot.today_applications || [];
-  const grants = lot.today_grants || [];
-  document.getElementById('lotActivityCounts').textContent = `${apps.length} 报名 · ${grants.length} 中签`;
-  const appStMap = { pending: ['b-primary', '待开奖'], won: ['b-ok', '已中签'], lost: ['b-dim', '未中签'], cancelled: ['b-dim', '已撤回'], disqualified: ['b-err', '取消资格'] };
-  const grantStMap = { active: ['b-ok', '生效中'], expired: ['b-dim', '已过期'], revoked: ['b-err', '已吊销'], returned: ['b-dim', '已退回'], exhausted: ['b-dim', '已用完'] };
-  const lotName = x => String(x.global_name || x.username || '成员');
-  const memberCell = x => admMemberHtml(x, lotName(x), 'lot-member');
-  const openIdx = openW ? Number(openW.window_idx) : null;
-
-  renderLotFoldList('lotAppsTable', 'apps', apps, openIdx, {
-    empty: '今日暂无报名记录',
-    stat: rows => {
-      const people = new Set(rows.map(a => String(a.discord_id || a.user_id || a.username || lotName(a)))).size;
-      const won = rows.filter(a => a.status === 'won').length;
-      return `${people} 人报名 · ${won} 中签`;
-    },
-    table: rows => '<colgroup><col style="width:28%" /><col style="width:26%" /><col style="width:14%" /><col style="width:14%" /><col style="width:18%" /></colgroup>' +
-      '<thead><tr><th class="tc">成员</th><th class="tc">模型</th><th class="tc">申请量</th><th class="tc">中签量</th><th class="tc">状态</th></tr></thead><tbody>' +
-      rows.map(a => {
-        const [cls, txt] = appStMap[a.status] || ['b-dim', String(a.status || '--')];
-        return `<tr>
-        <td class="tc">${memberCell(a)}</td>
-        <td class="tc nowrap"><span class="badge b-primary mono">${escAttr(a.bucket_id || '--')}</span></td>
-        <td class="tc tnum nowrap">${escAttr(Number(a.requested_quota) || 0)}</td>
-        <td class="tc tnum nowrap"><b>${escAttr(Number(a.granted_quota) || 0)}</b></td>
-        <td class="tc nowrap"><span class="badge ${cls}">${escAttr(txt)}</span></td>
-      </tr>`;
-      }).join('') + '</tbody>',
-  });
-
-  renderLotFoldList('lotGrantsTable', 'grants', grants, openIdx, {
-    empty: '今日暂无饭票发放记录',
-    stat: rows => {
-      const people = new Set(rows.map(g => String(g.discord_id || g.user_id || g.username || lotName(g)))).size;
-      const total = rows.reduce((n, g) => n + (Number(g.granted_quota) || 0), 0);
-      return `${people} 人中签 · 共 ${total} 次`;
-    },
-    table: rows => '<colgroup><col style="width:24%" /><col style="width:24%" /><col style="width:14%" /><col style="width:11%" /><col style="width:12%" /><col style="width:15%" /></colgroup>' +
-      '<thead><tr><th class="tc">成员</th><th class="tc">模型</th><th class="tc">已用 / 发放</th><th class="tc">退回</th><th class="tc">水字告警</th><th class="tc">状态</th></tr></thead><tbody>' +
-      rows.map(g => {
-        const [gCls, gTxt] = grantStMap[g.status] || ['b-dim', String(g.status || '--')];
-        const junk = Number(g.junk_strikes) || 0;
-        const expAt = Number(g.expires_at) > 0 ? gdFmtBjtMdHm(g.expires_at) : '';
-        const expHtml = expAt ? `<div class="muted tnum" style="font-size:0.7rem;" title="北京时间到期">至 ${escAttr(expAt)}</div>` : '';
-        return `<tr>
-      <td class="tc">${memberCell(g)}</td>
-      <td class="tc nowrap"><span class="badge b-primary mono">${escAttr(g.bucket_id || '--')}</span></td>
-      <td class="tc tnum nowrap">${escAttr(Number(g.used_valid) || 0)} / ${escAttr(Number(g.granted_quota) || 0)}</td>
-      <td class="tc tnum nowrap">${escAttr(Number(g.returned_quota) || 0)}</td>
-      <td class="tc tnum nowrap">${junk > 0 ? `<span class="badge b-err">${junk}</span>` : '<span class="muted">0</span>'}</td>
-      <td class="tc nowrap"><span class="badge ${gCls}">${escAttr(gTxt)}</span>${expHtml}</td>
-    </tr>`;
-      }).join('') + '</tbody>',
-  });
 }
 
 async function saveLotteryConfig() {
@@ -507,7 +684,7 @@ async function submitGrantDirect() {
   const discord_id = document.getElementById('gdDiscordId').value.trim();
   const bucket_id = document.getElementById('gdBucketId').value;
   const quota = Number(document.getElementById('gdQuota').value || 20);
-  if (!discord_id || !bucket_id) return toast('请填写 Discord ID 并选择模型池');
+  if (!discord_id || !bucket_id) return toast('请填写目标成员并选择模型池');
   const ex = gdReadExpire();
   if (ex.error) { updateGdExpireUi(); return toast(ex.error); }
   const expire_mode = ex.mode;
@@ -522,7 +699,8 @@ async function submitGrantDirect() {
     const expTxt = expire_mode === 'cycle'
       ? `有效期至本周期 16:00${at ? `（北京时间 ${at}）` : ''}`
       : `有效期 ${gdFmtDuration(duration_minutes)}（至北京时间 ${at || gdFmtBjtMdHm(Date.now() + duration_minutes * 60000)}）`;
-    toast(`已向 ${discord_id} 直发 ${bucket_id} (${quota} 次) · ${expTxt}`);
+    const targetDisplay = admClean(r && r.display_name) || admClean(r && r.handle) || admClean(g && g.display_name) || admClean(g && g.handle) || (discord_id && !ADM_RAW_ID_RE.test(discord_id) ? discord_id : '') || '目标成员';
+    toast('已向 ' + targetDisplay + ' 直发 ' + bucket_id + ' (' + quota + ' 次) · ' + expTxt);
     closeModal('modalGrantDirect');
     loadModelsTab();
     if (typeof loadKeysTab === 'function') loadKeysTab();
@@ -630,6 +808,8 @@ async function loadModelsTab(refresh = false) {
     }
     window._TIER_REF_DATA = d;
     renderTierQuotaPanel(d);
+    syncLotItemsStatusOptions();
+    loadLotteryItems();
   } catch (e) { toast(e.message); }
 }
 let _TQ_TIER = 'pro';

@@ -63,9 +63,8 @@ function renderProfileCard(uname, tierName, avatarUrl) {
   }
   const av = document.getElementById('profAvatar');
   if (av) {
-    av.innerHTML = avatarUrl
-      ? `<img src="${escHtml(avatarUrl)}" alt="" />`
-      : escHtml(String(uname || '?').slice(0, 1).toUpperCase());
+    const iniChar = escHtml(String(uname || '?').replace(/^[@#]+/, '').trim().slice(0, 1).toUpperCase() || '?');
+    av.innerHTML = `<span class="prof-avatar-ini">${iniChar}</span>` + (avatarUrl ? `<img src="${escHtml(avatarUrl)}" alt="" referrerpolicy="no-referrer" onerror="this.remove()" />` : '');
   }
   renderProfileRep();
 }

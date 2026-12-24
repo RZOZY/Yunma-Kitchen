@@ -199,15 +199,6 @@ class SchemaMixin:
                         PRIMARY KEY (pt_date, window_idx)
                     );
 
-                    CREATE TABLE IF NOT EXISTS lottery_arena_events (
-                        event_id TEXT PRIMARY KEY, pt_date TEXT NOT NULL, window_idx INTEGER NOT NULL,
-                        discord_id TEXT NOT NULL, kind TEXT NOT NULL, bucket_id TEXT NOT NULL DEFAULT '',
-                        from_bucket_id TEXT NOT NULL DEFAULT '', requested_quota INTEGER NOT NULL DEFAULT 0,
-                        prev_quota INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '',
-                        created_at REAL NOT NULL DEFAULT 0
-                    );
-                    CREATE INDEX IF NOT EXISTS idx_arena_events_ts ON lottery_arena_events(created_at DESC);
-
                     CREATE TABLE IF NOT EXISTS lottery_applications (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         pt_date TEXT NOT NULL,
@@ -345,14 +336,32 @@ class SchemaMixin:
                         ("ua_flagged", "INTEGER NOT NULL DEFAULT 0"),
                     ],
                 )
+                self._ensure_columns(conn, "quota_grants", [("compensated", "INTEGER NOT NULL DEFAULT 0")])
+                self._ensure_columns(conn, "lottery_applications", [("compensated", "INTEGER NOT NULL DEFAULT 0")])
                 if legacy_lease:
                     conn.execute("UPDATE discord_users SET activated_at=?, activated_until=?", (now, now + 7*86400))
                 conn.execute("""UPDATE discord_users SET banned_at=?, ban_expires_at=?, updated_at=?
                                 WHERE is_banned=1 AND COALESCE(ban_expires_at,0)=0""", (now, now+7*86400, now))
+                clocks = [("last_violation_at", "REAL NOT NULL DEFAULT 0"),
+                          ("last_decay_at", "REAL NOT NULL DEFAULT 0"),
+                          ("freeze_source", "TEXT NOT NULL DEFAULT ''")]
+                self._ensure_columns(conn, "discord_users", clocks)
+                self._ensure_columns(conn, "user_standing_ledger", clocks + [
+                    ("avatar", "TEXT NOT NULL DEFAULT ''"), ("roles_json", "TEXT NOT NULL DEFAULT '[]'"),
+                    ("expired_at", "REAL NOT NULL DEFAULT 0")])
+                for table in ("discord_users", "user_standing_ledger"):
+                    conn.execute(f"""UPDATE {table} SET penalty_stacks=MIN(4,MAX(0,penalty_stacks)),
+                        last_violation_at=CASE WHEN last_violation_at=0 AND penalty_stacks>0 THEN
+                            COALESCE(NULLIF(updated_at,0),?) ELSE last_violation_at END,
+                        freeze_source=CASE WHEN freeze_source='' AND application_frozen THEN
+                            CASE WHEN penalty_stacks>=3 AND freeze_reason LIKE '累计违规%' THEN 'auto_stacks'
+                            ELSE 'admin_manual' END ELSE freeze_source END""", (now,))
                 conn.execute("""INSERT OR IGNORE INTO user_standing_ledger
                     (discord_id,username,global_name,penalty_stacks,application_frozen,freeze_reason,updated_at)
                     SELECT discord_id,username,global_name,penalty_stacks,application_frozen,freeze_reason,updated_at
                     FROM discord_users""")
+                for (did,) in conn.execute("SELECT discord_id FROM discord_users u WHERE EXISTS (SELECT 1 FROM user_standing_ledger l WHERE l.discord_id=u.discord_id AND l.updated_at<=u.updated_at AND (l.avatar!=u.avatar OR l.roles_json!=u.roles_json OR l.last_violation_at!=u.last_violation_at OR l.freeze_source!=u.freeze_source))"):
+                    self._sync_standing_locked(conn, did, conn.execute("SELECT updated_at FROM discord_users WHERE discord_id=?", (did,)).fetchone()[0])
                 conn.execute("""DELETE FROM api_keys WHERE owner_type!='discord' OR discord_id IS NULL
                     OR TRIM(discord_id)='' OR NOT EXISTS
                     (SELECT 1 FROM discord_users u WHERE u.discord_id=api_keys.discord_id)""")

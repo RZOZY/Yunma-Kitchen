@@ -75,7 +75,6 @@ try:
 except ImportError:
     pass
 
-import admin_ui
 import cache_store
 import log_store
 import quota_store
@@ -281,7 +280,6 @@ app.get("/portal-{portal_token}/login")(portal_login_page)
 app.get("/portal-{portal_token}")(portal_login_page)
 app.post("/__gateway/login")(gateway_login)
 app.post("/__gateway/logout")(gateway_logout)
-app.get("/slug")(slug_admin_page)
 app.get("/__gateway/slug")(slug_get)
 app.post("/__gateway/slug")(slug_set)
 app.get("/__gateway/quick-url")(quick_url_get)
@@ -293,11 +291,8 @@ app.get("/__gateway/quota")(quota_get)
 app.post("/__gateway/quota/default")(quota_set_default)
 app.post("/__gateway/quota/model")(quota_set_model)
 app.post("/__gateway/quota/reset")(quota_reset)
-app.get("/quota")(quota_page)
-app.get("/logs")(logs_page)
 app.get("/__gateway/logs")(logs_api)
 app.get("/admin")(native_admin_page)
-app.get("/admin-legacy")(legacy_admin_page)
 app.get("/healthz")(gateway_liveness)
 app.get("/health")(gateway_liveness)
 app.get("/__gateway/health")(health)
@@ -314,7 +309,6 @@ app.post("/api/token/")(api_token_create)
 app.post("/api/token/{token_id}/toggle")(api_token_toggle)
 app.post("/api/token/{token_id}/toggle-search")(api_token_toggle_search)
 app.delete("/api/token/{token_id}")(api_token_delete)
-app.get("/my")(my_quota_page)
 app.post("/__gateway/my-quota")(my_quota_api)
 app.api_route("/upstream", methods=["GET", "HEAD"])(upstream_root_redirect)
 app.api_route(

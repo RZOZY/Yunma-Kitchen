@@ -135,9 +135,14 @@ function escHtml(s) {
   return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
+function portalScrubText(s) {
+  return String(s == null ? '' : s).replace(/(^|[^\d])\d{15,22}(?!\d)/g, '$1***');
+}
+
 function showToast(msg) {
   const el = document.getElementById('toast');
-  el.textContent = msg;
+  const clean = String(msg ?? '').replace(/(^|[^\d])\d{15,22}(?!\d)/g, '$1***');
+  el.textContent = clean;
   el.classList.add('show');
   clearTimeout(showToast._t);
   showToast._t = setTimeout(() => el.classList.remove('show'), 2600);

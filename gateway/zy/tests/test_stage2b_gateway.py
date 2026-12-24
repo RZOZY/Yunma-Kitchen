@@ -108,8 +108,8 @@ def test_late_errors_never_charge(ticket, monkeypatch, stream, status):
     monkeypatch.setattr(gw, "GRACE", 0.01)
     monkeypatch.setattr(gw, "_client", Upstream(status, delay=0.07))
     response = TestClient(gw.app).post(CHAT, headers=headers, json=body(stream))
-    assert response.status_code == 200
-    assert response.content.startswith(b": ping\n\n" if stream else b"\n")
+    assert response.status_code == (200 if stream else (502 if status == 200 else status))
+    assert response.content.startswith(b": ping\n\n") == stream
     assert b'"error"' in response.content
     check()
 

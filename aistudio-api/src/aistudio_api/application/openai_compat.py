@@ -427,6 +427,27 @@ def _build_gemini_fc_part(
     return part, turn_has_signed_fc
 
 
+def _plain_prefix(raw: object) -> str | None:
+    if raw is None or isinstance(raw, str):
+        return raw or ""
+    if not isinstance(raw, list):
+        return None
+    chunks = []
+    for item in raw:
+        if isinstance(item, str):
+            chunks.append(item)
+        elif (
+            isinstance(item, dict)
+            and item.keys() <= {"type", "text"}
+            and item.get("type", "text") in ("text", "input_text")
+            and isinstance(item.get("text"), str)
+        ):
+            chunks.append(item["text"])
+        else:
+            return None
+    return "".join(chunks)
+
+
 def openai_to_gemini_request(
     body: dict[str, Any],
     *,
@@ -441,7 +462,7 @@ def openai_to_gemini_request(
     system_chunks: list[str] = []
     contents: list[dict[str, Any]] = []
 
-    for message in messages:
+    for index, message in enumerate(messages):
         if not isinstance(message, dict):
             continue
         role = str(message.get("role") or "user")
@@ -459,6 +480,21 @@ def openai_to_gemini_request(
 
         if role == "assistant":
             parts: list[dict[str, Any]] = _content_to_parts(message.get("content"))
+            raw = message.get("content")
+            if (
+                index == len(messages) - 1
+                and not message.get("tool_calls")
+                and not message.get("function_call")
+                and not any(k in message for k in ("thought_signature", "thoughtSignature", "extra_content"))
+            ):
+                prefix = _plain_prefix(raw)
+                if prefix is not None:
+                    if not prefix.strip():
+                        continue
+                    if model.lower().startswith("gemini-4-") or model.lower() == "gemini-4":
+                        guide = "\nContinue the following assistant prefix without repeating it:\n"
+                        _merge_content(contents, "user", [{"text": guide + prefix}])
+                        continue
             turn_has_fc_sig = _turn_has_signed_function_call(contents, parts)
             tool_calls = message.get("tool_calls")
             if isinstance(tool_calls, list):

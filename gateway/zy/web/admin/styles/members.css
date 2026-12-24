@@ -14,15 +14,21 @@
   #dcUsersTable tr.du-row.selected td { background: var(--liquid-sheen), var(--primary-soft); }
   #dcUsersTable tr.du-row.selected td:first-child { box-shadow: inset 3px 0 0 var(--primary); }
 
-  .du-member { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 5px; min-width: 0; }
+  .du-member { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; text-align: center; min-width: 0; }
   .du-avatar {
-    width: 38px; height: 38px; flex: 0 0 38px; border-radius: 50%; overflow: hidden;
+    position: relative; overflow: hidden; width: 38px; height: 38px; flex: 0 0 38px; border-radius: 50%;
     display: inline-flex; align-items: center; justify-content: center;
     background: var(--primary-soft); color: var(--primary-ink); font-weight: 700; font-size: 0.9rem;
     border: 1px solid var(--glass-border);
   }
-  .du-avatar img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .du-avatar .du-avatar-ini {
+    position: absolute; inset: 0; width: 100%; height: 100%;
+    display: flex; align-items: center; justify-content: center;
+    background: var(--primary-soft); color: var(--primary-ink); font-weight: 700; font-size: inherit; text-align: center;
+  }
+  .du-avatar img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; }
   .du-member-name { max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.8rem; font-weight: 600; text-align: center; }
+  .du-member-sub { font-size: 0.72rem; color: var(--muted); text-align: center; max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
   .du-detail { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; text-align: center; min-width: 0; }
   .du-detail-main { font-size: 0.8rem; color: var(--text); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

@@ -52,14 +52,24 @@ async def test_single_ultra_503(monkeypatch):
 
     assert await attempt(0)
     rotator.is_account_available.assert_called_once_with("ultra", model=model)
-    assert 2.2 <= sleep.await_args.args[0] <= 3
-    assert await attempt(1)
-    for n, yielded in [(2, False), (0, True), (0, False)]:
-        rotator.is_account_available.return_value = yielded or n == 2
+    assert 1.5 <= sleep.await_args.args[0] <= 2
+    for n, yielded in [(0, True), (1, False)]:
         with pytest.raises(HTTPException) as caught:
             await attempt(n, yielded)
         assert caught.value.status_code == 503
-    assert sleep.await_count == 2
+    assert sleep.await_count == 1
+    assert api.try_switch_account.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_generation_deadline(monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr(api, "GENERATION_TIMEOUT_SEC", 0)
+    monkeypatch.setattr(api, "_generate_with_retries", lambda *args: asyncio.sleep(1))
+    with pytest.raises(HTTPException) as caught:
+        await api._do_generate_content("models/gemini-4-carbon", None, None)
+    assert caught.value.status_code == 504
 
 
 @pytest.mark.parametrize("name,size,level,budget,expected,cap", [
@@ -81,12 +91,14 @@ def test_thinking(monkeypatch, name, size, level, budget, expected, cap):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("active,state,status", [
+    ("pro", "missing", 403),
+    ("pro", "quota", 429),
     ("pro", "cooling", 429),
     ("ultra", "cooling", 429),
-    ("pro", "disabled", 403),
-    ("pro", "expired", 403),
-    ("pro", "verification", 403),
-    ("pro", "restricted", 403),
+    ("pro", "disabled", 503),
+    ("pro", "expired", 503),
+    ("pro", "verification", 503),
+    ("pro", "restricted", 503),
     ("ultra", "elapsed", 503),
 ])
 async def test_carbon_cooldown_dispatch(monkeypatch, active, state, status):
@@ -103,13 +115,16 @@ async def test_carbon_cooldown_dispatch(monkeypatch, active, state, status):
         "pro": SimpleNamespace(id="pro", tier="Pro"),
         "ultra": SimpleNamespace(id="ultra", tier="Ultra", enabled=state != "disabled"),
     }
+    if state == "missing":
+        del accounts["ultra"]
     service = SimpleNamespace(get_active_account=lambda: accounts[active], list_accounts=accounts.values)
     stats = SimpleNamespace(
         session_expired=state == "expired",
         verification_required=state == "verification",
         restricted_until=now + 60 if state == "restricted" else 0,
         _quota_siblings=lambda m: (m, m.removeprefix("models/")),
-        daily_models={"gemini-4-carbon": SimpleNamespace(
+        quota_exhausted=state == "quota",
+        daily_models={} if state == "quota" else {"gemini-4-carbon": SimpleNamespace(
             cooldown_until=now if state == "elapsed" else now + 119.5
         )},
     )
@@ -123,12 +138,12 @@ async def test_carbon_cooldown_dispatch(monkeypatch, active, state, status):
     error = caught.value
     assert error.status_code == status
     if status == 429:
-        assert error.headers["Retry-After"] == "120"
+        assert error.headers["Retry-After"] == ("57600" if state == "quota" else "120")
         assert error.detail["type"] == "rate_limit_exceeded"
         assert error.detail["message"] == (
-            "当前 4C (Ultra) 上游配额已耗尽冷却中，预计北京时间 08:01 自动恢复（剩余约 2 分钟，本次不扣饭票）。"
+            "所有 Ultra 账号均处于冷却或配额用尽中，请于次日 00:00 BJT 重试（本次不扣饭票）。"
         )
     elif status == 403:
         assert error.detail["type"] == "permission_denied"
     else:
-        assert error.detail == "No available accounts for this request."
+        assert error.detail

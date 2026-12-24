@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import random
 import re
 import time
 from dataclasses import asdict, dataclass, field
@@ -367,13 +368,13 @@ class AccountStats:
                 deadline = now + seconds
             elif is_daily_quota_message(message):
                 deadline = next_quota_reset_at(now).timestamp()
-        # RPM failures never introduce a cooldown or undo an in-flight RPD lock.
-        if deadline is not None and deadline > now:
-            m_stats.cooldown_until = deadline
+        if deadline is None or deadline <= now:
+            deadline = now + random.uniform(15, 25)
+            if m_stats.cooldown_until <= now:
+                m_stats.drip_mode = False
+        else:
             m_stats.drip_mode = True
-        elif m_stats.cooldown_until <= now:
-            m_stats.cooldown_until = 0.0
-            m_stats.drip_mode = False
+        m_stats.cooldown_until = max(m_stats.cooldown_until, deadline)
 
     def record_error(self, model: str | None = None) -> None:
         self.total_requests += 1

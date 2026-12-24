@@ -100,3 +100,39 @@ def test_openai_and_gemini_v1beta_quota_and_privacy(tmp_path: Path, monkeypatch)
     logs = store.query_logs(key_id=key_row["key_id"], include_payload=True)
     assert len(logs) == 3
     assert all(l["request_payload"] is None and l["response_payload"] is None for l in logs)
+
+
+def test_disconnect_while_reading_body():
+    import asyncio
+    from starlette.requests import Request
+
+    async def receive():
+        return {"type": "http.disconnect"}
+
+    request = Request({"type": "http", "method": "POST"}, receive)
+    assert asyncio.run(gw.proxy(request, "v1/chat/completions")).status_code == 499
+
+
+def test_delayed_nonstream_preserves_status(tmp_path, monkeypatch):
+    import asyncio
+
+    class SlowClient(_MockUpstreamClient):
+        async def request(self, *args, **kwargs):
+            await asyncio.sleep(0.02)
+            return await super().request(*args, **kwargs)
+
+    store = zy_db.reset_store_for_test(tmp_path / "slow.db")
+    store.set_settings({"admin_discord_id": "999001"})
+    _, key = store.issue_or_get_discord_key(
+        discord_id="999001", username="bob", global_name="Bob", guild_id="guild-leinai",
+    )
+    with TestClient(gw.app) as client:
+        monkeypatch.setattr(gw, "GRACE", 0.001)
+        upstream = SlowClient(429, b'{"error":{"message":"queue timeout"}}')
+        monkeypatch.setattr(gw, "_client", upstream)
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer " + key["key_value"]},
+            json={"model": "gemini-4-carbon-high", "messages": [{"role": "user", "content": "slow"}]},
+        )
+        assert upstream.last_url and response.status_code == 429

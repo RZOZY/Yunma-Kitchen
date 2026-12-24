@@ -1,12 +1,4 @@
-"""网关调用日志：按 key 记录每次请求，供管理界面按密钥查看。
-
-New API 自带的「通用日志」是按用户/令牌筛选的，且缓存回放、配额拒绝这些
-发生在网关层的事件它根本看不到。所以这里单独记一份，口径与网关实际行为一致。
-
-留存策略：以「每天 16:00 换日」为周期，保留最近 7 个周期（6 个完整历史周期
-+ 当前周期），更早的自动裁掉；内存上限 20000 条，并防抖落盘到 logs.json，
-网关重启不丢。
-"""
+"""SQLite WAL access logs with seven-cycle retention."""
 
 from __future__ import annotations
 
@@ -14,7 +6,8 @@ import json
 import os
 import threading
 import time
-from collections import deque
+import sqlite3
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -23,13 +16,8 @@ LOG_FILE = Path(
     os.getenv("GATEWAY_LOG_FILE", str(Path(__file__).resolve().parent / "cache" / "logs.json"))
 )
 MAX_ITEMS = 20000
-SAVE_DELAY = 1.0
-
 _LOCK = threading.Lock()
-_LOGS: deque[dict[str, Any]] = deque(maxlen=MAX_ITEMS)
-_LOADED = False
-_SAVE_TIMER: threading.Timer | None = None
-
+_DEFAULT_LOG = LOG_FILE
 
 # ------------------------------------------------------------------ 周期与留存
 
@@ -52,97 +40,56 @@ def retention_cutoff_ts(
     return (start - timedelta(days=keep - 1)).timestamp()
 
 
-def _prune_locked(now: float | None = None) -> int:
-    """裁掉过期日志；返回删除条数。最旧一条仍有效时走 O(1) 快路径。"""
-    if not _LOGS:
-        return 0
-    cutoff = retention_cutoff_ts(now)
-    if float(_LOGS[-1].get("ts") or 0) >= cutoff:
-        return 0
-    kept = [item for item in _LOGS if float(item.get("ts") or 0) >= cutoff]
-    removed = len(_LOGS) - len(kept)
-    _LOGS.clear()
-    _LOGS.extend(kept)
-    return removed
+@contextmanager
+def _database():
+    root = Path(os.getenv("EGG_DATA_DIR") or Path(__file__).resolve().parents[1] / "data")
+    path = (LOG_FILE.with_suffix(".db") if LOG_FILE != _DEFAULT_LOG or os.getenv("GATEWAY_LOG_FILE")
+            else root / "gateway" / "logs.db")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _LOCK, closing(sqlite3.connect(path, timeout=5)) as conn, conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("""CREATE TABLE IF NOT EXISTS access_logs(
+            id INTEGER PRIMARY KEY, ts REAL NOT NULL, key_id TEXT, model TEXT, status INTEGER, payload TEXT)""")
+        conn.execute("CREATE INDEX IF NOT EXISTS access_ts ON access_logs(ts)")
+        if not conn.execute("PRAGMA user_version").fetchone()[0]:
+            if LOG_FILE.is_file():
+                try:
+                    old = json.loads(LOG_FILE.read_text("utf8")).get("logs", [])
+                    for row in reversed(old[:MAX_ITEMS]):
+                        if isinstance(row, dict) and "key_id" in row and "ts" in row:
+                            _insert(conn, row)
+                except (ValueError, OSError, AttributeError, TypeError):
+                    pass
+            conn.execute("PRAGMA user_version=1")
+        yield conn
 
 
-# ------------------------------------------------------------------ 持久化
+def _insert(conn, row):
+    conn.execute("INSERT INTO access_logs(ts,key_id,model,status,payload) VALUES(?,?,?,?,?)",
+                 (row["ts"], row["key_id"], row.get("model", ""), row.get("status", 0),
+                  json.dumps(row, ensure_ascii=False)))
 
 
-def _schedule_save() -> None:
-    """防抖落盘：1 秒内多次写入只落一次。"""
-    global _SAVE_TIMER
-    if _SAVE_TIMER is not None:
-        _SAVE_TIMER.cancel()
-    timer = threading.Timer(SAVE_DELAY, save)
-    timer.daemon = True
-    _SAVE_TIMER = timer
-    timer.start()
+def append(row):
+    with _database() as conn:
+        _insert(conn, row)
+        conn.execute("DELETE FROM access_logs WHERE ts<?", (retention_cutoff_ts(),))
+        conn.execute("DELETE FROM access_logs WHERE id <= (SELECT MAX(id)-? FROM access_logs)", (MAX_ITEMS,))
 
 
-def save(*, force: bool = False) -> None:
-    """原子写盘（tmp + os.replace），格式 {"logs": [...]}。"""
-    global _SAVE_TIMER
-    with _LOCK:
-        if _SAVE_TIMER is not None:
-            _SAVE_TIMER.cancel()
-            _SAVE_TIMER = None
-        payload = {"logs": [dict(item) for item in _LOGS]}
-    try:
-        path = LOG_FILE
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            os.write(fd, raw)
-        finally:
-            os.close(fd)
-        try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
-        os.replace(tmp, path)
-    except Exception:
-        pass
+def save(*, force=False):
+    # Each append commits before returning.
+    pass
 
 
-def load() -> int:
-    """从磁盘恢复；进程内只加载一次，返回最终条数。"""
-    global _LOADED
-    with _LOCK:
-        if _LOADED:
-            return len(_LOGS)
-        _LOADED = True
-    try:
-        data = json.loads(LOG_FILE.read_text(encoding="utf-8"))
-    except Exception:
-        return 0
-    items = data.get("logs") if isinstance(data, dict) else None
-    if not isinstance(items, list):
-        return 0
-    cleaned = [
-        it for it in items
-        if isinstance(it, dict) and "ts" in it and "key_id" in it
-    ]
-    cleaned.sort(key=lambda it: float(it.get("ts") or 0))  # 旧 → 新
-    with _LOCK:
-        _LOGS.clear()
-        for item in cleaned:
-            _LOGS.appendleft(item)
-        _prune_locked()
-    return len(_LOGS)
+def load():
+    with _database() as conn:
+        return conn.execute("SELECT COUNT(*) FROM access_logs WHERE ts>=?", (retention_cutoff_ts(),)).fetchone()[0]
 
 
-def reset_for_test() -> None:
-    """单测用：清空内存、取消定时器、重置加载标记（不动磁盘文件）。"""
-    global _LOADED, _SAVE_TIMER
-    with _LOCK:
-        if _SAVE_TIMER is not None:
-            _SAVE_TIMER.cancel()
-            _SAVE_TIMER = None
-        _LOGS.clear()
-        _LOADED = False
+def reset_for_test():
+    # No resident state.
+    pass
 
 
 # ------------------------------------------------------------------ 写入
@@ -171,65 +118,41 @@ def record(
     usage: dict[str, Any] | None = None,
 ) -> None:
     u = usage if isinstance(usage, dict) else {}
-    with _LOCK:
-        _LOGS.appendleft(
-            {
-                "ts": time.time(),
-                "key_id": key_id,
-                "key_name": key_name or "",
-                "model": model or "",
-                "status": int(status),
-                "duration_ms": round(float(duration_ms), 1),
-                "is_cache": bool(is_cache),
-                "is_stream": bool(is_stream),
-                "error_type": error_type or "",
-                "error_message": (error_message or "")[:300],
-                "quota_used": quota_used,
-                "quota_limit": quota_limit,
-                "prompt_tokens": _as_int(u.get("prompt_tokens")),
-                "completion_tokens": _as_int(u.get("completion_tokens")),
-                "total_tokens": _as_int(u.get("total_tokens")),
-            }
-        )
-        _prune_locked()
-    _schedule_save()
+    append(
+        {
+            "ts": time.time(),
+            "key_id": key_id,
+            "key_name": key_name or "",
+            "model": model or "",
+            "status": int(status),
+            "duration_ms": round(float(duration_ms), 1),
+            "is_cache": bool(is_cache),
+            "is_stream": bool(is_stream),
+            "error_type": error_type or "",
+            "error_message": (error_message or "")[:300],
+            "quota_used": quota_used,
+            "quota_limit": quota_limit,
+            "prompt_tokens": _as_int(u.get("prompt_tokens")),
+            "completion_tokens": _as_int(u.get("completion_tokens")),
+            "total_tokens": _as_int(u.get("total_tokens")),
+        }
+    )
 
 
 # ------------------------------------------------------------------ 查询
 
 
-def _in_range(ts: float, start_ts: float | None, end_ts: float | None) -> bool:
-    """周期筛选：start_ts <= ts < end_ts；不传的一端不限制。"""
-    if start_ts is not None and ts < start_ts:
-        return False
-    if end_ts is not None and ts >= end_ts:
-        return False
-    return True
-
-
-def _filter_items(
-    key_id: str | None = None,
-    model: str | None = None,
-    only_error: bool = False,
-    start_ts: float | None = None,
-    end_ts: float | None = None,
-) -> list[dict[str, Any]]:
-    """统一过滤：时间区间 + 密钥 + 模型 + 只看失败。query / stats 共用。"""
-    with _LOCK:
-        _prune_locked()
-        items = list(_LOGS)
-    out: list[dict[str, Any]] = []
-    for it in items:
-        if not _in_range(it["ts"], start_ts, end_ts):
-            continue
-        if key_id and it["key_id"] != key_id:
-            continue
-        if model and it["model"] != model:
-            continue
-        if only_error and it["status"] < 400:
-            continue
-        out.append(it)
-    return out
+def _select(fields, key_id, model, only_error, start_ts, end_ts, tail=""):
+    clauses = ["ts>=?"]
+    params = [max(retention_cutoff_ts(), start_ts or 0)]
+    for clause, value in (("key_id=?", key_id or None), ("model=?", model or None), ("ts<?", end_ts)):
+        if value is not None:
+            clauses.append(clause)
+            params.append(value)
+    if only_error:
+        clauses.append("status>=400")
+    with _database() as conn:
+        return conn.execute(f"SELECT {fields} FROM access_logs WHERE {' AND '.join(clauses)} {tail}", params).fetchall()
 
 
 def query(
@@ -240,7 +163,9 @@ def query(
     start_ts: float | None = None,
     end_ts: float | None = None,
 ) -> list[dict[str, Any]]:
-    return _filter_items(key_id, model, only_error, start_ts, end_ts)[:limit]
+    rows = _select("payload", key_id, model, only_error, start_ts, end_ts,
+                   f"ORDER BY ts DESC,id DESC LIMIT {max(0, int(limit))}")
+    return [json.loads(row[0]) for row in rows]
 
 
 def stats(
@@ -251,20 +176,12 @@ def stats(
     end_ts: float | None = None,
 ) -> dict[str, Any]:
     """所有筛选条件一起生效，统计口径与列表完全一致。"""
-    items = _filter_items(key_id, model, only_error, start_ts, end_ts)
-    total = len(items)
-    ok = sum(1 for i in items if i["status"] == 200)
-    cache = sum(1 for i in items if i["is_cache"])
-    return {
-        "total": total,
-        "ok": ok,
-        "error": total - ok,
-        "cache_hits": cache,
-        # 只累加拿到的 usage，缺失的条目按 0 计
-        "prompt_tokens": sum(i.get("prompt_tokens") or 0 for i in items),
-        "completion_tokens": sum(i.get("completion_tokens") or 0 for i in items),
-        "total_tokens": sum(i.get("total_tokens") or 0 for i in items),
-    }
+    fields = ["count(*)", "sum(status=200)", "sum(status!=200)"]
+    fields.extend(f"sum(json_extract(payload,'$.{key}'))" for key in
+                  ("is_cache", "prompt_tokens", "completion_tokens", "total_tokens"))
+    row, = _select(",".join(fields), key_id, model, only_error, start_ts, end_ts)
+    return dict(zip(("total", "ok", "error", "cache_hits", "prompt_tokens", "completion_tokens", "total_tokens"),
+                    (v or 0 for v in row)))
 
 
 def models_of(
@@ -272,16 +189,9 @@ def models_of(
     start_ts: float | None = None,
     end_ts: float | None = None,
 ) -> list[str]:
-    return sorted({
-        i["model"]
-        for i in _filter_items(key_id, None, False, start_ts, end_ts)
-        if i["model"]
-    })
+    return sorted(r[0] for r in _select("DISTINCT model", key_id, None, False, start_ts, end_ts) if r[0])
 
 
 def clear() -> int:
-    with _LOCK:
-        n = len(_LOGS)
-        _LOGS.clear()
-    _schedule_save()
-    return n
+    with _database() as conn:
+        return conn.execute("DELETE FROM access_logs").rowcount
