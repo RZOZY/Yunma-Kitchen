@@ -83,13 +83,20 @@
 </div>
 
 <div class="modal-bg" id="modalPrimaryRoles" onclick="if(event.target===this)closeModal('modalPrimaryRoles')">
-  <div class="modal pr-modal" role="dialog" aria-label="身份组">
-    <h3><span>身份组</span><button class="btn btn-ghost btn-sm" type="button" onclick="closeModal('modalPrimaryRoles')" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
+  <div class="modal pr-modal" role="dialog" aria-label="身份组门禁">
+    <h3><span>身份组门禁</span><button class="btn btn-ghost btn-sm" type="button" onclick="closeModal('modalPrimaryRoles')" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
+    <div class="pr-gate">
+      <label class="fld" for="prMinRanked">最低准入等级线 <span class="tip" tabindex="0" data-tip="优先级数值越小等级越高，高阶自动放行">?</span></label>
+      <select id="prMinRanked" onchange="onPrMinRankedChange(this.value)"></select>
+      <div class="pr-gate-sum" id="prGateSummary" aria-live="polite"></div>
+    </div>
     <div id="prRolesList"></div>
+    <button type="button" class="btn btn-ghost btn-sm pr-add" id="btnAddPrimaryRole" onclick="addPrimaryRoleRow()">+ 新增身份组</button>
+    <div class="pr-result hidden" id="prResult" role="status" aria-live="polite"></div>
     <div class="pr-foot">
-      <button type="button" class="btn btn-tonal pr-add" id="btnAddPrimaryRole" onclick="addPrimaryRoleRow()">新增</button>
-      <button class="btn btn-ghost" type="button" onclick="closeModal('modalPrimaryRoles')">取消</button>
-      <button class="btn btn-primary" type="button" id="prSaveBtn" onclick="savePrimaryRoles()">保存</button>
+      <button class="btn btn-tonal" type="button" id="prPreviewBtn" onclick="previewPrimaryRoles()">预览影响人数</button>
+      <button class="btn btn-primary" type="button" id="prSaveBtn" onclick="savePrimaryRoles(false)">仅保存规则</button>
+      <button class="btn btn-red" type="button" id="prEvictBtn" onclick="savePrimaryRoles(true)">保存并移出不达标用户</button>
     </div>
   </div>
 </div>
@@ -124,7 +131,7 @@
     <div class="gd-expire-section" style="margin-top:12px;">
       <label class="fld">有效期</label>
       <div class="gd-expire-pills" id="gdExpirePills">
-        <button type="button" class="btn btn-sm gd-exp-pill active" data-exp-mode="cycle" data-exp-val="0">本周期 (至16:00)</button>
+        <button type="button" class="btn btn-sm gd-exp-pill active" data-exp-mode="cycle" data-exp-val="0">到下一锅开奖</button>
         <button type="button" class="btn btn-sm gd-exp-pill" data-exp-mode="custom" data-exp-val="60">1 小时</button>
         <button type="button" class="btn btn-sm gd-exp-pill" data-exp-mode="custom" data-exp-val="180">3 小时</button>
         <button type="button" class="btn btn-sm gd-exp-pill" data-exp-mode="custom" data-exp-val="360">6 小时</button>
@@ -139,7 +146,7 @@
           <button type="button" data-unit="h">小时</button>
         </div>
       </div>
-      <div class="gd-expire-tip muted tnum" id="gdExpireTip" style="margin-top:6px; font-size:0.76rem; color:var(--primary-ink);">预计到期：北京时间 今日 16:00（跟随本周期重置）</div>
+      <div class="gd-expire-tip muted tnum" id="gdExpireTip" style="margin-top:6px; font-size:0.76rem; color:var(--primary-ink);">预计到期：下一常规锅开奖时自动收回</div>
     </div>
     <div class="row-flex" style="justify-content:flex-end; margin-top:14px;">
       <button class="btn btn-ghost" onclick="closeModal('modalGrantDirect')">取消</button>

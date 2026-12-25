@@ -1,4 +1,4 @@
-"""雲妈小锅饭 Community Portal UI (Full-screen Gate View, Discord OAuth2 verification, Meal-ticket Renewal, SillyTavern guide).
+"""雲猫小锅饭 Community Portal UI (Full-screen Gate View, Discord OAuth2 verification, Meal-ticket Renewal, SillyTavern guide).
 
 Implements docs/PORTAL_AUTH_CONTRACT.md strictly:
 - Initializes via `GET /api/portal/me` inside a clean transition view (`#bootView`).

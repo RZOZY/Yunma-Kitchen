@@ -37,7 +37,7 @@ from aistudio_api.application.transport_tool import (
 from aistudio_api.infrastructure.gateway.client import AIStudioClient
 from aistudio_api.infrastructure.utils.logger import get_logger
 
-from .dependencies import _extract_request_token, get_client
+from .dependencies import _extract_request_token, get_client, is_trusted_admin_request
 from .schemas import (
     GeminiCountTokensRequest,
     GeminiCreateDecisionRequest,
@@ -94,6 +94,7 @@ async def generate_content(
             cached["text"], cached.get("finish_reason"), cached.get("usage")
         )
 
+    is_admin = is_trusted_admin_request(request)
     req, payload = _prepare_payload(req, mode, model=real_model, api_key=_extract_request_token(request))
 
     if mode == "transport_tool":
@@ -108,10 +109,11 @@ async def generate_content(
             GeminiGenerateContentRequest.model_validate(wrapped),
             client,
             stream=False,
+            is_admin=is_admin,
             post_transform=transform,
         )
 
-    return await handle_gemini_generate_content(real_model, req, client, stream=False)
+    return await handle_gemini_generate_content(real_model, req, client, stream=False, is_admin=is_admin)
 
 
 @router.post("/v1beta/{model_path:path}:streamGenerateContent")
@@ -160,6 +162,7 @@ async def stream_generate_content(
             headers={"Cache-Control": "no-cache", "X-Aistudio-Cache": "hit"},
         )
 
+    is_admin = is_trusted_admin_request(request)
     req, payload = _prepare_payload(req, mode, model=real_model, api_key=_extract_request_token(request))
 
     if mode == "transport_tool":
@@ -169,6 +172,7 @@ async def stream_generate_content(
             GeminiGenerateContentRequest.model_validate(wrapped),
             client,
             stream=True,
+            is_admin=is_admin,
         )
         if not isinstance(response, StreamingResponse) or not tool_name:
             return response
@@ -179,7 +183,7 @@ async def stream_generate_content(
         )
 
     return await handle_gemini_generate_content(
-        real_model, req, client, stream=True
+        real_model, req, client, stream=True, is_admin=is_admin
     )
 
 

@@ -25,23 +25,29 @@
         <input type="hidden" id="lot_enabled" value="1" />
         <div class="lot-params" id="lotParamsSection">
           <div class="lot-ctl-row">
+            <span class="lot-ctl-lbl">每日均分 <span class="tip" tabindex="0" data-tip="按北京时间自然日 24 小时均分开锅">?</span></span>
+            <div class="lot-ctl-body">
+              <div class="lot-chips lot-daily-pills" id="lotDailyPills" role="group" aria-label="每日均分锅数"></div>
+            </div>
+          </div>
+          <div class="lot-ctl-row">
             <span class="lot-ctl-lbl">开窗时刻</span>
             <div class="lot-ctl-body">
               <div class="lot-chips" id="lotTimeChips"></div>
               <input type="hidden" id="lot_window_times_bjt" value="16:00,20:00,00:00,10:00" />
               <span class="lot-gap"></span>
-              <button type="button" class="lot-pill" onclick="addLotTime()">+ 加一锅</button>
+              <button type="button" class="lot-pill" id="lotAddTimeBtn" onclick="addLotTime()">+ 加一锅</button>
               <button type="button" class="lot-pill" onclick="applyLotTimePreset('16:00,20:00,00:00,10:00')">默认排期</button>
-              <button type="button" class="lot-pill" onclick="applyLotTimePreset('09:00,14:00,19:00,23:00')">均衡排期</button>
             </div>
           </div>
+          <div class="lot-cycle-hint tnum" id="lotCycleHint" aria-live="polite"></div>
           <div class="lot-ctl-row">
             <span class="lot-ctl-lbl">开窗时长</span>
             <div class="lot-ctl-body">
               <div class="lot-chips" id="lotPills_minutes"></div>
-              <div class="lot-stepper" title="自定义分钟数 (5~180)">
+              <div class="lot-stepper" title="自定义分钟数 (1~360)">
                 <button type="button" aria-label="减少 5 分钟" onclick="stepLotMinutes(-5)">&minus;</button>
-                <input id="lot_window_minutes" type="number" min="5" max="180" value="30" oninput="syncLotUi()" />
+                <input id="lot_window_minutes" type="number" min="1" max="360" value="30" oninput="syncLotUi()" />
                 <span class="unit">分钟</span>
                 <button type="button" aria-label="增加 5 分钟" onclick="stepLotMinutes(5)">+</button>
               </div>
@@ -51,8 +57,10 @@
             <span class="lot-ctl-lbl">投放比例</span>
             <div class="lot-ctl-body">
               <div class="lot-chips" id="lotPills_safety"></div>
-              <div class="lot-stepper" title="自定义投放比例 (10~100%)"><button type="button" aria-label="减少 5%" onclick="stepLotSafety(-5)">&minus;</button><input id="lot_safety_pct" type="number" min="10" max="100" step="5" value="100" oninput="onLotSafetyPctInput(this.value)" /><span class="unit">%</span><button type="button" aria-label="增加 5%" onclick="stepLotSafety(5)">+</button></div>
+              <div class="lot-stepper" title="自定义投放比例 (10~100%)"><button type="button" aria-label="减少 5%" onclick="stepLotSafety(-5)">&minus;</button><input id="lot_safety_pct" type="number" min="10" max="100" step="any" value="100" oninput="onLotSafetyPctInput(this.value)" onchange="syncLotSafetyPctDisplay()" /><span class="unit">%</span><button type="button" aria-label="增加 5%" onclick="stepLotSafety(5)">+</button></div>
               <input type="hidden" id="lot_pool_safety_ratio" value="1.0" />
+              <span class="lot-gap"></span>
+              <button type="button" class="btn btn-primary btn-sm" id="lotCfgSaveBtn" onclick="saveLotteryConfig()">保存排班配置</button>
             </div>
           </div>
         </div>
@@ -121,6 +129,16 @@
     </div>
 
     <style>
+      .lot-cycle-hint {
+        padding: 9px 13px; border-radius: 14px; font-size: 0.78rem; line-height: 1.65; color: var(--muted);
+        background: var(--liquid-sheen), var(--liquid-bg-soft, var(--surface-low)); border: 1px solid var(--glass-border);
+        box-shadow: inset 0 1px 0 var(--glass-rim); overflow-wrap: anywhere;
+      }
+      .lot-cycle-hint b { color: var(--primary-ink); }
+      @media (max-width: 768px) {
+        #lotDailyPills { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; width: 100%; flex: 1 1 100%; }
+        #lotCfgSaveBtn { flex: 1 1 100%; justify-content: center; }
+      }
       #bucketsGrid .bucket-card { cursor: pointer; text-align: center; transition: border-color .18s ease, box-shadow .18s ease; }
       #bucketsGrid .bucket-card .lbl { justify-content: center; }
       #bucketsGrid .bucket-card:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }

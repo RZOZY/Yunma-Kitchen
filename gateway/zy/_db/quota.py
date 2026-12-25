@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from contextlib import nullcontext
 from typing import Any
 
 from .. import db
+from ..token_estimator import CARBON, GOVERNED, pool_prefix, request_budget, ticket_count, worst_total_tokens
 from .models import AccessDecision, QuotaReservation
 
 
@@ -45,15 +45,16 @@ class QuotaMixin:
         buckets = self.list_buckets()
         default = db.UNLIMITED if admin else 0
         limits = {b["id"]: default for b in buckets}
-        grant = None
+        grants = []
         if user and not admin:
             with db.closing(self._connect()) as conn:
-                grant = conn.execute(f"""SELECT * FROM quota_grants WHERE discord_id=? AND {self._ACTIVE_GRANT}
-                    ORDER BY id DESC LIMIT 1""", (did, db.pt_date_key(ts), ts)).fetchone()
+                grants = self.active_grants(conn, ts, did, include_paused=True)
         total = default
-        if grant:
-            total = grant["granted_quota"] - grant["returned_quota"]
-            limits[grant["bucket_id"]] = total
+        for grant in grants:
+            bid = grant["bucket_id"]
+            limit = self.eff_limit(grant)
+            total += limit
+            limits[bid] = limits.get(bid, 0) + limit
         rpm = key_row.get("rpm_override")
         if rpm is None:
             rpm = user.get("custom_rpm_limit")
@@ -62,7 +63,7 @@ class QuotaMixin:
             "subject_id": self._subject_id_for_key(key_row),
             "is_admin": admin,
             "bound": bound,
-            "has_claim": grant is not None,
+            "has_claim": bool(grants),
             "tier_id": user.get("tier_id", "default"),
             "tier_name": "管理员" if admin else "社区成员",
             "is_banned": user.get("is_banned", False),
@@ -119,6 +120,10 @@ class QuotaMixin:
                 return False, 403, risk["reason_code"], risk["message"], policy
         return True, 200, "", "", policy
 
+    def check_non_gen_rpm(self, policy, *, now=None):
+        return self.rpm_limiter.check_and_hit(f"{policy['subject_id']}:count_tokens", policy["rpm_limit"], now=now)
+
+
     def acquire_quota_slot(
         self,
         api_key: str,
@@ -130,8 +135,12 @@ class QuotaMixin:
         client_ip: str = "",
         request_body: bytes = b"",
         protocol: str = "openai",
+        _origin=None,
+        _lease_id=None,
+        _budget=None,
+        _junk=None,
     ) -> AccessDecision:
-        """Validate Key, permissions, guild status, lease, UA, lottery grant, anti-junk, RPM, and reserve 1 slot."""
+        """Authenticate and reserve on the authoritative writer before forwarding."""
         ts = db.time.time() if now is None else float(now)
         norm_ua_for_log = db.normalize_ua(client_ua) if client_ua is not None else ""
         key_row = self.get_key_by_value(api_key)
@@ -185,19 +194,35 @@ class QuotaMixin:
 
         subject_id = policy["subject_id"]
 
-        # Keep the carbon check atomic with reservation, including across PT midnight.
-        carbon = bucket_id == "pg-gemini-4-carbon"
-        with self._lock if carbon else nullcontext():
-            if carbon and sum(
-                v for (sid, _, bid), v in self._inflight.items()
-                if sid == subject_id and bid == bucket_id
-            ) >= 1:
-                return db.AccessDecision(
-                    allowed=False, status_code=429, error_type="user_carbon_inflight",
-                    retry_after=15, bucket_id=bucket_id, key_row=key_row, policy=policy,
-                    message="您上一条 4C (pg-gemini-4-carbon) 请求仍在深思生成中，请等待完成或停止后再发（本次不扣饭票）。",
-                )
+        est_tokens, output_limit = _budget or request_budget(request_body, protocol)
+        reserve_cost = 0 if policy["is_admin"] else 1
+        unit = 100000
 
+        carbon = bucket_id == CARBON
+        with self._lock, db.closing(self._connect()) as conn:
+            if self.peer.is_fenced:
+                return AccessDecision(False, 409, "not_primary", "请通过主节点申请租约。")
+            conn.execute("BEGIN IMMEDIATE")
+            if bucket_id in GOVERNED and not policy["is_admin"]:
+                prefix = pool_prefix(bucket_id)
+                limits = db.thresholds(dict(conn.execute("SELECT key,value FROM system_settings")))
+                hard_max = limits[prefix + "_hard_max"]
+                if est_tokens > hard_max:
+                    return AccessDecision(False, 400, "context_too_large",
+                        f"预计输入 {est_tokens} 个 Token，超过单次上限 {hard_max}，请缩短上下文（不扣饭票）。",
+                        bucket_id=bucket_id, key_row=key_row, policy=policy)
+                unit = limits[prefix + "_ticket_tokens"]
+                reserve_cost = ticket_count(worst_total_tokens(est_tokens, output_limit), unit)
+            if carbon and conn.execute("""SELECT 1 FROM quota_grant_leases
+                    WHERE subject_id=? AND bucket_id=? AND state='reserved'""", (subject_id, bucket_id)).fetchone():
+                return AccessDecision(
+                    False,
+                    429,
+                    "user_carbon_inflight",
+                    f"您上一条 4C ({bucket_id}) 请求仍在深思生成中，请等待完成或停止后再发（本次不扣饭票）。",
+                    retry_after=15,
+                    bucket_id=bucket_id,
+                )
             if check_rpm and not policy["is_admin"]:
                 rpm_ok, _rem, retry_after = self.rpm_limiter.check_and_hit(
                     subject_id, policy["rpm_limit"], now=ts
@@ -218,11 +243,12 @@ class QuotaMixin:
             if bucket_id == "other":
                 # A direct ticket for one external upstream cannot authorize a different one.
                 bucket_id = model
-            reserved_grant_id: int | None = None
-
+            reserved_grant_id = None
+            g_row = None
+            used_bucket, bucket_limit = 0, db.UNLIMITED
             if not policy["is_admin"]:
                 did = str(key_row["discord_id"])
-                junk_res = (
+                junk_res = _junk or (
                     db.inspect_request_for_junk(
                         request_body,
                         protocol=protocol,
@@ -233,149 +259,118 @@ class QuotaMixin:
                     else None
                 )
                 b_disp_map = {b["id"]: b["display_name"] for b in buckets}
-                with self._lock:
-                    conn = self._connect()
-                    try:
-                        g_row = conn.execute(
-                            f"""
-                            SELECT * FROM quota_grants
-                            WHERE discord_id=? AND {self._ACTIVE_GRANT}
-                            ORDER BY id DESC LIMIT 1
-                            """,
-                            (did, pt_day, ts),
-                        ).fetchone()
-                        if g_row is None:
-                            w_sched = self.get_setting("lottery_window_times_bjt", db.DEFAULT_WINDOW_TIMES_BJT)
-                            return db.AccessDecision(
-                                allowed=False,
-                                status_code=403,
-                                error_type="no_active_claim",
-                                message=f"当前尚未持有今日中签模型额度，请在开锅窗口期（北京时间 {w_sched}）前往门户申请抽签。",
-                                bucket_id=bucket_id,
-                                key_row=key_row,
-                                policy=policy,
-                            )
-                        gid = int(g_row["id"])
-                        g_bid = str(g_row["bucket_id"])
-                        eff_limit = max(0, int(g_row["granted_quota"]) - int(g_row["returned_quota"]))
-                        used_v = int(g_row["used_valid"])
-                        inflight_g = self._inflight_grants.get(gid, 0)
-                        rem_g = max(0, eff_limit - used_v - inflight_g)
-
-                        if g_bid != bucket_id:
-                            g_name = b_disp_map.get(g_bid, g_bid)
-                            return db.AccessDecision(
-                                allowed=False,
-                                status_code=403,
-                                error_type="model_not_claimed",
-                                message=f"你当前中签持有的模型系列为「{g_name}」（剩余 {rem_g} 次），无法调用「{model}」，请在酒馆切换为已中签模型。",
-                                bucket_id=bucket_id,
-                                used=used_v,
-                                limit=eff_limit,
-                                key_row=key_row,
-                                policy=policy,
-                            )
-
-                        if junk_res is not None and junk_res.is_junk_strike:
-                            strikes = int(g_row["junk_strikes"] or 0) + 1
-                            self.peer.bump(conn, "quota_grant", gid, ts, a=0, b=1)
-                            if strikes >= db.JUNK_STRIKE_LIMIT:
-                                conn.execute(
-                                    "UPDATE quota_grants SET junk_strikes=?, status='revoked_junk', audit_status='already_penalized_junk', updated_at=? WHERE id=?",
-                                    (strikes, ts, gid),
-                                )
-                                new_stacks = self._apply_penalty_delta_locked(
-                                    conn,
-                                    discord_id=did,
-                                    pt_date=pt_day,
-                                    reason_code="junk_abuse",
-                                    delta_stacks=2,
-                                    snapshot=f"{pt_day} 持「{g_bid}」饭票期间连续 {strikes} 次触发无意义刷次数特征（{junk_res.reason}），当场作废剩余额度并叠加 2 层 DEBUFF",
-                                    ts=ts,
-                                )
-                                conn.commit()
-                                return db.AccessDecision(
-                                    allowed=False,
-                                    status_code=403,
-                                    error_type="junk_abuse_blocked",
-                                    message=f"检测到连续发送无意义文本或异常参数恶意消耗额度（{junk_res.reason}），当前饭票已作废并叠加 2 层惩罚 DEBUFF（当前 {new_stacks} 层）。如有异议请前往门户提交申诉。",
-                                    bucket_id=bucket_id,
-                                    used=used_v,
-                                    limit=eff_limit,
-                                    key_row=key_row,
-                                    policy=policy,
-                                )
-                            else:
-                                conn.execute(
-                                    "UPDATE quota_grants SET junk_strikes=?, updated_at=? WHERE id=?",
-                                    (strikes, ts, gid),
-                                )
-                                conn.commit()
-
-                        if used_v + inflight_g >= eff_limit:
-                            if inflight_g == 0 and used_v >= eff_limit:
-                                conn.execute(
-                                    "UPDATE quota_grants SET status='exhausted', updated_at=? WHERE id=?",
-                                    (ts, gid),
-                                )
-                                conn.commit()
-                            sec_left = db.seconds_until_pt_midnight(ts)
-                            return db.AccessDecision(
-                                allowed=False,
-                                status_code=429,
-                                error_type="grant_quota_exhausted",
-                                message=f"本轮中签的「{b_disp_map.get(g_bid, g_bid)}」额度已全部用完（{used_v} / {eff_limit}），可在下一锅开窗时前往门户重新申请。",
-                                retry_after=sec_left,
-                                bucket_id=bucket_id,
-                                used=used_v,
-                                limit=eff_limit,
-                                key_row=key_row,
-                                policy=policy,
-                            )
-
-                        self._inflight_grants[gid] = inflight_g + 1
-                        self._inflight[(subject_id, pt_day, bucket_id)] = (
-                            self._inflight.get((subject_id, pt_day, bucket_id), 0) + 1
+                grants = self.active_grants(conn, ts, did, include_paused=True)
+                g_row = next((g for g in grants if g["bucket_id"] == bucket_id), None)
+                if not grants:
+                    return AccessDecision(False, 403, "no_active_claim", "请前往门户申请抽签。",
+                                          bucket_id=bucket_id, key_row=key_row, policy=policy)
+                exhausted = self.exhausted_buckets(conn, ts)
+                if g_row is None:
+                    names = "、".join(b_disp_map.get(g["bucket_id"], g["bucket_id"]) for g in grants
+                                     if g["bucket_id"] not in exhausted)
+                    return AccessDecision(False, 403, "model_not_claimed",
+                        f"当前可用模型为「{names or '暂无'}」，无法调用「{model}」。",
+                        bucket_id=bucket_id, key_row=key_row, policy=policy)
+                if bucket_id in exhausted:
+                    return AccessDecision(False, 429, "upstream_daily_exhausted",
+                        "今日物理额度已耗尽，跨日饭票余额已保留。", retry_after=db.seconds_until_pt_midnight(ts),
+                        bucket_id=bucket_id, key_row=key_row, policy=policy)
+                gid = reserved_grant_id = g_row["id"]
+                g_bid = g_row["bucket_id"]
+                eff_limit = bucket_limit = self.eff_limit(g_row)
+                used_v = used_bucket = g_row["used_valid"]
+                inflight_g = self._get_gen_inflight_cost_locked(conn, gid, self.grant_key(g_row), g_row["grant_gen"])
+                rem_g = max(0, eff_limit-used_v-inflight_g)
+                if 0 < rem_g < reserve_cost:
+                    return AccessDecision(False, 429, "insufficient_grant_for_large_context",
+                        f"本次请求预计最多需要 {reserve_cost} 张饭票，当前剩余 {rem_g} 张，每票 {unit} Token。"
+                        "请缩短上下文或在客户端显式调低 max_tokens。",
+                        bucket_id=bucket_id, used=used_v, limit=eff_limit, key_row=key_row, policy=policy)
+                if used_v + inflight_g >= eff_limit:
+                    if inflight_g == 0 and used_v >= eff_limit:
+                        conn.execute(
+                            "UPDATE quota_grants SET status='exhausted', updated_at=? WHERE id=?",
+                            (ts, gid),
                         )
-                        self._inflight_total[(subject_id, pt_day)] = (
-                            self._inflight_total.get((subject_id, pt_day), 0) + 1
+                        conn.commit()
+                    sec_left = db.seconds_until_pt_midnight(ts)
+                    return db.AccessDecision(
+                        allowed=False,
+                        status_code=429,
+                        error_type="grant_quota_exhausted",
+                        message=f"本轮中签的「{b_disp_map.get(g_bid, g_bid)}」额度已全部用完（{used_v} / {eff_limit}），可在下一锅开窗时前往门户重新申请。",
+                        retry_after=sec_left,
+                        bucket_id=bucket_id,
+                        used=used_v,
+                        limit=eff_limit,
+                        key_row=key_row,
+                        policy=policy,
+                    )
+                if bucket_id in GOVERNED:
+                    # Existing grants can spend their own idle slots even when no new grants fit.
+                    reason = self._physical_supply(conn, bucket_id, ts).block_reason
+                    if reason:
+                        unavailable = reason == "snapshot_unavailable"
+                        return AccessDecision(False, 503 if unavailable else 429, reason,
+                            "上游容量快照暂不可用，请稍后重试。" if unavailable else "上游暂无可用物理额度，请稍后重试。",
+                            retry_after=5, bucket_id=bucket_id, key_row=key_row, policy=policy)
+                if junk_res is not None and junk_res.is_junk_strike:
+                    strikes = int(g_row["junk_strikes"] or 0) + 1
+                    self.peer.bump(conn, "quota_grant", gid, ts, a=0, b=1)
+                    if strikes >= db.JUNK_STRIKE_LIMIT:
+                        conn.execute(
+                            "UPDATE quota_grants SET junk_strikes=?, status='revoked_junk', audit_status='already_penalized_junk', updated_at=? WHERE id=?",
+                            (strikes, ts, gid),
                         )
-                        self._inflight_lifetime[key_row["id"]] = (
-                            self._inflight_lifetime.get(key_row["id"], 0) + 1
+                        new_stacks = self._apply_penalty_delta_locked(
+                            conn,
+                            discord_id=did,
+                            pt_date=pt_day,
+                            reason_code="junk_abuse",
+                            delta_stacks=2,
+                            snapshot=f"{pt_day} 持「{g_bid}」饭票期间连续 {strikes} 次触发无意义刷次数特征（{junk_res.reason}），当场作废剩余额度并叠加 2 层 DEBUFF",
+                            ts=ts,
                         )
-                        reserved_grant_id = gid
-                        used_bucket = used_v
-                        bucket_limit = eff_limit
-                    finally:
-                        conn.close()
-            else:
-                used_bucket = 0
-                bucket_limit = db.UNLIMITED
-                with self._lock:
-                    k = (subject_id, pt_day, bucket_id)
-                    self._inflight[k] = self._inflight.get(k, 0) + 1
-                    self._inflight_total[k[:2]] = self._inflight_total.get(k[:2], 0) + 1
-                    self._inflight_lifetime[key_row["id"]] = self._inflight_lifetime.get(key_row["id"], 0) + 1
-
-        reservation = db.QuotaReservation(
-            subject_id=subject_id,
-            pt_date=pt_day,
-            bucket_id=bucket_id,
-            key_row_id=key_row["id"],
-            key_id=key_row["key_id"],
-            key_name=key_row["name"],
-            discord_id=key_row.get("discord_id"),
-            save_payload=policy["save_payload"],
-            allow_web_search=bool(key_row.get("allow_web_search", True)),
-            allowed_account_tiers=list(policy["allowed_account_tiers"]),
-            model=model,
-            used_before=used_bucket,
-            limit=bucket_limit,
-            grant_id=reserved_grant_id,
-            client_ua=norm_ua_for_log,
-            client_ip=(client_ip or "")[:64],
-            ua_flagged=ua_flagged,
-        )
+                        conn.commit()
+                        return db.AccessDecision(
+                            allowed=False,
+                            status_code=403,
+                            error_type="junk_abuse_blocked",
+                            message=f"检测到连续发送无意义文本或异常参数恶意消耗额度（{junk_res.reason}），当前饭票已作废并叠加 2 层惩罚 DEBUFF（当前 {new_stacks} 层）。如有异议请前往门户提交申诉。",
+                            bucket_id=bucket_id,
+                            used=used_v,
+                            limit=eff_limit,
+                            key_row=key_row,
+                            policy=policy,
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE quota_grants SET junk_strikes=?, updated_at=? WHERE id=?",
+                            (strikes, ts, gid),
+                        )
+            reservation = QuotaReservation(
+                ticket_cost=reserve_cost, reserve_cost=reserve_cost, unit_tokens=unit,
+                est_input_tokens=est_tokens, grant_gen=g_row["grant_gen"] if g_row else 1,
+                lease_id=_lease_id or db.uuid.uuid4().hex, write_epoch=self.peer.current_write_epoch,
+                subject_id=subject_id,
+                pt_date=pt_day,
+                bucket_id=bucket_id,
+                key_row_id=key_row["id"],
+                key_id=key_row["key_id"],
+                key_name=key_row["name"],
+                discord_id=key_row.get("discord_id"),
+                save_payload=policy["save_payload"],
+                allow_web_search=bool(key_row.get("allow_web_search", True)),
+                allowed_account_tiers=list(policy["allowed_account_tiers"]),
+                model=model,
+                used_before=used_bucket,
+                limit=bucket_limit,
+                grant_id=reserved_grant_id,
+                client_ua=norm_ua_for_log,
+                client_ip=(client_ip or "")[:64],
+                ua_flagged=ua_flagged,
+            )
+            self._reserve_locked(conn, reservation, ts, output_limit, g_row, _origin)
         return db.AccessDecision(
             allowed=True,
             status_code=200,
@@ -410,97 +405,22 @@ class QuotaMixin:
             self._inflight_lifetime.pop(res.key_row_id, None)
 
         if res.grant_id is not None:
-            vg = self._inflight_grants.get(res.grant_id, 0) - 1
-            if vg > 0:
-                self._inflight_grants[res.grant_id] = vg
-            else:
-                self._inflight_grants.pop(res.grant_id, None)
+            key = (res.grant_id, res.grant_gen)
+            self._inflight_grants_by_gen[key] -= res.reserve_cost
+            if self._inflight_grants_by_gen[key] <= 0:
+                self._inflight_grants_by_gen.pop(key, None)
 
-    def commit_quota_slot(self, res: QuotaReservation | None) -> None:
-        """Commit 1 successful call to SQLite and release the in-flight reservation."""
-        if res is None:
-            return
-        now = db.time.time()
-        with self._lock:
-            if res.committed or res.released:
-                return
-            conn = None
-            try:
-                conn = self._connect()
-                for bid in (res.bucket_id, "__total__"):
-                    conn.execute(
-                        """
-                        INSERT INTO daily_usage (subject_id, pt_date, bucket_id, success_count, error_count, updated_at)
-                        VALUES (?, ?, ?, 1, 0, ?)
-                        ON CONFLICT(subject_id, pt_date, bucket_id)
-                        DO UPDATE SET success_count = success_count + 1, updated_at = excluded.updated_at
-                        """,
-                        (res.subject_id, res.pt_date, bid, now),
-                    )
-                    self.peer.bump(conn, "daily_usage", f"{res.subject_id}|{res.pt_date}|{bid}", now)
-                conn.execute(
-                    "UPDATE api_keys SET total_used=total_used+1, updated_at=COALESCE(?,updated_at) WHERE id=?",
-                    (None if self.peer.enabled else now, res.key_row_id),
-                )
-                if self.peer.enabled:
-                    key = conn.execute("SELECT key_id FROM api_keys WHERE id=?", (res.key_row_id,)).fetchone()
-                    if key:
-                        self.peer.bump(conn, "api_key_used", key[0], now)
-                if res.grant_id is not None:
-                    updated = conn.execute(
-                        """
-                        UPDATE quota_grants
-                        SET used_valid = used_valid + 1,
-                            returned_quota = CASE WHEN (status IN ('released','returned') OR status GLOB 'revoked_*') THEN MAX(0,returned_quota-1) ELSE returned_quota END,
-                            returned_eligible = CASE WHEN (status IN ('released','returned') OR status GLOB 'revoked_*') THEN MAX(0,returned_eligible-1) ELSE returned_eligible END,
-                            status = CASE
-                                WHEN status = 'active' AND (used_valid + 1) >= (granted_quota - returned_quota)
-                                THEN 'exhausted'
-                                ELSE status
-                            END,
-                            updated_at = ?
-                        WHERE id = ? AND (? OR (status IN ('released','returned') OR status GLOB 'revoked_*') OR used_valid < granted_quota - returned_quota)
-                        """,
-                        # A peer may have charged a call since this successful request was reserved.
-                        (now, res.grant_id, self.peer.enabled),
-                    )
-                    if updated.rowcount != 1:
-                        raise RuntimeError("Grant no longer has available quota")
-                    self.peer.bump(conn, "quota_grant", res.grant_id, now)
-                conn.commit()
-                res.committed = True
-            finally:
-                res.released = not res.committed
-                self._decrement_inflight_locked(res)
-                if conn is not None:
-                    conn.close()
+    def commit_quota_slot(self, res: QuotaReservation | None, *, total_tokens=0) -> None:
+        if res is not None and not (res.committed or res.released):
+            result = self.settle_lease(res.lease_id, "committed", forwarded=res.forwarded_to_upstream,
+                                       total_tokens=total_tokens)
+            res.apply_settlement(result)
 
-    def release_quota_slot(self, res: QuotaReservation | None, *, record_error: bool = False) -> None:
-        """Release an in-flight reservation without deducting quota (used on failure/cancel)."""
-        if res is None:
-            return
-        now = db.time.time()
-        with self._lock:
-            if res.committed or res.released:
-                return
-            res.released = True
-            self._decrement_inflight_locked(res)
-            if record_error:
-                conn = self._connect()
-                try:
-                    conn.execute(
-                        """
-                        INSERT INTO daily_usage (subject_id, pt_date, bucket_id, success_count, error_count, updated_at)
-                        VALUES (?, ?, ?, 0, 1, ?)
-                        ON CONFLICT(subject_id, pt_date, bucket_id)
-                        DO UPDATE SET error_count = error_count + 1, updated_at = excluded.updated_at
-                        """,
-                        (res.subject_id, res.pt_date, res.bucket_id, now),
-                    )
-                    self.peer.bump(conn, "daily_usage", f"{res.subject_id}|{res.pt_date}|{res.bucket_id}", now, a=0, b=1)
-                    conn.commit()
-                finally:
-                    conn.close()
+    def release_quota_slot(self, res: QuotaReservation | None, *, record_error=False, total_tokens=0) -> None:
+        if res is not None and not (res.committed or res.released):
+            result = self.settle_lease(res.lease_id, "released", forwarded=res.forwarded_to_upstream,
+                                       total_tokens=total_tokens, record_error=record_error)
+            res.apply_settlement(result)
 
     # ------------------------------------------------------------------ Quota Snapshot (for Portal /my & Admin)
 
@@ -510,7 +430,8 @@ class QuotaMixin:
         policy = self.resolve_effective_policy(key_row, now=ts)
         subject_id = policy["subject_id"]
         is_discord_lottery = not policy["is_admin"]
-        active_grant_row = None
+        grants = {}
+        paused = set()
         with self._lock:
             conn = self._connect()
             try:
@@ -520,10 +441,9 @@ class QuotaMixin:
                 ).fetchall()
                 used_map = {str(r["bucket_id"]): int(r["success_count"]) for r in rows}
                 if is_discord_lottery:
-                    active_grant_row = conn.execute(
-                        f"SELECT * FROM quota_grants WHERE discord_id=? AND {self._ACTIVE_GRANT} ORDER BY id DESC LIMIT 1",
-                        (str(key_row["discord_id"]), pt_day, ts),
-                    ).fetchone()
+                    paused = self.exhausted_buckets(conn, ts)
+                    for grant in self.active_grants(conn, ts, str(key_row["discord_id"]), include_paused=True):
+                        grants.setdefault(grant["bucket_id"], []).append(grant)
             finally:
                 conn.close()
 
@@ -532,13 +452,10 @@ class QuotaMixin:
             if not b.get("enabled", True):
                 continue
             bid = b["id"]
+            rows = grants.get(bid, [])
             if is_discord_lottery:
-                if active_grant_row is not None and str(active_grant_row["bucket_id"]) == bid:
-                    lim = max(0, int(active_grant_row["granted_quota"]) - int(active_grant_row["returned_quota"]))
-                    used = int(active_grant_row["used_valid"])
-                else:
-                    lim = 0
-                    used = used_map.get(bid, 0)
+                lim = sum(self.eff_limit(g) for g in rows)
+                used = sum(g["used_valid"] for g in rows) if rows else used_map.get(bid, 0)
             else:
                 lim = int(policy["bucket_limits"].get(bid, policy["fallback_bucket_limit"]))
                 used = used_map.get(bid, 0)
@@ -549,7 +466,9 @@ class QuotaMixin:
                     "limit": lim,
                     "used": used,
                     "remaining": db.UNLIMITED if lim == db.UNLIMITED else max(0, lim - used),
-                    "claimed": bool(active_grant_row is not None and str(active_grant_row["bucket_id"]) == bid) if is_discord_lottery else True,
+                    "claimed": bool(rows) if is_discord_lottery else True,
+                    "paused": bid in paused,
+                    "calls_valid": sum(g["calls_valid"] for g in rows),
                 }
             )
         total_used_today = used_map.get("__total__", sum(x["used"] for x in bucket_items))
@@ -566,7 +485,7 @@ class QuotaMixin:
             "daily_total_remaining": (
                 db.UNLIMITED
                 if total_limit_today == db.UNLIMITED
-                else max(0, total_limit_today - (active_grant_row["used_valid"] if active_grant_row else 0))
+                else sum(x["remaining"] for x in bucket_items if x["claimed"])
             ),
             "buckets": bucket_items,
             "lifetime_total_limit": db.UNLIMITED,

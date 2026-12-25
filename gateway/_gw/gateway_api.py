@@ -42,12 +42,15 @@ async def _lottery_background_loop() -> None:
                 with gw().contextlib.suppress(Exception):
                     store.peer.local_services = await gw().vps_monitor.check_services_health(
                         gw()._client, upstream_url=gw().UPSTREAM, mihomo_api_url=mihomo_mgr.mihomo_controller_url())
-        await gw().asyncio.sleep(5.0)
-        tick_n += 1
         try:
-            await gw().zy_db.get_store().peer.tick()
+            store = gw().zy_db.get_store()
+            if tick_n % 6 == 0:
+                await store.refresh_upstream_matrix(sync_caps=True)
+            await store.peer.tick()
         except Exception:
             pass
+        await gw().asyncio.sleep(5.0)
+        tick_n += 1
         if tick_n % 6 == 0 and gw()._client is not None:
             try:
                 await mihomo_mgr.maybe_run_sticky_failover(gw()._client, gw().zy_db.get_store())
@@ -76,6 +79,8 @@ async def _peer_files_changed(changed: set[str]) -> None:
 
 
 async def _startup() -> None:
+    store = gw().zy_db.get_store()
+    store.peer.start_boot()
     gw()._client = gw().httpx.AsyncClient(
         timeout=gw().httpx.Timeout(connect=15.0, read=None, write=120.0, pool=15.0),
         limits=gw().httpx.Limits(max_connections=300, max_keepalive_connections=80),
@@ -89,13 +94,11 @@ async def _startup() -> None:
     print("[gateway] quota loaded: %d keys" % qloaded, flush=True)
     tloaded = gw().token_store.load()
     print("[gateway] tokens loaded: %d keys" % tloaded, flush=True)
-    store = gw().zy_db.get_store()
     gw().app.state.peer = store.peer
     await gw().asyncio.to_thread(gw().vps_monitor.local_telemetry, store, sample=True)
     if store.peer.enabled:
         store.peer.on_files = gw()._peer_files_changed
         store.peer.start()
-    store.tick_lottery_and_audits()
     gw()._lottery_ticker_task = gw().asyncio.create_task(gw()._lottery_background_loop())
     print("[gateway] zy SQLite store & 4-window lottery ticker initialized", flush=True)
     topped = gw()._ensure_admin_unlimited_quota()
@@ -114,6 +117,7 @@ async def _shutdown() -> None:
         gw()._lottery_ticker_task = None
     if getattr(gw().app.state, "peer", None) is not None:
         await gw().app.state.peer.stop()
+        gw().app.state.peer.close_boot()
         gw().app.state.peer = None
     # 停机前强制落盘，别把最近 1 秒的日志丢了
     gw().log_store.save(force=True)

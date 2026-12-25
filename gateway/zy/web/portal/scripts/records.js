@@ -9,6 +9,7 @@ const REC_PROTOS = [['', '不限'], ['openai', 'OpenAI'], ['gemini', 'Gemini']];
 const REC_LOT_STATUS = {
   won: ['中签', 'b-ok'], lost: ['未中', 'b-dim'], pending: ['待开奖', 'b-warn'],
   cancelled: ['已取消', 'b-dim'], direct: ['直扣', 'b-info'],
+  expired_reclaimed: ['周期到点自动收回', 'b-dim'],
 };
 let _recSearchTimer = null;
 
@@ -259,9 +260,18 @@ function recRowHtml(r) {
   const meta = [];
   meta.push(`<span class="badge b-dim">${r.is_stream ? '流式' : '非流'}</span>`);
   if (r.is_cache) meta.push('<span class="badge b-info">缓存命中</span>');
+  if (r.ticket_cost != null) {
+    const cost = recNum(r.ticket_cost);
+    const est = recNum(r.est_input_tokens);
+    const estTip = [recNum(r.total_tokens) > 0 ? `真实总量 ${recNum(r.total_tokens).toLocaleString()} Tokens` : '',
+      est > 0 ? `估算输入 ${est.toLocaleString()} Tokens` : ''].filter(Boolean).join(' · ');
+    const tcCls = cost === 0 ? 'b-dim' : (cost === 1 ? 'b-ok' : 'b-warn');
+    const tcTxt = cost === 0 ? (r.ok ? '0 票 (未扣)' : '0 票 (免扣)') : `实际核销 ${cost} 票`;
+    meta.push(`<span class="badge ${tcCls} tnum" title="${escHtml(estTip)}">${escHtml(tcTxt)}</span>`);
+  }
   let detail = '';
   if (r.ok) {
-    detail = `<div class="rec-split"><div><span class="l">输入 Token</span><span class="v">${recNum(r.prompt_tokens).toLocaleString()}</span></div><div><span class="l">输出 Token</span><span class="v">${recNum(r.completion_tokens).toLocaleString()}</span></div></div>`;
+    detail = `<div class="rec-split"><div><span class="l">输入 Token</span><span class="v">${recNum(r.prompt_tokens).toLocaleString()}</span></div><div><span class="l">输出 Token</span><span class="v">${recNum(r.completion_tokens).toLocaleString()}</span></div>${recNum(r.total_tokens) > 0 ? `<div><span class="l">真实总 Token</span><span class="v">${recNum(r.total_tokens).toLocaleString()}</span></div>` : ''}</div>`;
   } else {
     const msg = [r.error_type, r.error_message].filter(Boolean).join(' · ') || '请求失败，未返回详细错误信息';
     detail = `<div class="rec-err" title="${escHtml(msg)}">${escHtml(msg)}</div>`;
@@ -292,6 +302,20 @@ function renderRecList() {
   ).join('');
   if (more) more.classList.toggle('hidden', recs.length < REC.limit);
 }
+const AUDIT_STATUS_MAP = {
+  pending: ['待审计', 'b-warn'],
+  audited: ['已审计', 'b-dim'],
+  exempt_upstream_exhausted: ['上游耗尽自动免责', 'b-ok'],
+  exempt_manual: ['人工票免责', 'b-ok'],
+  exempt_returned: ['退票免责', 'b-ok'],
+  exempt_easter_egg: ['彩蛋免责', 'b-ok'],
+  exempt_admin: ['管理员免责', 'b-ok'],
+  exempt_outage: ['故障免责', 'b-ok'],
+  exempt_retired: ['模型下线免责', 'b-ok'],
+  already_penalized_junk: ['水字已处罚', 'b-err'],
+  penalized: ['违规扣罚', 'b-err'],
+};
+
 function renderRecLottery() {
   const el = document.getElementById('recLotList');
   if (!el) return;
@@ -304,12 +328,22 @@ function renderRecLottery() {
     `<div class="rec-day"><div class="rec-day-head"><span>${escHtml(recDayLabel(g.key))}</span><span class="cnt">${g.items.length} 条</span></div><div class="rec-group">${g.items.map(it => {
       const st = REC_LOT_STATUS[it.status] || [escHtml(it.status || '未知'), 'b-dim'];
       const win = recNum(it.window_idx) > 0 ? `<span class="badge b-primary tnum">第 ${recNum(it.window_idx)} 锅</span>` : '<span class="badge b-primary">管理员直发</span>';
+      const aud = it.audit_status ? (AUDIT_STATUS_MAP[it.audit_status] || [escHtml(it.audit_status), 'b-dim']) : null;
+      const audBadge = aud ? `<span class="badge ${aud[1]}" style="margin-left:4px;">${aud[0]}</span>` : '';
+      const reclaimed = it.grant_status === 'expired_reclaimed' || it.status === 'expired_reclaimed';
+      const reclaimBadge = reclaimed && it.status !== 'expired_reclaimed'
+        ? `<span class="badge ${REC_LOT_STATUS.expired_reclaimed[1]}">${REC_LOT_STATUS.expired_reclaimed[0]}</span>` : '';
+      const hasReclaimQ = reclaimed && it.reclaimed_quota != null;
+      const returnText = hasReclaimQ ? `${recNum(it.returned_quota)} / ${recNum(it.reclaimed_quota)}`
+        : `${recNum(it.returned_quota)}${reclaimed ? '（到点已收回）' : ''}`;
+      const callsValid = recNum(it.calls_valid != null ? it.calls_valid : it.used_valid);
       return `<div class="rec-row">
-        <div class="rec-top">${win}<span class="rec-model" title="${escHtml(it.bucket_id)}">${escHtml(it.bucket_id || '未知模型池')}</span><span class="badge ${st[1]}">${st[0]}</span></div>
+        <div class="rec-top">${win}<span class="rec-model" title="${escHtml(it.bucket_id)}">${escHtml(it.bucket_id || '未知模型池')}</span>${reclaimed ? '' : audBadge}<span class="badge ${st[1]}">${st[0]}</span></div>
+        ${reclaimed ? `<div class="rec-meta">${reclaimBadge}${audBadge}</div>` : ''}
         <div class="rec-split">
           <div><span class="l">申请 / 获批</span><span class="v">${recNum(it.requested_quota)} / ${recNum(it.granted_quota)}</span></div>
-          <div><span class="l">有效使用</span><span class="v">${recNum(it.used_valid)}</span></div>
-          <div><span class="l">退回</span><span class="v">${recNum(it.returned_quota)}</span></div>
+          <div><span class="l">有效调用 / 核销</span><span class="v">${callsValid} 次 / ${recNum(it.used_valid)} 票</span></div>
+          <div><span class="l">${hasReclaimQ ? '退回 / 收回' : '退回'}</span><span class="v">${returnText}</span></div>
         </div>
         <div class="rec-foot">${escHtml(it.bjt_date || it.pt_date || '')}${recNum(it.updated_at) ? ' · 更新于 ' + recClock(it.updated_at) : ''}</div>
       </div>`;

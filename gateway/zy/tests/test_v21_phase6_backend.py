@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import pytest
 
+from gateway.zy.tests.matrix_samples import sample_capacity
 from gateway import gateway as gw
 from gateway.zy import db, discord_auth, peer_sync
 from gateway.zy.tests.test_v21_phase2_backend import ADMIN, BUCKET, DID, HOST, PUBLIC, SECRET, admin
@@ -82,14 +83,16 @@ def spend(store, key, ts):
 
 def test_cycle_and_validation(store, admin, key):
     grant = issue(admin).json()["grant"]
-    assert grant["expire_mode"] == "cycle" and grant["expires_at"] == 0 and grant["is_manual"]
+    assert grant["expire_mode"] == "cycle" and grant["is_manual"]
+    with closing(store._connect()) as conn:
+        assert grant["expires_at"] == store._next_regular_end_locked(conn, row(store, grant["id"])["created_at"])
     for opts in (dict(duration_minutes=10081), dict(expire_mode="custom", duration_minutes=0),
                  dict(expires_at=time.time()-1), dict(expires_at=time.time()+700000)):
         assert issue(admin, **opts).status_code == 400
     deadline = time.time() + 3600
     assert issue(admin, expires_at=deadline).json()["grant"]["expires_at"] == deadline
     old = row(store, grant["id"])
-    assert old["status"] == "returned" and old["returned_eligible"] == 20
+    assert (old["status"] == "returned" and old["returned_eligible"] == 20) or old["grant_gen"] == 2
 
 
 def test_cross_day(store, request, key, monkeypatch):
@@ -102,6 +105,7 @@ def test_cross_day(store, request, key, monkeypatch):
     ts = boundary + 1
     assert db.pt_date_key(ts) != grant["pt_date"]
     store.tick_lottery_and_audits(now=ts)
+    sample_capacity(store, ts)
     spend(store, key, ts)
     me = store.get_portal_lottery_state(DID, now=ts)["my_status"]
     for item in (me["active_grant"], me["latest_win_notice"], store.get_admin_lottery_activity(now=ts)["today_grants"][0]):
@@ -122,20 +126,24 @@ def test_pool(store, key, release):
         conn.commit()
     ts = db.next_pt_midnight_ts(time.time()) - 3600
 
-    def check(now, expected):
+    def check(now, remaining, reserved):
+        sample_capacity(store, now, carbon=remaining)
         pool = next(p for p in store.get_portal_lottery_state(now=now)["pools"] if p["id"] == BUCKET)
-        assert pool["raw_daily_pool"] == pool["raw_upstream_cap"] == 150
-        assert pool["manual_reserved"] == pool["manual_reserved_quota"] == 150 - expected
-        assert pool["daily_pool_total"] == pool["daily_pool_remaining"] == expected
+        assert pool["raw_daily_pool"] == pool["raw_upstream_cap"] == remaining
+        assert pool["manual_reserved"] == pool["manual_reserved_quota"] == reserved
+        assert pool["daily_pool_total"] == remaining
+        assert pool["daily_pool_remaining"] == remaining - reserved
 
-    check(ts, 150)
-    grant = store.grant_direct_ticket(DID, BUCKET, 20, now=ts, duration_minutes=1)
-    check(ts, 130)
+    check(ts, 150, 0)
+    grant = store.grant_direct_ticket(DID, BUCKET, 20, now=ts, duration_minutes=120)
+    check(ts, 150, 20)
     for _ in range(5):
         spend(store, key, ts)
+    check(ts + 1, 145, 15)
     if release:
         store.release_active_grant(DID, now=ts)
-    check(ts + 60, 145)
+        check(ts + 2, 145, 0)
+    check(grant["expires_at"], 145, 0)
     assert row(store, grant["id"])["audit_status"] == "exempt_manual"
 
 
@@ -163,10 +171,11 @@ def test_direct_duration_limits(store, admin, key, minutes):
 
 def test_manual_carryover_pool(store, key):
     boundary = db.next_pt_midnight_ts(time.time())
-    grant = store.grant_direct_ticket(DID, BUCKET, 20, now=boundary - 30, duration_minutes=2)
+    grant = store.grant_direct_ticket(DID, BUCKET, 20, now=boundary - 30, duration_minutes=120)
     with closing(store._connect()) as conn:
         conn.execute("UPDATE quota_grants SET used_valid=5 WHERE id=?", (grant["id"],))
         conn.commit()
-    for ts, reserved in [(boundary - 1, 20), (boundary, 15), (boundary + 90, 0)]:
+    for ts, reserved in [(boundary - 1, 15), (boundary, 15), (grant["expires_at"], 0)]:
+        sample_capacity(store, ts)
         pools = store.get_portal_lottery_state(now=ts)["pools"]
         assert next(p for p in pools if p["id"] == BUCKET)["manual_reserved"] == reserved

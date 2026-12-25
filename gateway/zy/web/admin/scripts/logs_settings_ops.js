@@ -404,18 +404,29 @@ function renderLogsTableHtml(items, emptyMsg) {
   const rows = (Array.isArray(items) ? items : []).map(l => {
     const ok = logsIsOk(l.status_code);
     const err = !ok && l.error_message ? ` title="${escAttr(admScrubText(l.error_message))}"` : '';
+    let costHtml = '<span class="muted">--</span>';
+    if (l.ticket_cost != null) {
+      const tc = Number(l.ticket_cost) || 0;
+      const estIn = Number(l.est_input_tokens) || 0;
+      const totTk = Number(l.total_tokens) || 0;
+      const tips = [`实际核销 ${tc} 票`];
+      if (totTk > 0) tips.push(`真实总量 ${totTk.toLocaleString()} Tokens`);
+      if (estIn > 0) tips.push(`估算输入 ${estIn.toLocaleString()} Tokens`);
+      costHtml = `<span class="badge ${tc > 0 ? 'b-primary' : 'b-dim'} tnum" title="${escAttr(tips.join(' · '))}">${tc} 票</span>`;
+    }
     return `<tr>
       <td class="tc muted nowrap tnum">${escAttr(fmtBjtTs(l.ts))}</td>
       <td class="tc">${logsMemberCell(l)}</td>
       <td class="tc nowrap"><span class="mono">${escAttr(l.model || l.bucket_id || '--')}</span></td>
       <td class="tc nowrap"><span class="badge ${ok ? 'b-ok' : 'b-err'}"${err}>${escAttr(l.status_code)}</span></td>
+      <td class="tc nowrap">${costHtml}</td>
       <td class="tc nowrap tnum">${Math.round(Number(l.duration_ms) || 0)} ms</td>
       <td class="tc nowrap tnum">${Number(l.total_tokens) || 0}</td>
     </tr>`;
   }).join('');
-  return '<colgroup><col style="width:18%" /><col style="width:20%" /><col /><col style="width:10%" /><col style="width:12%" /><col style="width:12%" /></colgroup>' +
-    '<thead><tr><th class="tc">时间</th><th class="tc">成员</th><th class="tc">模型</th><th class="tc">状态</th><th class="tc">耗时</th><th class="tc">Tokens</th></tr></thead><tbody>' +
-    (rows || `<tr><td colspan="6" class="muted tc">${escAttr(emptyMsg || '暂无调用记录')}</td></tr>`) + '</tbody>';
+  return '<colgroup><col style="width:16%" /><col style="width:18%" /><col /><col style="width:9%" /><col style="width:9%" /><col style="width:11%" /><col style="width:11%" /></colgroup>' +
+    '<thead><tr><th class="tc">时间</th><th class="tc">成员</th><th class="tc">模型</th><th class="tc">状态</th><th class="tc">核销</th><th class="tc">耗时</th><th class="tc">Tokens</th></tr></thead><tbody>' +
+    (rows || `<tr><td colspan="7" class="muted tc">${escAttr(emptyMsg || '暂无调用记录')}</td></tr>`) + '</tbody>';
 }
 function logsSyncFilterSummary() {
   const el = document.getElementById('logsFilterSummary');
@@ -567,14 +578,58 @@ async function clearAllLogs() {
 }
 
 /* ==================== 4. 站点设置：标语 + 闭站 + 图文情绪公告编辑器 ==================== */
-const DEFAULT_MAINT_MSG = '雲妈小锅饭当前处于技术性闭站维护与号池调优中，期间暂停摇号与社区调用（已中签未用额度自动豁免违规审计），整备完成后重新开锅！';
+const DEFAULT_MAINT_MSG = '雲猫小锅饭当前处于技术性闭站维护与号池调优中，期间暂停摇号与社区调用（已中签未用额度自动豁免违规审计），整备完成后重新开锅！';
 /* site_announcement 已由图文公告编辑器接管；循环只读取页面上存在的元素 */
 const SETTINGS_KEYS = [
   'site_title', 'public_base_url', 'discord_client_id', 'discord_allowed_guild_ids',
   'discord_guild_name', 'discord_redirect_uri',
   'global_save_payload', 'gate_subtitle',
   'site_maintenance_closed', 'site_maintenance_message',
+  'carbon_ticket_tokens', 'carbon_hard_max', 'neon_pro_ticket_tokens', 'neon_pro_hard_max',
 ];
+/* 资源当量票：单票总 Token 当量须落在物理单次基准内，且小于单次输入硬上限 */
+const TICKET_UNIT_MIN = 10000;
+const TICKET_UNIT_RULES = [
+  { prefix: 'carbon', label: 'Carbon (4C)', unit: 80000, unitMax: 133333, hard: 120000 },
+  { prefix: 'neon_pro', label: 'Neon & Pro', unit: 100000, unitMax: 150000, hard: 200000 },
+];
+function ticketUnitInput(prefix, kind) {
+  return document.getElementById(`set_${prefix}_${kind}`);
+}
+/* 空值取默认；非正整数返回 null */
+function readTicketUnitField(prefix, kind, def) {
+  const el = ticketUnitInput(prefix, kind);
+  const v = String((el && el.value) || '').trim();
+  if (!v) return def;
+  if (!/^[1-9]\d*$/.test(v)) return null;
+  const n = Number(v);
+  return Number.isSafeInteger(n) && n <= 2147483647 ? n : null;
+}
+function readTicketUnitRule(rule) {
+  const unit = readTicketUnitField(rule.prefix, 'ticket_tokens', rule.unit);
+  const hard = readTicketUnitField(rule.prefix, 'hard_max', rule.hard);
+  let error = '';
+  if (unit === null || unit < TICKET_UNIT_MIN || unit > rule.unitMax) {
+    error = `${rule.label} 单票当量须为 ${TICKET_UNIT_MIN.toLocaleString()} ~ ${rule.unitMax.toLocaleString()} 的整数`;
+  } else if (hard === null) {
+    error = `${rule.label} 输入硬上限须为正整数`;
+  } else if (unit >= hard) {
+    error = `${rule.label} 单票当量须小于输入硬上限`;
+  }
+  return { unit, hard, error };
+}
+function syncTicketUnitUi() {
+  const box = document.getElementById('ticketUnitLadder');
+  if (!box) return;
+  box.innerHTML = TICKET_UNIT_RULES.map(rule => {
+    const r = readTicketUnitRule(rule);
+    const el = ticketUnitInput(rule.prefix, 'ticket_tokens');
+    if (el) el.setAttribute('aria-invalid', r.error ? 'true' : 'false');
+    if (r.error) return `<div style="color:var(--err);">${escAttr(r.error)}</div>`;
+    const step = n => (r.unit * n).toLocaleString();
+    return `<div>${escAttr(rule.label)} 核销：总量 &le; ${step(1)} 扣 1 票 · &le; ${step(2)} 扣 2 票 · &le; ${step(3)} 扣 3 票，依此类推</div>`;
+  }).join('');
+}
 const ANN_MAX_ITEMS = 12;
 const ANN_MAX_TEXT = 500;
 const ANN_MAX_TAGLINE = 120;
@@ -932,6 +987,13 @@ async function loadSettingsTab() {
       const el = document.getElementById('set_' + k);
       if (el && s[k] !== undefined) el.value = s[k];
     }
+    TICKET_UNIT_RULES.forEach(rule => {
+      [['ticket_tokens', rule.unit], ['hard_max', rule.hard]].forEach(([kind, def]) => {
+        const el = ticketUnitInput(rule.prefix, kind);
+        if (el && !String(el.value || '').trim()) el.value = String(def);
+      });
+    });
+    syncTicketUnitUi();
     const msgEl = document.getElementById('set_site_maintenance_message');
     if (msgEl && !String(msgEl.value || '').trim()) msgEl.value = DEFAULT_MAINT_MSG;
     const tag = document.getElementById('set_site_tagline');
@@ -948,6 +1010,15 @@ async function loadSettingsTab() {
 }
 async function saveSettings() {
   if (!SETTINGS_LOADED) { toast('站点设置尚未加载成功，请先刷新后再保存'); return; }
+  for (const rule of TICKET_UNIT_RULES) {
+    const r = readTicketUnitRule(rule);
+    if (r.error) { syncTicketUnitUi(); toast(r.error); return; }
+    [['ticket_tokens', r.unit], ['hard_max', r.hard]].forEach(([kind, val]) => {
+      const el = ticketUnitInput(rule.prefix, kind);
+      if (el) el.value = String(val);
+    });
+  }
+  syncTicketUnitUi();
   const payload = {};
   for (const k of SETTINGS_KEYS) {
     const el = document.getElementById('set_' + k);

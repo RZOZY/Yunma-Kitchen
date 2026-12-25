@@ -198,8 +198,7 @@ _stats = {
 _lottery_ticker_task: asyncio.Task[None] | None = None
 
 _GEMINI_GEN_RE = re.compile(
-    r"^v1beta/models/([^/:]+):(generateContent|streamGenerateContent)$",
-    re.IGNORECASE,
+    r"^(?:v1/)?v1beta/(.+):(generateContent|streamGenerateContent)$",
 )
 _CN_ERROR_HINTS = [
     ("high demand", "上游模型繁忙，请稍后重试"),

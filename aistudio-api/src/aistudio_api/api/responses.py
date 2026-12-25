@@ -38,15 +38,18 @@ def to_gemini_usage_metadata(
     if not isinstance(completion_details, dict):
         completion_details = {}
     reasoning_tokens = _coerce_usage_int(completion_details.get("reasoning_tokens"))
-    visible_tokens = _coerce_usage_int(completion_details.get("visible_tokens"))
-    completion_tokens = _coerce_usage_int(usage.get("completion_tokens"))
-    if completion_tokens == 0:
-        completion_tokens = visible_tokens + reasoning_tokens
-    candidates_tokens = completion_tokens
+    visible_tokens = (
+        _coerce_usage_int(completion_details.get("visible_tokens"))
+        if completion_details.get("visible_tokens") is not None
+        else max(0, _coerce_usage_int(usage.get("completion_tokens")) - reasoning_tokens)
+    )
+    candidates_tokens = visible_tokens
+    completion_tokens = visible_tokens + reasoning_tokens
     prompt_tokens = _coerce_usage_int(usage.get("prompt_tokens"))
-    total_tokens = _coerce_usage_int(usage.get("total_tokens"))
-    if total_tokens == 0 and (prompt_tokens or candidates_tokens):
-        total_tokens = prompt_tokens + candidates_tokens
+    raw_total = _coerce_usage_int(usage.get("upstream_total_tokens")) or _coerce_usage_int(
+        usage.get("total_tokens")
+    )
+    total_tokens = max(raw_total, prompt_tokens + completion_tokens)
     raw_cached = usage.get("cached_tokens")
     cached_tokens = (
         _coerce_usage_int(raw_cached)

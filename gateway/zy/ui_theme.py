@@ -1,4 +1,4 @@
-"""Shared GGGateway-inspired minimalist pale-teal (淡蓝绿) design tokens, 雲妈 Black Cat artwork, & 2-mode theme widget.
+"""Shared GGGateway-inspired minimalist pale-teal (淡蓝绿) design tokens, 雲猫 Black Cat artwork, & 2-mode theme widget.
 
 Follows Ponytail full-mode discipline:
 - Zero external CSS/JS frameworks, external images, or build steps.
@@ -297,7 +297,7 @@ THEME_SHARED_CSS = """
   html[data-theme-mode="dark"] .theme-seg button[aria-pressed="true"] { background: var(--surface-highest); }
   .theme-seg svg { width: 13px; height: 13px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
 
-  /* 雲妈 Black Cat Mascot Brand Mark */
+  /* 雲猫 Black Cat Mascot Brand Mark */
   .brand-cat {
     width: 38px; height: 38px; border-radius: 12px;
     background: linear-gradient(145deg, var(--primary-soft), var(--surface-high));
@@ -725,7 +725,7 @@ LOGIN_ZY_HTML = (
 <meta name="mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-status-bar-style" content="default" />
 <meta name="theme-color" content="#eef7f4" />
-<title>登录控制台 · 雲妈小锅饭</title>
+<title>登录控制台 · 雲猫小锅饭</title>
 __FAVICON_LINK_HTML__
 __THEME_BOOT_SCRIPT__
 <style>
@@ -808,7 +808,7 @@ __THEME_SHARED_CSS__
 <div class="login-card glass-surface liquid-card">
   <div class="login-top">
     <div class="guard-pad">__GUARD_CAT_SVG__</div>
-    <h1>雲妈小锅饭</h1>
+    <h1>雲猫小锅饭</h1>
     <p class="sub" id="subTitle">黑猫看锅中 · 验证管理员身份进入后台</p>
   </div>
 

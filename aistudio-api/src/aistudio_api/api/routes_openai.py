@@ -45,7 +45,7 @@ from aistudio_api.application.output_policy import apply_output_policy
 from aistudio_api.infrastructure.gateway.client import AIStudioClient
 from aistudio_api.infrastructure.utils.logger import get_logger
 
-from .dependencies import _extract_request_token, get_client, get_runtime_state
+from .dependencies import _extract_request_token, get_client, get_runtime_state, trusted_caller
 from .schemas import GeminiGenerateContentRequest
 from .state import RuntimeState
 
@@ -265,6 +265,7 @@ async def chat_completions(
     if orig_model != body.get("model"):
         body = {**body, "model": orig_model}
     req_api_key = _extract_request_token(request)
+    is_admin, discord_id = trusted_caller(request)
     stream = bool(body.get("stream"))
     _, is_cache_model = response_cache.split_cache_model(orig_model)
     if is_cache_model:
@@ -315,8 +316,8 @@ async def chat_completions(
             real_model,
             upstream=matched_upstream,
             upstream_prefix=up_prefix,
-            caller_discord_id=request.headers.get("x-egg-discord-id") or "",
-            caller_is_admin=(request.headers.get("x-egg-is-admin") == "1"),
+            caller_discord_id=discord_id,
+            caller_is_admin=is_admin,
         )
         if is_segmented and segmented_injected:
             return await _wrap_segmented_response(resp, orig_model, stream)
@@ -342,21 +343,15 @@ async def chat_completions(
     if real_model != model:
         logger.debug("模型别名: %s → %s（抗截断=%s）", model, real_model, mode)
 
-    from aistudio_api.application.gggateway_catalog import (
-        clamp_thinking_level,
-        parse_model_name,
-    )
-    from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
+    from aistudio_api.application.gggateway_catalog import parse_model_name
 
     parsed_gg = parse_model_name(real_model)
     response_model_name = orig_model or real_model
     if parsed_gg is not None:
         model = parsed_gg.upstream_model
         if parsed_gg.thinking_level is not None:
-            disc_info = model_discovery.get_cached_model_info(model)
-            clamped_lv = clamp_thinking_level(parsed_gg.thinking_level, model, disc_info) or parsed_gg.thinking_level
             gen_cfg = dict(gemini_payload.get("generationConfig") or {})
-            gen_cfg["thinkingConfig"] = {"thinkingLevel": clamped_lv}
+            gen_cfg["thinkingConfig"] = {"thinkingLevel": parsed_gg.thinking_level}
             gemini_payload["generationConfig"] = gen_cfg
     else:
         model = real_model
@@ -384,7 +379,7 @@ async def chat_completions(
         # 重试与切号预算由 _do_generate_content 内部统一控制，外层不再二次套循环放大。
         try:
             req = GeminiGenerateContentRequest.model_validate(gemini_payload)
-            res = await _do_generate_content(model_path, req, client)
+            res = await _do_generate_content(model_path, req, client, is_admin=is_admin)
             payload = res.model_dump(by_alias=True, exclude_none=True)
             if transport_name:
                 payload = restore_transport_response(payload, transport_name)
@@ -419,7 +414,7 @@ async def chat_completions(
     try:
         req = GeminiGenerateContentRequest.model_validate(gemini_payload)
         response = await handle_gemini_generate_content(
-            model_path, req, client, stream=True
+            model_path, req, client, stream=True, is_admin=is_admin
         )
     except Exception as exc:  # noqa: BLE001
         code, msg, err_type = _as_message(exc)
@@ -566,8 +561,7 @@ async def list_models(
             }
         )
     seen = {item["id"] for item in items}
-    is_admin_caller = request.headers.get("x-egg-is-admin") == "1"
-    caller_did = (request.headers.get("x-egg-discord-id") or "").strip()
+    is_admin_caller, caller_did = trusted_caller(request)
     for up, moon_id in await moon_upstream.fetch_all_prefixed_models():
         if not moon_upstream.is_caller_allowed(
             up,

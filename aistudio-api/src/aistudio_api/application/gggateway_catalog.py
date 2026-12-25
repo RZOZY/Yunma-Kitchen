@@ -225,6 +225,15 @@ def parse_model_name(raw_name: str | None) -> ParsedGGModel | None:
     orig = name
     thinking_level: str | None = None
     lower_name = name.lower()
+    # Extended effort labels only apply to the three known pools.
+    base = lower_name.removeprefix("pg-")
+    for pool in APPROVED_UPSTREAM_MODELS:
+        if base.startswith(pool + "-"):
+            effort = base[len(pool) + 1:].replace("-", "_")
+            if effort in {"off", "none", "disabled", "0"}:
+                return ParsedGGModel(orig, pool, f"pg-{pool}", "OFF")
+            if effort in {"extra_high", "x_high", "xhigh", "xxhigh", "ultra", "max"} or effort.isdecimal():
+                return ParsedGGModel(orig, pool, f"pg-{pool}", effort.upper())
     for suffix, lv in THINKING_SUFFIXES:
         if lower_name.endswith(suffix):
             thinking_level = lv

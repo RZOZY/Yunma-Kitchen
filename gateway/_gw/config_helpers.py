@@ -29,9 +29,22 @@ def _upstream_admin_token() -> str:
     ).strip()
 
 
-def _upstream_headers(headers: dict[str, str]) -> dict[str, str]:
-    out = dict(headers)
+def _upstream_headers(headers: dict[str, str], *, method="GET", target_path="/v1/models",
+                      discord_id="", is_admin=False) -> dict[str, str]:
+    import hashlib
+    import hmac
+
+    out = {k: v for k, v in headers.items() if not k.lower().startswith(("x-egg-", "x-relay-"))}
+    # Even unsigned requests must never look like direct password authentication.
     out["X-Relay-Source"] = "sumo-gateway"
+    secret = gw().os.getenv("EGG_INTERNAL_RELAY_SECRET", "").strip() or _upstream_admin_token()
+    if secret:
+        ts, bit = str(int(gw().time.time())), str(int(bool(is_admin)))
+        payload = f"{ts}\n{bit}\n{discord_id}\n{method.upper()}\n{target_path}"
+        out["X-Egg-Discord-Id"] = discord_id
+        out["X-Egg-Is-Admin"] = bit
+        out["X-Egg-Relay-Ts"] = ts
+        out["X-Egg-Relay-Sig"] = hmac.new(secret.encode(), payload.encode(), hashlib.sha256).hexdigest()
     if gw().UPSTREAM_API_KEY:
         for k in list(out.keys()):
             if k.lower() in ("authorization", "x-api-key", "x-goog-api-key"):
@@ -151,7 +164,8 @@ def _parse_gemini_route(normalized: str) -> tuple[bool, bool, str]:
     m = gw()._GEMINI_GEN_RE.match(normalized)
     if not m:
         return False, False, ""
-    model_name = m.group(1).strip()
+    match = gw().re.fullmatch(r"models/([^/:]+)", m.group(1))
+    model_name = match.group(1).strip() if match else ""
     action = m.group(2).lower()
     return True, action == "streamgeneratecontent", model_name
 

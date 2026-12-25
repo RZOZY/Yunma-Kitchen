@@ -188,11 +188,8 @@ async def list_models(request: Request) -> Response:
         return gw()._oa_error(401, message, reason)
 
     url = gw()._target("v1/models", request)
-    headers = gw()._upstream_headers(gw()._fwd_headers(request))
-    if _zpolicy["is_admin"]:
-        headers["X-Egg-Is-Admin"] = "1"
-    if _zkey is not None and _zkey.get("discord_id"):
-        headers["X-Egg-Discord-Id"] = str(_zkey["discord_id"])
+    headers = gw()._upstream_headers(gw()._fwd_headers(request), target_path=httpx.URL(url).path,
+                                     discord_id=str(_zkey["discord_id"]), is_admin=_zpolicy["is_admin"])
     try:
         resp = await gw()._client.request("GET", url, headers=headers)
     except Exception as exc:  # noqa: BLE001
@@ -347,18 +344,32 @@ async def _serve_quota_query_model(
 
 
 def _has_output(payload: bytes) -> bool:
+    """Recognize generated parts only. Signatures, role, finish and usage are metadata."""
     if not payload.strip() or gw().cache_store.extract_error(payload):
         return False
-    if gw()._stream_outcome(payload)["kind"] == "ok":
-        return True
-    # Native Gemini responses carry candidates instead of OpenAI choices.
-    for line in (payload.splitlines() if payload.lstrip().startswith(b"data:") else [payload]):
+    def meaningful(part):
+        if not isinstance(part, dict):
+            return False
+        for key in ("text", "content", "reasoning_content", "reasoning", "thinking"):
+            value = part.get(key)
+            if isinstance(value, str) and value.strip():
+                return True
+            if isinstance(value, list) and any(meaningful(p) for p in value):
+                return True
+        return any(part.get(k) for k in (
+            "tool_calls", "function_call", "functionCall", "inlineData", "inline_data",
+            "executableCode", "executable_code", "codeExecutionResult", "code_execution_result",
+            "audio", "image_url", "images"))
+    lines = payload.splitlines() if payload.lstrip().startswith((b"data:", b":", b"event:")) else [payload]
+    for line in lines:
         try:
             obj = gw().json.loads(line.removeprefix(b"data:").strip())
+            for choice in obj.get("choices", []):
+                if meaningful(choice.get("delta") or choice.get("message") or choice):
+                    return True
             for candidate in obj.get("candidates", []):
-                for part in candidate.get("content", {}).get("parts", []):
-                    if part.get("text") or part.get("functionCall") or part.get("inlineData"):
-                        return True
+                if any(meaningful(part) for part in candidate.get("content", {}).get("parts", [])):
+                    return True
         except (ValueError, TypeError, AttributeError):
             continue
     return False

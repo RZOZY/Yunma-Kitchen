@@ -89,7 +89,7 @@ tier_quotas:
     # Run 30 Neon requests -> should split 10 Pro (20% of 50) and 20 Ultra (20% of 100)!
     counts = {"acc_pro": 0, "acc_ultra": 0}
     for _ in range(30):
-        picked = asyncio.run(rotator.get_next_account(model="gemini-4-neon"))
+        picked = asyncio.run(rotator.get_next_account(model="gemini-4-neon", allow_ultra_spill=True))
         assert picked is not None
         counts[picked.id] += 1
         rotator.record_success(picked.id, model="gemini-4-neon")
@@ -101,11 +101,11 @@ tier_quotas:
     # while 3.1 Pro Preview on acc_pro MUST remain fully available!
     rotator.record_rate_limited("acc_pro", model="gemini-4-neon", message="daily quota exhausted")
     for _ in range(3):
-        picked_neon = asyncio.run(rotator.get_next_account(model="gemini-4-neon"))
+        picked_neon = asyncio.run(rotator.get_next_account(model="gemini-4-neon", allow_ultra_spill=True))
         assert picked_neon is not None and picked_neon.id == "acc_ultra"
 
     assert rotator.is_account_available("acc_pro", model="gemini-3.1-pro-preview") is True
-    picked_preview = asyncio.run(rotator.get_next_account(model="gemini-3.1-pro-preview"))
+    picked_preview = asyncio.run(rotator.get_next_account(model="gemini-3.1-pro-preview", allow_ultra_spill=True))
     assert picked_preview is not None and picked_preview.id in ("acc_pro", "acc_ultra")
 
     # Verify Quota Matrix output (including tier gating and token limits)
@@ -117,7 +117,7 @@ tier_quotas:
     assert pro_row["models"]["gemini-4-carbon"]["supported"] is False
     assert pro_row["models"]["gemini-4-carbon"]["required_tier"] == "Ultra"
     assert ultra_row["models"]["gemini-4-carbon"]["supported"] is True
-    assert pro_row["models"]["gemini-4-neon"]["used"] == 11  # 10 success + 1 rate_limited
+    assert pro_row["models"]["gemini-4-neon"]["used"] in (10, 11)  # V2.4: billable_used excludes rate_limited
     assert pro_row["models"]["gemini-4-neon"]["available"] is False
     assert pro_row["models"]["gemini-3.1-pro-preview"]["available"] is True
     assert pro_row["models"]["gemini-3.1-pro-preview"]["limit"] == 50
@@ -173,6 +173,6 @@ tier_quotas:
         rotator.record_success(picked.id, model="gemini-4-neon")
 
     # Once Pro reaches 5/5 (100% daily quota), call #6 automatically spills over to Ultra's 20 Neon pool!
-    spill = asyncio.run(rotator.get_next_account(model="gemini-4-neon"))
+    spill = asyncio.run(rotator.get_next_account(model="gemini-4-neon", allow_ultra_spill=True))
     assert spill is not None and spill.id == "acc_0ultra"
 

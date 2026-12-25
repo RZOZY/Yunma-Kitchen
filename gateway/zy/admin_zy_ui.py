@@ -1,4 +1,4 @@
-"""雲妈小锅饭 Unified Admin Console UI (GGGateway Accounts/Dashboard minimalist pale-teal style + 2-mode theme).
+"""雲猫小锅饭 Unified Admin Console UI (GGGateway Accounts/Dashboard minimalist pale-teal style + 2-mode theme).
 
 Design principles:
 - Single unified console (absorbs independent upstreams CRUD; eliminates split-brain dual admin UI).

@@ -10,7 +10,8 @@ import re
 import time
 from asyncio import get_running_loop, timeout, timeout_at
 from collections.abc import AsyncGenerator, Callable
-from contextlib import aclosing
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
@@ -45,12 +46,17 @@ from aistudio_api.application.account_orchestrator import (
     try_switch_account,
 )
 from aistudio_api.application.account_rotator import (
+    get_pacific_date_key,
     is_daily_quota_message,
     parse_quota_reset_seconds,
 )
 from aistudio_api.application.chat_service import (
     NormalizedGeminiRequest,
     normalize_gemini_request,
+)
+from aistudio_api.application.token_estimator import (
+    estimate_normalized_input_tokens,
+    merge_or_estimate_usage,
 )
 from aistudio_api.domain.errors import (
     AccountRestrictedError,
@@ -62,6 +68,7 @@ from aistudio_api.domain.errors import (
     SessionExpiredError,
     StaleSessionError,
     TransportError,
+    UltraBusyYieldToProError,
     UsageLimitExceeded,
     is_account_verification_required_payload,
     is_model_unlocked_error_payload,
@@ -76,6 +83,7 @@ from aistudio_api.infrastructure.gateway.client import (
     PreparedRequest,
 )
 from aistudio_api.infrastructure.gateway.session import SessionContext
+from aistudio_api.infrastructure.gateway.wire_parser import merge_usage_snapshots
 from aistudio_api.infrastructure.utils.logger import get_logger
 
 logger = get_logger("api.gemini")
@@ -134,30 +142,24 @@ def _is_request_generation_current(request_ctx: SessionContext | None) -> bool:
 
 
 def _record_request_rotator_event(
-    event: Literal["auth_error", "rate_limited", "error", "success"],
+    event: Literal["auth_error", "rate_limited", "error", "success", "partial_usage"],
     *,
     model: str,
     request_ctx: SessionContext | None,
     usage: dict[str, object] | None = None,
     message: str | None = None,
+    attempt_pt_date: str | None = None,
 ) -> None:
-    """只记录本次请求的当前代际账号，未知或已删除来源不影响新活跃账号。"""
-    if request_ctx is None:
-        record_rotator_event(event, model=model, usage=usage, message=message)
-        return
-    if not request_ctx.auth_file and not request_ctx.account_id:
-        return
+    """Usage belongs to the executing account, health only to current credentials."""
     account, account_id = _request_account(request_ctx)
-    rotator = runtime_state.rotator
-    if (
-        account is None
-        or account_id is None
-        or rotator is None
-        or not _is_request_generation_current(request_ctx)
-    ):
+    if request_ctx is not None and (account is None or not account_id):
+        return
+    current = _is_request_generation_current(request_ctx)
+    if event not in ("success", "partial_usage") and not current:
         return
     record_rotator_event(
-        event, model=model, usage=usage, account_id=account_id, message=message
+        event, model=model, usage=usage, account_id=account_id if request_ctx else None, message=message,
+        attempt_pt_date=attempt_pt_date, update_health=current,
     )
 
 
@@ -861,6 +863,126 @@ async def handle_attempt_exception(
     ) from exc
 
 
+@dataclass
+class _GenerationAttempt:
+    model: str
+    est_input: int
+    ctx: SessionContext | None = None
+    pt_date: str = ""
+    usage: dict | None = None
+    visible: list[str] = field(default_factory=list)
+    thinking: list[str] = field(default_factory=list)
+    tools: list = field(default_factory=list)
+    media_count: int = 0
+    settled: bool = False
+
+    @property
+    def has_meaningful_generation(self) -> bool:
+        return bool(self.visible or self.thinking or self.tools or self.media_count)
+
+    def observe(self, kind: str, value: object) -> None:
+        if kind == "usage" and isinstance(value, dict):
+            self.usage = merge_usage_snapshots(self.usage, value)
+        elif kind in ("body", "thinking", "code_output") and isinstance(value, str) and value.strip():
+            (self.thinking if kind == "thinking" else self.visible).append(value)
+        elif kind == "tool_calls" and isinstance(value, list):
+            self.tools.extend(call for call in value if call)
+        elif kind in ("images", "reasoning_images") and isinstance(value, list):
+            self.media_count += len(value)
+
+    def settle(self, *, partial: bool = False, had_error: bool = False) -> dict:
+        if not self.settled:
+            self.usage = merge_or_estimate_usage(
+                self.usage, est_input=self.est_input, visible_text="".join(self.visible),
+                thinking_text="".join(self.thinking), tool_calls=self.tools,
+                media_count=self.media_count,
+            )
+            self.settled = True
+            _record_request_rotator_event(
+                "partial_usage" if partial else "success", model=self.model,
+                request_ctx=self.ctx, usage=self.usage, attempt_pt_date=self.pt_date,
+                message="interrupted" if had_error else None,
+            )
+        return self.usage or {}
+
+    @asynccontextmanager
+    async def open(
+        self, attempt: int, client: AIStudioClient, auth_manager: Auth403RetryManager,
+        *, normalized: NormalizedGeminiRequest | None = None,
+        decision: GeminiCreateDecisionRequest | None = None,
+    ):
+        """Bind, sign and reserve once. Yielding Ultra happens before an RPC is sent."""
+        rotator = runtime_state.rotator
+        ctx = auth_manager.retry_context(self.model)
+        if ctx is None:
+            ctx = await ensure_active_account(attempt, model=self.model, allow_ultra_spill=True)
+        self.ctx = ctx if isinstance(ctx, SessionContext) else _request_context_snapshot(client)
+        async with AsyncExitStack() as stack:
+            for binding in range(2):
+                request_ctx = self.ctx
+                lease = request_ctx.spill_lease_id
+                force = auth_manager.force_recreate_signer
+                auth_manager.force_recreate_signer = False
+                try:
+                    if normalized is not None:
+                        prepared = await _prepare_content_request(
+                            client, normalized, auth_manager.current_prepared,
+                            force_recreate_signer=force, ctx=request_ctx,
+                        )
+                    else:
+                        assert decision is not None
+                        prepared = await client.prepare_decision_request(
+                            model=self.model, raw_input=decision.input,
+                            questions={k: v.model_dump(mode="json", exclude_none=True)
+                                       for k, v in decision.questions.items()},
+                            temperature=decision.temperature, force_recreate_signer=force,
+                            **({"ctx": request_ctx} if request_ctx.auth_file or request_ctx.account_id else {}),
+                        )
+                    self.ctx = prepared.ctx or request_ctx
+                    _bind_request_account_log(self.ctx)
+                    _, slot_acc_id = _request_account(self.ctx)
+                    auth_manager.current_prepared = prepared
+                    try:
+                        await stack.enter_async_context(acquire_account_generation_slot(
+                            slot_acc_id, model=self.model, spill_lease_id=self.ctx.spill_lease_id,
+                        ))
+                    except UltraBusyYieldToProError:
+                        if binding or not slot_acc_id:
+                            raise HTTPException(503, detail="No available Pro account.") from None
+                        auth_manager.current_prepared = None
+                        auth_manager.pinned_ctx = None
+                        self.ctx = None
+                    else:
+                        lease = None  # confirmed by the slot
+                        break
+                finally:
+                    if lease and rotator is not None:
+                        rotator.cancel_ultra_spill(lease)
+                self.ctx = await ensure_active_account(
+                    attempt, model=self.model, excluded_ids={slot_acc_id}, allow_ultra_spill=False,
+                )
+                if self.ctx is None:
+                    raise HTTPException(503, detail="No available Pro account.")
+
+            self.pt_date = get_pacific_date_key()
+            if slot_acc_id and rotator is not None:
+                rotator.acquire_model_inflight(
+                    slot_acc_id, self.model, attempt_pt_date=self.pt_date, est_tokens=self.est_input,
+                )
+                stack.callback(
+                    rotator.release_model_inflight, slot_acc_id, self.model,
+                    attempt_pt_date=self.pt_date, est_tokens=self.est_input,
+                )
+            try:
+                yield prepared
+            except BaseException as exc:
+                if self.has_meaningful_generation:
+                    self.settle(partial=True, had_error=isinstance(exc, Exception))
+                raise
+            finally:
+                auth_manager.current_prepared = None
+
+
 GENERATION_TIMEOUT_SEC = 180
 
 
@@ -868,11 +990,12 @@ async def _do_generate_content(
     model_path: str,
     req: GeminiGenerateContentRequest,
     client: AIStudioClient,
+    *, is_admin: bool = False,
 ) -> GeminiGenerateContentResponse:
     # Native Gemini and OpenAI share one deadline across all attempts.
     try:
         async with timeout(GENERATION_TIMEOUT_SEC):
-            return await _generate_with_retries(model_path, req, client)
+            return await _generate_with_retries(model_path, req, client, is_admin=is_admin)
     except TimeoutError as exc:
         raise HTTPException(504, detail="Generation deadline exceeded") from exc
 
@@ -881,6 +1004,7 @@ async def _generate_with_retries(
     model_path: str,
     req: GeminiGenerateContentRequest,
     client: AIStudioClient,
+    *, is_admin: bool = False,
 ) -> GeminiGenerateContentResponse:
     last_error: Exception | None = None
     retry_limit = _retry_limit()
@@ -893,59 +1017,32 @@ async def _generate_with_retries(
     for attempt in range(total_attempts):
         if ordinary_attempt >= retry_limit:
             break
-        ensured_ctx = await ensure_active_account(attempt, model=model_path)
-        effective_ctx = auth_manager.retry_context(model_path) or (
-            ensured_ctx
-            if isinstance(ensured_ctx, SessionContext)
-            else _request_context_snapshot(client)
-        )
+        state = _GenerationAttempt(model_path, 0)
         normalized = None
-        request_ctx: SessionContext = effective_ctx
         try:
-            normalized = normalize_gemini_request(req, model_path)
-            logger.info(
-                "非流式请求: model=%s, 轮数=%d, 尝试=%d/%d",
-                normalized.model,
-                len(req.contents),
-                attempt + 1,
-                total_attempts,
-            )
-            force_recreate = auth_manager.force_recreate_signer
-            auth_manager.force_recreate_signer = False
-            prepared = await _prepare_content_request(
-                client,
-                normalized,
-                auth_manager.current_prepared,
-                force_recreate_signer=force_recreate,
-                ctx=effective_ctx,
-            )
-            request_ctx = prepared.ctx or effective_ctx
-            _bind_request_account_log(request_ctx)
-            _, slot_acc_id = _request_account(request_ctx)
-            auth_manager.current_prepared = prepared
-            async with acquire_account_generation_slot(slot_acc_id):
-                output = await client.generate_content(
-                    model=normalized.model, prepared=prepared
-                )
-            auth_manager.current_prepared = None
-
+            normalized = normalize_gemini_request(req, model_path, is_admin=is_admin)
+            state = _GenerationAttempt(normalized.model, estimate_normalized_input_tokens(normalized))
+            async with state.open(attempt, client, auth_manager, normalized=normalized) as prepared:
+                output = await client.generate_content(model=normalized.model, prepared=prepared)
+                state.observe("usage", output.usage)
+                state.observe("body", output.text)
+                state.observe("thinking", output.thinking)
+                state.observe("code_output", getattr(output, "code_output", ""))
+                state.observe("tool_calls", output.function_calls)
+                state.observe("images", output.images)
+                state.observe("reasoning_images", output.reasoning_images)
+                usage = state.settle()
             final_fr = to_gemini_finish_reason(
                 output.candidates[0].finish_reason if output.candidates else None
-            )
-            _record_request_rotator_event(
-                "success",
-                model=normalized.model,
-                request_ctx=request_ctx,
-                usage=output.usage,
             )
             runtime_state.record(
                 normalized.model,
                 "success",
-                usage=output.usage,
+                usage=usage,
                 finish_reason=final_fr,
             )
-            pt = output.usage.get("prompt_tokens") if output.usage else 0
-            ct = output.usage.get("completion_tokens") if output.usage else 0
+            pt = usage["prompt_tokens"]
+            ct = usage["completion_tokens"]
             logger.info(
                 "非流式完成: model=%s, finish=%s, in=%s, out=%s",
                 normalized.model,
@@ -978,11 +1075,14 @@ async def _generate_with_retries(
                         index=0,
                     )
                 ],
-                usageMetadata=to_gemini_usage_metadata(output.usage),
+                usageMetadata=to_gemini_usage_metadata(usage),
                 modelVersion=normalized.model,
                 responseId=output.response_id or None,
             )
         except Exception as exc:
+            if state.settled or state.has_meaningful_generation:
+                raise
+            request_ctx = state.ctx
             last_error = exc
             if isinstance(exc, AuthError) and not isinstance(
                 exc,
@@ -1072,12 +1172,13 @@ async def handle_gemini_generate_content(
     client: AIStudioClient,
     *,
     stream: bool,
+    is_admin: bool = False,
     post_transform: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ):
     model_path = model_path.strip()
     if stream:
         return _build_gemini_streaming_response(
-            client=client, req=req, model_path=model_path
+            client=client, req=req, model_path=model_path, is_admin=is_admin
         )
 
     def _apply_transform(res: GeminiGenerateContentResponse) -> GeminiGenerateContentResponse:
@@ -1087,7 +1188,7 @@ async def handle_gemini_generate_content(
         return GeminiGenerateContentResponse.model_validate(transformed)
 
     # 启动非流式生成任务并提供防 524 代理超时的保活机制 (NONSTREAM_KEEPALIVE)
-    gen_task = asyncio.create_task(_do_generate_content(model_path, req, client))
+    gen_task = asyncio.create_task(_do_generate_content(model_path, req, client, is_admin=is_admin))
     try:
         # 前 10 秒直接等待结果；绝大多数请求在此期间返回标准对象
         res = await asyncio.wait_for(asyncio.shield(gen_task), timeout=10.0)
@@ -1147,7 +1248,7 @@ def format_sse_event(
         return None
 
     parts: list[dict[str, object]] = []
-    if event_type == "body":
+    if event_type in ("body", "code_output"):
         p: dict[str, object] = {"text": str(text)}
         if thought_signature:
             p["thoughtSignature"] = thought_signature
@@ -1258,6 +1359,7 @@ def _build_gemini_streaming_response(
     client: AIStudioClient,
     req: GeminiGenerateContentRequest,
     model_path: str,
+    is_admin: bool = False,
 ) -> StreamingResponse:
     async def stream_with_retries():
         normalized = None
@@ -1290,39 +1392,21 @@ def _build_gemini_streaming_response(
                 final_finish_reason = "STOP"
                 latest_response_id = None
                 buffered_thought_sig = None
-                ensured_ctx = await ensure_active_account(
-                    stream_attempt, model=model_path
-                )
-                effective_ctx = auth_manager.retry_context(model_path) or (
-                    ensured_ctx
-                    if isinstance(ensured_ctx, SessionContext)
-                    else _request_context_snapshot(client)
-                )
-                normalized = normalize_gemini_request(req, model_path)
-                request_ctx = effective_ctx
+                normalized = normalize_gemini_request(req, model_path, is_admin=is_admin)
+                state = _GenerationAttempt(normalized.model, estimate_normalized_input_tokens(normalized))
                 try:
-                    force_recreate = auth_manager.force_recreate_signer
-                    auth_manager.force_recreate_signer = False
-                    prepared = await _prepare_content_request(
-                        client,
-                        normalized,
-                        auth_manager.current_prepared,
-                        force_recreate_signer=force_recreate,
-                        ctx=effective_ctx,
-                    )
-                    request_ctx = prepared.ctx or effective_ctx
-                    _bind_request_account_log(request_ctx)
-                    _, slot_acc_id = _request_account(request_ctx)
-                    auth_manager.current_prepared = prepared
-                    async with acquire_account_generation_slot(slot_acc_id):
+                    async with state.open(
+                        stream_attempt, client, auth_manager, normalized=normalized,
+                    ) as prepared:
                         async with aclosing(
                             client.stream_generate_content(
                                 model=normalized.model, prepared=prepared
                             )
                         ) as events:
                             async for event_type, text in events:
+                                state.observe(event_type, text)
                                 if event_type == "usage":
-                                    final_usage = text if isinstance(text, dict) else None
+                                    continue
                                 elif event_type == "finish_reason":
                                     if text not in (None, 0, 22):
                                         final_finish_reason = (
@@ -1368,6 +1452,7 @@ def _build_gemini_streaming_response(
                                             )
                                         has_yielded_data = True
                                         yield chunk
+                        final_usage = state.settle()
                     if buffered_thought_sig:
                         chunk = format_sse_event(
                             "thought_signature",
@@ -1383,6 +1468,10 @@ def _build_gemini_streaming_response(
                     stream_completed = True
                     break
                 except Exception as exc:
+                    # An emitted standalone signature cannot be replayed, but is not billable.
+                    if state.has_meaningful_generation or state.settled or has_yielded_data:
+                        raise
+                    request_ctx = state.ctx
                     last_stream_error = exc
                     if (
                         isinstance(exc, AuthError)
@@ -1394,7 +1483,6 @@ def _build_gemini_streaming_response(
                                 AccountRestrictedError,
                             ),
                         )
-                        and not has_yielded_data
                     ):
                         target_m = normalized.model if normalized else model_path
                         if await auth_manager.handle_403(
@@ -1402,7 +1490,7 @@ def _build_gemini_streaming_response(
                             model=target_m,
                             client=client,
                             request_ctx=request_ctx,
-                            has_yielded_data=has_yielded_data,
+                            has_yielded_data=state.has_meaningful_generation,
                         ):
                             if not auth_manager.force_recreate_signer:
                                 ordinary_attempt += 1
@@ -1415,7 +1503,7 @@ def _build_gemini_streaming_response(
                         model_path=model_path,
                         normalized_model=normalized.model if normalized else None,
                         request_ctx=request_ctx,
-                        has_yielded_data=has_yielded_data,
+                        has_yielded_data=state.has_meaningful_generation,
                         quota_switches=quota_switches,
                     ):
                         if isinstance(exc, UsageLimitExceeded):
@@ -1430,12 +1518,6 @@ def _build_gemini_streaming_response(
             if not stream_completed and last_stream_error is not None:
                 raise last_stream_error
             target_model = normalized.model if normalized else model_path
-            _record_request_rotator_event(
-                "success",
-                model=target_model,
-                request_ctx=request_ctx,
-                usage=final_usage,
-            )
             if normalized is not None:
                 runtime_state.record(
                     normalized.model,
@@ -1496,71 +1578,13 @@ async def handle_gemini_decisions(
     ordinary_attempt = 0
     raw_model = req.model or "gemini-decision-1"
     norm_model = raw_model if raw_model.startswith("models/") else f"models/{raw_model}"
-    questions_dict: dict[str, dict[str, object]] = {
-        key: val.model_dump(mode="json", exclude_none=True)
-        for key, val in req.questions.items()
-    }
-
     for attempt in range(total_attempts):
         if ordinary_attempt >= retry_limit:
             break
-        ensured_ctx = await ensure_active_account(attempt, model=norm_model)
-        effective_ctx = auth_manager.retry_context(norm_model) or (
-            ensured_ctx
-            if isinstance(ensured_ctx, SessionContext)
-            else _request_context_snapshot(client)
-        )
-        request_ctx: SessionContext = effective_ctx
+        state = _GenerationAttempt(norm_model, 0)
         try:
-            logger.info(
-                "Decisions 请求: model=%s, questions=%d, 尝试=%d/%d",
-                norm_model,
-                len(questions_dict),
-                attempt + 1,
-                total_attempts,
-            )
-            force_recreate = auth_manager.force_recreate_signer
-            auth_manager.force_recreate_signer = False
-            prepared = auth_manager.current_prepared
-            if (
-                prepared is not None
-                and not force_recreate
-                and not _is_prepared_binding_current(prepared)
-            ):
-                # 与生成接口一致，切号、禁用或凭据更新后不能重放缓存签名。
-                prepared = None
-            if prepared is None or force_recreate:
-                if (
-                    isinstance(effective_ctx, SessionContext)
-                    and effective_ctx.auth_file
-                ):
-                    prepared = await client.prepare_decision_request(
-                        model=norm_model,
-                        raw_input=req.input,
-                        questions=questions_dict,
-                        temperature=req.temperature,
-                        force_recreate_signer=force_recreate,
-                        ctx=effective_ctx,
-                    )
-                else:
-                    prepared = await client.prepare_decision_request(
-                        model=norm_model,
-                        raw_input=req.input,
-                        questions=questions_dict,
-                        temperature=req.temperature,
-                        force_recreate_signer=force_recreate,
-                    )
-            request_ctx = prepared.ctx or effective_ctx
-            _bind_request_account_log(request_ctx)
-            _, slot_acc_id = _request_account(request_ctx)
-            auth_manager.current_prepared = prepared
-            async with acquire_account_generation_slot(slot_acc_id):
-                result = await client.create_decision(
-                    model=norm_model,
-                    prepared=prepared,
-                )
-            auth_manager.current_prepared = None
-
+            async with state.open(attempt, client, auth_manager, decision=req) as prepared:
+                result = await client.create_decision(model=norm_model, prepared=prepared)
             raw_usage = result.get("usage")
             usage_map = raw_usage if isinstance(raw_usage, dict) else {}
             prompt_tokens = int(str(usage_map.get("total_input_tokens") or 0))
@@ -1570,12 +1594,8 @@ async def handle_gemini_decisions(
                 "completion_tokens": 0,
                 "total_tokens": total_tokens,
             }
-            _record_request_rotator_event(
-                "success",
-                model=norm_model,
-                request_ctx=request_ctx,
-                usage=rotator_usage,
-            )
+            state.usage = rotator_usage
+            rotator_usage = state.settle()
             runtime_state.record(
                 norm_model,
                 "success",
@@ -1603,6 +1623,9 @@ async def handle_gemini_decisions(
                 ),
             )
         except Exception as exc:
+            if state.settled or state.has_meaningful_generation:
+                raise
+            request_ctx = state.ctx
             last_error = exc
             if isinstance(exc, AuthError) and not isinstance(
                 exc,
@@ -1678,7 +1701,7 @@ async def handle_gemini_count_tokens(
     last_error: Exception | None = None
     retry_limit = _retry_limit()
     for attempt in range(retry_limit):
-        ensured_ctx = await ensure_active_account(attempt, model=normalized.model)
+        ensured_ctx = await ensure_active_account(attempt, model=normalized.model, allow_ultra_spill=False)
         # 在请求进入客户端前绑定实际账号，失败时不读取已切换的全局会话。
         request_ctx = (
             ensured_ctx

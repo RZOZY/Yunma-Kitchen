@@ -125,7 +125,8 @@ def test_totp_login_replay_stepup(store, monkeypatch):
     login(c)
     setup = post(c, "totp/setup").json()
     assert decode_setup(setup["qr_svg"]) == setup["otpauth_uri"]
-    assert "雲妈小锅饭:Admin" in unquote(setup["otpauth_uri"])
+    assert "雲猫小锅饭:Admin" in unquote(setup["otpauth_uri"])
+    assert parse_qs(urlsplit(setup["otpauth_uri"]).query)["issuer"] == ["雲猫小锅饭"]
     secret = setup["secret"]
     now = time.time()
     monkeypatch.setattr(time, "time", lambda: now)
@@ -209,6 +210,8 @@ def test_attachment_selection_and_transports(store, attachment):
     key = Authenticator()
     route = "passkey/register/"
     opts = post(c, route+"options", attachment=attachment).json()["publicKey"]
+    assert opts["rp"]["name"] == "雲猫小锅饭 Admin"
+    assert opts["user"]["displayName"] == "雲猫管理员"
     selection = opts["authenticatorSelection"]
     assert selection.get("authenticatorAttachment") == (None if attachment in ("any", "platform_compat") else attachment)
     if attachment in ("platform", "platform_compat"):

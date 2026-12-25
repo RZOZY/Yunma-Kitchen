@@ -182,6 +182,7 @@ tier_quotas:
       match:
         contains: ["neon"]
       daily_limit: 100
+      daily_token_limit: 15000000
     argon_models:
       match:
         contains: ["argon"]

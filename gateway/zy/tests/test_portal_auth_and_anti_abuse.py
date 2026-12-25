@@ -164,11 +164,14 @@ def test_oauth_guilds_members_read_roles_single_use_state_and_tier_mapping(tmp_p
             "discord_client_id": "cid_leinai",
             "discord_client_secret": "csec_leinai_secret",
             "discord_allowed_guild_ids": "900100",
-            "discord_required_role_ids": "role_verified, role_veteran",
-            "discord_blocked_role_ids": "role_punished",
             "discord_guild_name": "类脑服务器",
         }
     )
+    store.save_role_gate({"roles": [
+        dict(role_id="role_verified", name="Verified", priority=1, access="whitelist"),
+        dict(role_id="role_veteran", name="Veteran", priority=2, access="whitelist"),
+        dict(role_id="role_punished", name="Punished", priority=3, access="blocked"),
+    ]})
     store.upsert_tier(
         "creator",
         {
@@ -303,11 +306,13 @@ def test_silent_refresh_token_reverification_revocation_and_fail_open(tmp_path: 
             "discord_client_id": "cid_1",
             "discord_client_secret": "csec_1",
             "discord_allowed_guild_ids": "900100",
-            "discord_required_role_ids": "role_verified",
             "discord_reverify_hours": "24",
         }
     )
 
+    store.save_role_gate({"roles": [
+        dict(role_id="role_verified", name="Verified", priority=1, access="whitelist"),
+    ]})
     mock_http = _MockDiscordAndUpstreamClient()
     mock_http.guild_members["900100"] = {"roles": ["role_verified"], "pending": False}
 

@@ -22,6 +22,7 @@ for _p in (_REPO_ROOT, _GATEWAY_DIR, _AISTUDIO_SRC):
         sys.path.insert(0, str(_p))
 
 from aistudio_api.application import moon_upstream  # noqa: E402
+from gateway.zy.tests.matrix_samples import sample_capacity
 from gateway import gateway as gw  # noqa: E402
 from gateway.zy import admin_zy_ui, backup_mgr, db as zy_db, discord_auth, mihomo_mgr, portal_ui, ui_theme  # noqa: E402
 
@@ -72,6 +73,7 @@ def test_inbound_x_egg_header_spoofing_is_stripped(tmp_path: Path, monkeypatch) 
         global_name="Member One",
         guild_id="guild-leinai",
     )
+    sample_capacity(store)
     store.grant_direct_ticket("700111", "pg-gemini-4-carbon", 5)
     cap = _CaptureHeadersUpstream()
     with TestClient(gw.app) as client:
@@ -348,7 +350,7 @@ def test_prism_ui_design_tokens_zero_emoji_and_admin_no_header_overlap() -> None
     bat = render_windows_bat(
         gateway_url="https://admin.charity.example.org",
         sync_token="zysync_test_token_12345",
-        name_prefix="雲妈小锅饭",
+        name_prefix="雲猫小锅饭",
     )
     assert "-EncodedCommand" not in bat
     assert "::B64:" in bat
@@ -360,11 +362,13 @@ def test_public_non_commercial_terms_and_privacy_endpoints(tmp_path: Path) -> No
     with TestClient(gw.app) as client:
         r_terms = client.get("/terms")
         assert r_terms.status_code == 200
+        assert "雲猫小锅饭" in r_terms.text
         assert "非商业" in r_terms.text and "Terms of Service" in r_terms.text
         assert "商业转售" in r_terms.text
 
         r_priv = client.get("/privacy")
         assert r_priv.status_code == 200
+        assert "雲猫小锅饭" in r_priv.text
         assert "数据最小化" in r_priv.text and "Privacy Policy" in r_priv.text
         assert "guilds.members.read" in r_priv.text
 

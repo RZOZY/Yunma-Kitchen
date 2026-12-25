@@ -59,7 +59,7 @@ def _prepared(ctx: SessionContext) -> PreparedRequest:
     )
 
 
-def _normalized(*_args: object) -> NormalizedGeminiRequest:
+def _normalized(*_args: object, is_admin: bool = False) -> NormalizedGeminiRequest:
     return NormalizedGeminiRequest(
         model="models/synthetic-model",
         contents=[],

@@ -264,7 +264,7 @@ function showGateView(gate, reason, message) {
   STATE.showKey = false;
   STATE.keyDestroyed = false;
 
-  const title = g.site_title || '雲妈小锅饭';
+  const title = g.site_title || '雲猫小锅饭';
   document.getElementById('gateTitle').textContent = title;
   document.title = title;
 
@@ -281,7 +281,7 @@ function showGateView(gate, reason, message) {
   loginBtn.href = loginUrl.includes('?') ? loginUrl : `${loginUrl}?return_to=/portal`;
   const configured = g.discord_configured !== false;
   const maintClosed = Boolean(g.maintenance_closed);
-  const maintMsg = String(g.maintenance_message || '').trim() || '雲妈小锅饭当前处于技术性闭站维护与号池调优中，期间暂停摇号与社区调用（已中签未用额度自动豁免违规审计），整备完成后重新开锅！';
+  const maintMsg = String(g.maintenance_message || '').trim() || '雲猫小锅饭当前处于技术性闭站维护与号池调优中，期间暂停摇号与社区调用（已中签未用额度自动豁免违规审计），整备完成后重新开锅！';
   STATE.maintenanceClosed = maintClosed;
   STATE.maintenanceMessage = maintMsg;
   const gMaintBox = document.getElementById('gateMaintenanceBox');

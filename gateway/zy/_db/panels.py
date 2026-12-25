@@ -92,11 +92,11 @@ def lottery_action(store, body, item_id):
         if action == "cancel_applications":
             return conn.execute("""UPDATE lottery_applications SET status='cancelled',updated_at=?
                 WHERE id=? AND status='pending'""", (ts, item_id)).rowcount
-        if store._inflight_grants.get(item_id):
+        if store.has_grant_inflight(item_id, conn=conn):
             raise ValueError("有在途请求")
         exempt = bool(body.get("exempt_audit", True))
         return conn.execute("""UPDATE quota_grants SET status='revoked_admin',updated_at=?,
-            returned_quota=MAX(0,granted_quota-used_valid),
-            returned_eligible=CASE WHEN ? THEN MAX(0,granted_quota-used_valid) ELSE returned_eligible END,
+            returned_quota=MAX(0,granted_quota-used_valid-orphaned_locked_quota),
+            returned_eligible=CASE WHEN ? THEN MAX(0,granted_quota-used_valid-orphaned_locked_quota) ELSE returned_eligible END,
             audit_status=CASE WHEN ? THEN 'exempt_admin' ELSE audit_status END
             WHERE id=? AND status='active'""", (ts, exempt, exempt, item_id)).rowcount

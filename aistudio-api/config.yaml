@@ -179,7 +179,7 @@ tier_quotas:
         contains:
           - neon
       daily_limit: 100
-      daily_token_limit: 20000000
+      daily_token_limit: 15000000
     carbon_models:
       match:
         contains:
@@ -223,7 +223,7 @@ tier_quotas:
         contains:
           - neon
       daily_limit: 100
-      daily_token_limit: 20000000
+      daily_token_limit: 15000000
     carbon_models:
       match:
         contains:

@@ -84,7 +84,7 @@ class StandingMixin:
                 permanent_banned=MAX(permanent_banned,ban_count+1>=3),last_ban_reason=?
                 WHERE discord_id=?""", (user["ban_reason"], did))
         conn.execute("""UPDATE quota_grants SET status='released',audit_status='exempt_returned',
-            returned_quota=MAX(0,granted_quota-used_valid),returned_eligible=MAX(0,granted_quota-used_valid),
+            returned_quota=MAX(0,granted_quota-used_valid-orphaned_locked_quota),returned_eligible=MAX(0,granted_quota-used_valid-orphaned_locked_quota),
             updated_at=? WHERE discord_id=? AND status='active'""", (ts, did))
         conn.execute("""UPDATE lottery_applications SET status='cancelled',updated_at=?
             WHERE discord_id=? AND status='pending'""", (ts, did))
@@ -120,13 +120,26 @@ class StandingMixin:
                 (did,)).fetchone()
             return row[0] if row else "unauthenticated"
 
-    def kick_delete(self, did, *, reason="", now=None, session_ver=None):
+    def _reverify_matches_locked(self, conn, user, *, expected_gate_ver, expected_session_ver,
+                                 expected_activated_at):
+        return (user is not None and not user["is_banned"]
+                and user["session_ver"] == expected_session_ver
+                and user["activated_at"] == expected_activated_at
+                and self._role_gate_locked(conn)["version"] == expected_gate_ver)
+
+    def kick_delete(self, did, *, reason="", now=None, session_ver=None,
+                    expected_gate_ver=None, expected_session_ver=None, expected_activated_at=None):
         ts = db.time.time() if now is None else now
         with self._lock, closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
-            if reason:
+            if reason or expected_gate_ver is not None:
                 user = conn.execute("SELECT * FROM discord_users WHERE discord_id=?", (did,)).fetchone()
                 if not user or user["is_banned"] or self.is_admin_discord(did):
+                    return False
+                if expected_gate_ver is not None and not self._reverify_matches_locked(
+                    conn, user, expected_gate_ver=expected_gate_ver, expected_session_ver=expected_session_ver,
+                    expected_activated_at=expected_activated_at,
+                ):
                     return False
                 if session_ver is not None and user["session_ver"] != session_ver:
                     return False

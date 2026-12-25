@@ -270,7 +270,7 @@ async def test_openai_stream_preflight_returns_real_http_status_on_early_error(
 
     monkeypatch.setenv("AISTUDIO_STREAM_PREFLIGHT_SEC", "1.0")
 
-    async def fake_handle_gemini(_model_path, _req, _client, *, stream: bool):
+    async def fake_handle_gemini(_model_path, _req, _client, *, stream: bool, is_admin: bool):
         assert stream is True
 
         async def _sse():
@@ -315,7 +315,7 @@ async def test_openai_stream_preflight_timeout_continues_streaming_200(
 
     monkeypatch.setenv("AISTUDIO_STREAM_PREFLIGHT_SEC", "0.05")
 
-    async def fake_handle_gemini(_model_path, _req, _client, *, stream: bool):
+    async def fake_handle_gemini(_model_path, _req, _client, *, stream: bool, is_admin: bool):
         assert stream is True
 
         async def _sse():

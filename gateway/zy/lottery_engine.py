@@ -1,6 +1,6 @@
 """Four-Window Weighted Lottery, Pool Rollover, Waste Audit & Stateless Anti-Junk Engine.
 
-Core mechanics for 雲妈小锅饭:
+Core mechanics for 雲猫小锅饭:
 1. Daily Reset Anchor: US Pacific Time 00:00 (`pt_date`), aligned with Google AI Studio daily quota refresh.
 2. Four Daily Application Windows (Beijing Time `Asia/Shanghai`, default `16:00, 20:00, 00:00, 10:00`,
    each open for `30` minutes by default, admin-adjustable).

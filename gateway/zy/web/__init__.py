@@ -1,4 +1,4 @@
-"""Static UI fragments (CSS / HTML / JS) for the 雲妈小锅饭 web pages.
+"""Static UI fragments (CSS / HTML / JS) for the 雲猫小锅饭 web pages.
 
 Fragments live next to this package as plain UTF-8 (no BOM) text files with LF line
 endings, so they can be edited with normal syntax highlighting.  Page builders in the

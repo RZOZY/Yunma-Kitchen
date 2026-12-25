@@ -64,6 +64,9 @@ DEFAULT_LOGIN_RPM_PER_IP = 15
 
 # Transient failure backoff when Discord is unreachable/5xx/429 during silent reverify
 TRANSIENT_REVERIFY_BACKOFF_SECONDS = 900.0
+EVICTION_REASONS = frozenset({
+    "role_required", "role_blocked", "not_in_guild", "guild_pending", "guild_muted", "oauth_revoked",
+})
 
 
 @dataclass
@@ -142,6 +145,7 @@ def _evaluate_member_object(
     *,
     guild_id: str,
     store: ZyStore,
+    discord_id: str = "",
 ) -> GuildAuthResult:
     """Validate Membership Screening, timeout/mute, blocked roles, required roles, and resolve tier."""
     gname = store.get_setting("discord_guild_name", "类脑服务器") or "类脑服务器"
@@ -164,30 +168,13 @@ def _evaluate_member_object(
         )
 
     roles = [str(r).strip() for r in (member.get("roles") or []) if str(r).strip()]
-    role_set = set(roles)
-
-    blocked_roles = set(parse_id_list(store.get_setting("discord_blocked_role_ids", "")))
-    definitions = store.primary_roles()
-    blocked_roles.update(r["role_id"] for r in definitions if r["access"] == "blocked")
-    if blocked_roles and (role_set & blocked_roles):
-        return GuildAuthResult(
-            allowed=False,
-            guild_id=guild_id,
-            roles=roles,
-            reason_code="role_blocked",
-            reason=f"你的「{gname}」身份组当前受限，无法领取或使用小锅饭饭票。",
-        )
-
-    required_roles = set(parse_id_list(store.get_setting("discord_required_role_ids", "")))
-    required_roles.update(r["role_id"] for r in definitions if r["access"] == "required")
-    if required_roles and not (role_set & required_roles):
-        return GuildAuthResult(
-            allowed=False,
-            guild_id=guild_id,
-            roles=roles,
-            reason_code="role_required",
-            reason=f"你的账号尚未获得「{gname}」要求的社区验证身份组，请先在群内完成验证后再登录。",
-        )
+    gate = store.role_gate()
+    rejection = store.evaluate_role_gate(roles, gate)
+    if rejection and not store.is_admin_discord(discord_id):
+        reason = (f"你的「{gname}」身份组当前受限，无法领取或使用小锅饭饭票。"
+                  if rejection == "role_blocked" else
+                  f"你的账号尚未获得「{gname}」要求的社区验证身份组，请先在群内完成验证后再登录。")
+        return GuildAuthResult(False, guild_id=guild_id, roles=roles, reason_code=rejection, reason=reason)
 
     tiers = store.list_tiers()
     role_to_tier = {
@@ -204,7 +191,7 @@ def _evaluate_member_object(
         guild_id=guild_id,
         roles=roles,
         tier_id=chosen_tier,
-        primary_role=store.resolve_primary_role(roles, definitions),
+        primary_role=store.resolve_primary_role(roles, gate["roles"]),
     )
 
 
@@ -257,7 +244,7 @@ class OAuthGuildMemberReadProvider:
                 if not isinstance(member, dict) or not isinstance(member.get("roles"), list):
                     saw_transient = True
                     continue
-                eval_res = _evaluate_member_object(member, guild_id=gid, store=store)
+                eval_res = _evaluate_member_object(member, guild_id=gid, store=store, discord_id=discord_id)
                 if eval_res.allowed:
                     return eval_res
                 last_rejection = eval_res
@@ -272,14 +259,13 @@ class OAuthGuildMemberReadProvider:
                     body_json = {}
                 if not body_json:
                     # Probe legacy /users/@me/guilds fallback when no role rules are enforced
-                    req_roles = parse_id_list(store.get_setting("discord_required_role_ids", ""))
-                    blk_roles = parse_id_list(store.get_setting("discord_blocked_role_ids", ""))
-                    if not req_roles and not blk_roles and not any(
-                        r["access"] != "normal" for r in store.primary_roles()
-                    ):
-                        legacy = await _try_legacy_guilds_list(client, headers, allowed_guild_ids)
+                    gate = store.role_gate()
+                    if (not store.evaluate_role_gate([], gate)
+                            and not any(r["access"] == "blocked" for r in gate["roles"])):
+                        legacy = await _try_legacy_guilds_list(client, headers, allowed_guild_ids, gname)
                         if legacy is not None:
                             return legacy
+                        saw_transient = True
                 continue
 
             if resp.status_code in (401, 403):
@@ -314,6 +300,7 @@ async def _try_legacy_guilds_list(
     client: httpx.AsyncClient,
     headers: dict[str, str],
     allowed_guild_ids: list[str],
+    gname: str,
 ) -> GuildAuthResult | None:
     try:
         g_resp = await client.get(f"{get_discord_api_base()}/users/@me/guilds", headers=headers, timeout=10.0)
@@ -321,14 +308,17 @@ async def _try_legacy_guilds_list(
         return None
     if g_resp.status_code != 200:
         return None
-    guilds = g_resp.json()
+    try:
+        guilds = g_resp.json()
+    except ValueError:
+        return None
     if not isinstance(guilds, list):
         return None
     user_guild_ids = {str(g.get("id") or "").strip() for g in guilds if isinstance(g, dict)}
     for gid in allowed_guild_ids:
         if gid in user_guild_ids:
             return GuildAuthResult(allowed=True, guild_id=gid, tier_id="default")
-    return None
+    return GuildAuthResult(False, reason_code="not_in_guild", reason=f"你的 Discord 账号尚未加入「{gname}」。")
 
 
 # Keep backward-compatible alias
@@ -386,6 +376,7 @@ class BotRoleTierProvider:
                     member,
                     guild_id=gid,
                     store=store,
+                    discord_id=discord_id,
                 )
                 if eval_res.allowed:
                     return eval_res
@@ -852,8 +843,13 @@ async def _refresh_discord_access_token(
         return None, "Discord 刷新响应缺少 access_token", False
 
     if resp.status_code in (400, 401):
-        # User revoked OAuth authorization or refresh_token became permanently invalid
-        return None, "你的 Discord 授权已过期或已在 Discord 设置中解除授权，请回门户重新点击登录。", True
+        # Invalid client credentials are not evidence that a member revoked consent.
+        try:
+            error = resp.json()
+        except ValueError:
+            error = None
+        if isinstance(error, dict) and error.get("error") == "invalid_grant":
+            return None, "你的 Discord 授权已过期或已在 Discord 设置中解除授权，请回门户重新点击登录。", True
 
     return None, f"刷新 Discord 令牌失败（HTTP {resp.status_code}）", False
 
@@ -864,6 +860,9 @@ async def reverify_discord_user(
     store: ZyStore,
     discord_id: str,
     force: bool = False,
+    expected_gate_ver: int | None = None,
+    expected_session_ver: int | None = None,
+    expected_activated_at: float | None = None,
 ) -> ReverifyOutcome:
     """Silently re-verify a Discord user's guild membership & roles using their encrypted OAuth token.
 
@@ -893,6 +892,21 @@ async def reverify_discord_user(
         now = time.time()
         if store.is_admin_discord(did):
             return ReverifyOutcome(ok=True, active=True, skipped=True, user=user)
+        enforcing = expected_gate_ver is not None
+        gate_ver = store.role_gate()["version"]
+        if ((enforcing and (gate_ver != expected_gate_ver or now >= user["activated_until"]))
+                or (expected_session_ver is not None and expected_session_ver != user["session_ver"])
+                or (expected_activated_at is not None and expected_activated_at != user["activated_at"])):
+            return ReverifyOutcome(False, True, reason_code="stale_snapshot", skipped=True)
+
+        snapshot = dict(expected_gate_ver=gate_ver, expected_session_ver=user["session_ver"],
+                        expected_activated_at=user["activated_at"])
+
+        def revoke(reason, message):
+            if not store.kick_delete(did, reason="guild_revoked", **snapshot):
+                return ReverifyOutcome(False, True, reason_code="stale_snapshot", skipped=True)
+            return ReverifyOutcome(True, False, reason_code=reason, message=message)
+
         if now >= user["activated_until"]:
             store.kick_delete(did, reason="lease_expired", now=now, session_ver=user["session_ver"])
             return ReverifyOutcome(ok=True, active=False, reason_code="lease_expired", message="租约已过期。")
@@ -910,6 +924,8 @@ async def reverify_discord_user(
                 return ReverifyOutcome(ok=True, active=(user.get("guild_status") == "active"), skipped=True, user=user)
 
         allowed_guilds = parse_allowed_guild_ids(store.get_setting("discord_allowed_guild_ids", ""))
+        if enforcing and not allowed_guilds:
+            return ReverifyOutcome(False, True, reason_code="discord_api_error", transient_error=True)
         mode = (store.get_setting("discord_auth_mode", "oauth_guild") or "oauth_guild").strip().lower()
         bot_token = (store.get_setting("discord_bot_token", "") or "").strip()
 
@@ -920,7 +936,7 @@ async def reverify_discord_user(
 
         # If not using bot_role mode, we need a valid user OAuth token
         if not (mode == "bot_role" and bot_token):
-            if not access_token and not refresh_token:
+            if not refresh_token and (not access_token or 0 < token_exp <= now):
                 if force:
                     return ReverifyOutcome(
                         ok=False,
@@ -941,13 +957,7 @@ async def reverify_discord_user(
                 if new_acc:
                     access_token = new_acc
                 elif is_perm:
-                    store.kick_delete(did, reason="guild_revoked", session_ver=user["session_ver"])
-                    return ReverifyOutcome(
-                        ok=True,
-                        active=False,
-                        reason_code="oauth_revoked",
-                        message=err_msg,
-                    )
+                    return revoke("oauth_revoked", err_msg)
                 else:
                     store.bump_discord_reverify_backoff(did, now + TRANSIENT_REVERIFY_BACKOFF_SECONDS)
                     return ReverifyOutcome(
@@ -990,13 +1000,7 @@ async def reverify_discord_user(
                     store=store,
                 )
             elif is_perm:
-                store.kick_delete(did, reason="guild_revoked", session_ver=user["session_ver"])
-                return ReverifyOutcome(
-                    ok=True,
-                    active=False,
-                    reason_code="oauth_revoked",
-                    message=err_msg,
-                )
+                return revoke("oauth_revoked", err_msg)
             else:
                 store.bump_discord_reverify_backoff(did, now + TRANSIENT_REVERIFY_BACKOFF_SECONDS)
                 return ReverifyOutcome(
@@ -1009,7 +1013,7 @@ async def reverify_discord_user(
                 )
 
         if auth_res.allowed:
-            if user.get("avatar") and _AVATAR.fullmatch(user["avatar"]):
+            if not enforcing and user.get("avatar") and _AVATAR.fullmatch(user["avatar"]):
                 try:
                     await cache_discord_avatar(client, did, user["avatar"])
                 except Exception:
@@ -1019,7 +1023,10 @@ async def reverify_discord_user(
                 guild_id=auth_res.guild_id or user.get("guild_id", ""),
                 roles=auth_res.roles,
                 resolved_tier_id=auth_res.tier_id,
+                **snapshot,
             )
+            if updated is None:
+                return ReverifyOutcome(False, True, reason_code="stale_snapshot", skipped=True)
             return ReverifyOutcome(
                 ok=True,
                 active=True,
@@ -1028,7 +1035,7 @@ async def reverify_discord_user(
                 user=updated,
             )
 
-        if auth_res.transient_error:
+        if auth_res.transient_error or auth_res.reason_code not in EVICTION_REASONS:
             store.bump_discord_reverify_backoff(did, now + TRANSIENT_REVERIFY_BACKOFF_SECONDS)
             return ReverifyOutcome(
                 ok=False,
@@ -1039,17 +1046,7 @@ async def reverify_discord_user(
                 user=user,
             )
 
-        # Ignore stale checks that completed after a new OAuth login.
-        current = store.get_discord_user(did)
-        if current and current["activated_at"] != user["activated_at"]:
-            return ReverifyOutcome(ok=True, active=True, skipped=True, user=current)
-        store.kick_delete(did, reason="guild_revoked", session_ver=user["session_ver"])
-        return ReverifyOutcome(
-            ok=True,
-            active=False,
-            reason_code=auth_res.reason_code or "guild_revoked",
-            message=auth_res.reason or "未通过社区服务器成员复核",
-        )
+        return revoke(auth_res.reason_code, auth_res.reason or "未通过社区服务器成员复核")
 
 
 def maybe_schedule_background_reverify(

@@ -1,5 +1,15 @@
-"""Limit Windows line-ending compatibility to test UI reads."""
+"""Gateway test isolation and Windows line-ending compatibility."""
+import secrets
 import sys
+
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def relay_secret(monkeypatch):
+    """Exercise signed forwarding without depending on a developer's credentials."""
+    monkeypatch.setenv("EGG_INTERNAL_RELAY_SECRET", secrets.token_hex(32))
+
 
 if sys.platform == "win32":
     from functools import wraps

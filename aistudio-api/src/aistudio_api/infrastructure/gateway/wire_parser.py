@@ -10,6 +10,7 @@ import base64
 import json
 import re
 import struct
+from typing import Any
 
 from aistudio_api.domain.errors import TransportError
 from aistudio_api.domain.models import Candidate, GeneratedImage, ModelOutput
@@ -572,6 +573,11 @@ def _decode_wire_value(value: object) -> object:
 def parse_usage_metadata(raw_usage: object) -> dict[str, object]:
     if not isinstance(raw_usage, list):
         return {}
+    raw_total = _coerce_int(
+        raw_usage[WIRE_USAGE_TOTAL_TOKENS]
+        if len(raw_usage) > WIRE_USAGE_TOTAL_TOKENS
+        else None
+    )
     prompt_tokens = _coerce_int(
         raw_usage[WIRE_USAGE_PROMPT_TOKENS]
         if len(raw_usage) > WIRE_USAGE_PROMPT_TOKENS
@@ -580,11 +586,6 @@ def parse_usage_metadata(raw_usage: object) -> dict[str, object]:
     visible_completion_tokens = _coerce_int(
         raw_usage[WIRE_USAGE_VISIBLE_COMPLETION]
         if len(raw_usage) > WIRE_USAGE_VISIBLE_COMPLETION
-        else None
-    )
-    total_tokens = _coerce_int(
-        raw_usage[WIRE_USAGE_TOTAL_TOKENS]
-        if len(raw_usage) > WIRE_USAGE_TOTAL_TOKENS
         else None
     )
     cached_tokens = _coerce_int(
@@ -597,30 +598,25 @@ def parse_usage_metadata(raw_usage: object) -> dict[str, object]:
         if len(raw_usage) > WIRE_USAGE_REASONING_TOKENS
         else None
     )
-    completion_tokens = visible_completion_tokens
-    if isinstance(visible_completion_tokens, int) and isinstance(reasoning_tokens, int):
-        completion_tokens = visible_completion_tokens + reasoning_tokens
-    elif completion_tokens is None:
-        completion_tokens = reasoning_tokens
-    if (
-        total_tokens is None
-        and isinstance(prompt_tokens, int)
-        and isinstance(completion_tokens, int)
-    ):
-        total_tokens = prompt_tokens + completion_tokens
     if (
         prompt_tokens is None
         and visible_completion_tokens is None
-        and total_tokens is None
+        and raw_total is None
         and cached_tokens is None
         and reasoning_tokens is None
     ):
         return {}
+
+    completion_tokens = None
+    if visible_completion_tokens is not None or reasoning_tokens is not None:
+        completion_tokens = (visible_completion_tokens or 0) + (reasoning_tokens or 0)
+    total_tokens = max(raw_total or 0, (prompt_tokens or 0) + (completion_tokens or 0))
     return {
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
         "total_tokens": total_tokens,
         "cached_tokens": cached_tokens,
+        "upstream_total_tokens": raw_total,
         "prompt_tokens_details": (
             raw_usage[WIRE_USAGE_PROMPT_DETAILS]
             if len(raw_usage) > WIRE_USAGE_PROMPT_DETAILS
@@ -629,6 +625,63 @@ def parse_usage_metadata(raw_usage: object) -> dict[str, object]:
         "completion_tokens_details": {
             "reasoning_tokens": reasoning_tokens or 0,
             "visible_tokens": visible_completion_tokens or 0,
+            "raw_reasoning_tokens": reasoning_tokens,
+            "raw_visible_tokens": visible_completion_tokens,
+        },
+    }
+
+
+def merge_usage_snapshots(prev: dict | None, incoming: dict | None) -> dict | None:
+    """Merge cumulative counters independently across partial usage snapshots."""
+    if not incoming:
+        return prev
+    if not prev:
+        return incoming
+
+    def _max_opt(a: Any, b: Any) -> int | None:
+        if a is None:
+            return b if isinstance(b, int) else None
+        if b is None:
+            return a if isinstance(a, int) else None
+        return max(int(a), int(b))
+
+    p_det = prev.get("completion_tokens_details") or {}
+    i_det = incoming.get("completion_tokens_details") or {}
+
+    prompt = _max_opt(prev.get("prompt_tokens"), incoming.get("prompt_tokens"))
+    cached = _max_opt(prev.get("cached_tokens"), incoming.get("cached_tokens"))
+    upstream_total = _max_opt(
+        prev.get("upstream_total_tokens", prev.get("total_tokens")),
+        incoming.get("upstream_total_tokens", incoming.get("total_tokens")),
+    )
+    raw_vis = _max_opt(p_det.get("raw_visible_tokens", p_det.get("visible_tokens")), i_det.get("raw_visible_tokens", i_det.get("visible_tokens")))
+    raw_rea = _max_opt(
+        p_det.get("raw_reasoning_tokens", p_det.get("reasoning_tokens")), i_det.get("raw_reasoning_tokens", i_det.get("reasoning_tokens"))
+    )
+
+    if raw_vis is not None or raw_rea is not None:
+        completion = (raw_vis or 0) + (raw_rea or 0)
+    else:
+        completion = _max_opt(
+            prev.get("completion_tokens"), incoming.get("completion_tokens")
+        )
+
+    computed = (prompt or 0) + (completion or 0)
+    total = max(upstream_total or 0, computed)
+
+    return {
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": total,
+        "cached_tokens": cached,
+        "upstream_total_tokens": upstream_total,
+        "prompt_tokens_details": incoming.get("prompt_tokens_details")
+        or prev.get("prompt_tokens_details"),
+        "completion_tokens_details": {
+            "reasoning_tokens": raw_rea or 0,
+            "visible_tokens": raw_vis or 0,
+            "raw_reasoning_tokens": raw_rea,
+            "raw_visible_tokens": raw_vis,
         },
     }
 
@@ -857,7 +910,7 @@ def parse_text_output(raw: str) -> ModelOutput:
     for chunk in chunks:
         usage = parse_chunk_usage(chunk)
         if usage:
-            output.usage = usage
+            output.usage = merge_usage_snapshots(output.usage, usage) or {}
         if len(chunk) > WIRE_RESPONSE_ID_INDEX:
             raw_rid = chunk[WIRE_RESPONSE_ID_INDEX]
             if isinstance(raw_rid, str) and raw_rid:
@@ -1119,6 +1172,7 @@ __all__ = [
     "ResponsePart",
     "is_inline_thought_leak",
     "may_start_inline_thought",
+    "merge_usage_snapshots",
     "parse_chunk_usage",
     "parse_count_tokens_response",
     "parse_decision_response",

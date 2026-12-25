@@ -16,6 +16,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from gateway.zy.tests.matrix_samples import sample_capacity
 from gateway import gateway as gw
 from gateway.zy import db, discord_auth, peer_sync, time_utils
 from gateway.zy._db import admin_settings
@@ -370,6 +371,7 @@ DESTROYED = {"destroyed": True, "enabled": False, "key_value": "",
 
 
 def use_one(store, value):
+    sample_capacity(store)
     slot = store.acquire_quota_slot(value, BUCKET, check_rpm=False)
     assert slot.allowed, slot.message
     store.commit_quota_slot(slot.reservation)

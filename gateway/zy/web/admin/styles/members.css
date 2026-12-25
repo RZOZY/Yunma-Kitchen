@@ -128,9 +128,45 @@
   .pr-row .pr-del:hover { border-color: var(--err); }
   .pr-row .pr-del svg { width: 16px; height: 16px; margin: 0 !important; }
   .pr-row input, .pr-row select { box-sizing: border-box; min-width: 0; width: 100%; }
-  .pr-foot { display: flex; align-items: center; justify-content: space-evenly; gap: 10px; margin-top: 14px; flex-wrap: wrap; }
-  .pr-foot .btn { flex: 0 1 120px; min-width: 0; justify-content: center; }
-  #prRolesList { display: flex; flex-direction: column; gap: 6px; max-height: 52vh; overflow-y: auto; }
+  /* 准入类型色条：等级阶梯 / 特许白名单 / 仅展示装饰 / 禁入黑名单 */
+  .pr-row { --pr-tone: var(--outline-variant, var(--border)); padding-left: 9px; border-left: 3px solid var(--pr-tone); border-radius: 4px 12px 12px 4px; }
+  .pr-row[data-access="ranked"] { --pr-tone: var(--primary); }
+  .pr-row[data-access="whitelist"] { --pr-tone: var(--ok); }
+  .pr-row[data-access="blocked"] { --pr-tone: var(--err); }
+
+  /* 等级线与统计结果面板 */
+  .pr-gate, .pr-result {
+    box-sizing: border-box; min-width: 0; padding: 12px 14px; border-radius: 16px;
+    background: var(--liquid-sheen), var(--liquid-bg-soft, var(--surface-low));
+    border: 1px solid var(--glass-border); box-shadow: inset 0 1px 0 var(--glass-rim);
+  }
+  .pr-gate { margin-bottom: 12px; }
+  .pr-gate select { width: 100%; min-width: 0; max-width: 100%; box-sizing: border-box; text-overflow: ellipsis; }
+  .pr-gate-sum { display: flex; flex-direction: column; gap: 3px; margin-top: 9px; font-size: 0.78rem; line-height: 1.55; color: var(--text); overflow-wrap: anywhere; }
+  .pr-gate-sum:empty { display: none; }
+  .pr-gate-sum b { display: inline-block; min-width: 5em; margin-right: 6px; font-weight: 600; color: var(--muted); }
+  .pr-gate-sum .warn { color: var(--warn); }
+  .pr-gate-sum .err { color: var(--err); }
+  .pr-add { width: 100%; justify-content: center; margin-top: 8px; }
+  .pr-result { margin-top: 12px; }
+  .pr-result.hidden { display: none; }
+  .pr-result-title { font-size: 0.82rem; font-weight: 700; color: var(--text); text-align: center; }
+  .pr-result-grid { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 10px; }
+  .pr-result-tile {
+    flex: 1 1 88px; min-width: 0; padding: 8px 6px; border-radius: 12px; text-align: center;
+    display: flex; flex-direction: column; gap: 2px;
+    background: var(--surface-low); border: 1px solid var(--outline-variant, var(--border));
+  }
+  .pr-result-tile b { font-size: 1.1rem; line-height: 1.2; color: var(--text); }
+  .pr-result-tile span { font-size: 0.7rem; color: var(--muted); white-space: nowrap; }
+  .pr-result-tile.ok b { color: var(--ok); }
+  .pr-result-tile.warn b { color: var(--warn); }
+  .pr-result-tile.err b { color: var(--err); }
+  .pr-result-note { margin-top: 9px; font-size: 0.75rem; line-height: 1.6; color: var(--muted); }
+
+  .pr-foot { display: flex; align-items: center; justify-content: flex-end; gap: 10px; margin-top: 14px; flex-wrap: wrap; }
+  .pr-foot .btn { min-width: 0; justify-content: center; }
+  #prRolesList { display: flex; flex-direction: column; gap: 10px; max-height: 40vh; overflow-y: auto; }
   .pr-row input, .pr-row select { height: 32px; font-size: 0.8rem; }
   .pr-row select { line-height: 30px; padding-top: 0; padding-bottom: 0; vertical-align: middle; }
   .pr-empty { text-align: center; padding: 14px 0; font-size: 0.8rem; }
@@ -161,6 +197,6 @@
       display: inline-flex; align-items: center; justify-content: center;
       box-sizing: border-box; align-self: center;
     }
-    .pr-foot { justify-content: space-between; }
-    .pr-foot .btn { flex: 1 1 0; }
+    .pr-foot { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+    .pr-foot #prEvictBtn { grid-column: 1 / -1; }
   }

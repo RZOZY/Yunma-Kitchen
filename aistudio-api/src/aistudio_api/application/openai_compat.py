@@ -572,23 +572,19 @@ def openai_to_gemini_request(
     elif isinstance(stop, list) and stop:
         gen_config["stopSequences"] = [str(s) for s in stop if str(s)]
 
+    # Keep raw effort and budget for the shared Gemini authorization policy.
     effort = body.get("reasoning_effort")
-    if isinstance(effort, str) and effort.strip():
-        eff = effort.strip().lower()
-        if eff in {"none", "off", "disable", "disabled"}:
+    thinking = body.get("thinkingConfig", body.get("thinking_config"))
+    budget = body.get("thinkingBudget", body.get("thinking_budget"))
+    if isinstance(thinking, (dict, list)):
+        gen_config["thinkingConfig"] = thinking
+    elif budget is not None:
+        gen_config["thinkingConfig"] = {"thinkingBudget": budget}
+    elif isinstance(effort, (str, int)) and not isinstance(effort, bool):
+        if str(effort).strip().lower() in {"none", "off", "disable", "disabled", "0"}:
             gen_config["thinkingConfig"] = {"thinkingBudget": 0}
-        else:
-            level = {
-                "minimal": "MINIMAL",
-                "low": "LOW",
-                "medium": "MEDIUM",
-                "high": "HIGH",
-                "xhigh": "XHIGH",
-                "extra_high": "XHIGH",
-            }
-            mapped = level.get(eff)
-            if mapped:
-                gen_config["thinkingConfig"] = {"thinkingLevel": mapped}
+        elif str(effort).strip():
+            gen_config["thinkingConfig"] = {"thinkingLevel": str(effort).strip().upper()}
 
     response_format = body.get("response_format")
     if isinstance(response_format, dict) and response_format.get("type") in {
@@ -783,16 +779,16 @@ def _usage_openai(payload: dict[str, Any]) -> dict[str, int]:
     usage = payload.get("usageMetadata")
     if not isinstance(usage, dict):
         return {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    raw_total = int(usage.get("totalTokenCount") or 0)
     prompt = int(usage.get("promptTokenCount") or 0)
     candidates = int(usage.get("candidatesTokenCount") or 0)
     thoughts = int(usage.get("thoughtsTokenCount") or 0)
     completion = candidates + thoughts
-    # 上游 totalTokenCount 不含思考 token，直接用会出现 total < completion，
-    # 客户端算账会错，这里按 OpenAI 语义重算。
+    total = max(raw_total, prompt + completion)
     return {
         "prompt_tokens": prompt,
         "completion_tokens": completion,
-        "total_tokens": prompt + completion,
+        "total_tokens": total,
     }
 
 

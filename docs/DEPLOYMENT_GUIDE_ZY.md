@@ -1,4 +1,4 @@
-# Yunma-Kitchen（雲妈小锅饭）人工部署与无损迁机手册
+# Yunma-Kitchen（雲猫小锅饭）人工部署与无损迁机手册
 
 适用于 Ubuntu / Debian 原生部署。新站按第 1～5 节操作，双机继续第 6 节，已有站点迁机先读第 7 节。需要 Agent 协作时使用[自动化建站与双机容灾指南](AGENT_BUILD_AND_OPS_GUIDE.md)。
 

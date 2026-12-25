@@ -129,7 +129,8 @@ class LogsVpsMixin:
         return {"ok": True, "range": range_key, "retention_days": 7,
                 "current_node": self.peer.config.node_id, "quota_map": quota_map, "series": series}
 
-    def sync_upstream_pool_totals(self, pool_totals: dict[str, Any] | None) -> dict[str, int]:
+    def sync_upstream_pool_totals(self, pool_totals: dict[str, Any] | None, *, now=None,
+                                  pt_date=None, watermarks=None) -> dict[str, int]:
         """Auto-register newly discovered AI Studio chat models as 1:1 pg-* entries and cache live daily capacities."""
         if not pool_totals or not isinstance(pool_totals, dict):
             return self._load_cached_upstream_caps()
@@ -169,6 +170,7 @@ class LogsVpsMixin:
                 if up == b_norm or up in patterns or str(m_name).lower() == bid.lower():
                     lim_val = max(lim_val, int(pt.get("limit") or 0))
             caps[bid] = lim_val
+        self.save_matrix_snapshots(pool_totals, now=now, pt_date=pt_date, watermarks=watermarks)
         self.set_settings({"upstream_bucket_caps_json": db._json_dumps(caps)})
         return caps
 
@@ -243,6 +245,8 @@ class LogsVpsMixin:
         client_ua: str = "",
         client_ip: str = "",
         ua_flagged: bool = False,
+        est_input_tokens: int = 0,
+        ticket_cost: int = 0,
         now: float | None = None,
     ) -> int:
         ts = db.time.time() if now is None else float(now)
@@ -264,8 +268,8 @@ class LogsVpsMixin:
                     (ts, pt_date, key_id, key_name, discord_id, protocol, model, bucket_id,
                      upstream_account, status_code, duration_ms, is_stream, is_cache,
                      prompt_tokens, completion_tokens, total_tokens, error_type, error_message,
-                     request_payload, response_payload, client_ua, client_ip, ua_flagged)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     request_payload, response_payload, client_ua, client_ip, ua_flagged, est_input_tokens, ticket_cost)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         ts,
@@ -291,6 +295,7 @@ class LogsVpsMixin:
                         (client_ua or "")[:280],
                         (client_ip or "")[:64],
                         1 if ua_flagged else 0,
+                        int(est_input_tokens), int(ticket_cost),
                     ),
                 )
                 # Keep log table bounded (retain latest 50,000 rows)
@@ -370,7 +375,7 @@ class LogsVpsMixin:
                     f"""SELECT id, ts, pt_date, protocol, model, bucket_id, status_code, {success} AS ok,
                         duration_ms, CASE WHEN {valid} THEN ROUND(1000.0*completion_tokens/duration_ms,2)
                         ELSE 0 END AS tps, is_stream, is_cache, prompt_tokens, completion_tokens,
-                        total_tokens, error_type, error_message FROM request_logs WHERE {filtered}
+                        total_tokens, est_input_tokens, ticket_cost, error_type, error_message FROM request_logs WHERE {filtered}
                         ORDER BY ts DESC, id DESC LIMIT ?""", [*args, limit],
                 )]
                 for row in records:
@@ -380,14 +385,16 @@ class LogsVpsMixin:
                     """SELECT a.id, a.updated_at AS ts, a.pt_date, a.window_idx, a.bucket_id,
                            a.requested_quota, a.granted_quota, a.status, a.note, a.created_at, a.updated_at,
                            COALESCE(g.used_valid,0) AS used_valid, COALESCE(g.returned_quota,0) AS returned_quota,
-                           g.status AS grant_status
+                           g.status AS grant_status, g.audit_status, COALESCE(g.calls_valid,0) AS calls_valid,
+                           COALESCE(g.orphaned_locked_quota,0) AS orphaned_locked_quota
                        FROM lottery_applications a LEFT JOIN quota_grants g
                          ON g.discord_id=a.discord_id AND g.pt_date=a.pt_date AND g.window_idx=a.window_idx
                          AND g.bucket_id=a.bucket_id AND g.window_idx<>0
                        WHERE a.discord_id=?
                        UNION ALL
                        SELECT id, created_at, pt_date, window_idx, bucket_id, granted_quota, granted_quota,
-                           'direct', '管理员直发', created_at, updated_at, used_valid, returned_quota, status
+                           'direct', '管理员直发', created_at, updated_at, used_valid, returned_quota, status,
+                           audit_status, calls_valid, orphaned_locked_quota
                        FROM quota_grants WHERE discord_id=? AND window_idx=0
                        ORDER BY ts DESC, id DESC LIMIT 60""", (did, did),
                 )]
@@ -466,6 +473,8 @@ class LogsVpsMixin:
                         "prompt_tokens": int(r["prompt_tokens"]),
                         "completion_tokens": int(r["completion_tokens"]),
                         "total_tokens": int(r["total_tokens"]),
+                        "est_input_tokens": int(r["est_input_tokens"] or 0),
+                        "ticket_cost": int(r["ticket_cost"] or 0),
                         "error_type": r["error_type"],
                         "error_message": r["error_message"],
                         "client_ua": str(r["client_ua"] or ""),

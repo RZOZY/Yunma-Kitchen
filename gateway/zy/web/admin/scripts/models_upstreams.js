@@ -1,6 +1,6 @@
 /* ==================== 3. MODELS, LOTTERY & BUCKETS ==================== */
 /* --- 摇号调控面板：pill 控件、开窗时刻编辑、可交互锅次卡片 --- */
-const LOT_UI = { lot: null, editIdx: -1, seedOpen: new Set(), bonusOpen: false };
+const LOT_UI = { lot: null, editIdx: -1, seedOpen: new Set(), bonusOpen: false, saving: false };
 const LOT_FIELD = { minutes: 'lot_window_minutes', safety: 'lot_pool_safety_ratio' };
 const LOT_PRESETS = {
   minutes: [[15, '15 分钟'], [30, '30 分钟'], [45, '45 分钟'], [60, '60 分钟']],
@@ -19,13 +19,13 @@ function setLotPreset(key, val) {
 function stepLotMinutes(delta) {
   const el = lotEl('lot_window_minutes');
   if (!el) return;
-  el.value = String(Math.max(5, Math.min(180, (Number(el.value) || 30) + delta)));
+  el.value = String(Math.max(1, Math.min(360, (Number(el.value) || 30) + delta)));
   syncLotUi();
 }
 function lotClampSafety(ratio) {
   const n = Number(ratio);
-  if (!Number.isFinite(n)) return 1;
-  return Math.round(Math.max(0.1, Math.min(1, n)) * 100) / 100;
+  if (!Number.isFinite(n)) return 1.0;
+  return Math.max(0.1, Math.min(1.0, Math.round(n * 10000) / 10000));
 }
 function lotSafetyRatio() {
   const el = lotEl('lot_pool_safety_ratio');
@@ -37,18 +37,24 @@ function setLotSafetyRatio(ratio, writePct) {
   if (el) el.value = String(r);
   if (writePct) {
     const pct = lotEl('lot_safety_pct');
-    if (pct) pct.value = String(Math.round(r * 100));
+    if (pct) pct.value = String(Number((r * 100).toFixed(2)));
   }
   renderLotPills('safety');
 }
 function stepLotSafety(deltaPct) {
-  const pct = Math.round(lotSafetyRatio() * 100) + Number(deltaPct || 0);
-  setLotSafetyRatio(Math.max(10, Math.min(100, pct)) / 100, true);
+  const currentRatio = lotSafetyRatio();
+  const nextRatio = Math.max(0.1, Math.min(1.0, Math.round((currentRatio + Number(deltaPct || 0) / 100) * 10000) / 10000));
+  setLotSafetyRatio(nextRatio, true);
 }
 function onLotSafetyPctInput(val) {
   const n = Number(val);
   if (String(val).trim() === '' || !Number.isFinite(n)) return;
-  setLotSafetyRatio(Math.max(10, Math.min(100, n)) / 100, false);
+  const clampedPct = Math.max(10, Math.min(100, Math.round(n * 100) / 100));
+  setLotSafetyRatio(clampedPct / 100, false);
+}
+function syncLotSafetyPctDisplay() {
+  const pct = lotEl('lot_safety_pct');
+  if (pct) pct.value = String(Number((lotSafetyRatio() * 100).toFixed(2)));
 }
 function renderLotPills(key) {
   const host = lotEl('lotPills_' + key);
@@ -71,9 +77,46 @@ function lotTimes() {
   const el = lotEl('lot_window_times_bjt');
   return String((el && el.value) || '').split(',').map(t => t.trim()).filter(Boolean);
 }
+/* 后端按时刻升序编号锅次，此处同步去重排序，保证「第 N 锅」与实际一致 */
 function setLotTimes(arr) {
   const el = lotEl('lot_window_times_bjt');
-  if (el) el.value = arr.join(',');
+  if (el) el.value = [...new Set(arr.map(lotNormTime).filter(Boolean))].sort().join(',');
+}
+const LOT_DAILY_MAX = 8;
+function lotTimeMinutes(t) { return Number(t.slice(0, 2)) * 60 + Number(t.slice(3)); }
+function lotEvenTimes(count) {
+  return Array.from({ length: count }, (_, i) => {
+    const m = Math.floor(i * 1440 / count);
+    return String(Math.floor(m / 60)).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0');
+  });
+}
+/* 当前排期恰为 24 小时均分时返回锅数，否则返回 0 */
+function lotEvenCount() {
+  const ts = lotTimes();
+  return ts.length >= 1 && ts.length <= LOT_DAILY_MAX && lotEvenTimes(ts.length).join(',') === ts.join(',') ? ts.length : 0;
+}
+function applyLotDaily(count) {
+  const n = Math.max(1, Math.min(LOT_DAILY_MAX, Math.round(Number(count) || 1)));
+  applyLotTimePreset(lotEvenTimes(n).join(','));
+}
+function renderLotDailyPills() {
+  const cur = lotEvenCount();
+  const host = lotEl('lotDailyPills');
+  if (host) {
+    host.innerHTML = Array.from({ length: LOT_DAILY_MAX }, (_, i) => i + 1).map(n =>
+      `<button type="button" class="lot-pill${n === cur ? ' active' : ''}" aria-pressed="${n === cur}" onclick="applyLotDaily(${n})">${n} 锅</button>`
+    ).join('');
+  }
+  const add = lotEl('lotAddTimeBtn');
+  if (add) add.disabled = lotTimes().length >= LOT_DAILY_MAX;
+  const hint = lotEl('lotCycleHint');
+  if (!hint) return;
+  const mins = lotTimes().map(lotTimeMinutes);
+  if (!mins.length) { hint.textContent = ''; return; }
+  const gaps = mins.map((m, i) => (i + 1 < mins.length ? mins[i + 1] : mins[0] + 1440) - m);
+  const lo = Math.min(...gaps), hi = Math.max(...gaps);
+  const span = hi - lo <= 1 ? `每锅约 <b>${gdFmtDuration(hi)}</b>` : `每锅 <b>${gdFmtDuration(lo)} ~ ${gdFmtDuration(hi)}</b>`;
+  hint.innerHTML = `${cur ? `北京时间每日均分 <b>${cur}</b> 锅` : `自定义排期，每日 <b>${mins.length}</b> 锅`}，${span}。饭票用到下一锅开奖，届时余票全部收回并重新抽签。保存后立即生效，被移除锅次的报名会取消，因排班提前而缩短的饭票免审计。`;
 }
 function renderLotTimeChips() {
   const host = lotEl('lotTimeChips');
@@ -90,6 +133,7 @@ function renderLotTimeChips() {
     const inp = lotEl('lotTimeEdit');
     if (inp) inp.focus();
   }
+  renderLotDailyPills();
 }
 function editLotTime(i) { LOT_UI.editIdx = i; renderLotTimeChips(); }
 function cancelLotTimeEdit() { LOT_UI.editIdx = -1; renderLotTimeChips(); }
@@ -97,6 +141,7 @@ function commitLotTime(i) {
   const inp = lotEl('lotTimeEdit');
   const v = lotNormTime(inp && inp.value);
   const ts = lotTimes();
+  if (v && ts.some((t, j) => j !== i && t === v)) { toast(`${v} 已有一锅，请换一个时刻`); return; }
   if (v && i >= 0 && i < ts.length) { ts[i] = v; setLotTimes(ts); }
   LOT_UI.editIdx = -1;
   renderLotTimeChips();
@@ -111,11 +156,16 @@ function removeLotTime(i) {
 }
 function addLotTime() {
   const ts = lotTimes();
+  if (ts.length >= LOT_DAILY_MAX) { toast(`每日最多 ${LOT_DAILY_MAX} 锅`); return; }
   const last = lotNormTime(ts[ts.length - 1]) || '11:00';
-  const h = (Number(last.slice(0, 2)) + 1) % 24;
-  ts.push(String(h).padStart(2, '0') + ':' + last.slice(3));
-  setLotTimes(ts);
-  LOT_UI.editIdx = ts.length - 1;
+  let h = Number(last.slice(0, 2));
+  let next;
+  do {
+    h = (h + 1) % 24;
+    next = String(h).padStart(2, '0') + ':' + last.slice(3);
+  } while (ts.includes(next));
+  setLotTimes([...ts, next]);
+  LOT_UI.editIdx = lotTimes().indexOf(next);
   renderLotTimeChips();
 }
 function applyLotTimePreset(str) {
@@ -126,7 +176,7 @@ function applyLotTimePreset(str) {
 
 function syncLotUi() {
   const pct = lotEl('lot_safety_pct');
-  if (pct && document.activeElement !== pct) pct.value = String(Math.round(lotSafetyRatio() * 100));
+  if (pct && document.activeElement !== pct) pct.value = String(Number((lotSafetyRatio() * 100).toFixed(2)));
   Object.keys(LOT_PRESETS).forEach(renderLotPills);
   renderLotTimeChips();
 }
@@ -214,9 +264,9 @@ function renderLotWindows() {
 /* 今日摇号明细：服务端分页 + 勾选后底部浮动批量操作坞 */
 const LOT_ITEMS = { kind: 'applications', bucket: '', status: '', source: '', q: '', page: 1, pageSize: 100, items: new Map(), sel: new Set(), busy: false, seq: 0 };
 const LOT_APP_STATUSES = [['', '全部状态'], ['pending', '待开奖'], ['won', '已中签'], ['lost', '未中签'], ['cancelled', '已撤回']];
-const LOT_GRANT_STATUSES = [['', '全部状态'], ['active', '生效中'], ['returned', '已退回'], ['revoked_admin', '管理员吊销'], ['revoked_junk', '水字吊销'], ['expired', '已过期']];
+const LOT_GRANT_STATUSES = [['', '全部状态'], ['active', '生效中'], ['returned', '已退回'], ['revoked_admin', '管理员吊销'], ['revoked_junk', '水字吊销'], ['expired_reclaimed', '周期到点自动收回'], ['expired_upstream_exhausted', '上游耗尽免责'], ['expired', '已过期']];
 const LOT_APP_BADGE = { pending: ['b-primary', '待开奖'], won: ['b-ok', '已中签'], lost: ['b-dim', '未中签'], cancelled: ['b-dim', '已撤回'], disqualified: ['b-err', '取消资格'] };
-const LOT_GRANT_BADGE = { active: ['b-ok', '生效中'], returned: ['b-dim', '已退回'], revoked_admin: ['b-err', '管理员吊销'], revoked_junk: ['b-err', '水字吊销'], revoked: ['b-err', '已吊销'], expired: ['b-dim', '已过期'], exhausted: ['b-dim', '已用完'] };
+const LOT_GRANT_BADGE = { active: ['b-ok', '生效中'], returned: ['b-dim', '已退回'], revoked_admin: ['b-err', '管理员吊销'], revoked_junk: ['b-err', '水字吊销'], revoked: ['b-err', '已吊销'], expired_reclaimed: ['b-dim', '周期到点自动收回'], expired_upstream_exhausted: ['b-ok', '上游耗尽免责'], expired: ['b-dim', '已过期'], exhausted: ['b-dim', '已用完'] };
 
 function lotItemsIsGrants() { return LOT_ITEMS.kind === 'grants'; }
 /* 统一走 admDisplayName：display_name 优先，且对所有候选值做原始 ID 清洗 */
@@ -281,8 +331,10 @@ function lotItemRowHtml(it) {
   let extra = '';
   if (grants) {
     const ret = Number(it.returned_quota) || 0;
+    const rec = Number(it.reclaimed_quota) || 0;
     amount = `${escAttr(Number(it.used_valid) || 0)} / <b>${escAttr(Number(it.granted_quota) || 0)}</b>` +
-      (ret > 0 ? `<div class="muted tnum" style="font-size:0.7rem;">退 ${escAttr(ret)}</div>` : '');
+      (ret > 0 ? `<div class="muted tnum" style="font-size:0.7rem;">退 ${escAttr(ret)}</div>` : '') +
+      (rec > 0 ? `<div class="muted tnum" style="font-size:0.7rem;">收回 ${escAttr(rec)}</div>` : '');
     const expAt = Number(it.expires_at) > 0 ? gdFmtBjtMdHm(it.expires_at) : '';
     if (expAt) extra = `<div class="muted tnum" style="font-size:0.7rem;" title="北京时间到期">至 ${escAttr(expAt)}</div>`;
     if (it.is_manual) extra += '<div class="muted" style="font-size:0.7rem;">手动直发</div>';
@@ -497,7 +549,7 @@ function onLotItemsSearch(val) {
 function renderAdminLotteryPanel(lot) {
   if (!lot) return;
   const cfg = lot.config || {};
-  document.getElementById('lot_window_times_bjt').value = cfg.window_times_bjt || '16:00,20:00,00:00,10:00';
+  setLotTimes(String(cfg.window_times_bjt || '16:00,20:00,00:00,10:00').split(','));
   document.getElementById('lot_window_minutes').value = cfg.window_minutes ?? 30;
   document.getElementById('lot_pool_safety_ratio').value = String(lotClampSafety(cfg.pool_safety_ratio ?? 1.0));
   LOT_UI.lot = lot;
@@ -522,20 +574,38 @@ function renderAdminLotteryPanel(lot) {
 }
 
 async function saveLotteryConfig() {
+  if (LOT_UI.saving) return;
+  if (!LOT_UI.lot) { toast('排班配置尚未加载成功，请先刷新后再保存'); return; }
+  /* 时刻输入框还开着时先提交，避免漏存；重复时刻会留在编辑态 */
+  if (LOT_UI.editIdx >= 0) {
+    commitLotTime(LOT_UI.editIdx);
+    if (LOT_UI.editIdx >= 0) return;
+  }
+  const times = lotTimes();
+  if (!times.length || times.length > LOT_DAILY_MAX) { toast(`每日锅数须为 1 ~ ${LOT_DAILY_MAX}`); return; }
   const payload = {
     enabled: true,
-    window_times_bjt: document.getElementById('lot_window_times_bjt').value.trim(),
-    window_minutes: Math.max(5, Math.min(180, Number(document.getElementById('lot_window_minutes').value) || 30)),
+    window_times_bjt: times.join(','),
+    window_minutes: Math.max(1, Math.min(360, Number(document.getElementById('lot_window_minutes').value) || 30)),
     pool_safety_ratio: lotSafetyRatio(),
   };
+  const daily = lotEvenCount();
+  if (daily) payload.daily_window_count = daily;
+  const btn = lotEl('lotCfgSaveBtn');
+  LOT_UI.saving = true;
+  if (btn) btn.disabled = true;
   try {
     const r = await api('/__zy/admin/lottery/config', {
       method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload)
     });
-    toast('已保存摇号配置');
+    toast(`已保存排班配置：每日 ${times.length} 锅`);
     if (r.activity) renderAdminLotteryPanel(r.activity);
     else loadModelsTab();
   } catch (e) { toast(e.message); }
+  finally {
+    LOT_UI.saving = false;
+    if (btn) btn.disabled = false;
+  }
 }
 
 async function openBonusLotteryWindow(mins) {
@@ -622,8 +692,10 @@ function updateGdExpireUi() {
   if (!tip) return;
   const ex = gdReadExpire();
   if (ex.mode === 'cycle') {
-    const hour = Number(gdBjtParts(new Date()).hour);
-    tip.textContent = `预计到期：北京时间 ${Number.isFinite(hour) && hour >= 16 ? '明日' : '今日'} 16:00（跟随本周期重置）`;
+    const end = Number(LOT_UI.lot && LOT_UI.lot.next_regular_end_ts) || 0;
+    tip.textContent = end * 1000 > Date.now()
+      ? `预计到期：北京时间 ${gdFmtBjtMdHm(end)}（下一常规锅开奖时自动收回）`
+      : '预计到期：下一常规锅开奖时自动收回';
   } else if (ex.error) {
     tip.textContent = ex.error;
   } else {
@@ -697,7 +769,7 @@ async function submitGrantDirect() {
     const g = (r && (r.grant || r)) || {};
     const at = gdFmtBjtMdHm(g.expires_at || (r && r.expires_at));
     const expTxt = expire_mode === 'cycle'
-      ? `有效期至本周期 16:00${at ? `（北京时间 ${at}）` : ''}`
+      ? `有效至下一锅开奖${at ? `（北京时间 ${at}）` : ''}`
       : `有效期 ${gdFmtDuration(duration_minutes)}（至北京时间 ${at || gdFmtBjtMdHm(Date.now() + duration_minutes * 60000)}）`;
     const targetDisplay = admClean(r && r.display_name) || admClean(r && r.handle) || admClean(g && g.display_name) || admClean(g && g.handle) || (discord_id && !ADM_RAW_ID_RE.test(discord_id) ? discord_id : '') || '目标成员';
     toast('已向 ' + targetDisplay + ' 直发 ' + bucket_id + ' (' + quota + ' 次) · ' + expTxt);
@@ -728,12 +800,27 @@ function renderBucketsGrid() {
     const maxC = b.max_claim ?? 30;
     const ov = b.daily_pool_override ?? -1;
     const lp = lotPoolMap[id] || null;
-    let poolText;
+    let poolText = '';
+    let commitText = '';
     if (lp) {
       const tot = Number(lp.daily_pool_total ?? (ov >= 0 ? ov : 0)) || 0;
-      const rem = Number(lp.daily_pool_remaining ?? tot) || 0;
+      const rem = Number(lp.remaining ?? lp.daily_pool_remaining ?? tot) || 0;
+      const effRem = lp.effective_remaining != null ? Number(lp.effective_remaining) : rem;
+      const committed = Number(lp.outstanding_committed ?? (Number(lp.active_reserved_slots || 0) + Number(lp.idle_unspent_grants || 0))) || 0;
+      const inFlight = Number(lp.active_reserved_slots || 0);
+      const idleUnspent = Number(lp.idle_unspent_grants || 0);
       const man = Number(lp.manual_reserved ?? lp.manual_reserved_quota ?? 0) || 0;
-      poolText = man > 0 ? `今日上限 ${tot} · 余 ${rem}（直发占 ${man}）` : `今日上限 ${tot} · 余 ${rem}`;
+
+      if (effRem < rem) {
+        poolText = `有效余 ${effRem} 次 · 次数余 ${rem}（上限 ${tot}）`;
+      } else {
+        poolText = `有效余 ${effRem} 次 · 上限 ${tot} 次`;
+      }
+      if (committed > 0) {
+        commitText = `已承诺在途 ${committed} 票（在途 ${inFlight} · 未用 ${idleUnspent}）`;
+      } else if (man > 0) {
+        commitText = `直发预留 ${man} 次`;
+      }
     } else {
       poolText = ov >= 0 ? `每日总池 ${ov}（手动）` : '每日总池 自动 100%';
     }
@@ -743,7 +830,8 @@ function renderBucketsGrid() {
     return `<div class="kpi bucket-card${on ? ' selected' : ''}" data-bucket-id="${escAttr(id)}" tabindex="0" role="option" aria-selected="${on}" title="${escAttr(fullTitle + ' · 匹配 ' + patterns)}">
       <div class="lbl"><span class="kpi-title">${escAttr(shortTitle)}</span>${flag}</div>
       <div class="val">${escAttr(minC)}~${escAttr(maxC)}<span class="val-unit">次起申</span></div>
-      <div class="kpi-sub">${escAttr(poolText)}</div>
+      <div class="kpi-sub" style="font-weight:600;">${escAttr(poolText)}</div>
+      ${commitText ? `<div class="kpi-sub muted tnum" style="font-size:0.73rem;">${escAttr(commitText)}</div>` : ''}
       <div class="kpi-sub mono">${escAttr(id)}</div>
     </div>`;
   }).join('') || '<div class="muted tc" style="grid-column:1/-1;padding:12px 0;">暂无模型池</div>';
@@ -870,6 +958,7 @@ function renderTierQuotaPanel(d) {
   }
   const tierLabel = _TQ_TIER === 'ultra' ? 'Ultra' : (_TQ_TIER === 'free' ? 'Free' : 'Pro');
   const rawCounts = (d && d.account_tier_counts) || {};
+  const totals = (window._ACC_MATRIX && window._ACC_MATRIX.pool_totals) || {};
   const parts = [];
   for (const [k, label] of [['ultra', 'Ultra'], ['pro', 'Pro'], ['free', 'Free']]) {
     const n = Number(rawCounts[k] ?? rawCounts[label] ?? rawCounts[k.toUpperCase()] ?? 0);
@@ -890,6 +979,21 @@ function renderTierQuotaPanel(d) {
     const pVal = fmtTierQuotaVal(r, 'pro').text;
     const uVal = fmtTierQuotaVal(r, 'ultra').text;
     const dotCls = r.live_discovered === false ? 'tq-dot off' : 'tq-dot';
+    const rawId = String(id || '').replace(/^pg-/, '');
+    const accPt = totals[id] || totals[rawId] || null;
+    const lotPt = (window._LOT_POOL_MAP && (window._LOT_POOL_MAP[id] || window._LOT_POOL_MAP['pg-' + id])) || null;
+    let dualInfo = '';
+    const eff = accPt?.effective_remaining ?? lotPt?.effective_remaining ?? accPt?.remaining ?? lotPt?.remaining ?? null;
+    const tokU = accPt ? (accPt.tokens_used != null ? accPt.tokens_used : accPt.token_used) : null;
+    const tokL = accPt ? accPt.token_limit : null;
+    const tokStr = (tokL != null && tokL > 0) ? ` · Token ${fmtTok(tokU || 0)}/${fmtTok(tokL)}` : '';
+    const commVal = (lotPt && lotPt.outstanding_committed != null) ? lotPt.outstanding_committed : (accPt && accPt.outstanding_committed != null ? accPt.outstanding_committed : null);
+    const commStr = (commVal != null) ? ` · 在途承诺 ${commVal} 票` : '';
+    const slotVal = (lotPt && lotPt.active_reserved_slots != null) ? ` · 物理槽位 ${lotPt.active_reserved_slots}` : '';
+    const idleVal = (lotPt && lotPt.idle_unspent_grants != null) ? ` · 闲置未用 ${lotPt.idle_unspent_grants} 票` : '';
+    if (eff != null) {
+      dualInfo = `<span>号池双木桶：<b>有效余 ${escHtml(eff)} 次${escHtml(tokStr)}${escHtml(commStr)}${escHtml(slotVal)}${escHtml(idleVal)}</b></span>`;
+    }
     return `<div class="tq-item${exp ? ' expanded' : ''}">
       <button type="button" class="tq-row-btn" data-tq-id="${escAttr(id)}" aria-expanded="${exp ? 'true' : 'false'}">
         <div class="tq-main">
@@ -904,6 +1008,7 @@ function renderTierQuotaPanel(d) {
       <div class="tq-detail">
         <div class="tq-meta-line">
           <span>思考档位：<b>${escAttr(r.thinking_levels || '--')}</b></span>
+          ${dualInfo}
           ${r.upstream_id ? `<span>上游 ID：<b class="mono">${escAttr(r.upstream_id)}</b></span>` : ''}
           ${r.min_tier ? `<span>最低门槛：<b>${escAttr(r.min_tier)}</b></span>` : ''}
         </div>

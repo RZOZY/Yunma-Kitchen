@@ -8,8 +8,10 @@ import math
 import random
 import re
 import time
-from dataclasses import asdict, dataclass, field
+import uuid
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from fractions import Fraction
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
@@ -28,6 +30,10 @@ from aistudio_api.infrastructure.utils.logger import get_logger
 logger = get_logger("rotator")
 
 PACIFIC = ZoneInfo("America/Los_Angeles")
+_TRANSIENT_LIMIT = re.compile(
+    r"per[ _-]?minute|rpm|tpm|model_capacity_exhausted|overloaded|high\s+demand",
+    re.IGNORECASE,
+)
 
 
 def quota_reset_hour() -> int:
@@ -143,6 +149,37 @@ class AccountModelDailyStats:
     last_used: float = 0.0
     cooldown_until: float = 0.0
     drip_mode: bool = False
+    partial_cancelled: int = 0
+    cooldown_reason: str = ""
+    cooldown_pt_date: str = ""
+
+    @property
+    def billable_used(self) -> int:
+        return self.success + self.partial_cancelled
+
+    def add_usage(self, usage: dict[str, object]) -> None:
+        pt = int(str(usage.get("prompt_tokens") or 0))
+        ct = int(str(usage.get("completion_tokens") or 0))
+        tt = int(str(usage.get("total_tokens") or 0))
+        details = usage.get("completion_tokens_details")
+        rt = (
+            int(str(details.get("reasoning_tokens") or 0))
+            if isinstance(details, dict)
+            else 0
+        )
+        cached = int(str(usage.get("cached_tokens") or 0))
+        self.prompt_tokens += pt
+        self.completion_tokens += ct
+        self.reasoning_tokens += rt
+        self.cached_tokens += cached
+        self.total_tokens += max(tt, pt + ct)
+
+    def clear_cooldown(self) -> None:
+        self.cooldown_until = 0.0
+        self.cooldown_reason = ""
+        self.cooldown_pt_date = ""
+        self.drip_mode = False
+        self.rate_limited = 0
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -174,6 +211,9 @@ class AccountModelDailyStats:
             last_used=_as_float(data.get("last_used")),
             cooldown_until=_as_float(data.get("cooldown_until")),
             drip_mode=bool(data.get("drip_mode")),
+            partial_cancelled=_as_int(data.get("partial_cancelled")),
+            cooldown_reason=str(data.get("cooldown_reason") or ""),
+            cooldown_pt_date=str(data.get("cooldown_pt_date") or ""),
         )
 
 
@@ -246,7 +286,12 @@ class AccountStats:
             # An explicit upstream reset can extend beyond the local quota day.
             now = time.time()
             self.daily_models = {
-                key: AccountModelDailyStats(cooldown_until=row.cooldown_until, drip_mode=True)
+                key: AccountModelDailyStats(
+                    cooldown_until=row.cooldown_until,
+                    cooldown_reason=row.cooldown_reason,
+                    cooldown_pt_date=row.cooldown_pt_date,
+                    drip_mode=True,
+                )
                 for key, row in self.daily_models.items()
                 if row.drip_mode and row.cooldown_until > now
             }
@@ -279,6 +324,20 @@ class AccountStats:
             pass
         return (norm_m,)
 
+    def _model_cooldown_until(self, model: str) -> float:
+        """同组只共享日配额冷却，瞬时限流仅影响触发请求的模型。"""
+        norm_m = normalize_model_key(model) or "general"
+        row = self.daily_models.get(norm_m)
+        until = row.cooldown_until if row else 0.0
+        for key in self._quota_siblings(model):
+            sibling = self.daily_models.get(key)
+            if sibling and (
+                sibling.cooldown_reason == "daily_quota"
+                or (not sibling.cooldown_reason and sibling.drip_mode)
+            ):
+                until = max(until, sibling.cooldown_until)
+        return until
+
     def is_available(self, model: str | None = None) -> bool:
         """检查账号在指定模型下是否可用（软限额超标不禁用，仅上游真 429 冷却与登录态失效不可用）。"""
         now = time.time()
@@ -289,61 +348,67 @@ class AccountStats:
         current_la = get_pacific_date_key(now)
         self._check_date_reset(current_la)
 
-        if model:
-            for key in self._quota_siblings(model):
-                m_stats = self.daily_models.get(key)
-                if m_stats and m_stats.cooldown_until > now:
-                    return False
-
-        return True
+        return not model or self._model_cooldown_until(model) <= now
 
     def get_cooldown_remaining(self, model: str | None = None) -> float:
         """获取距离配额刷新的剩余秒数。"""
-        if self.is_available(model):
-            return 0.0
         now = time.time()
-        max_cd = max(0.0, self.restricted_until - now)
-        if model:
-            for key in self._quota_siblings(model):
-                m_stats = self.daily_models.get(key)
-                if m_stats and m_stats.cooldown_until > now:
-                    max_cd = max(max_cd, m_stats.cooldown_until - now)
-        return max_cd
+        self._check_date_reset(get_pacific_date_key(now))
+        until = self._model_cooldown_until(model) if model else 0.0
+        return max(0.0, max(self.restricted_until, until) - now)
 
     def record_success(
-        self, model: str | None = None, usage: dict[str, object] | None = None
+        self,
+        model: str | None = None,
+        usage: dict[str, object] | None = None,
+        *,
+        attempt_pt_date: str | None = None,
+        update_health: bool = True,
     ) -> None:
         now = time.time()
+        if attempt_pt_date is not None and attempt_pt_date != get_pacific_date_key(now):
+            return
         self.total_requests += 1
         self.total_success += 1
         self.last_used = now
-        self.last_success_ts = now
-        self.last_auth_verified_at = max(self.last_auth_verified_at, now)
-        self.auth_errors = 0
+        if update_health:
+            self.last_success_ts = now
+            self.last_auth_verified_at = max(self.last_auth_verified_at, now)
+            self.auth_errors = 0
 
         m_stats = self.get_model_daily(model)
         m_stats.requests += 1
         m_stats.success += 1
         m_stats.last_used = now
-        if m_stats.cooldown_until <= now:
-            m_stats.cooldown_until = 0.0
-            m_stats.drip_mode = False
-            m_stats.rate_limited = 0
-
+        if update_health and m_stats.cooldown_until <= now:
+            m_stats.clear_cooldown()
         if usage:
-            pt = int(str(usage.get("prompt_tokens") or 0))
-            ct = int(str(usage.get("completion_tokens") or 0))
-            tt = int(str(usage.get("total_tokens") or 0))
-            details = usage.get("completion_tokens_details")
-            rt = 0
-            if isinstance(details, dict):
-                rt = int(str(details.get("reasoning_tokens") or 0))
-            cached = int(str(usage.get("cached_tokens") or 0))
-            m_stats.prompt_tokens += pt
-            m_stats.completion_tokens += ct
-            m_stats.reasoning_tokens += rt
-            m_stats.cached_tokens += cached
-            m_stats.total_tokens += tt if tt else (pt + ct)
+            m_stats.add_usage(usage)
+
+    def record_partial_usage(
+        self,
+        model: str | None = None,
+        usage: dict[str, object] | None = None,
+        *,
+        attempt_pt_date: str | None = None,
+        had_error: bool = False,
+    ) -> None:
+        now = time.time()
+        current_la = get_pacific_date_key(now)
+        if attempt_pt_date is not None and attempt_pt_date != current_la:
+            return
+        self.total_requests += 1
+        if had_error:
+            self.total_errors += 1
+        self.last_used = now
+        m_stats = self.get_model_daily(model)
+        m_stats.requests += 1
+        m_stats.partial_cancelled += 1
+        if had_error:
+            m_stats.errors += 1
+        m_stats.last_used = now
+        if usage:
+            m_stats.add_usage(usage)
 
     def record_rate_limited(
         self,
@@ -361,20 +426,57 @@ class AccountStats:
         m_stats.requests += 1
         m_stats.rate_limited += 1
         m_stats.last_used = now
-        deadline = parse_resets_at(message)
-        if deadline is None:
-            seconds = reset_seconds if reset_seconds is not None else parse_quota_reset_seconds(message)
-            if seconds and seconds > 0:
-                deadline = now + seconds
-            elif is_daily_quota_message(message):
-                deadline = next_quota_reset_at(now).timestamp()
+        current_la = get_pacific_date_key(now)
+        text = message or ""
+        deadline = None
+        daily = False
+        if not _TRANSIENT_LIMIT.search(text):
+            deadline = parse_resets_at(text)
+            if deadline is None:
+                seconds = (
+                    reset_seconds
+                    if reset_seconds is not None
+                    else parse_quota_reset_seconds(text)
+                )
+                if seconds and seconds > 0:
+                    deadline = now + seconds
+            midnight = next_quota_reset_at(now).timestamp()
+            daily = is_daily_quota_message(text) or (
+                deadline is not None
+                and deadline - now >= 1800
+                and abs(deadline - midnight) <= 900
+                and (
+                    midnight - now >= 1800
+                    or bool(re.search(r"midnight|pacific|daily|quota\s+reset", text, re.I))
+                )
+            )
+            if daily and (deadline is None or deadline <= now):
+                deadline = midnight
+
+        if daily and deadline is not None:
+            # 只给发起模型记一次 429，同组模型同步截止时间和原因。
+            keys = {normalize_model_key(model) or "general", *self._quota_siblings(model)}
+            rows = [self.get_model_daily(key) for key in keys]
+            for row in rows:
+                deadline = max(deadline, row.cooldown_until)
+            for row in rows:
+                row.cooldown_until = deadline
+                row.cooldown_reason = "daily_quota"
+                row.cooldown_pt_date = current_la
+                row.drip_mode = True
+            return
+
+        # 已有日配额锁不应被并发返回的短期限流覆盖。
+        if m_stats.cooldown_reason == "daily_quota" and m_stats.cooldown_until > now:
+            return
+        timed_reset = deadline is not None and deadline > now
         if deadline is None or deadline <= now:
             deadline = now + random.uniform(15, 25)
-            if m_stats.cooldown_until <= now:
-                m_stats.drip_mode = False
-        else:
-            m_stats.drip_mode = True
-        m_stats.cooldown_until = max(m_stats.cooldown_until, deadline)
+        if deadline >= m_stats.cooldown_until:
+            m_stats.cooldown_until = deadline
+            m_stats.cooldown_reason = "upstream_reset" if timed_reset else "transient_or_rpm"
+            m_stats.cooldown_pt_date = ""
+            m_stats.drip_mode = timed_reset
 
     def record_error(self, model: str | None = None) -> None:
         self.total_requests += 1
@@ -438,17 +540,12 @@ class AccountStats:
         if model:
             for key in self._quota_siblings(model):
                 if key in self.daily_models:
-                    st = self.daily_models[key]
-                    st.cooldown_until = 0.0
-                    st.rate_limited = 0
-                    st.drip_mode = False
+                    self.daily_models[key].clear_cooldown()
         else:
             self.restricted_until = 0.0
             self.restricted_reason = ""
             for st in self.daily_models.values():
-                st.cooldown_until = 0.0
-                st.rate_limited = 0
-                st.drip_mode = False
+                st.clear_cooldown()
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -585,6 +682,15 @@ class AccountRotator:
         self._model_pool: dict[str, list[str]] = {}
         # 每个账号当前正在执行的并发上游生成流计数
         self._in_flight: dict[str, int] = {}
+        # 只在内存中保留尝试开始时的美西日期、账号和模型对应的预占额度。
+        self._model_inflight_reqs: dict[tuple[str, str, str], int] = {}
+        self._model_inflight_toks: dict[tuple[str, str, str], int] = {}
+        self._ultra_spill_epoch: dict[str, int] = {}
+        self._ultra_spill_available_credit: dict[str, Fraction] = {}
+        self._ultra_spill_leased: dict[str, dict[str, int]] = {}
+        self._ultra_spill_active: dict[str, bool] = {}
+        self._ultra_spill_owner: dict[str, str] = {}
+        self._ultra_spill_pt_date = get_pacific_date_key()
         self._lock = asyncio.Lock()
         self._last_saved_time: float = 0.0
         self._save_task: asyncio.Task[None] | None = None
@@ -679,39 +785,169 @@ class AccountRotator:
     def get_in_flight(self, account_id: str) -> int:
         return self._in_flight.get(account_id, 0)
 
-    @staticmethod
-    def _is_ultra_only_model(
-        model: str | None,
-        required_tiers: tuple[str, ...] | list[str] | None = None,
-    ) -> bool:
-        """判断目标模型是否必须由 Ultra / Ultra_20X 账号承载。"""
-        from aistudio_api.infrastructure.account.cookie_parser import (
-            normalize_benefit_tier,
-        )
-
-        if required_tiers:
-            norm_tiers = {
-                normalize_benefit_tier(t).lower() for t in required_tiers if t
-            }
-            if norm_tiers:
-                return norm_tiers.issubset({"ultra", "ultra_20x"})
-        if not model:
-            return False
-        try:
-            from aistudio_api.infrastructure.gateway.model_discovery import (
-                model_discovery,
+    def acquire_model_inflight(
+        self,
+        account_id: str,
+        model: str,
+        *,
+        attempt_pt_date: str,
+        est_tokens: int = 0,
+    ) -> None:
+        norm_m = normalize_model_key(model) or "general"
+        key = (attempt_pt_date, account_id, norm_m)
+        self._model_inflight_reqs[key] = self._model_inflight_reqs.get(key, 0) + 1
+        if est_tokens > 0:
+            self._model_inflight_toks[key] = (
+                self._model_inflight_toks.get(key, 0) + est_tokens
             )
 
-            req_tier = model_discovery.get_required_tier(model)
-            if req_tier and normalize_benefit_tier(req_tier).lower() in {
-                "ultra",
-                "ultra_20x",
-            }:
-                return True
-        except Exception:
-            pass
-        norm_key = (normalize_model_key(model) or model).lower()
-        return any(m in norm_key for m in ("carbon", "veo", "ultra", "omni"))
+    def release_model_inflight(
+        self,
+        account_id: str,
+        model: str,
+        *,
+        attempt_pt_date: str,
+        est_tokens: int = 0,
+    ) -> None:
+        norm_m = normalize_model_key(model) or "general"
+        key = (attempt_pt_date, account_id, norm_m)
+        if key in self._model_inflight_reqs:
+            self._model_inflight_reqs[key] = max(0, self._model_inflight_reqs[key] - 1)
+            if self._model_inflight_reqs[key] == 0:
+                self._model_inflight_reqs.pop(key, None)
+        if est_tokens > 0 and key in self._model_inflight_toks:
+            self._model_inflight_toks[key] = max(
+                0, self._model_inflight_toks[key] - est_tokens
+            )
+            if self._model_inflight_toks[key] == 0:
+                self._model_inflight_toks.pop(key, None)
+
+    def evaluate_account_model_bucket(
+        self, account_id: str, model: str, tier: str
+    ) -> dict[str, int | bool]:
+        """按美西当日的次数和 token 双重限制，分别计算结算和预占后的余量。"""
+        from aistudio_api.infrastructure.gateway.model_defaults import (
+            resolve_tier_quota_limits,
+        )
+
+        norm_m = normalize_model_key(model) or "general"
+        current_la = get_pacific_date_key()
+        key = (current_la, account_id, norm_m)
+        inflight_reqs = self._model_inflight_reqs.get(key, 0)
+        inflight_toks = self._model_inflight_toks.get(key, 0)
+        limits = resolve_tier_quota_limits(tier, norm_m)
+        daily_lim = limits.daily_limit
+        tok_lim = limits.daily_token_limit or 0
+        bm = max(1, tok_lim // daily_lim) if daily_lim > 0 and tok_lim > 0 else 0
+
+        st = self.get_account_stats(account_id)
+        if st is not None:
+            st._check_date_reset(current_la)
+        row = st.daily_models.get(norm_m) if st else None
+        billable_used = row.billable_used if row else 0
+        tok_used = row.total_tokens if row else 0
+        available = (
+            st is not None
+            and self.is_account_available(account_id, norm_m)
+            and not (st.auth_errors and st.last_auth_error >= st.last_auth_verified_at)
+        )
+        settled_effective_remaining = 0
+        effective_remaining = 0
+        if (available and daily_lim > billable_used
+                and (tok_lim <= 0 or tok_used < tok_lim)):
+            settled_effective_remaining = max(0, daily_lim - billable_used)
+            effective_remaining = max(0, daily_lim - billable_used - inflight_reqs)
+            if tok_lim > 0:
+                settled_effective_remaining = min(
+                    settled_effective_remaining, max(0, (tok_lim - tok_used) // bm)
+                )
+                effective_remaining = min(
+                    effective_remaining, max(0, (tok_lim - tok_used - inflight_toks) // bm)
+                )
+        return {
+            "available": available,
+            "daily_limit": daily_lim,
+            "token_limit": tok_lim,
+            "billable_used": billable_used,
+            "tokens_used": tok_used,
+            "inflight_reqs": inflight_reqs,
+            "inflight_toks": inflight_toks,
+            "benchmark_tokens": bm,
+            "settled_effective_remaining": settled_effective_remaining,
+            "effective_remaining": effective_remaining,
+        }
+
+    def has_ultra_carbon_pressure(self, ultra_id: str | None = None) -> bool:
+        """检查指定或全部 Ultra 账号上正在生成或等待名额的 4C 请求。"""
+        from aistudio_api.application.account_orchestrator import (
+            _queues,
+            is_ultra_account,
+        )
+
+        return any(
+            (ultra_id is None or account.id == ultra_id)
+            and is_ultra_account(tier=account.tier)
+            and (queue := _queues.get(account.id)) is not None
+            and (queue.active_carbon > 0 or queue.waiting_carbon > 0)
+            for account in self._store.list_accounts()
+        )
+
+    def reset_ultra_spill_epoch(self, norm_m: str) -> None:
+        self._ultra_spill_epoch[norm_m] = self._ultra_spill_epoch.get(norm_m, 1) + 1
+        self._ultra_spill_available_credit[norm_m] = Fraction(0)
+        for lease in self._ultra_spill_leased.pop(norm_m, {}):
+            self._ultra_spill_owner.pop(lease, None)
+        self._ultra_spill_active[norm_m] = False
+
+    def invalidate_ultra_spills(self) -> None:
+        for norm_m in self._ultra_spill_epoch:
+            self.reset_ultra_spill_epoch(norm_m)
+
+    def _check_ultra_spill_day(self) -> None:
+        current_la = get_pacific_date_key()
+        if self._ultra_spill_pt_date != current_la:
+            self.invalidate_ultra_spills()
+            self._ultra_spill_pt_date = current_la
+
+    def issue_pending_ultra_spill_lease(self, model: str, account_id: str) -> str:
+        self._check_ultra_spill_day()
+        norm_m = normalize_model_key(model) or "general"
+        cur_epoch = self._ultra_spill_epoch.setdefault(norm_m, 1)
+        lease_id = f"spill-{uuid.uuid4().hex[:16]}"
+        self._ultra_spill_leased.setdefault(norm_m, {})[lease_id] = cur_epoch
+        self._ultra_spill_owner[lease_id] = account_id
+        logger.debug("签发 Ultra 溢出凭证: model=%s account=%s epoch=%d", norm_m, account_id, cur_epoch)
+        return lease_id
+
+    def is_ultra_spill_lease_valid(self, spill_lease_id: str) -> bool:
+        self._check_ultra_spill_day()
+        for norm_m, leases in self._ultra_spill_leased.items():
+            if spill_lease_id in leases:
+                return (
+                    leases[spill_lease_id] == self._ultra_spill_epoch.get(norm_m, 1)
+                    and self._ultra_spill_active.get(norm_m, False) is True
+                )
+        return False
+
+    def confirm_ultra_spill(self, spill_lease_id: str) -> None:
+        self._check_ultra_spill_day()
+        self._ultra_spill_owner.pop(spill_lease_id, None)
+        for leases in self._ultra_spill_leased.values():
+            if leases.pop(spill_lease_id, None) is not None:
+                return
+
+    def cancel_ultra_spill(self, spill_lease_id: str) -> None:
+        self._check_ultra_spill_day()
+        self._ultra_spill_owner.pop(spill_lease_id, None)
+        for norm_m, leases in self._ultra_spill_leased.items():
+            issue_epoch = leases.pop(spill_lease_id, None)
+            if issue_epoch is None:
+                continue
+            if issue_epoch == self._ultra_spill_epoch.get(norm_m, 1):
+                self._ultra_spill_available_credit[norm_m] = (
+                    self._ultra_spill_available_credit.get(norm_m, Fraction(0)) + Fraction(1)
+                )
+            return
 
     def get_account_stats(self, account_id: str) -> AccountStats | None:
         """获取指定账号的统计对象。"""
@@ -1072,6 +1308,83 @@ class AccountRotator:
             - min(100.0, idle_minutes * 0.5)
         )
 
+    def _ultra_spill_pool_usage(
+        self, norm_m: str, accounts: list[AccountMeta]
+    ) -> tuple[Fraction, list[AccountMeta]]:
+        """按各账号日限额加权计算双木桶消耗率，空池视作已耗尽。"""
+        capacity = remaining = 0
+        available = []
+        for account in accounts:
+            bucket = self.evaluate_account_model_bucket(account.id, norm_m, account.tier)
+            capacity += max(0, bucket["daily_limit"])
+            remaining += bucket["effective_remaining"]
+            if bucket["effective_remaining"] > 0:
+                available.append(account)
+        used = Fraction(capacity - remaining, capacity) if capacity else Fraction(1)
+        return used, available
+
+    def _select_ultra_spill(
+        self, norm_m: str, non_ultra: list[AccountMeta], ultra: list[AccountMeta]
+    ) -> AccountMeta | None:
+        """在选号锁内更新迟滞状态、累计精确信用并签发一次性凭证。"""
+        from aistudio_api.application.account_orchestrator import (
+            _queues,
+            account_concurrency_limit,
+        )
+        from aistudio_api.infrastructure.gateway.model_defaults import (
+            get_pool_capacity_settings,
+        )
+
+        self._ultra_spill_epoch.setdefault(norm_m, 1)
+        if self.has_ultra_carbon_pressure():
+            self.reset_ultra_spill_epoch(norm_m)
+            return None
+
+        pro_used, non_ultra_available = self._ultra_spill_pool_usage(norm_m, non_ultra)
+        ultra_used, ultra_available = self._ultra_spill_pool_usage(norm_m, ultra)
+        lead = pro_used - ultra_used
+        limits = get_pool_capacity_settings()
+        watermark = Fraction(str(limits["ultra_spill_pro_watermark"]))
+        enter = Fraction(str(limits["ultra_spill_lead_enter"]))
+        exit_lead = Fraction(str(limits["ultra_spill_lead_exit"]))
+        if lead <= exit_lead:
+            if self._ultra_spill_active.get(norm_m):
+                self.reset_ultra_spill_epoch(norm_m)
+        elif pro_used >= watermark and lead >= enter:
+            self._ultra_spill_active[norm_m] = True
+
+        def free_slots(account: AccountMeta) -> int:
+            queue = _queues.get(account.id)
+            active = max(self.get_in_flight(account.id), queue.active if queue else 0)
+            pending = sum(owner == account.id for owner in self._ultra_spill_owner.values())
+            return account_concurrency_limit(account_id=account.id, tier=account.tier) - active - pending
+
+        headroom = [acc for acc in non_ultra_available if free_slots(acc) > 0]
+        if not ultra_available:
+            return None
+        if not headroom:
+            # Busy overflow or exhausted Pro daily quota uses no watermark credit.
+            return next((acc for acc in ultra_available if free_slots(acc) > 0), None)
+        if not self._ultra_spill_active.get(norm_m):
+            return None
+
+        credit = self._ultra_spill_available_credit.get(norm_m, Fraction(0))
+        credit += Fraction(1, len(headroom) + 1)
+        self._ultra_spill_available_credit[norm_m] = credit
+        if credit < 1:
+            return None
+
+        for account in sorted(ultra_available, key=lambda acc: self.get_in_flight(acc.id)):
+            if free_slots(account) <= 0:
+                continue
+            self._ultra_spill_available_credit[norm_m] -= Fraction(1)
+            lease_id = self.issue_pending_ultra_spill_lease(norm_m, account.id)
+            # 凭证只随本次派号结果返回，不能写入共享账号或持久化注册表。
+            selected = replace(account)
+            vars(selected)["spill_lease_id"] = lease_id
+            return selected
+        return None
+
     async def get_next_account(
         self,
         model: str | None = None,
@@ -1081,90 +1394,72 @@ class AccountRotator:
         active_groups: tuple[str, ...] | list[str] | None = None,
         *,
         is_session_expired: bool = False,
+        allow_ultra_spill: bool = False,
+        excluded_ids: set[str] | None = None,
     ) -> AccountMeta | None:
         """通过硬性过滤与软配额打分挑选最佳就绪账号。"""
+        from aistudio_api.application.account_orchestrator import (
+            account_concurrency_limit,
+            is_ultra_account,
+        )
+        from aistudio_api.infrastructure.gateway.model_defaults import (
+            get_configured_rotator_settings,
+            resolve_tier_quota_limits,
+        )
+
         async with self._lock:
+            self._check_ultra_spill_day()
             candidates = self._get_eligible_candidates(
                 model=model,
                 required_tiers=required_tiers,
                 active_groups=active_groups,
             )
-            if not candidates:
-                return None
+            norm_m = normalize_model_key(model) or "general"
+            if excluded_ids:
+                candidates = [(a, s) for a, s in candidates if a.id not in excluded_ids]
+            is_carbon = "carbon" in norm_m.lower()
+            cfg = get_configured_rotator_settings()
+            protect_ultra = bool(cfg.get("protect_ultra_tier", True))
+            ultra: list[AccountMeta] = []
+            if not is_carbon and protect_ultra:
+                # 在任何单账号回退及常规调度前隔离 Ultra，只有凭证路径能选中它。
+                ordinary = []
+                for account, stats in candidates:
+                    if is_ultra_account(tier=account.tier):
+                        if account.id != failed_account_id:
+                            ultra.append(account)
+                    else:
+                        ordinary.append((account, stats))
+                candidates = ordinary
 
-            # 过滤失败账号
             valid_candidates = [
-                (a, s)
-                for a, s in candidates
-                if not (failed_account_id and a.id == failed_account_id)
+                (a, s) for a, s in candidates if a.id != failed_account_id
             ]
+            if allow_ultra_spill and not is_carbon:
+                selected = self._select_ultra_spill(
+                    norm_m, [a for a, _ in valid_candidates], ultra
+                )
+                if selected is not None:
+                    return selected
             if not valid_candidates:
-                if is_session_expired:
+                if is_session_expired or not candidates:
                     return None
-                # 单账号重置刷新场景
-                if failed_account_id:
-                    for a, _ in candidates:
-                        if a.id == failed_account_id:
-                            return a
                 return candidates[0][0]
 
-            from aistudio_api.infrastructure.gateway.model_defaults import (
-                get_configured_rotator_settings,
-                resolve_tier_quota_limits,
-            )
-
-            cfg = get_configured_rotator_settings()
-            from aistudio_api.application.account_orchestrator import account_concurrency_limit
-
             strategy = str(cfg.get("strategy") or "per_model_round_robin").strip().lower()
-            protect_ultra = bool(cfg.get("protect_ultra_tier", True))
-
-            # Ultra 专号保护：非 Ultra 专属模型优先分配给仍有配额余量且并发未满的 Pro / Free 账号；
-            # 当非 Ultra 账号全部耗尽日配额、并发满载或进入冷却，且 Ultra 仍有空闲并发槽时自动兜底溢出；
-            # 若 Ultra 自身也并发满载（如正在跑 2 路 4-carbon），则继续留在非 Ultra 号排队，绝不打穿 Ultra。
-            if (
-                protect_ultra
-                and model
-                and not self._is_ultra_only_model(model, required_tiers)
-            ):
-                from aistudio_api.infrastructure.account.cookie_parser import (
-                    normalize_benefit_tier,
-                )
-
-                non_ultra_all: list[tuple[AccountMeta, AccountStats]] = []
-                non_ultra_headroom: list[tuple[AccountMeta, AccountStats]] = []
-                ultra_has_free_slot = False
-                for item in valid_candidates:
-                    acc, st = item
-                    max_slot = account_concurrency_limit(account_id=acc.id, tier=acc.tier)
-                    is_ultra = normalize_benefit_tier(acc.tier).lower() in {
-                        "ultra",
-                        "ultra_20x",
-                    }
-                    in_f = self._in_flight.get(acc.id, 0)
-                    if is_ultra:
-                        if in_f < max_slot:
-                            ultra_has_free_slot = True
-                        continue
-                    non_ultra_all.append(item)
-                    m_st = st.get_model_daily(model)
-                    lim = resolve_tier_quota_limits(acc.tier, model)
-                    req_r = m_st.requests / max(1, lim.daily_limit)
-                    tok_r = (
-                        (m_st.total_tokens / lim.daily_token_limit)
-                        if lim.daily_token_limit and lim.daily_token_limit > 0
-                        else 0.0
+            if not is_carbon and model and cfg.get("protect_ultra_tier", True):
+                headroom = [
+                    (acc, st)
+                    for acc, st in valid_candidates
+                    if self.get_in_flight(acc.id) < account_concurrency_limit(
+                        account_id=acc.id, tier=acc.tier
                     )
-                    if in_f < max_slot and max(req_r, tok_r) < 1.0:
-                        non_ultra_headroom.append(item)
-
-                if non_ultra_headroom:
-                    valid_candidates = non_ultra_headroom
-                elif non_ultra_all:
-                    if ultra_has_free_slot:
-                        valid_candidates = [item for item in valid_candidates if item not in non_ultra_all]
-                    else:
-                        valid_candidates = non_ultra_all
+                    and self.evaluate_account_model_bucket(
+                        acc.id, norm_m, acc.tier
+                    )["effective_remaining"] > 0
+                ]
+                if headroom:
+                    valid_candidates = headroom
 
             # 分模型严格轮换：每个模型维护一个独立指针，指向「本次该用哪个号」。
             if strategy in {"quota_balanced", "balanced"}:
@@ -1173,7 +1468,7 @@ class AccountRotator:
                     acc, st = item
                     m_st = st.get_model_daily(model)
                     lim = resolve_tier_quota_limits(acc.tier, model)
-                    req_ratio = m_st.requests / max(1, lim.daily_limit)
+                    req_ratio = m_st.billable_used / max(1, lim.daily_limit)
                     tok_ratio = (
                         (m_st.total_tokens / lim.daily_token_limit)
                         if lim.daily_token_limit and lim.daily_token_limit > 0
@@ -1320,7 +1615,6 @@ class AccountRotator:
         from aistudio_api.infrastructure.gateway.model_defaults import (
             get_configured_rotator_settings,
             get_configured_tier_quotas,
-            resolve_tier_quota_limits,
         )
         from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
 
@@ -1331,7 +1625,6 @@ class AccountRotator:
 
         from aistudio_api.application.gggateway_catalog import (
             GGGATEWAY_BASE_MODELS,
-            built_in_quota_cap,
             canonical_upstream_model,
         )
 
@@ -1385,6 +1678,15 @@ class AccountRotator:
                 "token_limit": 0,
                 "available_accounts": 0,
                 "cooling_accounts": 0,
+                "eligible_accounts": 0,
+                "billable_used": 0,
+                "settled_effective_remaining": 0,
+                "effective_remaining": 0,
+                "inflight_reqs": 0,
+                "inflight_toks": 0,
+                "min_benchmark_tokens": 0,
+                "tokens_remaining": 0,
+                "daily_exhausted_accounts": 0,
             }
             for m in observed
         }
@@ -1398,36 +1700,27 @@ class AccountRotator:
                 norm_m = normalize_model_key(m) or m
                 m_st = st.daily_models.get(norm_m)
                 supported, req_tier = _tier_allows(norm_m, tier_str)
-                gg_req_cap, gg_tok_cap = built_in_quota_cap(norm_m, tier_str)
-                lim = resolve_tier_quota_limits(tier_str, norm_m)
-                used = int(m_st.requests) if m_st else 0
-                tok_used = int(m_st.total_tokens) if m_st else 0
-                if supported and gg_req_cap > 0:
-                    daily_lim = gg_req_cap
-                    tok_lim = gg_tok_cap if gg_tok_cap > 0 else int(lim.daily_token_limit or 0)
-                else:
-                    daily_lim = max(1, int(lim.daily_limit)) if supported else 0
-                    tok_lim = int(lim.daily_token_limit or 0) if supported else 0
-                rem = max(0, daily_lim - used) if supported else 0
+                bucket = self.evaluate_account_model_bucket(acc.id, norm_m, tier_str)
+                used = int(bucket["billable_used"])
+                tok_used = int(bucket["tokens_used"])
+                daily_lim = int(bucket["daily_limit"]) if supported else 0
+                tok_lim = int(bucket["token_limit"]) if supported else 0
+                rem = max(0, daily_lim - used)
                 rem_pct = round((rem / max(1, daily_lim)) * 100.0, 1) if supported else 0.0
                 tok_rem_pct = (
                     round((max(0, tok_lim - tok_used) / max(1, tok_lim)) * 100.0, 1)
                     if (supported and tok_lim > 0)
                     else None
                 )
-                cd_rem = (
-                    max(0, int(m_st.cooldown_until - now))
-                    if m_st and m_st.cooldown_until > now
-                    else 0
-                )
-                acc_avail = bool(
-                    supported
-                    and acc.enabled
-                    and not self.region_emergency_stop
-                    and st.is_available(norm_m)
-                    and cd_rem == 0
-                )
+                cd_rem = max(0, math.ceil(st._model_cooldown_until(norm_m) - now))
+                acc_avail = bool(supported and bucket["available"])
+                if not acc_avail:
+                    bucket["settled_effective_remaining"] = bucket["effective_remaining"] = 0
                 cells[m] = {
+                    **bucket,
+                    "daily_limit": daily_lim,
+                    "cooldown_reason": m_st.cooldown_reason if m_st and cd_rem else "",
+                    "cooldown_pt_date": m_st.cooldown_pt_date if m_st and cd_rem else "",
                     "supported": supported,
                     "required_tier": req_tier,
                     "used": used,
@@ -1441,17 +1734,27 @@ class AccountRotator:
                     "drip_mode": bool(m_st.drip_mode) if m_st else False,
                     "available": acc_avail,
                 }
-                if supported and acc.enabled and not self.region_emergency_stop and st.is_available():
+                if supported and acc.enabled:
                     pt = pool_totals[m]
-                    pt["used"] = int(pt["used"]) + used
-                    pt["limit"] = int(pt["limit"]) + daily_lim
-                    pt["remaining"] = int(pt["remaining"]) + (rem if cd_rem == 0 else 0)
-                    pt["tokens_used"] = int(pt["tokens_used"]) + tok_used
-                    pt["token_limit"] = int(pt["token_limit"]) + tok_lim
-                    if acc_avail:
-                        pt["available_accounts"] = int(pt["available_accounts"]) + 1
-                    else:
-                        pt["cooling_accounts"] = int(pt["cooling_accounts"]) + 1
+                    for key, amount in (
+                        ("eligible_accounts", 1), ("used", used), ("limit", daily_lim),
+                        ("remaining", rem if acc_avail else 0),
+                        ("tokens_used", tok_used), ("token_limit", tok_lim),
+                        ("tokens_remaining", max(0, tok_lim - tok_used) if acc_avail else 0),
+                        ("available_accounts", int(acc_avail)), ("cooling_accounts", int(cd_rem > 0)),
+                    ):
+                        pt[key] = int(pt[key]) + amount
+                    for key in ("billable_used", "settled_effective_remaining", "effective_remaining",
+                                "inflight_reqs", "inflight_toks"):
+                        pt[key] = int(pt[key]) + int(bucket[key])
+                    benchmark = int(bucket["benchmark_tokens"])
+                    if benchmark:
+                        pt["min_benchmark_tokens"] = min(
+                            int(pt["min_benchmark_tokens"]) or benchmark, benchmark
+                        )
+                    if (cd_rem and m_st and m_st.cooldown_reason == "daily_quota"
+                            and m_st.cooldown_pt_date == current_la):
+                        pt["daily_exhausted_accounts"] = int(pt["daily_exhausted_accounts"]) + 1
 
             rows.append(
                 {
@@ -1461,11 +1764,21 @@ class AccountRotator:
                     "tier": tier_str,
                     "enabled": bool(acc.enabled),
                     "session_expired": bool(st.session_expired),
+                    "verification_required": bool(st.verification_required),
+                    "auth_errors": st.auth_errors,
+                    "last_auth_error": st.last_auth_error,
+                    "last_auth_verified_at": st.last_auth_verified_at,
                     "restricted_remaining": max(0, int(st.restricted_until - now))
                     if st.restricted_until > now
                     else 0,
                     "models": cells,
                 }
+            )
+
+        for totals in pool_totals.values():
+            totals["all_daily_exhausted"] = bool(
+                totals["eligible_accounts"] and
+                totals["daily_exhausted_accounts"] == totals["eligible_accounts"]
             )
 
         tier_ref: dict[str, object] = {}
@@ -1499,14 +1812,35 @@ class AccountRotator:
         account_id: str,
         model: str | None = None,
         usage: dict[str, object] | None = None,
+        *,
+        attempt_pt_date: str | None = None,
+        update_health: bool = True,
     ) -> None:
         if not _account_store_mod.is_primary_write_allowed():
             return
         if account_id not in self._stats:
             self._stats[account_id] = AccountStats(account_id=account_id)
-        self._stats[account_id].record_success(model, usage=usage)
+        self._stats[account_id].record_success(
+            model, usage=usage, attempt_pt_date=attempt_pt_date, update_health=update_health
+        )
         # 指针已在 get_next_account 派号时推进，这里不再推进（否则一次请求走两格）。
         self._schedule_debounced_save()
+
+    def record_partial_usage(
+        self,
+        account_id: str,
+        model: str | None = None,
+        usage: dict[str, object] | None = None,
+        *,
+        attempt_pt_date: str | None = None,
+        had_error: bool = False,
+    ) -> None:
+        st = self.get_account_stats(account_id)
+        if st:
+            st.record_partial_usage(
+                model, usage, attempt_pt_date=attempt_pt_date, had_error=had_error
+            )
+            self._schedule_debounced_save()
 
     def record_rate_limited(
         self,

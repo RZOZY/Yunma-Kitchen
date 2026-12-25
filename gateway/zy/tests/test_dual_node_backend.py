@@ -11,6 +11,8 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from gateway.zy.tests.matrix_samples import sample_capacity
+from gateway.zy import time_utils
 from gateway import gateway as gw
 from gateway.zy import db, discord_auth, mihomo_mgr, peer_sync, vps_monitor
 from gateway.zy.identity import member_token, resolve
@@ -515,17 +517,21 @@ def test_arena_draw_shortcuts_and_repeatability():
 
 def test_arena_roster_simulation_feed_and_titles(pair, monkeypatch):
     a, b = pair
+    now = db.next_pt_midnight_ts(time.time()) + 300
+    monkeypatch.setattr(time, "time", lambda: now)
     first, other = "112345678901234567", "212345678901234568"
     _, key = a.issue_or_get_discord_key(discord_id=first, username="Alice", avatar="a"*32)
     a.issue_or_get_discord_key(discord_id=other, username="Bob", global_name="群友乙")
     bid, second = [r["id"] for r in a.list_buckets() if r["enabled"]][:2]
     for name in (bid, second):
-        a.upsert_bucket(name, min_claim=1, max_claim=20, daily_pool_override=40)
-    now = time.time()
+        a.upsert_bucket(name, min_claim=1, max_claim=20, daily_pool_override=10)
+    a.set_settings({"lottery_window_times_bjt": time_utils.bjt_now(now-300).strftime("%H:%M")})
+    a.peer.last_pull_ok_at = time.time()
+    sample_capacity(a)
     a.tick_lottery_and_audits(now=now)
     with closing(a._connect()) as conn, conn:
         conn.execute("""UPDATE lottery_windows SET manual_override=1,status='pending',start_ts=?,end_ts=?
-            WHERE pt_date=? AND window_idx=1""", (now-60, now+600, db.pt_date_key(now)))
+            WHERE pt_date=? AND window_idx=1""", (now-60, now+600, time_utils.bjt_date_key(now)))
         for idx in range(1, 4):
             conn.execute("""INSERT INTO lottery_windows
                 (pt_date,window_idx,status,start_ts,end_ts,settled_at,server_seed,seed_hash,summary_json)
@@ -589,7 +595,7 @@ def test_arena_roster_simulation_feed_and_titles(pair, monkeypatch):
 def test_primary_roles_and_keys_filters(pair):
     a, _ = pair
     c = admin()
-    roles = [dict(role_id=str(i), name=f"role{i}", priority=i, access="normal") for i in (1, 2)]
+    roles = [dict(role_id=str(i), name=f"role{i}", priority=i, access="cosmetic") for i in (1, 2)]
     path = ROOT+"primary-roles"
     assert c.put(path, json={"roles": roles[::-1]}).json()["roles"] == roles
     assert c.get(path).json()["roles"] == roles
@@ -611,11 +617,12 @@ def test_primary_roles_and_keys_filters(pair):
     assert set(users(state="normal", role_id="1", q="101")) == {"101"}
     assert not users(state="risk", role_id="1", q="Alice")
 
-    roles[0]["access"] = "required"
+    roles[0]["access"] = "whitelist"
     assert c.put(path, json={"roles": roles}).status_code == 200
     a.set_settings({"admin_discord_id": "102"})
     a.issue_or_get_discord_key(discord_id="104", username="NoRole", roles=[])
-    assert set(users()) == set(users(role_id="1")) == {"101", "102", "104"}
+    assert set(users()) == {"101", "102", "103", "104"}
+    assert set(users(role_id="1")) == {"101"}
     assert set(users(role_id="99")) == {"101", "103"}
 
 
@@ -919,8 +926,8 @@ def test_v23_standing_clock_archive_and_portal(pair):
         assert row["is_expired_archived"] and row["avatar_url"].endswith("b"*32)
         assert not node.get_discord_user(did)
         assert resolve(node, "TESTER") == resolve(node, member_token(did)) == did
-        required = [dict(role_id="8", name="Verified", priority=1, access="required")]
-        node.set_settings({"discord_primary_roles_json": json.dumps(required)})
+        required = [dict(role_id="8", name="Verified", priority=1, access="whitelist")]
+        node.save_role_gate({"roles": required})
         assert node.keys_overview(state="expired")["items"][0]["member_ref"] == "@tester"
 
 
@@ -952,7 +959,7 @@ def test_v23_18_digit_config_whitelist_and_avatar_proxy(pair):
     role_18 = "100000000000000001"
     did_18 = "200000000000000002"
     avatar_hash = "c" * 32
-    roles = [dict(role_id=role_18, name="SuperVIP", priority=1, access="normal")]
+    roles = [dict(role_id=role_18, name="SuperVIP", priority=1, access="cosmetic")]
     c.put(ROOT + "primary-roles", json={"roles": roles})
     assert c.get(ROOT + "primary-roles").json()["roles"][0]["role_id"] == role_18
     _, key = store.issue_or_get_discord_key(discord_id=did_18, username="real_vip", avatar=avatar_hash, roles=[role_18])

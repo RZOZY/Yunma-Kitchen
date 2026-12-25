@@ -1,4 +1,4 @@
-# Yunma-Kitchen · 雲妈小锅饭
+# Yunma-Kitchen · 雲猫小锅饭
 
 > **面向社区的开源非商业 Google AI Studio 公益网关与 Agent 自动化建站底座**  
 > *Open-Source Non-Commercial Community AI Studio Charity Gateway — Built for AI Coding Agents & Zero-Trust Operations*
@@ -7,7 +7,7 @@
 
 ## 项目简介
 
-**Yunma-Kitchen（雲妈小锅饭）** 是一套专为技术与创作社区（如 SillyTavern / 酒馆角色扮演与开源 AI 社区）打造的**纯公益、非商业 AI Studio 共享网关系统**。
+**Yunma-Kitchen（雲猫小锅饭）** 是一套专为技术与创作社区（如 SillyTavern / 酒馆角色扮演与开源 AI 社区）打造的**纯公益、非商业 AI Studio 共享网关系统**。
 
 它不仅解决了传统反代公益站常见的**「二道贩子白嫖转售、单账号某模型被瞬间吃空、机房 IP 无法远程网页登录 Google、单台低配 VPS 宕机全站瘫痪」**四大痛点，更从架构层面专为 **AI Coding Agent（Antigravity / Codex / Claude Code）** 协同运维而设计——任何愿意为社区做公益的贡献者，都可以将本仓库直接交给自己的 Agent，在半小时内拉起一座安全、公平、高颜值液态玻璃 UI 的双机高可用公益站。
 
@@ -43,7 +43,7 @@
 Yunma-Kitchen/
 ├── gateway/                  # 公益门户、管理控制台、四锅摇号博弈、Discord 门禁、主备同步与 /v1 网关
 │   ├── gateway.py            # FastAPI 网关主入口（含 100s 防 Cloudflare 524 流式心跳保活）
-│   └── zy/                   # 雲妈小锅饭核心业务层（SQLite 账本、液态玻璃双端 UI、FlClash、2FA、PeerSync）
+│   └── zy/                   # 雲猫小锅饭核心业务层（SQLite 账本、液态玻璃双端 UI、FlClash、2FA、PeerSync）
 ├── aistudio-api/             # Google AI Studio 本地协议反代引擎（WAA 签名守护、多号配额均衡矩阵）
 ├── scripts/linux/            # 免 Docker 原生 Linux 一键安装、5 秒级进程守护 watchdog 与热备份迁移脚本
 ├── docs/

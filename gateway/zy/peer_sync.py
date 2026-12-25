@@ -23,6 +23,7 @@ from urllib.parse import urlencode, urlsplit
 import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
+from .lease_rpc import LeaseRPC
 
 _NODE = re.compile(r"[a-zA-Z0-9_.-]{1,128}")
 _LOCAL_SETTINGS = ("tunnel_mode", "tunnel_token")
@@ -38,6 +39,7 @@ _TABLES = {
     "lottery_windows": ("pt_date", "window_idx"),
     "lottery_applications": ("pt_date", "window_idx", "discord_id"),
     "quota_grants": ("pt_date", "window_idx", "discord_id", "bucket_id"),
+    "quota_grant_leases": ("lease_id",),
     "penalty_events": ("uid",),
     "penalty_appeals": ("uid",),
 }
@@ -176,6 +178,14 @@ def _key(row, keys):
     return "|".join(str(row[k]) for k in keys)
 
 
+def _grant_status_rank(status):
+    if status.startswith("revoked_"):
+        return 5
+    if status in ("returned", "released"):
+        return 4
+    return {"active": 0, "exhausted": 1, "expired": 2}.get(status, 3)
+
+
 def _seed(conn, node):
     # Convert manual subjects once; local AUTOINCREMENT values have no peer meaning.
     conn.execute("""UPDATE daily_usage SET subject_id='key:'||(
@@ -195,6 +205,27 @@ def _materialize(conn, kind, natural):
     values = natural.split("|")
     if len(values) != len(keys):
         raise ValueError("Bad counter key")
+    if kind == "quota_grant":
+        # Subtract two-ticket costs per origin, leaving legacy usage at one call per ticket.
+        used, calls, junk = conn.execute("""
+            SELECT COALESCE(SUM(u.count_a),0),
+                   COALESCE(SUM(MAX(0, u.count_a - COALESCE(c.v24_cost,0)) + COALESCE(c.v24_calls,0)),0),
+                   COALESCE(SUM(u.count_b),0)
+            FROM peer_usage_shards u LEFT JOIN peer_grant_call_shards c
+              ON c.origin_node=u.origin_node AND c.natural_key=u.natural_key
+            WHERE u.shard_kind='quota_grant' AND u.natural_key=?""", (natural,)).fetchone()
+        # A grant can be frozen before its first successful call.
+        locked = conn.execute("""SELECT COALESCE(SUM(cost),0) FROM quota_grant_leases
+            WHERE natural_key=? AND state='orphaned_locked'""", (natural,)).fetchone()[0]
+        # A late debit or lock can reduce a refund, never turn a reclaim into one.
+        conn.execute(f"""UPDATE quota_grants SET used_valid=?, calls_valid=?, junk_strikes=?,
+            orphaned_locked_quota=?,
+            returned_quota=MIN(returned_quota,MAX(0,granted_quota-reclaimed_quota-?)),
+            returned_eligible=MIN(returned_eligible,returned_quota,MAX(0,granted_quota-reclaimed_quota-?)),
+            status=CASE WHEN status='active' AND ?>=MAX(0,granted_quota-returned_quota-reclaimed_quota-?)
+                        THEN 'exhausted' ELSE status END
+            WHERE {_where(keys)}""", (used, calls, junk, locked, used+locked, used+locked, used, locked, *values))
+        return
     x, y, stamp = conn.execute("""SELECT SUM(count_a),SUM(count_b),MAX(updated_at)
         FROM peer_usage_shards WHERE shard_kind=? AND natural_key=?""", (kind, natural)).fetchone()
     if x is None:
@@ -204,16 +235,11 @@ def _materialize(conn, kind, natural):
             ON CONFLICT(subject_id,pt_date,bucket_id) DO UPDATE SET
             success_count=excluded.success_count,error_count=excluded.error_count,updated_at=excluded.updated_at""",
                      (*values, x, y, stamp))
-    elif kind == "quota_grant":
-        conn.execute(f"""UPDATE quota_grants SET used_valid=?, junk_strikes=?,
-            status=CASE WHEN status='active' AND ?>=granted_quota-returned_quota THEN 'exhausted' ELSE status END
-            WHERE id=(SELECT id FROM quota_grants WHERE {_where(keys)} ORDER BY created_at DESC,id DESC LIMIT 1)""",
-                     (x, y, x, *values))
     else:
         conn.execute("UPDATE api_keys SET total_used=? WHERE key_id=?", (x, natural))
 
 
-class PeerSync:
+class PeerSync(LeaseRPC):
     def __init__(self, store, root: Path, config: PeerConfig | None = None):
         self.store, self.root = store, root
         self.config = config or PeerConfig.from_env()
@@ -258,6 +284,10 @@ class PeerSync:
 
     def is_draw_primary(self) -> bool:
         return self.config.node_id == self.designated_primary()
+
+    def can_take_over_draw(self, ts, end_ts):
+        return (self.enabled and not self.is_fenced and self.primary_failures >= 3
+                and ts >= end_ts + 60 and ts - self.last_pull_ok_at >= 60)
 
     def _write_tunnel_desired(self, state: str) -> None:
         if state not in {"active", "standby", "failover"}:
@@ -330,7 +360,7 @@ class PeerSync:
         if target == self.designated_primary():
             self.evaluate_tunnel(healthy, now=ts)
 
-    async def switch_primary(self, target_node_id: str) -> dict:
+    async def switch_primary(self, target_node_id: str, *, confirm_old_primary_halted: bool = False) -> dict:
         local = self.config.node_id
         if not target_node_id or not _NODE.fullmatch(target_node_id):
             raise ValueError("未知的主站节点")
@@ -346,6 +376,8 @@ class PeerSync:
                     known.update(row[0] for row in conn.execute("SELECT DISTINCT node_id FROM vps_metrics_history"))
         if target_node_id not in known:
             raise ValueError("未知的主站节点")
+        if target_node_id == local and self.enabled:
+            await self.promote(emergency=confirm_old_primary_halted)
         self.evaluate_tunnel()
         self.store.set_settings({"cluster_primary_node": target_node_id})
         self.evaluate_tunnel()
@@ -480,13 +512,13 @@ class PeerSync:
 
     def snapshot(self, since=0.0, *, metrics_since=None):
         from . import vps_monitor
-        result = {"node_id": self.config.node_id, "ts": time.time(),
+        result = {"node_id": self.config.node_id, "node_boot_seq": self.node_boot_seq, "ts": time.time(),
                   "telemetry": vps_monitor.local_telemetry(self.store)}
         with closing(self.store._connect()) as conn:
             conn.execute("BEGIN")
             result["vps_metrics_history"] = [dict(row) for row in conn.execute(
                 "SELECT * FROM vps_metrics_history WHERE updated_at>?", (since if metrics_since is None else metrics_since,))]
-            for table in (*_TABLES, "peer_tombstones", "peer_usage_shards"):
+            for table in (*_TABLES, "peer_tombstones", "peer_usage_shards", "peer_grant_call_shards"):
                 clock = _CLOCKS.get(table, "updated_at")
                 # Explicit changes to a pending schedule need not advance created_at.
                 lower = 0 if table == "lottery_windows" else since
@@ -561,11 +593,38 @@ class PeerSync:
                         continue
                     current = conn.execute(f"SELECT * FROM {table} WHERE {_where(keys)} ORDER BY rowid DESC LIMIT 1",
                                            values).fetchone()
-                    if (table == "quota_grants" and current and row["status"] == "active"
-                            and (current["status"] in ("returned", "released") or current["status"].startswith("revoked_"))
-                            and row["created_at"] <= current["created_at"]):
-                        continue
-                    if table == "admin_passkeys":
+                    if table == "quota_grant_leases":
+                        if row["state"] not in ("reserved", "committed", "released", "orphaned_locked"):
+                            raise ValueError("Invalid peer lease state")
+                        # Only reserved -> terminal is legal, regardless of clock skew.
+                        if current and (current["state"] != "reserved" or row["state"] == "reserved"):
+                            continue
+                        if row["natural_key"] and (not current or row["state"] == "orphaned_locked"):
+                            dirty.add(("quota_grant", row["natural_key"]))
+                    elif table == "quota_grants":
+                        if current:
+                            inc_gen = int(row.get("grant_gen") or 1)
+                            cur_gen = int(current["grant_gen"] or 1)
+                            if inc_gen < cur_gen:
+                                continue
+                            if inc_gen == cur_gen:
+                                # Reclaim and terminal lease replay can share one clock tick.
+                                if (_grant_status_rank(row["status"]), row["updated_at"],
+                                        row["audit_status"] != "pending", row.get("reclaimed_quota", 0)) <= (
+                                        _grant_status_rank(current["status"]), current["updated_at"],
+                                        current["audit_status"] != "pending", current["reclaimed_quota"]):
+                                    continue
+                                row["reclaimed_quota"] = max(current["reclaimed_quota"], row.get("reclaimed_quota", 0))
+                                if current["shortened_exempt"]:
+                                    row["shortened_exempt"] = 1
+                                    row["expires_at"] = current["expires_at"] if not row["expires_at"] else min(
+                                        current["expires_at"], row["expires_at"])
+                                if current["audit_status"] == "exempt_upstream_exhausted":
+                                    row["audit_status"] = "exempt_upstream_exhausted"
+                        for field in ("used_valid", "calls_valid", "junk_strikes", "orphaned_locked_quota"):
+                            row.pop(field, None)
+                        dirty.add(("quota_grant", _key(row, keys)))
+                    elif table == "admin_passkeys":
                         # A late assertion on the other node cannot resurrect a revoked key.
                         if ("admin_passkey", row["id"]) in gone:
                             continue
@@ -625,10 +684,6 @@ class PeerSync:
                                 raise ValueError("Peer key conflict")
                             row.pop("total_used", None)
                             dirty.add(("api_key_used", row["key_id"]))
-                        elif table == "quota_grants":
-                            row.pop("used_valid", None)
-                            row.pop("junk_strikes", None)
-                            dirty.add(("quota_grant", _key(row, keys)))
                     if current:
                         fields = [c for c in row if c not in keys]
                         assignments = ",".join(c+"=?" for c in fields)
@@ -654,8 +709,27 @@ class PeerSync:
                     (s["origin_node"], kind, natural, s["count_a"], s["count_b"], s["updated_at"]))
                 if cur.rowcount:
                     dirty.add((kind, natural))
+            for s in snapshot.get("peer_grant_call_shards", []):
+                natural = s["natural_key"]
+                if min(s["v24_calls"], s["v24_cost"]) < 0:
+                    raise ValueError("Invalid peer grant call counters")
+                cur = conn.execute("""INSERT INTO peer_grant_call_shards VALUES (?,?,?,?,?)
+                    ON CONFLICT(origin_node,natural_key) DO UPDATE SET
+                    v24_calls=MAX(v24_calls,excluded.v24_calls), v24_cost=MAX(v24_cost,excluded.v24_cost),
+                    updated_at=MAX(updated_at,excluded.updated_at)
+                    WHERE v24_calls<excluded.v24_calls OR v24_cost<excluded.v24_cost
+                       OR updated_at<excluded.updated_at""",
+                    (s["origin_node"], natural, s["v24_calls"], s["v24_cost"], s["updated_at"]))
+                if cur.rowcount:
+                    dirty.add(("quota_grant", natural))
             for kind, natural in dirty:
                 _materialize(conn, kind, natural)
+        # Freeze in the store's own transaction, after the imported reservations are visible.
+        boot_seq = snapshot.get("node_boot_seq")
+        if (isinstance(source, str) and _NODE.fullmatch(source) and source != self.config.node_id
+                and re.fullmatch(r"[0-9]{1,19}", str(boot_seq)) and 0 < int(boot_seq) < 2**63
+                and not self.is_fenced and self.is_draw_primary()):
+            self.store.freeze_prior_boot(source, int(boot_seq))
         return {key: stamp for (kind, key), stamp in gone.items()
                 if kind == "file" and (accept_accounts or not _account_path(key))}
 
@@ -845,13 +919,13 @@ class PeerSync:
         self.last_pull_error = ""
         self.pull_count += 1
 
-    async def pull(self, *, quick=False, before_draw=False):
+    async def pull(self, *, quick: bool = False, before_draw: bool = False, force: bool = False) -> bool:
         if not self.enabled:
             return False
 
         async def run():
             async with self._pull_lock:
-                if quick and not before_draw and time.monotonic() - self._last_fast < 2:
+                if quick and not before_draw and not force and time.monotonic() - self._last_fast < 2:
                     return
                 if quick:
                     self._last_fast = time.monotonic()
@@ -873,13 +947,18 @@ class PeerSync:
     async def tick(self, now=None):
         ts = time.time() if now is None else now
         await self.check_primary(now=ts)
-        if self.enabled and self.is_draw_primary():
+        refreshed = False
+        if not self.is_fenced:
             with closing(self.store._connect()) as conn:
-                due = conn.execute("SELECT 1 FROM lottery_windows WHERE status='pending' AND end_ts<=? LIMIT 1",
-                                   (ts,)).fetchone()
-            if due:
-                await self.pull(quick=True, before_draw=True)
-        return self.store.tick_lottery_and_audits(now=ts, peer_ready=True)
+                due = conn.execute("SELECT MIN(end_ts) FROM lottery_windows WHERE status='pending' AND end_ts<=?",
+                                   (ts,)).fetchone()[0]
+            if due is not None and (self.is_draw_primary() or self.can_take_over_draw(ts, due)):
+                await self.store.refresh_upstream_matrix(sync_caps=True)
+                if self.enabled:
+                    await self.pull(force=True, before_draw=True)
+                refreshed = True
+        # Use the post-refresh clock so sampled_at cannot be newer than settlement.
+        return self.store.tick_lottery_and_audits(now=now, peer_ready=refreshed)
 
     async def _loop(self):
         async with httpx.AsyncClient(trust_env=False, timeout=10) as client:
@@ -920,7 +999,15 @@ def register_peer_routes(router: APIRouter, get_store):
         if not peer.authenticate(request.headers, target, await request.body(), request.method):
             return missing()
         try:
-            if path.endswith("/mihomo-action"):
+            endpoint_name = path.split("/")[-1]
+            if endpoint_name in ("fence-epoch", "replicate-lease", "settle-lease", "reserve-lease", "promote"):
+                try:
+                    response = JSONResponse(await peer.lease_rpc(endpoint_name, await request.json(), request.headers.get("X-Egg-Peer-Node", "")))
+                except PermissionError as exc:
+                    response = JSONResponse({"error": str(exc) or "not_primary"}, status_code=409)
+                except ValueError as exc:
+                    response = JSONResponse({"error": str(exc)}, status_code=400)
+            elif path.endswith("/mihomo-action"):
                 response = JSONResponse({"ok": await peer.apply_mihomo_action(await request.json())})
             elif path.endswith("/file"):
                 data, _ = await asyncio.to_thread(_read_file, peer.root, request.query_params.get("path", ""))
@@ -952,6 +1039,14 @@ def register_peer_routes(router: APIRouter, get_store):
 
     for endpoint in ("status", "snapshot", "file"):
         router.add_api_route("/__zy/peer/" + endpoint, serve, methods=["GET"], include_in_schema=False)
-    router.add_api_route("/__zy/peer/cluster-changed", serve, methods=["POST"], include_in_schema=False)
-    router.add_api_route("/__zy/peer/admin-changed", serve, methods=["POST"], include_in_schema=False)
-    router.add_api_route("/__zy/peer/mihomo-action", serve, methods=["POST"], include_in_schema=False)
+    for endpoint in (
+        "cluster-changed",
+        "admin-changed",
+        "mihomo-action",
+        "fence-epoch",
+        "replicate-lease",
+        "settle-lease",
+        "reserve-lease",
+        "promote",
+    ):
+        router.add_api_route("/__zy/peer/" + endpoint, serve, methods=["POST"], include_in_schema=False)
