@@ -307,11 +307,7 @@ def test_repo_config_matches_playground_quotas_and_paid_tiers(monkeypatch):
             limits = resolve_tier_quota_limits(tier, model, config_path=repo_config)
             assert limits == resolve_tier_quota_limits(tier, f"models/{model}", config_path=repo_config)
             assert limits.daily_limit == expected[0]
-            # Ultra Neon has a 20M YAML soft limit and a 15M built-in cap.
-            if model == "gemini-4-neon" and base_tier == "Ultra":
-                assert limits.daily_token_limit == 20_000_000
-            else:
-                assert limits.daily_token_limit == expected[1]
+            assert limits.daily_token_limit == expected[1]
 
 
 def test_validate_config_sections_rejects_invalid_quota_and_rotator():

@@ -43,14 +43,76 @@ class UsersKeysMixin(StandingMixin):
                 raise ValueError("身份组 ID 重复或超出范围")
             if not isinstance(name, str) or not name.strip():
                 raise ValueError("身份组名称不能为空")
-            if type(item["priority"]) is not int or item["access"] not in ("normal", "required", "blocked"):
-                raise ValueError("priority 必须是整数，access 必须为 normal、required 或 blocked")
+            if type(item["priority"]) is not int or item["access"] not in ("ranked", "whitelist", "cosmetic", "blocked"):
+                raise ValueError("priority 必须是整数，access 必须为 ranked、whitelist、cosmetic 或 blocked")
             out.append(dict(item, role_id=rid, name=name.strip()))
             seen.add(rid)
         return sorted(out, key=lambda r: r["priority"])
 
+    @staticmethod
+    def _role_gate_locked(conn):
+        raw = conn.execute("SELECT value FROM system_settings WHERE key='discord_role_gate_json'").fetchone()
+        gate = db.json.loads(raw[0])
+        gate.setdefault("require_gate", False)
+        return gate
+
+    def role_gate(self):
+        with self._lock, db.closing(self._connect()) as conn:
+            return self._role_gate_locked(conn)
+
     def primary_roles(self):
-        return self.normalize_primary_roles(db._json_loads(self.get_setting("discord_primary_roles_json", "[]"), []))
+        return self.role_gate()["roles"]
+
+    @staticmethod
+    def evaluate_role_gate(roles, gate):
+        """Return a rejection code or an empty string. A veto always wins."""
+        ids = set(map(str, roles))
+        threshold = gate["min_ranked_priority"]
+        required = gate.get("require_gate", False) or threshold is not None
+        admitted = False
+        for role in gate["roles"]:
+            access = role["access"]
+            if access == "whitelist":
+                required = True
+            if role["role_id"] not in ids:
+                continue
+            if access == "blocked":
+                return "role_blocked"
+            if access == "whitelist" or (
+                access == "ranked" and threshold is not None and role["priority"] <= threshold
+            ):
+                admitted = True
+        return "role_required" if required and not admitted else ""
+
+    @staticmethod
+    def _gate_members_locked(conn):
+        return conn.execute("""SELECT discord_id,session_ver,activated_at,roles_json,
+                (oauth_access_token_enc != '' OR oauth_refresh_token_enc != '') AS has_token
+            FROM discord_users WHERE is_banned=0 AND guild_status='active' AND activated_until>?
+            AND discord_id<>COALESCE((SELECT TRIM(value) FROM system_settings WHERE key='admin_discord_id'),'')""",
+                            (db.time.time(),)).fetchall()
+
+    def preview_role_gate(self, changes):
+        with self._lock, db.closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN")
+            gate = {**self._role_gate_locked(conn), **changes}
+            members = self._gate_members_locked(conn)
+        return dict(total_active_users=len(members),
+                    local_non_compliant_count=sum(bool(self.evaluate_role_gate(
+                        db._json_loads(row["roles_json"], []), gate)) for row in members),
+                    missing_oauth_token_count=sum(not row["has_token"] for row in members))
+
+    def save_role_gate(self, changes, *, evict=False):
+        # Serialize version increments and capture sessions before releasing the writer.
+        with self._lock, db.closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = self._role_gate_locked(conn)
+            gate = {**current, **changes, "version": current["version"] + 1}
+            conn.execute("""UPDATE system_settings SET value=?,updated_at=?
+                WHERE key='discord_role_gate_json'""", (db._json_dumps(gate), db.time.time()))
+            members = self._gate_members_locked(conn) if evict else []
+        self.peer.schedule_notify()
+        return gate, members
 
     @staticmethod
     def resolve_primary_role(roles, definitions):
@@ -443,16 +505,25 @@ class UsersKeysMixin(StandingMixin):
         guild_id: str,
         roles: list[str],
         resolved_tier_id: str | None = None,
+        expected_gate_ver=None,
+        expected_session_ver=None,
+        expected_activated_at=None,
     ) -> dict[str, Any] | None:
         did = str(discord_id).strip()
         now = db.time.time()
         with self._lock:
             conn = self._connect()
             try:
+                conn.execute("BEGIN IMMEDIATE")
                 existing = conn.execute(
                     "SELECT * FROM discord_users WHERE discord_id = ?", (did,)
                 ).fetchone()
                 if existing is None:
+                    return None
+                if expected_gate_ver is not None and not self._reverify_matches_locked(
+                    conn, existing, expected_gate_ver=expected_gate_ver, expected_session_ver=expected_session_ver,
+                    expected_activated_at=expected_activated_at,
+                ):
                     return None
                 new_tier = self._resolve_updated_tier_id(
                     conn,
@@ -605,9 +676,6 @@ class UsersKeysMixin(StandingMixin):
 
         roles = self.primary_roles()
         q, role_id = q.strip().casefold(), role_id.strip()
-        required_role = next((r for r in roles if r.get("access") == "required"), None)
-        if not role_id and required_role:
-            role_id = str(required_role["role_id"])
         counts = CountsDict(all=0, normal=0, risk=0, banned=0, frozen=0, expired=0)
         users = []
         with self._lock, db.closing(self._connect()) as conn:
@@ -639,17 +707,8 @@ class UsersKeysMixin(StandingMixin):
             u.update(identity(u, admin=True))
             assigned = db._json_loads(u.pop("roles_json"), [])
             primary = self.resolve_primary_role(assigned, roles)
-            if role_id:
-                is_required_filter = (required_role and role_id == str(required_role["role_id"]))
-                if is_required_filter:
-                    matched = (role_id in map(str, assigned))
-                    admin_pass = self.is_admin_discord(did)
-                    archived_pass = (bool(u.get("is_expired_archived")) or bool(u.get("expired_at")) or not assigned)
-                    if not (matched or admin_pass or archived_pass):
-                        continue
-                else:
-                    if role_id not in map(str, assigned):
-                        continue
+            if role_id and role_id not in map(str, assigned):
+                continue
             if not matches(u, q):
                 continue
             g = grants.get(did)
@@ -670,7 +729,7 @@ class UsersKeysMixin(StandingMixin):
             active = None
             if g:
                 active = {field: g[field] for field in ("bucket_id", "granted_quota", "used_valid")}
-                active["remaining"] = g["granted_quota"] - g["used_valid"] - g["returned_quota"]
+                active["remaining"] = self.eff_limit(g) - g["used_valid"]
             raw_kv = u.pop("key_value")
             destroyed = is_destroyed_key_value(raw_kv)
             u.update(primary_role=primary,

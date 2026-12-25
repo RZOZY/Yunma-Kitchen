@@ -19,13 +19,37 @@
       </div>
       <div>
         <label class="fld" for="set_site_maintenance_message">闭站维护文案</label>
-        <textarea id="set_site_maintenance_message" rows="2" placeholder="雲妈小锅饭当前处于技术性闭站维护与号池调优中，期间暂停摇号与社区调用（已中签未用额度自动豁免违规审计），整备完成后重新开锅！"></textarea>
+        <textarea id="set_site_maintenance_message" rows="2" placeholder="雲猫小锅饭当前处于技术性闭站维护与号池调优中，期间暂停摇号与社区调用（已中签未用额度自动豁免违规审计），整备完成后重新开锅！"></textarea>
       </div>
       <div class="maint-sub">开启后暂停社区 Discord 登录、摇号与社区 Key 调用；管理员后台与绑定管理员的 Discord Key 不受影响，闭站期间未用中签额度自动豁免违规审计。</div>
       <div class="ann-editor">
         <div class="ann-editor-head"><span class="muted" id="annCountLbl">0 / 12 条（启用项随机推送）</span><button type="button" class="btn btn-tonal btn-sm" id="annAddBtn" onclick="addAnnouncementItem()">+ 新增公告</button></div>
         <div id="annEditorList" class="ann-editor-list"></div>
       </div>
+    </div>
+
+    <div class="card" id="ticketUnitCard">
+      <h3><span class="h-title">资源当量票与输入硬上限 <span class="tip" tabindex="0" data-tip="按真实总 Token 阶梯核销，多退少补">?</span></span></h3>
+      <div class="grid-2">
+        <div>
+          <label class="fld" for="set_carbon_ticket_tokens">Carbon (4C) 单票总 Token 当量 <span class="tip" tabindex="0" data-tip="输入+输出+思考合计，每满一档扣 1 票">?</span></label>
+          <input id="set_carbon_ticket_tokens" type="number" inputmode="numeric" min="10000" max="133333" step="1" placeholder="80000" oninput="syncTicketUnitUi()" />
+        </div>
+        <div>
+          <label class="fld" for="set_carbon_hard_max">Carbon (4C) 单次输入硬上限 <span class="tip" tabindex="0" data-tip="估算输入超过此值直接拦截，不扣票">?</span></label>
+          <input id="set_carbon_hard_max" type="number" inputmode="numeric" min="10001" max="2147483647" step="1" placeholder="120000" oninput="syncTicketUnitUi()" />
+        </div>
+        <div>
+          <label class="fld" for="set_neon_pro_ticket_tokens">Neon &amp; Pro 单票总 Token 当量 <span class="tip" tabindex="0" data-tip="输入+输出+思考合计，每满一档扣 1 票">?</span></label>
+          <input id="set_neon_pro_ticket_tokens" type="number" inputmode="numeric" min="10000" max="150000" step="1" placeholder="100000" oninput="syncTicketUnitUi()" />
+        </div>
+        <div>
+          <label class="fld" for="set_neon_pro_hard_max">Neon &amp; Pro 单次输入硬上限 <span class="tip" tabindex="0" data-tip="估算输入超过此值直接拦截，不扣票">?</span></label>
+          <input id="set_neon_pro_hard_max" type="number" inputmode="numeric" min="10001" max="2147483647" step="1" placeholder="200000" oninput="syncTicketUnitUi()" />
+        </div>
+      </div>
+      <div class="muted tnum" id="ticketUnitLadder" style="font-size:0.78rem;line-height:1.7;margin-top:10px;overflow-wrap:anywhere;" aria-live="polite"></div>
+      <div class="muted" style="font-size:0.76rem;line-height:1.6;margin-top:6px;">请求发出前按最坏用量冻结票数，余票不足直接拒绝；完成后按输入 + 输出 + 思考的真实总 Token 多退少补，最低核销 1 票，未产出内容不扣票。当量范围：4C 为 10,000 ~ 133,333，Neon &amp; Pro 为 10,000 ~ 150,000，且须小于输入硬上限。管理员请求不受此限制。</div>
     </div>
 
     <div class="card">

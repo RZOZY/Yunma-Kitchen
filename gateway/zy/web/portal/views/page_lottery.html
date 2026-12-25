@@ -16,7 +16,7 @@
           <div class="lot-banner" id="lotWindowBanner">
             <div class="lot-cd-title" id="lotBannerTitle">正在同步摇号窗口…</div>
             <div class="lot-cd-clock" id="lotBannerClock">--:--</div>
-            <div class="muted" style="font-size:0.79rem;" id="lotBannerSub">上一锅未抽完余量将自动合并至下一锅</div>
+            <div class="muted" style="font-size:0.79rem;" id="lotBannerSub">开奖时先收回上一锅余票，再重新抽签</div>
             <div class="lot-meta-row" id="lotBannerMeta"></div>
             <div class="lot-mult-formula muted tnum hidden" id="lotWeightSummary" aria-live="polite"></div>
           </div>
@@ -24,6 +24,49 @@
           <div class="sec-head">
             <span class="sec-title">模型池</span>
           </div>
+
+          <!-- V2.5 饭票核销与回收规则 -->
+          <div class="card lot-rules-card">
+            <div class="lot-rules-head">
+              <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
+              <span>饭票核销与回收规则</span>
+            </div>
+            <div class="lot-rules-grid">
+              <div class="lot-rule-item">
+                <div class="lot-rule-k">单票当量，多退少补</div>
+                <div class="lot-unit-grid">
+                  <div class="lot-unit"><span>Carbon (4C)</span><b class="tnum" id="ruleCUnit">8 万 Token / 票</b><span class="tnum" id="ruleCHard">单次输入上限 12 万</span></div>
+                  <div class="lot-unit"><span>Neon &amp; Pro</span><b class="tnum" id="ruleNPUnit">10 万 Token / 票</b><span class="tnum" id="ruleNPHard">单次输入上限 20 万</span></div>
+                </div>
+                <div class="lot-rule-v">请求前按最坏用量冻结票数，完成后按<b>输入 + 输出 + 思考</b>的真实总 Token 多退少补，最低 1 票。余票不够冻结时，请缩短上下文或调低 <code class="inline">max_tokens</code>。</div>
+              </div>
+              <div class="lot-rule-item">
+                <div class="lot-rule-k">用到下一锅开奖，到点收回</div>
+                <div class="lot-unit-grid">
+                  <div class="lot-unit wide"><span>下次收回（北京时间）</span><b class="tnum" id="ruleReclaimAt">--</b><span class="tnum" id="ruleReclaimCd">正在同步</span></div>
+                </div>
+                <div class="lot-rule-v">开奖瞬间，上一锅没用完的饭票<b>全部收回</b>并重新抽签。持票时可以提前报名下一锅，旧票照常用到开奖前。</div>
+              </div>
+              <div class="lot-rule-item">
+                <div class="lot-rule-k">每锅到点即审计</div>
+                <ul class="lot-audit-list">
+                  <li><span>整锅 0 使用</span><b class="err">+2 层 DEBUFF</b></li>
+                  <li><span>浪费超过 <i class="tnum" data-rule-waste>70</i>%</span><b class="warn">+1 层 DEBUFF</b></li>
+                  <li><span>浪费不超过 <i class="tnum" data-rule-waste>70</i>%</span><b>免罚</b></li>
+                  <li><span>浪费不超过 40%</span><b class="ok">可消 1 层</b></li>
+                </ul>
+                <div class="lot-rule-v">结果立即影响下一锅权重；故障、闭站与管理员提前排班免责。</div>
+              </div>
+              <div class="lot-rule-item">
+                <div class="lot-rule-k">计票起点与思考档位</div>
+                <div class="lot-rule-v">产出<b>首个有效内容</b>后才计票，之前断连或报错不扣。上游全池耗尽时自动免责并解锁改抽。</div>
+                <div class="lot-rule-v">思考默认 <b>LOW</b>；<b>OFF</b> / <b>LOW</b> / <b>MEDIUM</b> 原样保留，更高档位按 <b>MEDIUM (&le;8,192)</b> 处理。</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="lot-early-note hidden" id="lotEarlyNotice" role="status"></div>
+
           <div class="lot-pool-grid" id="lotPoolsGrid"></div>
         </div>
 

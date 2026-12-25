@@ -160,7 +160,7 @@ def render_windows_ps1(*, gateway_url: str, sync_token: str, name_prefix: str = 
     """Render a self-contained PowerShell 5.1+ script with clean ephemeral profiles & multi-account loop."""
     gw = gateway_url.rstrip("/")
     safe_prefix = name_prefix.replace("'", "''")
-    return rf"""# 雲妈小锅饭 本地官方 AI Studio 多号连抓自动同步工具（洁净沙盒 / 2h 可重用令牌 / 全量 OSID+CDP）
+    return rf"""# 雲猫小锅饭 本地官方 AI Studio 多号连抓自动同步工具（洁净沙盒 / 2h 可重用令牌 / 全量 OSID+CDP）
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -170,7 +170,7 @@ $SyncToken = '{sync_token}'
 $NamePrefix = '{safe_prefix}'
 
 Write-Host '======================================================' -ForegroundColor Cyan
-Write-Host '  雲妈小锅饭 · 本地 AI Studio 多账号连抓工具' -ForegroundColor Yellow
+Write-Host '  雲猫小锅饭 · 本地 AI Studio 多账号连抓工具' -ForegroundColor Yellow
 Write-Host '  * 全新洁净沙盒 + 彻底阻断 Chrome DBSC 硬件绑定 (防 2h 掉线)' -ForegroundColor Green
 Write-Host '  * 原生浏览器自洽指纹 + 登录期零 CDP 挂载，支持通行密钥 / YubiKey，2h 无限连抓' -ForegroundColor Green
 Write-Host '======================================================' -ForegroundColor Cyan
@@ -358,7 +358,7 @@ function Push-Cookies($snap) {{
     $hasOsid = $names.ContainsKey('OSID') -or $names.ContainsKey('__Secure-OSID')
     $hasTs   = $names.ContainsKey('__Secure-1PSIDTS') -or $names.ContainsKey('__Secure-3PSIDTS') -or $names.ContainsKey('SIDCC')
     $emTag = if ($snap.email) {{ " | 邮箱:$($snap.email)" }} else {{ '' }}
-    Write-Host "[3/3] 捕获凭据 $($list.Count) 条 (PSID:$hasPsid | SAPISID:$hasSapi | OSID:$hasOsid | TS:$hasTs$emTag)，正在同步至雲妈小锅饭网关..." -ForegroundColor Cyan
+    Write-Host "[3/3] 捕获凭据 $($list.Count) 条 (PSID:$hasPsid | SAPISID:$hasSapi | OSID:$hasOsid | TS:$hasTs$emTag)，正在同步至雲猫小锅饭网关..." -ForegroundColor Cyan
 
     $cookiesJson = ConvertTo-Json -InputObject $list -Depth 6 -Compress
     $bodyObj = @{{

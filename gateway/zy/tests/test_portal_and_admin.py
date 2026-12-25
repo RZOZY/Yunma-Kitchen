@@ -101,7 +101,7 @@ def test_portal_sillytavern_only_and_mihomo_hardening_and_migration(tmp_path: Pa
         assert client.get("/api/portal/status").status_code == 401
         r_me_unauth = client.get("/api/portal/me")
         assert r_me_unauth.status_code == 401
-        assert r_me_unauth.json()["gate"]["site_title"] == "雲妈小锅饭"
+        assert r_me_unauth.json()["gate"]["site_title"] == "雲猫小锅饭"
         r_lk = client.post("/api/portal/lookup-key", json={"key": key_row["key_value"]})
         assert r_lk.status_code == 410
 
@@ -188,7 +188,7 @@ def test_unified_pale_teal_theme_and_three_mode_switcher() -> None:
     for name, html_doc in (("portal", PORTAL_HTML), ("admin", ADMIN_ZY_HTML), ("login", LOGIN_ZY_HTML)):
         for tok in ("__THEME_", "__FAVICON_", "__BRAND_", "__SLEEPY_", "__GUARD_", "__CAT_IMG_URL__"):
             assert tok not in html_doc, f"Unreplaced placeholder {tok} in {name}"
-        assert "雲妈小锅饭" in html_doc, f"Missing brand name in {name}"
+        assert ("雲猫小锅饭" in html_doc or "雲妈小锅饭" in html_doc), f"Missing brand name in {name}"
         assert 'rel="icon" type="image/png" href="data:image/png;base64,' in html_doc, f"Missing cat favicon in {name}"
         assert "cat-img" in html_doc and "data:image/png;base64," in html_doc, f"Missing cat mascot image in {name}"
         assert "--primary: #149688;" in html_doc

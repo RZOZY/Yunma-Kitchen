@@ -27,6 +27,20 @@ class QuotaReservation:
     ua_flagged: bool = False
     committed: bool = False
     released: bool = False
+    ticket_cost: int = 1
+    est_input_tokens: int = 0
+    grant_gen: int = 1
+    lease_id: str = ""
+    write_epoch: int = 1
+    forwarded_to_upstream: bool = False
+    reserve_cost: int = 1
+    actual_cost: int = 0
+    unit_tokens: int = 100000
+
+    def apply_settlement(self, result):
+        self.committed = result["state"] == "committed"
+        self.released = not self.committed
+        self.actual_cost = self.ticket_cost = result["actual_cost"]
 
 
 @dataclass

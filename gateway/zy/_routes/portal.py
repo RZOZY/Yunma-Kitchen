@@ -65,45 +65,8 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             return deny
         store = routes.get_store()
         site = deps.site_info(store, preview=True)
-        buckets = store.list_buckets()
-        matrix = await deps.fetch_upstream_matrix()
-        pool_totals = (matrix or {}).get("pool_totals") or {}
-
-        out_buckets = []
-        for b in buckets:
-            if not b.get("enabled", True):
-                continue
-            bid = b["id"]
-            b_norm = routes.normalize_base_model(bid)
-            # 1:1 exact upstream quota entry matching (never lumping distinct Flash/Lite models)
-            lim_sum = 0
-            rem_sum = 0
-            avail_accs = 0
-            for m_name, pt in pool_totals.items():
-                m_norm = routes.normalize_base_model(str(m_name))
-                if m_norm == b_norm or routes.resolve_bucket(str(m_name), buckets) == bid:
-                    lim_sum += int(pt.get("limit") or 0)
-                    rem_sum += int(pt.get("remaining") or 0)
-                    avail_accs = max(avail_accs, int(pt.get("available_accounts") or 0))
-            if matrix is None:
-                health = "ok"
-                rem_pct = None
-            elif avail_accs <= 0:
-                health = "down"
-                rem_pct = 0
-            else:
-                rem_pct = round((rem_sum / max(1, lim_sum)) * 100.0, 1) if lim_sum > 0 else 100.0
-                health = "ok" if rem_pct >= 20 else "busy"
-
-            out_buckets.append(
-                {
-                    "id": bid,
-                    "display_name": b["display_name"],
-                    "default_daily_limit": b["default_daily_limit"],
-                    "health": health,
-                    "pool_remaining_pct": rem_pct,
-                }
-            )
+        await deps.fetch_upstream_matrix()
+        out_buckets = store.portal_pool_status()
 
         return {
             **routes.quota_clock(),
@@ -123,6 +86,12 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         did = user["discord_id"]
         identity = {k: user[k] for k in ("discord_id", "username", "global_name", "avatar", "is_admin",
                                           "user_state", "is_banned", "penalty_stacks")}
+        lottery = None
+        if not user["is_banned"]:
+            if not store.has_complete_upstream_caps():
+                await deps.fetch_upstream_matrix()
+            # Run the due draw before reading standing or quota for this response.
+            lottery = store.get_portal_lottery_state(did)
         notice = store.standing_notice(did)
         identity.update({k: notice[k] for k in ("application_frozen", "penalty_stacks", "code_strike_count") if k in notice})
         if user["is_banned"]:
@@ -139,8 +108,7 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
                 activate_lease=False,
             )
         tier = store.get_tier(user["tier_id"])
-        if not store.has_complete_upstream_caps():
-            await deps.fetch_upstream_matrix()
+        my_status = lottery.get("my_status") or {}
         return {
             "standing_notice": notice,
             "logged_in": True,
@@ -155,13 +123,13 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
                 "tier_id": user["tier_id"],
                 "tier_name": tier.get("name", user["tier_id"]),
                 "application_frozen": notice.get("application_frozen", False),
-                "freeze_reason": user.get("freeze_reason", ""),
-                "daily_loss_streak": user.get("daily_loss_streak", 0),
+                "freeze_reason": my_status.get("freeze_reason", user.get("freeze_reason", "")),
+                "daily_loss_streak": my_status.get("daily_loss_streak", 0),
             },
             "activation": store.build_activation_snapshot(user),
             "key": _portal_key(key_row),
             "quota": store.get_quota_snapshot_for_key(key_row),
-            "lottery": store.get_portal_lottery_state(did),
+            "lottery": lottery,
         }
 
     @router.get("/api/portal/records")
@@ -191,7 +159,8 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         store = routes.get_store()
         if not store.has_complete_upstream_caps():
             await deps.fetch_upstream_matrix()
-        return store.get_portal_lottery_state(user["discord_id"])
+        state = store.get_portal_lottery_state(user["discord_id"])
+        return routes.JSONResponse(state, headers={"Cache-Control": "private, no-store"})
 
     @router.get("/api/portal/lottery/arena")
     async def portal_lottery_arena(request: Request, sim_bucket: str = "", sim_quota: int = 0):
@@ -253,7 +222,9 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             return deny
         store = routes.get_store()
         try:
-            res = store.release_active_grant(user["discord_id"])
+            body = await request.json() if await request.body() else {}
+            gid = body.get("grant_id") if isinstance(body, dict) else None
+            res = store.release_active_grant(user["discord_id"], grant_id=int(str(gid)) if gid is not None else None)
             store.peer.schedule_notify()
             return {**res, "lottery": store.get_portal_lottery_state(user["discord_id"])}
         except ValueError as exc:

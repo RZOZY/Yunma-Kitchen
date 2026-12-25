@@ -184,20 +184,12 @@ async def stats_quotas(
 ) -> dict[str, object]:
     """汇总当前所有启用账号下，每个模型的每日总额度与剩余额度（次数与 Token）。"""
     from aistudio_api.application import model_filter
-    from aistudio_api.application.account_rotator import (
-        get_pacific_date_key,
-        next_quota_reset_at,
-    )
-    from aistudio_api.infrastructure.gateway.model_defaults import (
-        resolve_tier_quota_limits,
-    )
-    from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
+    from aistudio_api.application.account_rotator import next_quota_reset_at
 
     account_svc = runtime_state.account_service
     accounts_list = account_svc.list_accounts() if account_svc else []
     enabled_accounts = [acc for acc in accounts_list if acc.enabled]
     rotator = runtime_state.rotator
-    current_la = get_pacific_date_key()
     now_ts = time.time()
 
     tier_counts: dict[str, int] = {}
@@ -209,65 +201,25 @@ async def stats_quotas(
 
     model_ids = [spec.upstream_model for spec in GGGATEWAY_BASE_MODELS if model_filter.is_allowed(spec.upstream_model)]
 
+    matrix = rotator.get_quota_matrix(models=model_ids) if rotator else {}
+    pools = matrix.get("pool_totals", {})
     rows: list[dict[str, object]] = []
     for mid in model_ids:
-        clean_m = mid.removeprefix("models/").lower()
-        total_calls = 0
-        used_calls = 0
-        remaining_calls = 0
-        total_tokens = 0
-        used_tokens = 0
-        remaining_tokens = 0
-        has_token_limit = False
-        eligible_accounts = 0
-        available_accounts = 0
-
-        for acc in enabled_accounts:
-            if not model_discovery.is_model_allowed_for_tier(clean_m, acc.tier):
-                continue
-            eligible_accounts += 1
-            limits = resolve_tier_quota_limits(acc.tier, clean_m)
-            st = rotator.get_account_stats(acc.id) if rotator else None
-            if st is not None:
-                st._check_date_reset(current_la)
-            m_daily = st.daily_models.get(clean_m) if st else None
-            u_req = int(m_daily.requests) if m_daily else 0
-            u_tok = int(m_daily.total_tokens) if m_daily else 0
-            in_cd = bool(m_daily and m_daily.cooldown_until > now_ts)
-            sess_bad = bool(rotator and (rotator.region_emergency_stop or (st and not st.is_available(clean_m))))
-            tok_limit = limits.daily_token_limit
-            exhausted = (
-                in_cd
-                or sess_bad
-                or u_req >= limits.daily_limit
-                or (tok_limit is not None and tok_limit > 0 and u_tok >= tok_limit)
-            )
-            total_calls += limits.daily_limit
-            used_calls += u_req
-            if not exhausted:
-                available_accounts += 1
-                remaining_calls += max(0, limits.daily_limit - u_req)
-            if tok_limit is not None and tok_limit > 0:
-                has_token_limit = True
-                total_tokens += tok_limit
-                used_tokens += u_tok
-                if not exhausted:
-                    remaining_tokens += max(0, tok_limit - u_tok)
-
-        rows.append(
-            {
-                "model": mid,
-                "eligible_accounts": eligible_accounts,
-                "available_accounts": available_accounts,
-                "total_calls": total_calls,
-                "used_calls": used_calls,
-                "remaining_calls": remaining_calls,
-                "has_token_limit": has_token_limit,
-                "total_tokens": total_tokens if has_token_limit else None,
-                "used_tokens": used_tokens,
-                "remaining_tokens": remaining_tokens if has_token_limit else None,
-            }
-        )
+        pool = pools.get(mid, {})
+        token_limit = pool.get("token_limit", 0)
+        rows.append({
+            **pool,
+            "model": mid,
+            "eligible_accounts": pool.get("eligible_accounts", 0),
+            "available_accounts": pool.get("available_accounts", 0),
+            "total_calls": pool.get("limit", 0),
+            "used_calls": pool.get("billable_used", 0),
+            "remaining_calls": pool.get("remaining", 0),
+            "has_token_limit": bool(token_limit),
+            "total_tokens": token_limit or None,
+            "used_tokens": pool.get("tokens_used", 0),
+            "remaining_tokens": pool.get("tokens_remaining") if token_limit else None,
+        })
 
     next_reset_ts = next_quota_reset_at().timestamp()
     return {
@@ -321,7 +273,11 @@ async def get_rotation_capacity(
         "runtime": {
             "active_accounts": active,
             "total_accounts": len(stats),
-            "max_concurrent_requests": active * account_concurrency_limit(),
+            "max_concurrent_requests": sum(
+                account_concurrency_limit(account_id=account_id, tier=row.get("tier"))
+                for account_id, row in stats.items()
+                if row.get("is_available", row.get("enabled", True))
+            ),
             "in_flight_total": sum(int(row.get("in_flight") or 0) for row in stats.values()),
             "active_workers": get_active_worker_count(),
             "proxy_timezone": geo_tz,

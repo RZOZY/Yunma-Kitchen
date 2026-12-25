@@ -9,6 +9,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
+from gateway.zy.tests.matrix_samples import sample_capacity
 from gateway import gateway as gw
 from gateway.zy import db, discord_auth, peer_sync
 
@@ -35,6 +36,7 @@ def nodes(tmp_path, monkeypatch):
         result.append(db.ZyStore(root / "gateway/egg_relay.db", peer_config=cfg, data_dir=root))
     a, b = result
     for local, remote in ((a, b), (b, a)):
+        sample_capacity(local)
         local.peer.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app_for(remote)),
                                              base_url=local.peer.config.url, trust_env=False)
     yield a, b
@@ -70,7 +72,7 @@ def test_signatures_and_replay(nodes):
 
 def test_disabled_and_validation(monkeypatch, tmp_path):
     monkeypatch.setenv("GATEWAY_PEER_SECRET", "")
-    store = db.ZyStore(tmp_path/"disabled.db")
+    store = db.ZyStore(tmp_path/"disabled.db", data_dir=tmp_path)
     store.peer.start()
     assert not store.peer.enabled and store.peer._task is None
     with pytest.raises(ValueError):
@@ -145,6 +147,153 @@ def consume(store, key, count):
         store.commit_quota_slot(decision.reservation)
 
 
+def test_fence_epoch_hands_off_unreplicated_reservation(nodes):
+    a, b = nodes
+    _, key = a.issue_or_get_discord_key(discord_id="42", username="member")
+    a.grant_direct_ticket("42", BUCKET, 5)
+    # Model a reservation made while the standby was offline.
+    res = a.acquire_quota_slot(key["key_value"], BUCKET, check_rpm=False).reservation
+    assert not query(b, "SELECT * FROM quota_grant_leases")
+    asyncio.run(b.peer.promote())
+    assert a.peer.is_fenced and b.peer.is_draw_primary()
+    assert b.peer.current_write_epoch == res.write_epoch + 1
+    lease, = query(b, "SELECT * FROM quota_grant_leases")
+    assert lease["lease_id"] == res.lease_id and lease["state"] == "reserved"
+    assert lease["write_epoch"] == res.write_epoch
+    with pytest.raises(PermissionError, match="not_primary"):
+        a.settle_lease(res.lease_id, "committed")
+    asyncio.run(a.peer.finish_request(res, True))
+    assert res.committed
+    assert b.settle_lease(res.lease_id, "committed") == {"state": "committed", "actual_cost": 1}
+    pull(a)
+    for node in nodes:
+        for state in ("reserved", "released", "orphaned_locked"):
+            node.peer.merge({"quota_grant_leases": [dict(lease, state=state, updated_at=time.time()+100)]})
+        assert query(node, "SELECT state FROM quota_grant_leases") == [{"state": "committed"}]
+        assert query(node, "SELECT used_valid,calls_valid FROM quota_grants") == [
+            {"used_valid": 1, "calls_valid": 1}]
+
+
+def test_call_shards_three_calls_four_tickets(nodes):
+    a, b = nodes
+    _, key = a.issue_or_get_discord_key(discord_id="42", username="member")
+    a.grant_direct_ticket("42", BUCKET, 4)
+    pull(b)
+    consume(a, key["key_value"], 1)
+    consume(b, key["key_value"], 1)
+    large = a.acquire_quota_slot(key["key_value"], BUCKET, check_rpm=False, _budget=(60001, 0))
+    assert large.allowed and large.reservation.ticket_cost == 2
+    a.commit_quota_slot(large.reservation, total_tokens=80001)
+    snapshot = a.peer.snapshot()
+    shard, = snapshot.pop("peer_grant_call_shards")
+    assert (shard["v24_calls"], shard["v24_cost"]) == (2, 3)
+    assert a.peer.snapshot(shard["updated_at"])["peer_grant_call_shards"] == [shard]
+    assert not a.peer.snapshot(shard["updated_at"] + 1)["peer_grant_call_shards"]
+    # Until the call shard arrives, legacy usage counts once per ticket.
+    b.peer.merge(snapshot)
+    assert query(b, "SELECT calls_valid FROM quota_grants") == [{"calls_valid": 4}]
+    b.peer.merge({"peer_grant_call_shards": [shard]})
+    assert query(b, "SELECT calls_valid FROM quota_grants") == [{"calls_valid": 3}]
+    stale = dict(shard, v24_calls=1, v24_cost=1, updated_at=shard["updated_at"]+1)
+    b.peer.merge({"peer_grant_call_shards": [stale, shard]})
+    assert query(b, "SELECT * FROM peer_grant_call_shards WHERE origin_node='node-sg'") == [
+        dict(shard, updated_at=stale["updated_at"])]
+    pull(a)
+    pull(b)
+    for node in nodes:
+        assert query(node, "SELECT used_valid,calls_valid,status FROM quota_grants") == [
+            {"used_valid": 4, "calls_valid": 3, "status": "exhausted"}]
+
+
+def test_call_cost_clamps_per_origin_before_summing_legacy_usage(nodes):
+    a, b = nodes
+    a.issue_or_get_discord_key(discord_id="42", username="member")
+    grant = a.grant_direct_ticket("42", BUCKET, 8)
+    pull(b)
+    natural = a.grant_key(grant)
+    # The call shard is ahead of its usage shard. It must not cancel the other node's legacy call.
+    usage = dict(shard_kind="quota_grant", natural_key=natural, count_a=1, count_b=0, updated_at=1)
+    b.peer.merge({
+        "peer_usage_shards": [dict(usage, origin_node="node-sg"), dict(usage, origin_node="node-hk", count_b=1)],
+        "peer_grant_call_shards": [dict(origin_node="node-sg", natural_key=natural,
+                                        v24_calls=1, v24_cost=2, updated_at=2)],
+    })
+    assert query(b, "SELECT used_valid,calls_valid,junk_strikes FROM quota_grants") == [
+        dict(used_valid=2, calls_valid=2, junk_strikes=1)]
+    b.peer.merge({"peer_usage_shards": [dict(usage, origin_node="node-sg", count_a=3, updated_at=3)]})
+    assert query(b, "SELECT used_valid,calls_valid,junk_strikes FROM quota_grants") == [
+        dict(used_valid=4, calls_valid=3, junk_strikes=1)]
+
+
+def test_manual_reissue_beats_newer_old_generation_and_preserves_totals(nodes):
+    a, b = nodes
+    _, key = a.issue_or_get_discord_key(discord_id="42", username="member")
+    a.grant_direct_ticket("42", BUCKET, 1)
+    consume(a, key["key_value"], 1)
+    pull(b)
+    old, = query(b, "SELECT * FROM quota_grants")
+    assert old["status"] == "exhausted"
+    a.grant_direct_ticket("42", BUCKET, 5)
+    new, = a.peer.snapshot()["quota_grants"]
+    # Simulate clock skew and stale cached totals in the reissue.
+    new.update(updated_at=old["updated_at"]-1, used_valid=99, calls_valid=99,
+               junk_strikes=99, orphaned_locked_quota=99)
+    b.peer.merge({"quota_grants": [new]})
+    b.peer.merge({"quota_grants": [dict(old, status="revoked_admin", updated_at=time.time()+100)]})
+    assert query(b, """SELECT grant_gen,status,granted_quota,gen_used_offset,used_valid,calls_valid,
+                       junk_strikes,orphaned_locked_quota FROM quota_grants""") == [
+        dict(grant_gen=2, status="active", granted_quota=6, gen_used_offset=1,
+             used_valid=1, calls_valid=1, junk_strikes=0, orphaned_locked_quota=0)]
+
+
+def test_same_generation_status_rank_and_upstream_exemption(nodes):
+    a, b = nodes
+    a.issue_or_get_discord_key(discord_id="42", username="member")
+    a.grant_direct_ticket("42", BUCKET, 5, window_idx=1)
+    pull(b)
+    grant, = query(a, "SELECT * FROM quota_grants")
+    ts = grant["updated_at"]
+    expired = dict(grant, status="expired_upstream_exhausted",
+                   audit_status="exempt_upstream_exhausted", updated_at=ts-1)
+    b.peer.merge({"quota_grants": [expired, dict(grant, updated_at=ts+100)]})
+    assert query(b, "SELECT status FROM quota_grants") == [{"status": "expired_upstream_exhausted"}]
+    for offset, audit in enumerate(("pending", "audited"), 1):
+        b.peer.merge({"quota_grants": [dict(expired, audit_status=audit, updated_at=ts+offset)]})
+        assert query(b, "SELECT audit_status,updated_at FROM quota_grants") == [
+            {"audit_status": "exempt_upstream_exhausted", "updated_at": ts+offset}]
+
+
+def test_boot_broadcast_freezes_prior_reservation_without_usage(nodes):
+    a, b = nodes
+    _, key = a.issue_or_get_discord_key(discord_id="42", username="member")
+    a.grant_direct_ticket("42", BUCKET, 1)
+    pull(b)
+    b.peer.start_boot()
+    try:
+        origin = (b.peer.config.node_id, b.peer.node_boot_seq)
+        res = a.acquire_quota_slot(key["key_value"], BUCKET, check_rpm=False, _origin=origin).reservation
+        asyncio.run(a.peer._replicate(res))
+        pull(a)
+        assert query(a, "SELECT state FROM quota_grant_leases") == [{"state": "reserved"}]
+        b.peer.close_boot()
+        b.peer.start_boot()
+        assert b.peer.snapshot()["node_boot_seq"] == origin[1]+1
+        pull(a)
+        pull(a)
+    finally:
+        b.peer.close_boot()
+    assert len(query(a, "SELECT * FROM upstream_attempt_events")) == 1
+    frozen, = a.peer.snapshot()["quota_grant_leases"]
+    assert frozen["state"] == "orphaned_locked"
+    # Deliver the lease alone, with an older timestamp than the reservation.
+    frozen["updated_at"] = frozen["created_at"]-1
+    b.peer.merge({"quota_grant_leases": [frozen, dict(frozen, state="committed")]})
+    for node in nodes:
+        assert query(node, "SELECT state FROM quota_grant_leases") == [{"state": "orphaned_locked"}]
+        assert query(node, "SELECT used_valid,calls_valid,orphaned_locked_quota,status FROM quota_grants") == [
+            dict(used_valid=0, calls_valid=0, orphaned_locked_quota=1, status="exhausted")]
+
+
 def test_active_active_shards_and_restart(nodes):
     a, b = nodes
     _, key = a.issue_or_get_discord_key(discord_id="42", username="member")
@@ -168,6 +317,7 @@ def test_preexisting_usage_is_seeded_once(nodes, tmp_path):
     a, b = nodes
     legacy = db.ZyStore(tmp_path/"old.db", peer_config=peer_sync.PeerConfig("old","primary","",""))
     _, row = legacy.issue_or_get_discord_key(discord_id="43", username="legacy")
+    sample_capacity(legacy)
     legacy.grant_direct_ticket("43", BUCKET, 10)
     key = row["key_value"]
     consume(legacy, key, 2)
@@ -179,12 +329,16 @@ def test_preexisting_usage_is_seeded_once(nodes, tmp_path):
 
 
 def prepare_draw(a, b):
-    ts = datetime(2026, 12, 19, 8, 5, tzinfo=timezone.utc).timestamp()
+    ts = db.next_pt_midnight_ts(time.time()) + 300
+    a.set_settings({"lottery_window_times_bjt": "15:00,16:00,20:00"})
     a.upsert_bucket(BUCKET, daily_pool_override=120)
     a.issue_or_get_discord_key(discord_id="9", username="lottery")
     a.tick_lottery_and_audits(now=ts)
     pull(b)
+    sample_capacity(b, ts)
     b.submit_or_update_lottery_application("9", BUCKET, 10, now=ts)
+    for store in (a, b):
+        sample_capacity(store, ts + 25*60)
     return ts + 25*60
 
 
@@ -203,6 +357,7 @@ def test_primary_collects_last_applications(nodes):
 def test_secondary_failover(nodes):
     a, b = nodes
     end = prepare_draw(a, b)
+    b.peer.primary_failures = 3
     assert not b.tick_lottery_and_audits(now=end+59)["settled_windows"]
     assert b.tick_lottery_and_audits(now=end+60)["settled_windows"]
     assert not b.tick_lottery_and_audits(now=end+61)["settled_windows"]

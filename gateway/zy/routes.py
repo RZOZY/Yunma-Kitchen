@@ -66,6 +66,7 @@ def build_zy_router(
         get_client_ip=get_client_ip,
         get_quick_url=get_quick_url,
     )
+    get_store().set_matrix_refresher(deps.fetch_upstream_matrix)
     _portal.register_routes(router, deps)
     _admin_core.register_routes(router, deps)
     _admin_mihomo.register_routes(router, deps)

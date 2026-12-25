@@ -135,7 +135,7 @@ async def test_pro_account_requesting_ultra_model_preempts_to_ultra_account(
         tmp_path, monkeypatch, "Pro", "Ultra"
     )
     assert backup is not None
-    await ensure_active_account(attempt=0, model="veo-2.0-generate-001")
+    await ensure_active_account(attempt=0, model="gemini-4-carbon", allow_ultra_spill=True)
 
     selection.assert_awaited_once()
     required_tiers = selection.call_args.kwargs["required_tiers"]

@@ -49,6 +49,7 @@ class SessionContext:
     pool_state: str = ""
     signer_headers: dict[str, str] = field(default_factory=dict)
     signing_mode: str = ""
+    spill_lease_id: str | None = None
 
     def is_usable(self) -> bool:
         return bool(self.auth_file or self.cookies)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from typing import Any
 
@@ -12,6 +13,25 @@ from ..request_origin import _origin_key
 from .context import RouteContext
 from ..identity import avatar_response, identity, resolve
 from .._db.panels import direct, lottery_action, panel
+from .._db.lottery import evenly_spaced_window_times
+
+ROLE_SETTINGS = {"discord_role_gate_json", "discord_primary_roles_json",
+                 "discord_required_role_ids", "discord_blocked_role_ids"}
+
+
+def _normalize_lottery_schedule(updates):
+    count = updates.pop("lottery_daily_window_count", None)
+    key = "lottery_window_times_bjt"
+    if count is not None:
+        updates[key] = evenly_spaced_window_times(count)
+    elif key in updates:
+        value = updates[key]
+        parts = value if isinstance(value, list) else re.split(r"[,，\n]", str(value))
+        times = [str(part).strip() for part in parts]
+        if (not 1 <= len(times) <= 8 or len(set(times)) != len(times)
+                or not all(re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", t) for t in times)):
+            raise ValueError("请填写 1 至 8 个不重复的北京时间 HH:MM")
+        updates[key] = ",".join(sorted(times))
 
 
 def _validate_site_settings(store, updates: dict[str, Any]) -> list[dict[str, Any]] | None:
@@ -135,7 +155,7 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         try:
             body = await request.json()
             target = str(body.get("node_id") or "").strip() if isinstance(body, dict) else ""
-            status = await peer.switch_primary(target)
+            status = await peer.switch_primary(target, confirm_old_primary_halted=body.get("confirm_old_primary_halted") is True)
         except ValueError as exc:
             return routes.JSONResponse({"ok": False, "message": str(exc)}, status_code=400)
         if status["primary_node"] != target:
@@ -196,7 +216,68 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
     async def admin_get_roles(request: Request):
         if deny := deps.require_admin_api(request):
             return deny
-        return {"roles": routes.get_store().primary_roles()}
+        return routes.get_store().role_gate()
+
+    def parse_gate(store, body, *, preview=False):
+        fields = {"roles", "min_ranked_priority", "require_gate"}
+        if not preview:
+            fields.add("evict_non_compliant")
+        if not isinstance(body, dict) or "roles" not in body or body.keys() - fields:
+            raise ValueError("请提供 roles 数组及门禁配置")
+        if body.get("min_ranked_priority") is not None and type(body["min_ranked_priority"]) is not int:
+            raise ValueError("min_ranked_priority 必须为整数或 null")
+        for key in ("require_gate", "evict_non_compliant"):
+            if key in body and type(body[key]) is not bool:
+                raise ValueError(f"{key} 必须为布尔值")
+        return {**body, "roles": store.normalize_primary_roles(body["roles"])}
+
+    @router.post("/__zy/admin/primary-roles/preview-eviction")
+    async def preview_eviction(request: Request):
+        if deny := deps.require_admin_api(request):
+            return deny
+        store = routes.get_store()
+        try:
+            changes = parse_gate(store, await request.json(), preview=True)
+        except ValueError as exc:
+            return routes.JSONResponse({"detail": str(exc)}, status_code=400)
+        return {"ok": True, **store.preview_role_gate(changes)}
+
+    async def save_and_enforce(store, changes, evict):
+        gate, members = store.save_role_gate(changes, evict=evict)
+        result = {"ok": True, **gate}
+        if not evict:
+            return result
+        client = deps.get_http_client()
+        sem = routes.asyncio.Semaphore(6)
+
+        async def review(row):
+            async with sem:
+                if client is None:
+                    return "deferred_transient_count" if row["has_token"] else "deferred_unverified_count"
+                try:
+                    rev = await routes.discord_auth.reverify_discord_user(
+                        client=client, store=store, discord_id=row["discord_id"], force=True,
+                        expected_gate_ver=gate["version"], expected_session_ver=row["session_ver"],
+                        expected_activated_at=row["activated_at"])
+                except Exception:
+                    # One failed Discord request must not abort the remaining reviews.
+                    return "deferred_transient_count"
+                if rev.reason_code == "no_oauth_token":
+                    return "deferred_unverified_count"
+                if rev.skipped or rev.reason_code in ("user_not_found", "account_banned"):
+                    return "deferred_stale_count"
+                if rev.ok and rev.active:
+                    return "kept_compliant"
+                if rev.ok and not rev.active and rev.reason_code in routes.discord_auth.EVICTION_REASONS:
+                    return "evicted_count"
+                return "deferred_transient_count"
+
+        outcomes = await routes.asyncio.gather(*(review(row) for row in members))
+        result["total_active_users"] = len(members)
+        for key in ("kept_compliant", "evicted_count", "deferred_transient_count",
+                    "deferred_unverified_count", "deferred_stale_count"):
+            result[key] = outcomes.count(key)
+        return result
 
     @router.put("/__zy/admin/primary-roles")
     async def admin_put_roles(request: Request):
@@ -204,15 +285,24 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             return deny
         store = routes.get_store()
         try:
-            body = await request.json()
-            if not isinstance(body, dict) or set(body) != {"roles"}:
-                raise ValueError("请提供 roles 数组")
-            roles = store.normalize_primary_roles(body["roles"])
+            changes = parse_gate(store, await request.json())
         except ValueError as exc:
             return routes.JSONResponse({"detail": str(exc)}, status_code=400)
-        store.set_settings({"discord_primary_roles_json": json.dumps(roles, ensure_ascii=False)})
-        store.peer.schedule_notify()
-        return {"ok": True, "roles": roles}
+        evict = changes.pop("evict_non_compliant", False)
+        return await save_and_enforce(store, changes, evict)
+
+    @router.post("/__zy/admin/primary-roles/enforce-eviction")
+    async def enforce_eviction(request: Request):
+        if deny := deps.require_admin_api(request):
+            return deny
+        try:
+            body = await request.json() if await request.body() else {}
+            if body != {} and (not isinstance(body, dict) or set(body) != {"evict_non_compliant"}
+                               or body["evict_non_compliant"] is not True):
+                raise ValueError("请确认执行当前门禁规则")
+        except ValueError as exc:
+            return routes.JSONResponse({"detail": str(exc)}, status_code=400)
+        return await save_and_enforce(routes.get_store(), {}, True)
 
     @router.post("/__zy/admin/buckets")
     async def admin_upsert_bucket(request: Request) -> Any:
@@ -235,7 +325,7 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             return routes.JSONResponse({"detail": str(exc)}, status_code=400)
         return {"ok": True, "bucket": b}
 
-    # ------------------------------------------------------------------ Admin 4-Window Weighted Lottery & Appeals APIs
+    # Beijing rolling lottery and appeals
 
     @router.get("/__zy/admin/lottery/overview")
     async def admin_lottery_overview(request: Request) -> Any:
@@ -252,15 +342,22 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         if deny is not None:
             return deny
         body = await request.json()
+        if not isinstance(body, dict):
+            return routes.JSONResponse({"detail": "请求必须为 JSON 对象"}, status_code=400)
         updates = {}
-        for name in ("window_times_bjt", "window_minutes", "pool_safety_ratio"):
+        for name in ("daily_window_count", "window_times_bjt", "window_minutes", "pool_safety_ratio"):
             setting = f"lottery_{name}"
             for key in (name, setting):
                 if key in (body or {}) and body[key] is not None:
-                    updates[setting] = str(body[key]).strip()
+                    updates[setting] = body[key]
         store = routes.get_store()
-        if updates:
-            store.set_settings(updates)
+        try:
+            _normalize_lottery_schedule(updates)
+            if updates:
+                store.set_settings(updates)
+                store.peer.schedule_notify()
+        except ValueError as exc:
+            return routes.JSONResponse({"detail": str(exc)}, status_code=400)
         return {"ok": True, "config": store.get_lottery_config(), "activity": store.get_admin_lottery_activity()}
 
     @router.post("/__zy/admin/lottery/windows/{window_idx}/action")
@@ -272,7 +369,8 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             if not isinstance(body, dict):
                 raise ValueError("无效的窗口操作")
             if body.get("action") == "settle_now":
-                await routes.get_store().peer.pull(quick=True, before_draw=True)
+                await deps.fetch_upstream_matrix(sync_caps=True)
+                await routes.get_store().peer.pull(force=True, before_draw=True)
             return routes.get_store().admin_window_action(
                 window_idx, str(body.get("action", "")), int(body.get("duration_minutes", 30)),
             )
@@ -287,6 +385,7 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         mins = int((body or {}).get("duration_minutes") or 30)
         label = str((body or {}).get("label") or "临时加开").strip()
         try:
+            await deps.fetch_upstream_matrix(sync_caps=True)
             res = routes.get_store().admin_open_bonus_window(duration_minutes=mins, label=label)
             return res
         except ValueError as exc:
@@ -297,7 +396,8 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         if (deny := deps.require_admin_api(request)) is not None:
             return deny
         try:
-            await routes.get_store().peer.pull(quick=True, before_draw=True)
+            await deps.fetch_upstream_matrix(sync_caps=True)
+            await routes.get_store().peer.pull(force=True, before_draw=True)
             return routes.get_store().admin_force_settle_open_window()
         except ValueError as exc:
             return routes.JSONResponse({"detail": str(exc)}, status_code=400)
@@ -317,12 +417,12 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
                 raise ValueError("缺少 bucket_id")
             quota = int(body.get("quota") or 10)
             ts = time.time()
-            mode = body.get("expire_mode", "cycle")
+            mode = body.get("expire_mode")
             minutes = body.get("duration_minutes")
             deadline = float(body.get("expires_at") or 0)
             if deadline and not ts < deadline <= ts + 10080 * 60:
                 raise ValueError("到期时间必须在未来七天内")
-            if mode == "custom" or (minutes not in (None, "") and int(minutes) > 0):
+            if mode == "custom" or (mode is None and minutes not in (None, "") and int(minutes) > 0):
                 if minutes not in (None, "") or not deadline:
                     if not 1 <= int(minutes or 0) <= 10080:
                         raise ValueError("有效期必须为 1 至 10080 分钟")
@@ -715,6 +815,8 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         if deny is not None:
             return deny
         data = routes.get_store().get_all_settings(mask_secrets=True)
+        for key in ROLE_SETTINGS:
+            data.pop(key, None)
         data["discord_guild_invite_url"] = ""
         data["computed_discord_redirect_uri"] = deps.redirect_uri(request)
         data["recommended_discord_redirect_uris"] = deps.recommended_redirect_uris(request)
@@ -793,7 +895,7 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         store = routes.get_store()
         if not isinstance(body, dict) or any(k.startswith("admin_") for k in body):
             return routes.JSONResponse({"error": "use admin auth endpoints"}, status_code=400)
-        if "discord_primary_roles_json" in body:
+        if ROLE_SETTINGS.intersection(body):
             return routes.JSONResponse({"error": "use primary-roles"}, status_code=400)
         if "cluster_primary_node" in body and body.pop("cluster_primary_node") != store.peer.designated_primary():
             return routes.JSONResponse({"error": "use cluster/primary"}, status_code=400)
@@ -801,11 +903,17 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             if "site_announcements_json" in body and not body.get("site_announcement"):
                 body["site_announcement"] = ""
             _validate_site_settings(store, body)
+            _normalize_lottery_schedule(body)
         except ValueError as exc:
             return routes.JSONResponse({"detail": str(exc)}, status_code=400)
         for locked in ("lottery_mode_enabled", "lottery_weight_alpha", "lottery_pity_multiplier",
                        "lottery_penalty_factor"):
             body.pop(locked, None)
-        store.set_settings(body)
+        try:
+            store.set_settings(body)
+            if "lottery_window_times_bjt" in body or "lottery_window_minutes" in body:
+                store.tick_lottery_and_audits()
+        except ValueError as exc:
+            return routes.JSONResponse({"detail": str(exc)}, status_code=400)
         store.peer.schedule_notify()
         return {"ok": True}

@@ -376,8 +376,8 @@ def normalize_usage(raw_usage: object) -> dict[str, int] | None:
     prompt = _number(raw_usage, "prompt_tokens", "input_tokens", "promptTokenCount")
     completion = _number(raw_usage, "completion_tokens", "output_tokens")
     if completion is None:
-        candidates = _number(raw_usage, "candidatesTokenCount")
-        thoughts = _number(raw_usage, "thoughtsTokenCount")
+        candidates = _number(raw_usage, "candidatesTokenCount", "visible_tokens")
+        thoughts = _number(raw_usage, "thoughtsTokenCount", "reasoning_tokens")
         if candidates is not None or thoughts is not None:
             completion = (candidates or 0) + (thoughts or 0)
     total = _number(raw_usage, "total_tokens", "totalTokenCount")
@@ -385,8 +385,7 @@ def normalize_usage(raw_usage: object) -> dict[str, int] | None:
         return None
     prompt = prompt or 0
     completion = completion or 0
-    if total is None:
-        total = prompt + completion
+    total = max(total or 0, prompt + completion)
     return {
         "prompt_tokens": prompt,
         "completion_tokens": completion,
@@ -406,8 +405,36 @@ def _decode(raw: bytes | str) -> str:
         return raw.decode("utf-8", "ignore")
 
 
+def _from_reply_obj(
+    obj: dict[str, Any],
+) -> tuple[str, str | None, dict[str, int] | None]:
+    usage = normalize_usage(obj.get("usage")) or normalize_usage(
+        obj.get("usageMetadata")
+    )
+    candidates = obj.get("candidates")
+    candidate = candidates[0] if isinstance(candidates, list) and candidates else None
+    if not isinstance(candidate, dict):
+        body, finish = _from_openai_obj(obj)
+        return body, finish, usage
+
+    reason = candidate.get("finishReason")
+    finish = reason if isinstance(reason, str) else None
+    content = candidate.get("content")
+    parts = content.get("parts") if isinstance(content, dict) else None
+    if not isinstance(parts, list):
+        return "", finish, usage
+    body = "".join(
+        part["text"]
+        for part in parts
+        if isinstance(part, dict)
+        and not part.get("thought")
+        and isinstance(part.get("text"), str)
+    )
+    return body, finish, usage
+
+
 def extract_reply(raw: bytes | str) -> tuple[str, str | None, dict[str, int] | None]:
-    """同时提取助手正文、finish_reason 与规范化 usage，兼容非流式 JSON 与 SSE。
+    """从 OpenAI 或 Gemini 的 JSON 与 SSE 中提取可见正文、结束原因和用量。
 
     非流式：正文可能为空（纯 tool_calls），usage 照样要拿到。
     流式：末尾常有一个 choices 为空、只带 usage 的分片，必须单独识别。
@@ -423,9 +450,8 @@ def extract_reply(raw: bytes | str) -> tuple[str, str | None, dict[str, int] | N
             obj = json.loads(stripped)
         except ValueError:
             obj = None
-        if isinstance(obj, dict) and ("choices" in obj or "usage" in obj):
-            body, finish = _from_openai_obj(obj)
-            return body, finish, normalize_usage(obj.get("usage"))
+        if isinstance(obj, dict):
+            return _from_reply_obj(obj)
 
     # SSE 逐帧：usage 取最后一个非空结果
     parts: list[str] = []
@@ -444,14 +470,13 @@ def extract_reply(raw: bytes | str) -> tuple[str, str | None, dict[str, int] | N
             continue
         if not isinstance(obj, dict) or "error" in obj:
             continue
-        found = normalize_usage(obj.get("usage"))
+        body, reason, found = _from_reply_obj(obj)
         if found:
             usage = found
-        t, f = _from_openai_obj(obj)
-        if t:
-            parts.append(t)
-        if f:
-            finish = f
+        if body:
+            parts.append(body)
+        if reason:
+            finish = reason
     return "".join(parts), finish, usage
 
 

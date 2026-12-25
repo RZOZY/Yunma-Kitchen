@@ -4,9 +4,64 @@ import sqlite3
 from pathlib import Path
 
 from .. import db
+from ..token_estimator import CARBON, POOL_MIN_BM
+
+
+DEFAULT_SITE_TITLE = "雲猫小锅饭"
+DEFAULT_MAINTENANCE_MESSAGE = (
+    f"{DEFAULT_SITE_TITLE}当前处于技术性闭站维护与号池调优中，期间暂停摇号与社区调用"
+    "（已中签未用额度自动豁免违规审计），整备完成后重新开锅！"
+)
 
 
 class SchemaMixin:
+    @staticmethod
+    def _migrate_role_gate_locked(conn, now):
+        settings = dict(conn.execute("""SELECT key,value FROM system_settings WHERE key IN
+            ('discord_role_gate_json','discord_primary_roles_json',
+             'discord_required_role_ids','discord_blocked_role_ids')"""))
+        if settings.get("discord_role_gate_json", "").strip():
+            return
+
+        def ids(key):
+            return set(filter(None, db.re.split(r"[,\s]+", settings[key])))
+
+        blocked = ids("discord_blocked_role_ids")
+        required = ids("discord_required_role_ids")
+        # Invalid persisted rules must abort migration, never silently become an open gate.
+        primary = db.json.loads(settings["discord_primary_roles_json"].strip() or "[]")
+        if not isinstance(primary, list):
+            raise ValueError("旧身份组配置必须为数组")
+        roles = {}
+        for role in primary:
+            rid = role["role_id"].strip()
+            if not rid or role["access"] not in ("blocked", "required", "normal"):
+                raise ValueError("旧身份组配置无效")
+            if role["access"] == "blocked":
+                blocked.add(rid)
+            elif role["access"] == "required":
+                required.add(rid)
+            roles[rid] = dict(role_id=rid, name=role["name"], priority=role["priority"])
+        priority = max((r["priority"] for r in roles.values()), default=0)
+        for rid in sorted((blocked | required) - roles.keys()):
+            priority += 1
+            label = "禁入组" if rid in blocked else "准入组"
+            roles[rid] = dict(role_id=rid, name=f"{label} {rid}", priority=priority)
+        for rid, role in roles.items():
+            role["access"] = "blocked" if rid in blocked else "whitelist" if rid in required else "cosmetic"
+
+        # An entirely vetoed allowlist previously admitted nobody.
+        gate = dict(version=1, min_ranked_priority=None, require_gate=bool(required) and required <= blocked,
+                    roles=sorted(roles.values(), key=lambda role: role["priority"]))
+        conn.execute("""INSERT INTO system_settings(key,value,updated_at) VALUES('discord_role_gate_json',?,?)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at""",
+                     (db._json_dumps(gate), now))
+        saved = conn.execute("SELECT value FROM system_settings WHERE key='discord_role_gate_json'").fetchone()
+        if not saved or db.json.loads(saved[0]) != gate:
+            raise RuntimeError("门禁迁移写入校验失败")
+        conn.execute("""UPDATE system_settings SET value='',updated_at=? WHERE key IN
+            ('discord_primary_roles_json','discord_required_role_ids','discord_blocked_role_ids')""", (now,))
+
     def _connect(self) -> sqlite3.Connection:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = db.sqlite3.connect(str(self.db_path), timeout=10.0, check_same_thread=False)
@@ -54,6 +109,29 @@ class SchemaMixin:
                         updated_at REAL NOT NULL DEFAULT 0, PRIMARY KEY(origin_node, shard_kind, natural_key)
                     );
                     CREATE INDEX IF NOT EXISTS idx_peer_usage_key ON peer_usage_shards(shard_kind,natural_key);
+                    CREATE TABLE IF NOT EXISTS peer_grant_call_shards (
+                        origin_node TEXT, natural_key TEXT, v24_calls INTEGER NOT NULL,
+                        v24_cost INTEGER NOT NULL, updated_at REAL NOT NULL,
+                        PRIMARY KEY(origin_node,natural_key));
+                    CREATE TABLE IF NOT EXISTS upstream_attempt_events (
+                        origin_node TEXT, node_seq INTEGER, pt_date TEXT, bucket_id TEXT,
+                        slots_bound INTEGER NOT NULL, updated_at REAL NOT NULL,
+                        PRIMARY KEY(origin_node,node_seq));
+                    CREATE INDEX IF NOT EXISTS idx_attempt_pool ON upstream_attempt_events(pt_date,bucket_id);
+                    CREATE TABLE IF NOT EXISTS quota_grant_leases (
+                        lease_id TEXT PRIMARY KEY, natural_key TEXT NOT NULL, bucket_id TEXT NOT NULL,
+                        grant_gen INTEGER NOT NULL, write_epoch INTEGER NOT NULL, origin_node TEXT NOT NULL,
+                        origin_boot_seq INTEGER NOT NULL, is_admin_lease INTEGER NOT NULL,
+                        cost INTEGER NOT NULL, est_slots_bound INTEGER NOT NULL,
+                        created_at REAL NOT NULL, updated_at REAL NOT NULL, state TEXT NOT NULL,
+                        pt_date TEXT DEFAULT '', subject_id TEXT DEFAULT '', key_id TEXT DEFAULT '',
+                        benchmark INTEGER DEFAULT 0);
+                    CREATE INDEX IF NOT EXISTS idx_lease_grant ON quota_grant_leases(natural_key,state,grant_gen);
+                    CREATE INDEX IF NOT EXISTS idx_lease_bucket ON quota_grant_leases(state,bucket_id);
+                    CREATE TABLE IF NOT EXISTS gateway_local (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                    CREATE TABLE IF NOT EXISTS pending_settlements (lease_id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+                    CREATE TABLE IF NOT EXISTS matrix_snapshots (
+                        bucket_id TEXT PRIMARY KEY, pt_date TEXT, sampled_at REAL, payload TEXT, watermarks TEXT);
 
                     CREATE TABLE IF NOT EXISTS quota_tiers (
                         id TEXT PRIMARY KEY,
@@ -275,6 +353,8 @@ class SchemaMixin:
                 )
                 now = db.time.time()
 
+                # Keep ALTER TABLE and the one-time backfill in the same transaction.
+                conn.execute("BEGIN IMMEDIATE")
                 self._ensure_columns(conn, "penalty_appeals", [
                     ("appeal_type", "TEXT DEFAULT 'penalty'"),
                     ("ban_reason_snapshot", "TEXT DEFAULT ''"),
@@ -283,7 +363,29 @@ class SchemaMixin:
                     col[1] for col in conn.execute("PRAGMA table_info(discord_users)")
                 }
                 self._ensure_columns(conn, "vps_metrics_history", [("cpu_quota_percent", "INTEGER NOT NULL DEFAULT 100")])
+                legacy_grants = "calls_valid" not in {c[1] for c in conn.execute("PRAGMA table_info(quota_grants)")}
+                self._ensure_columns(conn, "request_logs", [
+                    ("est_input_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                    ("ticket_cost", "INTEGER NOT NULL DEFAULT 0"),
+                ])
+                lease_columns = {c[1] for c in conn.execute("PRAGMA table_info(quota_grant_leases)")}
+                self._ensure_columns(conn, "quota_grant_leases", [
+                    ("reserve_cost", "INTEGER NOT NULL DEFAULT 1"),
+                    ("actual_cost", "INTEGER NOT NULL DEFAULT 0"),
+                    ("unit_tokens", "INTEGER NOT NULL DEFAULT 100000"),
+                ])
+                # V2.4 stored the original reservation (including admin zero) in cost.
+                if "reserve_cost" not in lease_columns:
+                    conn.execute("UPDATE quota_grant_leases SET reserve_cost=cost")
+                if "actual_cost" not in lease_columns:
+                    conn.execute("UPDATE quota_grant_leases SET actual_cost=cost WHERE state='committed'")
                 self._ensure_columns(conn, "quota_grants", [
+                    ("calls_valid", "INTEGER NOT NULL DEFAULT 0"),
+                    ("grant_gen", "INTEGER NOT NULL DEFAULT 1"),
+                    ("gen_used_offset", "INTEGER NOT NULL DEFAULT 0"),
+                    ("orphaned_locked_quota", "INTEGER NOT NULL DEFAULT 0"),
+                    ("reclaimed_quota", "INTEGER NOT NULL DEFAULT 0"),
+                    ("shortened_exempt", "INTEGER NOT NULL DEFAULT 0"),
                     ("easter_egg_quota", "INTEGER NOT NULL DEFAULT 0"),
                     ("expires_at", "REAL NOT NULL DEFAULT 0"),
                 ])
@@ -416,6 +518,22 @@ class SchemaMixin:
                         conn.execute("DELETE FROM daily_usage WHERE bucket_id = ?", (old_id,))
                         conn.execute("UPDATE request_logs SET bucket_id = ? WHERE bucket_id = ?", (pg_id, old_id))
 
+                if legacy_grants:
+                    conn.execute("UPDATE quota_grants SET calls_valid=used_valid")
+                # Collapse pre-V2.4 reissues once. Keep the newest balance and all billed calls.
+                if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='uq_grant_natural'").fetchone():
+                    for key in conn.execute("""SELECT pt_date,window_idx,discord_id,bucket_id
+                            FROM quota_grants GROUP BY 1,2,3,4 HAVING COUNT(*)>1""").fetchall():
+                        rows = conn.execute("""SELECT * FROM quota_grants WHERE pt_date=? AND window_idx=?
+                            AND discord_id=? AND bucket_id=? ORDER BY created_at DESC,id DESC""", tuple(key)).fetchall()
+                        prior = sum(r["used_valid"] for r in rows[1:])
+                        conn.execute("""UPDATE quota_grants SET granted_quota=granted_quota+?,
+                            gen_used_offset=gen_used_offset+?,used_valid=used_valid+?,calls_valid=calls_valid+?
+                            WHERE id=?""", (prior, prior, prior, sum(r["calls_valid"] for r in rows[1:]), rows[0]["id"]))
+                        conn.executemany("DELETE FROM quota_grants WHERE id=?", [(r["id"],) for r in rows[1:]])
+                    conn.execute("""CREATE UNIQUE INDEX uq_grant_natural
+                        ON quota_grants(pt_date,window_idx,discord_id,bucket_id)""")
+
                 # Include grants whose bucket was already deleted on another node.
                 historical_ids = conn.execute(
                     """SELECT id FROM model_buckets UNION SELECT bucket_id FROM quota_grants
@@ -513,13 +631,13 @@ class SchemaMixin:
                             (db._json_dumps(cur_bmap), now),
                         )
                 default_settings = {
-                    "site_title": "雲妈小锅饭",
+                    "site_title": DEFAULT_SITE_TITLE,
                     "site_tagline": "",
                     "site_announcements_json": "[]",
                     "gate_subtitle": "",
                     "site_announcement": "",
                     "site_maintenance_closed": db.os.getenv("SITE_MAINTENANCE_CLOSED", "0"),
-                    "site_maintenance_message": "雲妈小锅饭当前处于技术性闭站维护与号池调优中，期间暂停摇号与社区调用（已中签未用额度自动豁免违规审计），整备完成后重新开锅！",
+                    "site_maintenance_message": DEFAULT_MAINTENANCE_MESSAGE,
                     "discord_client_id": db.os.getenv("DISCORD_CLIENT_ID", ""),
                     "discord_client_secret": db.os.getenv("DISCORD_CLIENT_SECRET", ""),
                     "discord_redirect_uri": db.os.getenv("DISCORD_REDIRECT_URI", "").strip(),
@@ -540,6 +658,7 @@ class SchemaMixin:
                     "lottery_weight_alpha": db.os.getenv("LOTTERY_WEIGHT_ALPHA", str(db.DEFAULT_WEIGHT_ALPHA)),
                     "lottery_pity_multiplier": db.os.getenv("LOTTERY_PITY_MULTIPLIER", str(db.DEFAULT_PITY_MULTIPLIER)),
                     "lottery_penalty_factor": db.os.getenv("LOTTERY_PENALTY_FACTOR", str(db.DEFAULT_PENALTY_FACTOR)),
+                    **db.THRESHOLDS,
                     "upstream_bucket_caps_json": "",
                     "ua_filter_mode": db.os.getenv("UA_FILTER_MODE", "audit"),
                     "ua_denylist_patterns": db.serialize_ua_patterns(db.DEFAULT_UA_DENYLIST),
@@ -560,11 +679,28 @@ class SchemaMixin:
                     "admin_totp_secret_enc": "", "admin_totp_pending_enc": "",
                     "admin_totp_last_step": "0", "admin_sessions_ver": "1",
                 }
+                # Upgrade shipped tier boundaries to the new defaults, retaining valid custom units.
+                existing = dict(conn.execute("SELECT key,value FROM system_settings"))
+                for prefix, old_default in (("carbon", 60000), ("neon_pro", 100000)):
+                    key = prefix + "_ticket_tokens"
+                    if key in existing:
+                        continue
+                    hard_key = prefix + "_hard_max"
+                    hard = int(existing.get(hard_key, db.THRESHOLDS[hard_key]))
+                    legacy = int(existing.get(prefix + "_tier1_max", old_default))
+                    if 10000 <= legacy <= POOL_MIN_BM[prefix] and legacy < hard:
+                        if legacy != old_default or default_settings[key] >= hard:
+                            default_settings[key] = legacy
                 for k, v in default_settings.items():
                     conn.execute(
                         "INSERT OR IGNORE INTO system_settings (key, value, updated_at) VALUES (?, ?, ?)",
                         (k, str(v), 0 if self.peer.enabled or k.startswith("admin_") else now),
                     )
+                self._migrate_role_gate_locked(conn, 0 if self.peer.enabled else now)
+                if "unit_tokens" not in lease_columns:
+                    conn.execute("""UPDATE quota_grant_leases SET unit_tokens=CAST((
+                        SELECT value FROM system_settings WHERE key=CASE WHEN bucket_id=?
+                        THEN 'carbon_ticket_tokens' ELSE 'neon_pro_ticket_tokens' END) AS INTEGER)""", (CARBON,))
                 migrated = conn.execute("""
                     INSERT OR IGNORE INTO system_settings (key, value, updated_at)
                     VALUES ('migration_pool_safety_ratio_100_v1', '1', 0)
@@ -596,18 +732,29 @@ class SchemaMixin:
                         "UPDATE system_settings SET value='named', updated_at=? "
                         "WHERE key='tunnel_mode' AND LOWER(TRIM(value)) IN ('', 'quick')", (now,),
                     )
-                # Only migrate historical default titles. Preserve custom site names.
+                # Match historical defaults exactly so operator-written copy survives.
                 conn.execute(
-                    "UPDATE system_settings SET value = ?, updated_at = ? WHERE key = 'site_title' AND value IN ('Egg-Relay-ZY 公益发鸡蛋站', 'Egg-Relay-ZY 公益站', 'Egg-Relay-ZY')",
-                    ("雲妈小锅饭", now),
+                    "UPDATE system_settings SET value = ?, updated_at = ? "
+                    "WHERE key = 'site_title' AND value IN ("
+                    "'Egg-Relay-ZY 公益发鸡蛋站', 'Egg-Relay-ZY 公益站', 'Egg-Relay-ZY', "
+                    "'雲妈小锅饭', '云妈小锅饭', '云猫小锅饭')",
+                    (DEFAULT_SITE_TITLE, now),
+                )
+                conn.execute(
+                    "UPDATE system_settings SET value = ?, updated_at = ? "
+                    "WHERE key = 'site_maintenance_message' AND value IN (?, ?)",
+                    (
+                        DEFAULT_MAINTENANCE_MESSAGE, now,
+                        DEFAULT_MAINTENANCE_MESSAGE.replace(DEFAULT_SITE_TITLE, "雲妈小锅饭"),
+                        DEFAULT_MAINTENANCE_MESSAGE.replace(DEFAULT_SITE_TITLE, "云妈小锅饭"),
+                    ),
                 )
                 conn.execute(
                     "UPDATE system_settings SET value = '', updated_at = ? "
                     "WHERE key = 'site_announcement' AND ("
                     "value LIKE '欢迎来到雲妈小锅饭！%' OR "
-                    "value LIKE '欢迎来到公益站！%' OR "
-                    "value = '欢迎来到雲妈小锅饭！请通过 Discord 验证目标服务器成员身份领取专属 Key，每日北京时间 15:00 或 16:00 自动刷新。' OR "
-                    "value = '欢迎来到雲妈小锅饭！请通过 Discord 验证目标服务器成员身份领取专属 Key，每日太平洋时间 00:00 自动刷新。'"
+                    "value LIKE '欢迎来到雲猫小锅饭！%' OR "
+                    "value LIKE '欢迎来到公益站！%'"
                     ")",
                     (now,),
                 )

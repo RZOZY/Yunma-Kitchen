@@ -64,7 +64,7 @@ class RouteContext:
         legacy = store.get_setting("site_announcement", "")
         tagline = store.get_setting("site_tagline", "")
         return {
-            "site_title": store.get_setting("site_title", "雲妈小锅饭"),
+            "site_title": store.get_setting("site_title", "雲猫小锅饭"),
             "site_tagline": tagline,
             "site_announcement": legacy,
             "announcements": announcements,
@@ -225,6 +225,9 @@ class RouteContext:
 
     async def _fetch_matrix(self, client, store, base: str, timeout: float, *, sync_caps=True) -> dict[str, Any] | None:
         try:
+            now_fn = getattr(time, "time", None) or time.monotonic
+            sampled_at = now_fn()
+            watermarks = store.attempt_watermarks()
             response = await client.get(
                 f"{base}/rotation/matrix", headers=self.upstream_headers(), timeout=timeout
             )
@@ -232,7 +235,8 @@ class RouteContext:
                 matrix = response.json()
                 if isinstance(matrix, dict) and isinstance(matrix.get("accounts", []), list):
                     if sync_caps and isinstance(matrix.get("pool_totals"), dict):
-                        store.sync_upstream_pool_totals(matrix["pool_totals"])
+                        store.sync_upstream_pool_totals(matrix["pool_totals"], now=sampled_at,
+                                                        pt_date=matrix.get("pt_date"), watermarks=watermarks)
                     self._tier_entry(store, base).matrix = matrix
                     return matrix
         except Exception:

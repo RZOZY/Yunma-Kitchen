@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import tempfile
 from typing import Any
 
 import httpx
-from starlette.requests import ClientDisconnect
 from fastapi import Request
 from fastapi.responses import Response, StreamingResponse
+from starlette.requests import ClientDisconnect
+
+from gateway.zy.token_estimator import governed_model, request_budget
 
 from .facade import gw
 
@@ -15,7 +18,7 @@ from .facade import gw
 zy_db = gw().zy_db
 
 __all__ = (
-    'proxy', '_QuotaStream', '_sse_with_ping',
+    '_QuotaStream', '_sse_with_ping', 'proxy',
 )
 
 
@@ -36,9 +39,9 @@ async def proxy(request: Request, path: str) -> Response:
     method = request.method
 
     normalized = path.rstrip("/")
-    is_chat = normalized.endswith("v1/chat/completions")
+    is_chat = method == "POST" and normalized == "v1/chat/completions"
     is_gemini_gen, is_gemini_stream, gemini_model = gw()._parse_gemini_route(normalized)
-    is_gen_call = is_chat or is_gemini_gen
+    is_gen_call = is_chat or (method == "POST" and is_gemini_gen)
 
     # ---------- 朋友子域名：校验当天 slug + 放行 /v1, /v1beta 与公益门户 ----------
     host = gw()._host_of(request)
@@ -73,10 +76,21 @@ async def proxy(request: Request, path: str) -> Response:
             return gw().RedirectResponse(url="/login", status_code=302)
         return gw().JSONResponse({"error": "not found"}, status_code=404)
 
-    assert gw()._client is not None
+    if is_gemini_gen and not gemini_model:
+        return gw()._oa_error(400, "请指定有效的 models/{model} 路径。", "invalid_request_error")
+    count_model = ""
+    if not is_gen_call and method != "OPTIONS":
+        count = re.fullmatch(r"(?:v1/)?v1beta/models/([^/:]+):countTokens", normalized)
+        if method == "POST" and count:
+            count_model = count.group(1).strip()
+            if not count_model:
+                return gw()._oa_error(400, "请指定模型。", "invalid_request_error")
+        elif not (method in ("GET", "HEAD") and re.fullmatch(r"(?:v1|v1beta)/models(?:/[^/:]+)?", normalized)):
+            return gw()._oa_error(400, "不支持的 API 端点。", "unsupported_endpoint")
+
     wants_stream = is_gemini_stream
     if is_chat and body:
-        try:
+        with gw().contextlib.suppress(ValueError, RecursionError):
             parsed = gw().json.loads(body)
             if isinstance(parsed, dict):
                 raw_model = parsed.get("model")
@@ -84,69 +98,72 @@ async def proxy(request: Request, path: str) -> Response:
                     parsed["model"] = raw_model.strip()
                     body = gw().json.dumps(parsed, ensure_ascii=False).encode("utf-8")
                 wants_stream = bool(parsed.get("stream"))
-        except Exception:
-            pass
 
-    # 思考强度强制改写（上游的 low 会被客户端传的 high 顶掉，这里兜住）
-    if is_chat and body and gw().FORCE_THINKING:
-        body = gw()._rewrite_thinking(body)
-
-    # 流式补 include_usage，否则上游不回 usage，日志里 Token 永远是空的
-    if is_chat and wants_stream and body:
-        body = gw()._ensure_stream_usage(body)
-
+    store = gw().zy_db.get_store()
     api_key = gw()._api_key(request)
     _zkey: dict[str, Any] | None = None
-    if method != "OPTIONS" and is_api_route:
+    discord_id, is_admin = "", False
+    if method != "OPTIONS":
         _zkey, _ = await gw()._verify_any_key(api_key)
         if _zkey is None:
-            reason, message = gw().zy_db.get_store().invalid_key_error(api_key)
+            reason, message = store.invalid_key_error(api_key)
             return gw()._oa_error(401, message, reason)
+        discord_id = str(_zkey["discord_id"] or "")
+        is_admin = store.is_admin_discord(_zkey["discord_id"])
 
-    _allow_search = bool((_zkey or {}).get("allow_web_search", True))
-    if is_gen_call and body and not _allow_search:
-        body = gw()._strip_search_tools_from_body(body)
-
-    headers = gw()._upstream_headers(headers)
-    model = (gw()._model_of(body) if is_chat else gemini_model.strip()) if is_gen_call else ""
-    if _zkey is not None:
-        headers["X-Egg-Discord-Id"] = str(_zkey["discord_id"])
-        if gw().zy_db.get_store().is_admin_discord(_zkey["discord_id"]):
-            headers["X-Egg-Is-Admin"] = "1"
-        if is_gen_call and not model:
-            return gw()._oa_error(400, "请指定模型。", "invalid_request_error")
+    model = gw()._model_of(body) if is_chat else (gemini_model if is_gen_call else count_model)
+    if is_gen_call and not model:
+        return gw()._oa_error(400, "请指定模型。", "invalid_request_error")
     if gw().is_retired_ai_studio_model(model) or (
-        _zkey is not None
-        and gw().is_google_family_model(model)
-        and gw().zy_resolve_bucket(model, gw().zy_db.get_store().list_buckets()) == "other"
+        (count_model or gw().is_google_family_model(model))
+        and gw().zy_resolve_bucket(model, store.list_buckets()) == "other"
     ):
         return gw()._oa_error(400, gw().MODEL_RETIRED_MESSAGE, "model_retired")
+    if is_chat and body:
+        governed = getattr(gw().zy_db, "governed_model", governed_model)
+        if gw().FORCE_THINKING and not is_admin and not governed(model):
+            body = gw()._rewrite_thinking(body)
+        if wants_stream:
+            body = gw()._ensure_stream_usage(body)
+    if is_gen_call and body and _zkey and not _zkey.get("allow_web_search", True):
+        body = gw()._strip_search_tools_from_body(body)
+
+    headers = gw()._upstream_headers(
+        headers, method=method, target_path=httpx.URL(url).path, discord_id=discord_id, is_admin=is_admin,
+    )
     protocol_name = "gemini" if is_gemini_gen else "openai"
 
     # ---------- 非对话生成路径（如 GET /v1beta/models 等）：纯透传 ----------
     _req_client_ua = request.headers.get("user-agent", "")
     _req_client_ip = gw()._client_ip(request)
-    if not is_gen_call or (is_chat and model == "查询额度"):
-        if _zkey is not None:
-            _ok_acc, _acc_code, _acc_type, _acc_msg, _zp = gw().zy_db.get_store().check_non_gen_key_access(
-                _zkey,
-                client_ua=_req_client_ua,
-                client_ip=_req_client_ip,
-            )
-            if not _ok_acc:
-                return gw()._oa_error(_acc_code, _acc_msg, _acc_type)
-            gw().zy_discord_auth.maybe_schedule_background_reverify(
-                client=gw()._client,
-                store=gw().zy_db.get_store(),
-                discord_id=_zkey.get("discord_id"),
-            )
+    if _zkey is not None and (not is_gen_call or (is_chat and model == "查询额度")):
+        _ok_acc, _acc_code, _acc_type, _acc_msg, _zp = store.check_non_gen_key_access(
+            _zkey,
+            client_ua=_req_client_ua,
+            client_ip=_req_client_ip,
+        )
+        if not _ok_acc:
+            return gw()._oa_error(_acc_code, _acc_msg, _acc_type)
+        if count_model and not is_admin:
+            allowed, _, retry_after = store.check_non_gen_rpm(_zp)
+            if not allowed:
+                return gw()._oa_error(
+                    429, f"请求过于频繁，请 {retry_after} 秒后重试。", "rpm_limit_exceeded",
+                    extra_headers={"Retry-After": str(retry_after)},
+                )
+        gw().zy_discord_auth.maybe_schedule_background_reverify(
+            client=gw()._client,
+            store=store,
+            discord_id=_zkey.get("discord_id"),
+        )
     if not is_gen_call:
         gw()._stats["passthrough"] += 1
         try:
             resp = await gw()._client.request(method, url, headers=headers, content=body)
-        except Exception as exc:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - translate upstream client failures
             return gw()._oa_error(502, "网关连接上游失败，请稍后重试", "api_error")
-
+        if resp.status_code == 429:
+            store.refresh_after_429()
         return gw().Response(
             content=resp.content,
             status_code=resp.status_code,
@@ -154,10 +171,8 @@ async def proxy(request: Request, path: str) -> Response:
         )
 
     _t0 = gw().time.time()
-    if _zkey is not None:
-        _kid, _kname = str(_zkey["key_id"]), str(_zkey["name"])
-    else:
-        _kid, _kname = gw()._key_label(api_key) if api_key else ("anonymous", "")
+    assert _zkey is not None
+    _kid, _kname = str(_zkey["key_id"]), str(_zkey["name"])
 
     # ---------- 虚拟模型：查询额度（不消耗配额，不打上游） ----------
     if is_chat and model == "查询额度":
@@ -169,89 +184,90 @@ async def proxy(request: Request, path: str) -> Response:
         )
         return q_resp
 
-    zy_res: zy_db.QuotaReservation | None = None
-    if _zkey is not None and is_gen_call and model:
-        dec = gw().zy_db.get_store().acquire_quota_slot(
-            api_key,
-            model,
-            client_ua=_req_client_ua,
-            client_ip=_req_client_ip,
-            request_body=body,
+    dec = await store.peer.reserve_request(
+        api_key,
+        model,
+        client_ua=_req_client_ua,
+        client_ip=_req_client_ip,
+        request_body=body,
+        protocol=protocol_name,
+    )
+    if not dec.allowed:
+        extra_hdrs: dict[str, str] = {}
+        if dec.retry_after > 0:
+            extra_hdrs["Retry-After"] = str(dec.retry_after)
+        if dec.limit != gw().zy_db.UNLIMITED:
+            extra_hdrs["X-Gateway-Quota-Used"] = str(dec.used)
+            extra_hdrs["X-Gateway-Quota-Limit"] = str(dec.limit)
+        store.record_log(
+            key_id=_kid,
+            key_name=_kname,
+            discord_id=_zkey.get("discord_id"),
             protocol=protocol_name,
+            model=model,
+            bucket_id=dec.bucket_id,
+            status_code=dec.status_code,
+            duration_ms=(gw().time.time() - _t0) * 1000,
+            is_stream=wants_stream,
+            error_type=dec.error_type,
+            error_message=dec.message,
+            save_payload=False,
+            client_ua=gw().zy_db.normalize_ua(_req_client_ua),
+            client_ip=_req_client_ip,
+            ua_flagged=dec.ua_flagged,
+            est_input_tokens=request_budget(body, protocol_name)[0], ticket_cost=0,
         )
-        if not dec.allowed:
-            extra_hdrs: dict[str, str] = {}
-            if dec.retry_after > 0:
-                extra_hdrs["Retry-After"] = str(dec.retry_after)
-            if dec.limit != gw().zy_db.UNLIMITED:
-                extra_hdrs["X-Gateway-Quota-Used"] = str(dec.used)
-                extra_hdrs["X-Gateway-Quota-Limit"] = str(dec.limit)
-            gw().zy_db.get_store().record_log(
-                key_id=_kid,
-                key_name=_kname,
-                discord_id=_zkey.get("discord_id"),
-                protocol=protocol_name,
-                model=model,
-                bucket_id=dec.bucket_id,
-                status_code=dec.status_code,
-                duration_ms=(gw().time.time() - _t0) * 1000,
-                is_stream=wants_stream,
-                error_type=dec.error_type,
-                error_message=dec.message,
-                save_payload=False,
-                client_ua=gw().zy_db.normalize_ua(_req_client_ua),
-                client_ip=_req_client_ip,
-                ua_flagged=dec.ua_flagged,
-            )
-            return gw()._oa_error(
-                dec.status_code,
-                dec.message,
-                dec.error_type or "rate_limit_error",
-                extra_headers=extra_hdrs or None,
-            )
-        zy_res = dec.reservation
-        with gw().contextlib.suppress(Exception):
-            gw().zy_discord_auth.maybe_schedule_background_reverify(
-                client=gw()._client,
-                store=gw().zy_db.get_store(),
-                discord_id=_zkey.get("discord_id"),
-            )
-    # ---------- 虚拟缓存模型：<model>-缓存 直接回放，不打上游 ----------
-    if is_chat and model:
-        base = gw()._cache_base_model(model)
-        if base is not None:
-            gw().zy_db.get_store().release_quota_slot(zy_res)
-            cached_resp = await gw()._serve_cached_model(api_key, base, model, wants_stream)
-            gw().log_store.record(
-                key_id=_kid, key_name=_kname, model=model,
-                status=cached_resp.status_code,
-                duration_ms=(gw().time.time() - _t0) * 1000,
-                is_cache=True, is_stream=wants_stream,
-                error_type="" if cached_resp.status_code == 200 else "invalid_request_error",
-            )
-            return cached_resp
+        return gw()._oa_error(
+            dec.status_code,
+            dec.message,
+            dec.error_type or "rate_limit_error",
+            extra_headers=extra_hdrs or None,
+        )
+    zy_res = dec.reservation
+    with gw().contextlib.suppress(Exception):
+        gw().zy_discord_auth.maybe_schedule_background_reverify(
+            client=gw()._client,
+            store=store,
+            discord_id=_zkey.get("discord_id"),
+        )
 
-    # ---------- 缓存重放（显式 arm，一次性；校验饭票后释放预占） ----------
-    if is_chat and not wants_stream:
-        replay = gw().cache_store.take(api_key, model)
-        if replay:
-            gw().zy_db.get_store().release_quota_slot(zy_res)
-            gw()._stats["cache_replay"] += 1
-            gw().log_store.record(
-                key_id=_kid, key_name=_kname, model=model,
-                status=200, duration_ms=(gw().time.time() - _t0) * 1000,
-                is_cache=True, is_stream=False,
-            )
-            return gw()._cache_replay_response(model, replay)
-
-    # ---------- 流式：透传 + SSE 注释心跳 + 收集正文 ----------
+    settlement = _ProxySettlement(
+        store, zy_res, model, _kid, _kname, _t0, body, protocol_name, wants_stream,
+    )
     handed_off = False
-    task = None
-    spool = None
+    task = spool = None
     try:
+        # ---------- 虚拟缓存模型：<model>-缓存 直接回放，不打上游 ----------
+        if is_chat and model:
+            base = gw()._cache_base_model(model)
+            if base is not None:
+                await settlement.settle_once(200, cached=True)
+                cached_resp = await gw()._serve_cached_model(api_key, base, model, wants_stream)
+                gw().log_store.record(
+                    key_id=_kid, key_name=_kname, model=model,
+                    status=cached_resp.status_code,
+                    duration_ms=(gw().time.time() - _t0) * 1000,
+                    is_cache=True, is_stream=wants_stream,
+                    error_type="" if cached_resp.status_code == 200 else "invalid_request_error",
+                )
+                return cached_resp
+
+        # ---------- 缓存重放（显式 arm，一次性；校验饭票后释放预占） ----------
+        if is_chat and not wants_stream:
+            replay = gw().cache_store.take(api_key, model)
+            if replay:
+                await settlement.settle_once(200, cached=True)
+                gw()._stats["cache_replay"] += 1
+                gw().log_store.record(
+                    key_id=_kid, key_name=_kname, model=model,
+                    status=200, duration_ms=(gw().time.time() - _t0) * 1000,
+                    is_cache=True, is_stream=False,
+                )
+                return gw()._cache_replay_response(model, replay)
+
         if wants_stream:
             gw()._stats["keepalive_stream"] += 1
-            source = _Events()
+            source = _Events(settlement)
             task = asyncio.create_task(source.read(method, url, headers, body))
             ready = await _wait_first(request, source.first, timeout=gw().GRACE)
             early_error = source.first.result() if ready else None
@@ -259,16 +275,7 @@ async def proxy(request: Request, path: str) -> Response:
                 early_error = gw()._parse_upstream_error(b"", source.http_status)
             if early_error:
                 code, kind, message = early_error
-                if zy_res is not None:
-                    gw().zy_db.get_store().release_quota_slot(zy_res, record_error=True)
-                    gw().zy_db.get_store().record_log(
-                        key_id=_kid, key_name=_kname, discord_id=zy_res.discord_id,
-                        protocol=protocol_name, model=model, bucket_id=zy_res.bucket_id,
-                        status_code=code, duration_ms=(gw().time.time()-_t0)*1000,
-                        is_stream=True, error_type=kind, error_message=message, save_payload=False)
-                gw().log_store.record(key_id=_kid, key_name=_kname, model=model,
-                    status=code, duration_ms=(gw().time.time()-_t0)*1000, is_stream=True,
-                    error_type=kind, error_message=message)
+                await settlement.settle_once(code, kind, message)
                 return gw()._oa_error(code, message, kind)
             response = gw()._QuotaStream(
                 gw()._sse_with_ping(
@@ -276,7 +283,7 @@ async def proxy(request: Request, path: str) -> Response:
                     source=source, rt=task, delayed=not ready,
                     zy_res=zy_res, protocol_name=protocol_name,
                 ),
-                reservation=zy_res, task=task,
+                settlement=settlement, api_key=api_key, task=task,
                 media_type="text/event-stream",
                 headers={
                     "Cache-Control": "no-cache",
@@ -287,96 +294,49 @@ async def proxy(request: Request, path: str) -> Response:
             handed_off = True
             return response
 
-        spool = tempfile.SpooledTemporaryFile(max_size=65536)
+        spool = tempfile.SpooledTemporaryFile(max_size=65536)  # noqa: SIM115 - handed to _DeliveredResponse
 
         async def receive_reply():
             client = gw()._client
-            if not isinstance(client, httpx.AsyncClient):
+            settlement.mark_forwarded()
+            if isinstance(client, httpx.AsyncClient):
+                async with client.stream(method, url, headers=headers, content=body) as reply:
+                    settlement.observe_status(reply.status_code)
+                    async for chunk in reply.aiter_bytes(65536):
+                        spool.write(chunk)
+                    failure = settlement.observe_reply(reply, spool)
+            else:
                 reply = await client.request(method, url, headers=headers, content=body)
+                settlement.observe_status(reply.status_code)
                 spool.write(reply.content)
-                return reply
-            async with client.stream(method, url, headers=headers, content=body) as reply:
-                async for chunk in reply.aiter_bytes(65536):
-                    spool.write(chunk)
-                return reply
+                failure = settlement.observe_reply(reply, spool)
+            return reply, failure
 
         task = asyncio.create_task(receive_reply())
         try:
             await _wait_first(request, task)
-            resp = task.result()
+            resp, failure = task.result()
         except _Disconnected:
             raise
-        except Exception as exc:
-            if not task.done():
-                task.cancel()
-            if zy_res is not None:
-                gw().zy_db.get_store().release_quota_slot(zy_res, record_error=True)
-                gw().zy_db.get_store().record_log(
-                    key_id=_kid, key_name=_kname, discord_id=zy_res.discord_id,
-                    protocol=protocol_name, model=model, bucket_id=zy_res.bucket_id,
-                    status_code=502, duration_ms=(gw().time.time() - _t0) * 1000,
-                    error_type="upstream_error", error_message=str(exc)[:200],
-                    save_payload=False,
-                    client_ua=zy_res.client_ua, client_ip=zy_res.client_ip, ua_flagged=zy_res.ua_flagged,
-                )
+        except Exception as exc:  # noqa: BLE001 - settle even on a custom transport failure
+            settlement.saw_upstream_error = True
+            await settlement.settle_once(502, "upstream_error", str(exc)[:200])
             return gw()._oa_error(502, "网关连接上游失败，请稍后重试", "api_error")
 
-        spool.seek(0)
-        out_body = spool.read()
-        failure = _failure(resp, out_body)
         status = failure[0] if failure else resp.status_code
         if failure:
-            localized = gw()._localize_error(out_body, status) or gw()._oa_error(status, failure[2], failure[1]).body
-            if localized is not None:
-                spool.seek(0)
-                spool.truncate()
-                spool.write(localized)
-        del out_body
-
-        def settle():
             spool.seek(0)
-            out_body = spool.read()
-            usage = None
-            if not failure:
-                usage = gw()._save_from_response(
-                    api_key, model, resp, body, is_stream=False, content=out_body, zy_res=zy_res,
-                )
-            if is_gen_call and model:
-                err_type, err_msg = failure[1:] if failure else ("", "")
-                if zy_res is not None:
-                    if failure:
-                        gw().zy_db.get_store().release_quota_slot(zy_res, record_error=True)
-                    else:
-                        gw().zy_db.get_store().commit_quota_slot(zy_res)
-                if zy_res is not None:
-                    gw().zy_db.get_store().record_log(
-                        key_id=_kid, key_name=_kname, discord_id=zy_res.discord_id,
-                        protocol=protocol_name, model=model, bucket_id=zy_res.bucket_id,
-                        status_code=status, duration_ms=(gw().time.time() - _t0) * 1000,
-                        is_stream=False, usage=usage,
-                        error_type=err_type, error_message=err_msg,
-                        save_payload=zy_res.save_payload,
-                        request_payload=body.decode("utf-8", "ignore") if zy_res.save_payload else None,
-                        response_payload=out_body.decode("utf-8", "ignore") if zy_res.save_payload else None,
-                        client_ua=zy_res.client_ua, client_ip=zy_res.client_ip, ua_flagged=zy_res.ua_flagged,
-                    )
-                gw().log_store.record(
-                    key_id=_kid, key_name=_kname, model=model,
-                    status=status,
-                    duration_ms=(gw().time.time() - _t0) * 1000,
-                    is_cache=False, is_stream=False,
-                    error_type=err_type,
-                    error_message=err_msg,
-                    usage=usage,
-                )
+            localized = gw()._localize_error(spool.read(), status) or gw()._oa_error(status, failure[2], failure[1]).body
+            spool.seek(0)
+            spool.truncate()
+            spool.write(localized)
 
         out_headers = gw()._back_headers(resp)
         out_headers.pop("content-encoding", None)
         out_headers["content-length"] = str(spool.seek(0, 2))
         result = _DeliveredResponse(
-            settle=settle, reservation=zy_res, spool=spool,
-            status_code=status,
-            headers=out_headers,
+            settlement=settlement, spool=spool, failure=failure, api_key=api_key,
+            status_code=status, headers=out_headers,
         )
         handed_off = True
         return result
@@ -384,37 +344,185 @@ async def proxy(request: Request, path: str) -> Response:
         return Response(status_code=499)
     finally:
         if not handed_off:
-            if zy_res is not None:
-                gw().zy_db.get_store().release_quota_slot(zy_res)
-            if task is not None:
-                if not task.done():
+            try:
+                if task is not None:
                     task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-            if spool is not None:
-                spool.close()
+                    await asyncio.gather(task, return_exceptions=True)
+            finally:
+                if spool is not None:
+                    spool.close()
+                await settlement.settle_once()
+
+
+class _ProxySettlement:
+    """One producer-side observation state and one terminal operation per lease."""
+
+    def __init__(self, store, zy_res, model, kid, kname, t0, body, protocol, stream):
+        self.store = store
+        self.zy_res = zy_res
+        self.model, self.kid, self.kname = model, kid, kname
+        self.t0, self.body = t0, body
+        self.protocol, self.stream = protocol, stream
+        self.has_meaningful_output = False
+        self.saw_upstream_error = False
+        self.usage = None
+        self.output_bytes = 0
+        self.payload = bytearray()
+        self.stream_result = None
+        self.cache_reply = None
+        self._refreshed = False
+        self._task = None
+
+    def mark_forwarded(self):
+        if self.zy_res is not None:
+            self.zy_res.forwarded_to_upstream = True
+
+    def observe_status(self, status):
+        if status != 200:
+            self.saw_upstream_error = True
+        if status == 429 and not self._refreshed:
+            self._refreshed = True
+            self.store.refresh_after_429()
+
+    def observe_reply(self, reply, spool):
+        # Observe the complete JSON before the disconnect watcher can win the race.
+        spool.seek(0)
+        payload = spool.read()
+        failure = _failure(reply, payload)
+        if failure:
+            self.observe_status(failure[0])
+        else:
+            self.has_meaningful_output = True
+        text, finish, usage = gw().cache_store.extract_reply(payload)
+        self.observe_payload(payload, usage, text)
+        if not failure and text and (not self.zy_res or self.zy_res.save_payload):
+            self.cache_reply = text, finish
+        return failure
+
+    def observe_payload(self, block, usage, text=""):
+        # Count producer output even if caching is disabled or the ASGI consumer stops early.
+        self.output_bytes += len(text.encode("utf-8"))
+        if usage:
+            # Usage frames report cumulative counters, sometimes split over several frames.
+            previous = self.usage or {}
+            self.usage = {k: max(previous.get(k, 0), usage.get(k, 0))
+                          for k in ("prompt_tokens", "completion_tokens", "total_tokens")}
+            self.usage["total_tokens"] = max(self.usage["total_tokens"],
+                                              self.usage["prompt_tokens"] + self.usage["completion_tokens"])
+        if self.zy_res and self.zy_res.save_payload and len(self.payload) < 262144:
+            self.payload.extend(block[:262144 - len(self.payload)])
+
+    def save_reply(self, api_key):
+        if not self.cache_reply:
+            return
+        text, finish = self.cache_reply
+        with gw().contextlib.suppress(Exception):
+            gw().cache_store.save(
+                api_key, gw()._cache_model_name(self.model), text, finish_reason=finish,
+                usage=self.usage, request_hash=gw().cache_store.request_hash(self.body), is_stream=self.stream,
+            )
+            gw()._stats["cache_saved"] += 1
+
+    async def settle_once(self, status=499, kind="", message="", *, cached=False):
+        # Publish the task before the first await. Cancellation of the ASGI sender
+        # must not cancel the peer RPC or let a second exit path release the lease.
+        if self._task is None:
+            if status == 499:
+                kind = "client_closed_after_output" if self.has_meaningful_output else "client_closed"
+                message = "Client disconnected"
+            self._task = asyncio.create_task(self._finish(status, kind, message, cached))
+        try:
+            await asyncio.shield(self._task)
+        except asyncio.CancelledError:
+            await self._task
+            raise
+
+    async def _finish(self, status, kind, message, cached):
+        zy_res = self.zy_res
+        if zy_res is not None:
+            settled_tokens = int((self.usage or {}).get("total_tokens") or 0)
+            if self.has_meaningful_output and not settled_tokens:
+                prompt = (5 * zy_res.est_input_tokens + 3) // 4
+                completion = max(1, (self.output_bytes + 2) // 3)
+                settled_tokens = prompt + completion
+                self.usage = dict(prompt_tokens=prompt, completion_tokens=completion, total_tokens=settled_tokens)
+            await self.store.peer.finish_request(
+                zy_res, commit=(self.has_meaningful_output and not self.saw_upstream_error),
+                record_error=self.saw_upstream_error, total_tokens=settled_tokens,
+            )
+        if cached or not self.model:
+            return
+        elapsed = (gw().time.time() - self.t0) * 1000 if self.t0 else 0
+        fields = {
+            "key_id": self.kid, "key_name": self.kname, "model": self.model, "duration_ms": elapsed,
+            "is_stream": self.stream, "usage": self.usage, "error_type": kind, "error_message": message,
+        }
+        if zy_res is not None:
+            save = zy_res.save_payload
+            log_id = self.store.record_log(
+                **fields, discord_id=zy_res.discord_id, protocol=self.protocol,
+                bucket_id=zy_res.bucket_id, status_code=status,
+                est_input_tokens=zy_res.est_input_tokens,
+                ticket_cost=zy_res.ticket_cost if zy_res.committed else 0,
+                save_payload=save,
+                request_payload=self.body[:131072].decode("utf-8", "ignore") if save else None,
+                response_payload=self.payload.decode("utf-8", "ignore")[:65536] if save else None,
+                client_ua=zy_res.client_ua, client_ip=zy_res.client_ip, ua_flagged=zy_res.ua_flagged,
+            )
+            if not (zy_res.committed or zy_res.released):
+                self.store.peer.link_pending_log(zy_res.lease_id, log_id)
+        gw().log_store.record(**fields, status=status, is_cache=False)
+
+
+async def _send_until_disconnect(coro, receive, reader=None):
+    """Race ASGI delivery against disconnect, including a blocked response start."""
+    async def disconnected():
+        while (await receive())["type"] != "http.disconnect":
+            pass
+
+    sender = asyncio.create_task(coro)
+    watcher = asyncio.create_task(disconnected())
+    try:
+        done, _ = await asyncio.wait((sender, watcher), return_when=asyncio.FIRST_COMPLETED)
+        if sender in done:
+            sender.result()
+            return True
+        watcher.result()
+        return False
+    finally:
+        tasks = [watcher, sender]
+        if reader is not None:
+            tasks.append(reader)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 class _DeliveredResponse(Response):
-    """Charge fast JSON replies only after the ASGI send succeeds."""
+    """Observe downstream delivery separately from upstream generation."""
 
-    def __init__(self, *, settle, reservation, spool, **kwargs):
-        self.spool = spool
+    def __init__(self, *, settlement, spool, failure, api_key, **kwargs):
         super().__init__(**kwargs)
-        self.settle = settle
-        self.reservation = reservation
+        self.spool, self.settlement = spool, settlement
+        self.failure, self.api_key = failure, api_key
 
     async def __call__(self, scope, receive, send):
-        try:
+        settlement = self.settlement
+
+        async def deliver():
             await send({"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers})
             self.spool.seek(0)
             while chunk := self.spool.read(65536):
                 await send({"type": "http.response.body", "body": chunk, "more_body": True})
             await send({"type": "http.response.body", "body": b"", "more_body": False})
-            self.settle()
+
+        try:
+            if await _send_until_disconnect(deliver(), receive):
+                await settlement.settle_once(*(self.failure or (self.status_code, "", "")))
+                settlement.save_reply(self.api_key)
         finally:
             self.spool.close()
-            if self.reservation is not None:
-                gw().zy_db.get_store().release_quota_slot(self.reservation)
+            await settlement.settle_once()
 
 
 class _Disconnected(Exception):
@@ -446,49 +554,50 @@ def _failure(resp, payload):
 class _QuotaStream(StreamingResponse):
     """Own the reservation even when sending response headers fails."""
 
-    def __init__(self, content, *, reservation, task=None, **kwargs):
+    def __init__(self, content, *, settlement, api_key, task=None, **kwargs):
         super().__init__(content, **kwargs)
-        self.reservation = reservation
+        self.settlement = settlement
+        self.api_key = api_key
         self.task = task
 
     async def __call__(self, scope, receive, send):
         try:
-            sender = asyncio.create_task(self.stream_response(send))
-            watcher = asyncio.create_task(self.listen_for_disconnect(receive))
-            try:
-                done, _ = await asyncio.wait((sender, watcher), return_when=asyncio.FIRST_COMPLETED)
-                if sender in done:
-                    sender.result()
-            finally:
-                watcher.cancel()
-                sender.cancel()
-                if self.task is not None:
-                    self.task.cancel()
-                pending = [sender, watcher]
-                if self.task is not None:
-                    pending.append(self.task)
-                await asyncio.gather(*pending, return_exceptions=True)
+            if await _send_until_disconnect(self.stream_response(send), receive, self.task):
+                await self.settlement.settle_once(*self.settlement.stream_result)
+                self.settlement.save_reply(self.api_key)
         finally:
             try:
                 await self.body_iterator.aclose()
             finally:
-                if self.task is not None and not self.task.done():
-                    self.task.cancel()
-                if self.reservation is not None:
-                    gw().zy_db.get_store().release_quota_slot(self.reservation)
+                await self.settlement.settle_once()
 
 
 class _Events:
-    def __init__(self):
+    def __init__(self, settlement):
+        self.settlement = settlement
         self.first = asyncio.get_running_loop().create_future()
         self.queue = asyncio.Queue(maxsize=16)
         self.buffer = bytearray()
         self.http_status = None
 
     async def put(self, block=None, error=None):
+        # The queue may block or the consumer may never start. Observe first.
+        frame = None
+        if error:
+            self.settlement.observe_status(error[0])
+        if block is not None:
+            frame = gw()._stream_outcome(block)
+            self.settlement.observe_payload(block, frame["usage"], frame["text"])
+            if frame["kind"] == "error":
+                self.settlement.observe_status(frame["status"])
+            elif gw()._has_output(block):
+                self.settlement.has_meaningful_output = True
+                frame.update(kind="ok", status=200, type="", msg="")
+            else:
+                frame["kind"] = "empty"
         if not self.first.done():
             self.first.set_result(error)
-        await self.queue.put((block, error))
+        await self.queue.put((block, error, frame))
 
     async def feed(self, chunk):
         self.buffer.extend(chunk)
@@ -501,13 +610,17 @@ class _Events:
 
     async def read(self, method, url, headers, body, unwrapper=None):
         try:
+            self.settlement.mark_forwarded()
             async with gw()._client.stream(method, url, headers=headers, content=body) as resp:
                 if resp.status_code != 200:
                     # A slow error body must not turn known error headers into HTTP 200.
                     self.http_status = resp.status_code
+                    self.settlement.observe_status(resp.status_code)
                     try:
                         raw = await resp.aread()
-                    except Exception:
+                        _, _, usage = gw().cache_store.extract_reply(raw)
+                        self.settlement.observe_payload(raw, usage)
+                    except Exception:  # noqa: BLE001 - preserve the known HTTP error
                         raw = b""
                     await self.put(error=gw()._parse_upstream_error(raw, resp.status_code))
                     return
@@ -522,7 +635,7 @@ class _Events:
                 await self.put(error=(502, "api_error", "Truncated upstream SSE event"))
             else:
                 await self.put()
-        except Exception:
+        except Exception:  # noqa: BLE001 - always wake the SSE consumer
             if self.buffer.strip() and not self.first.done():
                 self.first.set_result(None)
             await self.put(error=(502, "api_error", "Upstream stream interrupted"))
@@ -533,40 +646,36 @@ async def _sse_with_ping(
     api_key: str, model: str, kid="", kname="", t0=0.0, unwrapper=None,
     zy_res=None, protocol_name="openai", *, source=None, rt=None, delayed=False,
 ):
-    if source is None:
-        source = _Events()
+    standalone = source is None
+    if standalone:
+        source = _Events(_ProxySettlement(
+            gw().zy_db.get_store(), zy_res, model, kid, kname, t0, body, protocol_name, True,
+        ))
         rt = asyncio.create_task(source.read(method, url, headers, body, unwrapper))
+    settlement = source.settlement
     stats = gw()._stream_outcome(b"")
-    payload = tempfile.SpooledTemporaryFile(max_size=65536)
-    text = tempfile.SpooledTemporaryFile(max_size=65536, mode="w+", encoding="utf8")
+    text = tempfile.SpooledTemporaryFile(max_size=65536, mode="w+", encoding="utf8")  # noqa: SIM115 - closed in finally
     save = zy_res is None or zy_res.save_payload
     pending_done = None
-    outcome = None
     try:
         if delayed and not source.buffer:
             yield b": ping\n\n"
         while True:
             try:
-                block, error = await asyncio.wait_for(source.queue.get(), gw().INTERVAL)
-            except asyncio.TimeoutError:
+                block, error, frame = await asyncio.wait_for(source.queue.get(), gw().INTERVAL)
+            except TimeoutError:
                 if not source.buffer:
                     gw()._stats["ping_sent"] += 1
                     yield b": ping\n\n"
                 continue
             if block is None:
                 break
-            frame = gw()._stream_outcome(block)
             if save and frame["text"] and text.tell() < 800000:
                 text.write(frame["text"])
-            if zy_res and save and payload.tell() < 262144:
-                payload.write(block[:262144 - payload.tell()])
-            if frame["kind"] == "empty" and protocol_name == "gemini" and gw()._has_output(block):
-                frame.update(kind="ok", status=200, type="", msg="")
             if stats["kind"] != "error" and frame["kind"] != "empty":
                 for key in ("kind", "status", "type", "msg"):
                     stats[key] = frame[key]
-            for key in ("usage", "finish"):
-                stats[key] = frame.get(key) or stats.get(key)
+            stats["finish"] = frame.get("finish") or stats.get("finish")
             if block.strip() in (b"data: [DONE]", b"data:[DONE]"):
                 pending_done = block
             else:
@@ -578,64 +687,21 @@ async def _sse_with_ping(
             code, kind, msg = error or (
                 502, "empty_response" if pending_done else "api_error", outcome["msg"]
             )
+            settlement.observe_status(code)
             outcome.update(kind="error", status=code, type=kind, msg=msg)
             frame = gw().json.dumps({"error": {"message": msg, "type": kind, "code": code}}, ensure_ascii=False)
             yield b"data: " + frame.encode() + b"\n\n"
         if pending_done or outcome["kind"] != "ok":
             yield pending_done or b"data: [DONE]\n\n"
-    except (asyncio.CancelledError, GeneratorExit):
-        outcome = None
-        raise
+        # Under ASGI the final empty body can still fail after iterator exhaustion.
+        settlement.stream_result = outcome["status"], outcome["type"], outcome["msg"]
+        if outcome["kind"] == "ok" and outcome["text"] and save:
+            settlement.cache_reply = outcome["text"], outcome["finish"]
+        if standalone:
+            await settlement.settle_once(*settlement.stream_result)
+            settlement.save_reply(api_key)
     finally:
         rt.cancel()
         text.close()
-        payload.seek(0)
-        logged = payload.read().decode("utf8", "ignore")[:65536]
-        payload.close()
-        if model:
-            elapsed = ((gw().time.time() - t0) * 1000) if t0 else 0
-            if outcome is None:
-                outcome = dict(kind="cancelled", status=499, type="client_closed", msg="Client disconnected")
-            gw().log_store.record(
-                key_id=kid, key_name=kname, model=model,
-                status=outcome["status"],
-                duration_ms=elapsed,
-                is_cache=False, is_stream=True,
-                error_type=outcome["type"],
-                error_message=outcome["msg"],
-                usage=outcome.get("usage"),
-            )
-            if zy_res is not None:
-                stream_ok = outcome["kind"] == "ok"
-                if stream_ok:
-                    gw().zy_db.get_store().commit_quota_slot(zy_res)
-                else:
-                    gw().zy_db.get_store().release_quota_slot(
-                        zy_res, record_error=(outcome["kind"] in ("error", "empty"))
-                    )
-                gw().zy_db.get_store().record_log(
-                    key_id=kid, key_name=kname, discord_id=zy_res.discord_id,
-                    protocol=protocol_name, model=model, bucket_id=zy_res.bucket_id,
-                    status_code=200 if stream_ok else int(outcome["status"]),
-                    duration_ms=elapsed, is_stream=True, usage=outcome.get("usage"),
-                    error_type="" if stream_ok else outcome["type"],
-                    error_message="" if stream_ok else outcome["msg"],
-                    save_payload=zy_res.save_payload,
-                    request_payload=body.decode("utf-8", "ignore") if zy_res.save_payload else None,
-                    response_payload=logged if zy_res.save_payload else None,
-                    client_ua=zy_res.client_ua, client_ip=zy_res.client_ip, ua_flagged=zy_res.ua_flagged,
-                )
-            if outcome["kind"] == "ok":
-                allow_cache = True if zy_res is None else bool(zy_res.save_payload)
-                if outcome["text"] and allow_cache:
-                    try:
-                        gw().cache_store.save(
-                            api_key, gw()._cache_model_name(model), outcome["text"],
-                            finish_reason=outcome["finish"],
-                            usage=outcome.get("usage"),
-                            request_hash=gw().cache_store.request_hash(body),
-                            is_stream=True,
-                        )
-                        gw()._stats["cache_saved"] += 1
-                    except Exception:
-                        pass
+        if settlement.stream_result is None:
+            await settlement.settle_once()

@@ -27,6 +27,7 @@ from aistudio_api.api.schemas import GeminiGenerateContentRequest  # noqa: E402
 from aistudio_api.application import gggateway_catalog, moon_upstream  # noqa: E402
 from aistudio_api.application.chat_service import normalize_gemini_request  # noqa: E402
 from aistudio_api.infrastructure.gateway.wire_types import ThinkingLevel  # noqa: E402
+from gateway.zy.tests.matrix_samples import sample_capacity
 from gateway.zy import db as zy_db, mihomo_mgr  # noqa: E402
 
 
@@ -60,7 +61,7 @@ def test_gggateway_catalog_thinking_levels_xhigh_wire_and_1to1_quotas() -> None:
     norm_req = normalize_gemini_request(req, " pg-gemini-4-neon-xhigh  ")
     assert norm_req.model == "models/gemini-4-neon"
     assert norm_req.generation_config_overrides is not None
-    assert norm_req.generation_config_overrides["thinking_config"] == [1, None, None, 6]
+    assert norm_req.generation_config_overrides["thinking_config"] == [1, None, None, 2]
 
     for base in ("gemini-3.6-flash", "gemini-3.1-flash-lite", "gemini-robotics-er-2-preview", "gemini-2.5-pro"):
         assert not gggateway_catalog.is_chat_catalog_entry({"id": base, "capabilityCodes": [1]})
@@ -100,6 +101,7 @@ def test_legacy_7_series_sqlite_seamless_migration_to_1to1_pg_entries(tmp_path: 
     with migrated._connect() as conn:
         row = conn.execute("SELECT audit_status,status FROM quota_grants WHERE bucket_id='pg-gemini-helium'").fetchone()
         assert tuple(row) == ("exempt_retired", "expired")
+    sample_capacity(migrated)
     dec = migrated.acquire_quota_slot(key_u["key_value"], "pg-gemini-4-carbon-high")
     assert dec.allowed and dec.bucket_id == "pg-gemini-4-carbon"
     migrated.commit_quota_slot(dec.reservation)
@@ -473,14 +475,15 @@ def test_small_pool_smart_window_floor_and_stale_legacy_caps_migration(tmp_path:
     assert store.has_complete_upstream_caps() is False
 
     w1_ts = datetime(2026, 12, 19, 8, 5, 0, tzinfo=timezone.utc).timestamp()
+    sample_capacity(store, w1_ts, neon=50, carbon=0)
     st = store.get_portal_lottery_state(now=w1_ts)
     pools_by_id = {p["id"]: p for p in st["pools"]}
 
-    # Stale "4N": 50 was seamlessly canonicalized to "pg-gemini-4-neon" -> 50 daily (100% pool ratio) -> Window 1 gets full 30 (effective_max_claim=30, NOT 12!)
+    # Live supply is divided over four remaining draws, including the next Beijing day.
     neon = pools_by_id["pg-gemini-4-neon"]
     assert neon["daily_pool_total"] == 50
-    assert neon["window_pool_available"] == 30
-    assert neon["min_claim"] == 10 and neon["effective_max_claim"] == 30 and neon["can_apply"] is True
+    assert neon["window_pool_available"] == 12
+    assert neon["min_claim"] == 10 and neon["effective_max_claim"] == 12 and neon["can_apply"] is True
 
     # Zero-account "4C": 0 -> effective_max_claim=0, can_apply=False
     carbon = pools_by_id["pg-gemini-4-carbon"]
@@ -500,6 +503,7 @@ def test_round5_manual_key_deduction_rollover_bonus_pot_and_easter_egg(tmp_path:
     store.upsert_bucket("pg-gemini-4-neon", daily_pool_override=100)
     # BJT 2026-12-19 16:05 (UTC 08:05) -> Window 1 open
     w1_open = datetime(2026, 12, 19, 8, 5, 0, tzinfo=timezone.utc).timestamp()
+    sample_capacity(store, w1_open, carbon=150, neon=100)
     st1 = store.get_portal_lottery_state(now=w1_open)
     pmap1 = {p["id"]: p for p in st1["pools"]}
     assert pmap1["pg-gemini-4-carbon"]["raw_upstream_cap"] == 150
@@ -513,6 +517,7 @@ def test_round5_manual_key_deduction_rollover_bonus_pot_and_easter_egg(tmp_path:
     # Pot 1 (16:05 BJT): pool=25. u1 claims 20 -> 5 left; then u1 returns remaining 5 early (used 15, returned 5) -> A = 5 + 5 = 10!
     store.submit_or_update_lottery_application("900001", "pg-gemini-4-neon", 20, now=w1_open)
     w1_close = datetime(2026, 12, 19, 8, 35, 0, tzinfo=timezone.utc).timestamp()
+    sample_capacity(store, w1_close, carbon=150, neon=100)
     store.tick_lottery_and_audits(now=w1_close)
     with store._connect() as conn:
         conn.execute("UPDATE quota_grants SET used_valid=15 WHERE discord_id='900001'")
@@ -520,34 +525,41 @@ def test_round5_manual_key_deduction_rollover_bonus_pot_and_easter_egg(tmp_path:
     ret_res = store.release_active_grant("900001", now=w1_close + 60)
     assert ret_res["returned"] == 5 and ret_res["exempt"] is True
 
-    # Open Temporary Bonus Pot R at 18:00 BJT (UTC 10:00, between Pot 1 and Pot 2): inherits 25% + A = 25 + 10 = 35!
+    # The bonus draw uses current remaining supply divided by three regular draws.
     r_open = datetime(2026, 12, 19, 10, 0, 0, tzinfo=timezone.utc).timestamp()
     store.admin_open_bonus_window(duration_minutes=30, label="临时加开R", now=r_open)
+    sample_capacity(store, r_open + 10, carbon=150, neon=85)
     st_r = store.get_portal_lottery_state(now=r_open + 10)
     neon_r = {p["id"]: p for p in st_r["pools"]}["pg-gemini-4-neon"]
-    assert neon_r["window_pool_available"] == 35 and neon_r["rollover_from_prev"] == 10
-    # u2 wins 30 in R -> leaves F = 5!
-    store.submit_or_update_lottery_application("900002", "pg-gemini-4-neon", 30, now=r_open + 10)
+    assert neon_r["window_pool_available"] == 85 // 3 and neon_r["rollover_from_prev"] == 0
+    store.submit_or_update_lottery_application("900002", "pg-gemini-4-neon", 25, now=r_open + 10)
+    sample_capacity(store, r_open + 35 * 60, neon=85)
     store.tick_lottery_and_audits(now=r_open + 35 * 60)
+    assert store.get_portal_lottery_state("900002", now=r_open + 35 * 60)["my_status"]["active_grant"]["granted_quota"] == 25
 
-    # Pot 2 (20:05 BJT, UTC 12:05): gets 25% + F = 25 + 5 = 30! u3 wins 30 -> leaves B = 0
+    # After 25 more calls, 60 remain for three draws.
     w2_open = datetime(2026, 12, 19, 12, 5, 0, tzinfo=timezone.utc).timestamp()
+    sample_capacity(store, w2_open, neon=60)
     neon_2 = {p["id"]: p for p in store.get_portal_lottery_state(now=w2_open)["pools"]}["pg-gemini-4-neon"]
-    assert neon_2["window_pool_available"] == 30 and neon_2["rollover_from_prev"] == 5
-    store.submit_or_update_lottery_application("900003", "pg-gemini-4-neon", 30, now=w2_open)
+    assert neon_2["window_pool_available"] == 20 and neon_2["rollover_from_prev"] == 0
+    store.submit_or_update_lottery_application("900003", "pg-gemini-4-neon", 20, now=w2_open)
+    sample_capacity(store, w2_open + 30 * 60, neon=60)
     store.tick_lottery_and_audits(now=w2_open + 30 * 60)
 
-    # Pot 3 (00:05 BJT next calendar day, UTC 16:05): gets 4th 25% chunk + B = 25 + 0 = 25! Nobody applies -> leaves C = 25
+    # At Beijing midnight the same PT budget has two remaining draws.
     w3_open = datetime(2026, 12, 19, 16, 5, 0, tzinfo=timezone.utc).timestamp()
+    sample_capacity(store, w3_open, neon=40)
     neon_3 = {p["id"]: p for p in store.get_portal_lottery_state(now=w3_open)["pools"]}["pg-gemini-4-neon"]
-    assert neon_3["window_pool_available"] == 25
+    assert neon_3["window_pool_available"] == 20
+    sample_capacity(store, w3_open + 30 * 60, neon=40)
     store.tick_lottery_and_audits(now=w3_open + 30 * 60)
 
-    # Pot 4 (10:05 BJT, UTC 2026-12-20 02:05): total ceiling 100 was already unlocked (15 + 30 + 30 + 25 = 100), so Pot 4 draws remaining all = C = 25 (no over-issuance!)
+    # The last draw uses the latest upstream sample, including any intervening usage.
     # AND test Easter-Egg Lucky Draw:
     # Neon splits 25 between one regular winner and one lucky loser.
     # Carbon has room for an additional 30 calls for its sole winner.
     w4_open = datetime(2026, 12, 20, 2, 5, 0, tzinfo=timezone.utc).timestamp()
+    sample_capacity(store, w4_open, carbon=150, neon=25)
     st4 = store.get_portal_lottery_state(now=w4_open)
     pmap4 = {p["id"]: p for p in st4["pools"]}
     assert pmap4["pg-gemini-4-neon"]["window_pool_available"] == 25
@@ -558,11 +570,12 @@ def test_round5_manual_key_deduction_rollover_bonus_pot_and_easter_egg(tmp_path:
     store.submit_or_update_lottery_application("900001", "pg-gemini-4-carbon", 20, now=w4_open)
 
     w4_close = datetime(2026, 12, 20, 2, 35, 0, tzinfo=timezone.utc).timestamp()
+    sample_capacity(store, w4_close, carbon=150, neon=25)
     store.tick_lottery_and_audits(now=w4_close)
 
-    # Check post-Pot-4 day_settled state
+    # Rolling schedule already exposes the next draw.
     st_after = store.get_portal_lottery_state("900005", now=w4_close + 60)
-    assert all(p["block_reason"] == "day_settled" and p["can_apply"] is False for p in st_after["pools"])
+    assert all(p["block_reason"] == "upcoming_window" and not p["can_apply"] for p in st_after["pools"])
     u5_grant = st_after["my_status"]["active_grant"]
     assert u5_grant is not None
     # One of u4/u5 won normal draw and the other won the remaining Neon pool via Priority-1 Easter Egg!
@@ -581,7 +594,7 @@ def test_round5_manual_key_deduction_rollover_bonus_pot_and_easter_egg(tmp_path:
     for state in (st_u1, st_u4, st_after):
         status = state["my_status"]
         notice = status["latest_win_notice"]
-        assert notice["window_idx"] == 4 and notice["settled_at"] == w4_close
+        assert notice["window_idx"] == 2 and notice["settled_at"] == w4_close
         for field in ("bucket_id", "granted_quota", "easter_egg_quota"):
             assert notice[field] == status["active_grant"][field]
 
@@ -590,7 +603,7 @@ def test_round5_manual_key_deduction_rollover_bonus_pot_and_easter_egg(tmp_path:
         conn.execute("UPDATE quota_grants SET used_valid=20 WHERE discord_id='900001' AND bucket_id='pg-gemini-4-carbon'")
         conn.commit()
     next_day_ts = datetime(2026, 12, 20, 8, 5, 0, tzinfo=timezone.utc).timestamp()
-    store.tick_lottery_and_audits(now=next_day_ts)
+    store.tick_lottery_and_audits(now=next_day_ts + 30*60)
     egg_loser_did = "900005" if u5_grant["easter_egg_quota"] > 0 else "900004"
     assert store.get_discord_user(egg_loser_did)["penalty_stacks"] == 0
     assert store.get_discord_user("900001")["penalty_stacks"] == 0
@@ -834,7 +847,7 @@ def test_round8_ultra_tier_protection_concurrency_slot_401_guard_and_hot_reload(
         # When all Pro accounts cool down, non-Ultra models cleanly spill over to Ultra
         rotator.record_restricted(pro1.id, reason="verify", hours=1.0)
         rotator.record_restricted(pro2.id, reason="verify", hours=1.0)
-        c_spill = await rotator.get_next_account(model="gemini-4-neon")
+        c_spill = await rotator.get_next_account(model="gemini-4-neon", allow_ultra_spill=True)
         assert c_spill is not None and c_spill.id == ultra.id
 
         # clear_cooldown clears restricted_until too!

@@ -43,6 +43,9 @@ sim/
 tmp/
 .phase6-*/
 .pytest-local-*/
+.pytest-storage/
+.v24tmp/
+**/.v24tmp/
 .task*tmp/
 pids/
 *.tmp

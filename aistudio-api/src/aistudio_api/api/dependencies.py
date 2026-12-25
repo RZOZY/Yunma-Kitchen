@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hmac
+import os
 import secrets
+import time
 
 from fastapi import HTTPException, Request
 
@@ -44,6 +47,55 @@ def _extract_request_token(request: Request) -> str | None:
     return token or None
 
 
+def _raw_regular_api_keys() -> set[str]:
+    from aistudio_api.infrastructure.gateway.model_defaults import get_configured_api_keys
+
+    return get_configured_api_keys() | settings.api_keys
+
+
+def _verified_relay(request: Request, password: str) -> bool:
+    secret = os.getenv("EGG_INTERNAL_RELAY_SECRET", "").strip() or password
+    headers = request.headers
+    if not secret or any(
+        len(headers.getlist(key)) > 1
+        for key in ("x-egg-relay-ts", "x-egg-relay-sig", "x-egg-is-admin",
+                    "x-egg-discord-id", "x-relay-source")
+    ):
+        return False
+    ts = headers.get("x-egg-relay-ts", "")
+    bit = headers.get("x-egg-is-admin")
+    sig = headers.get("x-egg-relay-sig", "")
+    if (bit not in ("0", "1") or not sig.isascii() or not ts.isascii()
+            or not ts.isdecimal() or len(ts) > 12 or abs(int(time.time()) - int(ts)) > 60):
+        return False
+    discord_id = headers.get("x-egg-discord-id", "")
+    payload = f"{ts}\n{bit}\n{discord_id}\n{request.method.upper()}\n{request.url.path}"
+    expected = hmac.digest(secret.encode(), payload.encode(), "sha256").hex()
+    return hmac.compare_digest(sig, expected)
+
+
+def trusted_caller(request: Request) -> tuple[bool, str]:
+    """Never fall back to direct password auth on a marked relay request."""
+    raw_regular_api_keys = _raw_regular_api_keys()
+    password = settings.web_password or ""
+    if not password.strip() or password in raw_regular_api_keys:
+        password = ""
+    if any(k.lower() == "x-relay-source" or k.lower().startswith("x-egg-")
+           for k in request.headers):
+        if not _verified_relay(request, password):
+            return False, ""
+        return (request.headers.get("x-egg-is-admin") == "1",
+                request.headers.get("x-egg-discord-id", "").strip())
+    token = _extract_request_token(request)
+    return bool(password and token and secrets.compare_digest(
+        token.encode(), password.encode()
+    )), ""
+
+
+def is_trusted_admin_request(request: Request) -> bool:
+    return trusted_caller(request)[0]
+
+
 def require_web_auth(request: Request) -> None:
     """保护管理控制台路由 (通过环境变量 AISTUDIO_WEB_PASSWORD 配置密码)。"""
     if not settings.auth_enabled:
@@ -68,12 +120,7 @@ def require_web_auth(request: Request) -> None:
 
 def require_api_key(request: Request) -> None:
     """保护对外 Gemini API 路由 (通过 config.yaml 中的 api_keys 配置)。"""
-    from aistudio_api.infrastructure.gateway.model_defaults import (
-        get_configured_api_keys,
-    )
-
-    configured_keys = get_configured_api_keys()
-    all_valid_keys = configured_keys | settings.api_keys
+    all_valid_keys = _raw_regular_api_keys()
     _has_password = bool((settings.web_password or "").strip())
 
     # 只有「既没有 api_keys 也没有管理密码」时才免密开放。

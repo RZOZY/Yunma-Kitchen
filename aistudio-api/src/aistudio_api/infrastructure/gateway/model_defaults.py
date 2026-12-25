@@ -312,6 +312,9 @@ POOL_DEFAULTS = {
     "per_account_concurrency": 4,
     "ultra_per_account_concurrency": 1,
     "ultra_queue_timeout_sec": 35,
+    "ultra_spill_pro_watermark": 0.50,
+    "ultra_spill_lead_enter": 0.20,
+    "ultra_spill_lead_exit": 0.10,
     "carbon_long_context_token_threshold": 60000,
     "switch_max_retries": 3,
     "quota_exhausted_switch_limit": 0,
@@ -462,7 +465,7 @@ def _default_config() -> dict[str, object]:
                 "neon_models": {
                     "match": {"contains": ["neon"]},
                     "daily_limit": 100,
-                    "daily_token_limit": 20_000_000,
+                    "daily_token_limit": 15_000_000,
                 },
                 "carbon_models": {
                     "match": {"contains": ["carbon"]},
@@ -495,7 +498,7 @@ def _default_config() -> dict[str, object]:
                 "neon_models": {
                     "match": {"contains": ["neon"]},
                     "daily_limit": 100,
-                    "daily_token_limit": 20_000_000,
+                    "daily_token_limit": 15_000_000,
                 },
                 "carbon_models": {
                     "match": {"contains": ["carbon"]},
@@ -1146,6 +1149,14 @@ def update_pool_capacity_settings(
         elif key == "protect_ultra_tier":
             if not isinstance(value, bool):
                 raise ValueError(f"{key} 必须为布尔值")
+        elif key in {
+            "ultra_spill_pro_watermark",
+            "ultra_spill_lead_enter",
+            "ultra_spill_lead_exit",
+        }:
+            if type(value) not in (int, float) or not 0.0 <= value <= 1.0:
+                raise ValueError(f"{key} 必须在 0.0 ~ 1.0 之间")
+            values[key] = float(value)
         elif key in {"min_switch_interval_sec", "queue_timeout_sec", "ultra_queue_timeout_sec"}:
             if type(value) not in (int, float) or not 0 <= value < float("inf"):
                 raise ValueError(f"{key} 必须是非负秒数")
@@ -1153,6 +1164,8 @@ def update_pool_capacity_settings(
             minimum = 0 if key in {"resident_workers", "quota_exhausted_switch_limit"} else 1
             if type(value) is not int or value < minimum:
                 raise ValueError(f"{key} 必须是大于等于 {minimum} 的整数")
+    if float(values["ultra_spill_lead_exit"]) >= float(values["ultra_spill_lead_enter"]):
+        raise ValueError("ultra_spill_lead_exit 必须严格小于 ultra_spill_lead_enter")
     if values["resident_workers"] > values["max_workers"]:
         raise ValueError("resident_workers 不能大于 max_workers")
     rot.update(values)

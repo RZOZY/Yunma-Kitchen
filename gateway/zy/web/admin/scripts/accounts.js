@@ -75,15 +75,29 @@ function renderPoolQuotaView(mat) {
       tokLim += Number(c.token_limit || 0);
       if (c.available !== false && acc.enabled && !acc.session_expired) availAccs++;
     }
+    let effectiveRem = null;
+    let settledEffectiveRem = null;
+    let allDailyExhausted = false;
+    let nextResetBjtLabel = '';
     if (pt) {
       if (pt.used != null) used = Number(pt.used);
       if (pt.limit != null) limit = Number(pt.limit);
       if (pt.tokens_used != null) tokUsed = Number(pt.tokens_used);
+      else if (pt.token_used != null) tokUsed = Number(pt.token_used);
       if (pt.token_limit != null) tokLim = Number(pt.token_limit);
       if (pt.available_accounts != null) availAccs = Number(pt.available_accounts);
+      if (pt.effective_remaining != null) effectiveRem = Number(pt.effective_remaining);
+      if (pt.settled_effective_remaining != null) settledEffectiveRem = Number(pt.settled_effective_remaining);
+      if (pt.all_daily_exhausted === true) allDailyExhausted = true;
+      if (pt.next_reset_bjt_label) nextResetBjtLabel = String(pt.next_reset_bjt_label);
     }
     const rem = pt && pt.remaining != null ? Number(pt.remaining) : Math.max(0, limit - used);
-    return { m, label: labels[m] || m, used, limit, rem, tokUsed, tokLim, availAccs, reqTier, perAcc };
+    const effRem = effectiveRem != null ? effectiveRem : rem;
+    return {
+      m, label: labels[m] || m, used, limit, rem, effRem,
+      settledEffectiveRem, tokUsed, tokLim, availAccs, reqTier,
+      allDailyExhausted, nextResetBjtLabel, perAcc
+    };
   });
   const unusedCount = items.filter(x => x.used === 0 && x.limit > 0).length;
   if (bar) {
@@ -93,19 +107,38 @@ function renderPoolQuotaView(mat) {
     if (lbl) lbl.textContent = _ACC_SHOW_UNUSED ? `收起 ${unusedCount} 个未使用的模型` : `展开 ${unusedCount} 个未使用的模型`;
     if (arr) arr.textContent = _ACC_SHOW_UNUSED ? '▾' : '▸';
   }
+  const defaultResetBjt = (typeof accPtReset === 'function') ? accPtReset().bjt : '16:00';
   const visible = _ACC_SHOW_UNUSED ? items : items.filter(x => !(x.used === 0 && x.limit > 0));
   host.innerHTML = visible.map(x => {
     const unsupported = x.limit <= 0;
     const reqPct = x.limit > 0 ? Math.min(100, (x.used / x.limit) * 100) : 0;
     const tokPct = x.tokLim > 0 ? Math.min(100, (x.tokUsed / x.tokLim) * 100) : 0;
+    const maxPct = Math.max(reqPct, tokPct);
     const reqCls = reqPct >= 95 ? 'err' : (reqPct >= 75 ? 'warn' : '');
     const tokCls = tokPct >= 95 ? 'err' : (tokPct >= 75 ? 'warn' : '');
     let remTxt = '不可用', remCls = 'dim';
-    if (unsupported) { remTxt = x.reqTier ? `需 ${x.reqTier}` : '不可用'; remCls = 'dim'; }
-    else if (x.used === 0) { remTxt = `未使用 ${x.rem}`; remCls = 'ok'; }
-    else if (x.rem <= 0 || x.availAccs <= 0) { remTxt = `剩余 ${x.rem}`; remCls = 'err'; }
-    else if (reqPct >= 75) { remTxt = `剩余 ${x.rem}`; remCls = 'warn'; }
-    else { remTxt = `剩余 ${x.rem}`; remCls = 'ok'; }
+    if (unsupported) {
+      remTxt = x.reqTier ? `需 ${escHtml(x.reqTier)}` : '不可用';
+      remCls = 'dim';
+    } else if (x.allDailyExhausted === true) {
+      remTxt = `今日物理额度已耗尽 · ${escHtml(x.nextResetBjtLabel || defaultResetBjt)} 刷新`;
+      remCls = 'err';
+    } else {
+      if (x.settledEffectiveRem != null && x.settledEffectiveRem < x.rem) {
+        if (x.effRem < x.settledEffectiveRem) {
+          remTxt = `有效剩余 ${escHtml(x.effRem)} 次（次数余 ${escHtml(x.rem)} · 受 Token 折算与在途预占）`;
+        } else {
+          remTxt = `有效剩余 ${escHtml(x.effRem)} 次（次数余 ${escHtml(x.rem)} · 受 Token 木桶折算）`;
+        }
+      } else if (x.effRem < x.rem) {
+        remTxt = `有效剩余 ${escHtml(x.effRem)} 次（次数余 ${escHtml(x.rem)} · 在途预占核减）`;
+      } else {
+        remTxt = `有效剩余 ${escHtml(x.effRem)} 次`;
+      }
+      if (maxPct >= 95 || x.effRem <= 0 || x.availAccs <= 0) remCls = 'err';
+      else if (maxPct >= 75) remCls = 'warn';
+      else remCls = 'ok';
+    }
     const exp = _ACC_EXPANDED.has(x.m);
     const accRows = x.perAcc.map(({ acc, c }) => {
       const em = acc.email || acc.name || acc.account_id || '--';

@@ -34,6 +34,7 @@ if [[ $(id -u) == 0 && -n "$DATA_OWNER" && "$DATA_OWNER" != root ]] && id "$DATA
   exec runuser -u "$DATA_OWNER" -- bash "$SCRIPT" "$@"
 fi
 # An injected secret takes precedence over the empty placeholder in .env.
+injected_relay="${EGG_INTERNAL_RELAY_SECRET:-}"
 injected_token="${CLOUDFLARE_TUNNEL_TOKEN:-}"
 injected_peer_token="${CLOUDFLARE_PEER_TUNNEL_TOKEN:-}"
 if [[ -f "$ROOT_DIR/.env" ]]; then
@@ -48,7 +49,11 @@ fi
 if [[ -n ${injected_peer_token//[[:space:]]/} ]]; then
   CLOUDFLARE_PEER_TUNNEL_TOKEN=$injected_peer_token
 fi
-unset injected_token injected_peer_token
+if [[ -n ${injected_relay//[[:space:]]/} ]]; then
+  EGG_INTERNAL_RELAY_SECRET=$injected_relay
+fi
+unset injected_token injected_peer_token injected_relay
+export -n EGG_INTERNAL_RELAY_SECRET
 
 LOG_DIR="$ROOT_DIR/data/logs"
 PID_DIR="$ROOT_DIR/data/pids"
@@ -165,6 +170,7 @@ start_one() {
   case "$name" in
     mihomo) command=("$ROOT_DIR/bin/mihomo" -d "$EGG_DATA_DIR/mihomo") ;;
     aistudio)
+      local -x EGG_INTERNAL_RELAY_SECRET="${EGG_INTERNAL_RELAY_SECRET:-}"
       if [[ $cmd == systemd-run-unit ]]; then
         cd "$ROOT_DIR/aistudio-api"
         record_pid aistudio "$$"
@@ -174,6 +180,7 @@ start_one() {
       ;;
     gateway)
       local -x CLOUDFLARE_TUNNEL_TOKEN="${CLOUDFLARE_TUNNEL_TOKEN:-}"
+      local -x EGG_INTERNAL_RELAY_SECRET="${EGG_INTERNAL_RELAY_SECRET:-}"
       local -x GATEWAY_PEER_SECRET="${GATEWAY_PEER_SECRET:-}"
       command=("$PY" "$ROOT_DIR/gateway/gateway.py")
       ;;
@@ -405,6 +412,7 @@ start_stack() {
   # Forward an externally supplied token to the supervisor, never on argv.
   local -x CLOUDFLARE_TUNNEL_TOKEN="${CLOUDFLARE_TUNNEL_TOKEN:-}"
   local -x CLOUDFLARE_PEER_TUNNEL_TOKEN="${CLOUDFLARE_PEER_TUNNEL_TOKEN:-}"
+  local -x EGG_INTERNAL_RELAY_SECRET="${EGG_INTERNAL_RELAY_SECRET:-}"
   local -x GATEWAY_PEER_SECRET="${GATEWAY_PEER_SECRET:-}"
   nohup bash "$SCRIPT" watchdog 8>&- </dev/null >> "$LOG_DIR/watchdog.log" 2>&1 &
   for ((i=0; i<100; i++)); do

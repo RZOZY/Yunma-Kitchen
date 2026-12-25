@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import json
 import logging
-import re
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -12,7 +10,7 @@ if TYPE_CHECKING:
 
 from dataclasses import dataclass
 
-from aistudio_api.infrastructure.gateway.model_defaults import get_pool_capacity_settings, resolve_model_defaults
+from aistudio_api.infrastructure.gateway.model_defaults import resolve_model_defaults
 from aistudio_api.infrastructure.gateway.wire_codec import build_tools_from_names
 from aistudio_api.infrastructure.gateway.wire_spec import JspbArray, SchemaIndex
 from aistudio_api.infrastructure.gateway.wire_types import (
@@ -441,80 +439,78 @@ def _normalize_gemini_video_config(
     return normalized
 
 
-_REASONING_EFFORT_TO_LEVEL: dict[str, ThinkingLevel] = {
-    "MINIMAL": ThinkingLevel.MINIMAL,
-    "LOW": ThinkingLevel.LOW,
-    "MEDIUM": ThinkingLevel.MEDIUM,
-    "HIGH": ThinkingLevel.HIGH,
-    "XHIGH": ThinkingLevel.XHIGH,
-    "EXTRA_HIGH": ThinkingLevel.XHIGH,
-}
+_OFF_LEVELS = {"NONE", "OFF", "DISABLE", "DISABLED", "0"}
 
 
 def _parse_thinking_level(raw_level: object) -> ThinkingLevel | None:
-    if raw_level is None:
+    if raw_level is None or isinstance(raw_level, bool):
         return None
-    if isinstance(raw_level, ThinkingLevel):
-        return raw_level
-    if isinstance(raw_level, int) and not isinstance(raw_level, bool):
-        return ThinkingLevel(raw_level)
-    label = str(raw_level).strip().upper()
-    if not label or label in ("NONE", "OFF", "DISABLE", "DISABLED", "0"):
+    label = str(raw_level).strip().upper().replace("-", "_")
+    if not label or label in _OFF_LEVELS:
         return None
-    if label in _REASONING_EFFORT_TO_LEVEL:
-        return _REASONING_EFFORT_TO_LEVEL[label]
-    return ThinkingLevel[label]
+    if label.lstrip("+-").isdecimal():
+        # ListModels uses 5 for XHIGH, GenerateContent uses 6.
+        return {"1": ThinkingLevel.LOW, "2": ThinkingLevel.MEDIUM,
+                "3": ThinkingLevel.HIGH, "4": ThinkingLevel.MINIMAL}.get(
+            label, ThinkingLevel.XHIGH
+        )
+    return ThinkingLevel.__members__.get(label, ThinkingLevel.XHIGH)
 
 
 def _normalize_gemini_thinking_config(
-    value: object,
+    value: object, *, governed: bool = False, model: str = "",
+    discovered_info: dict | None = None,
 ) -> list[object] | None:
-    if value is None or isinstance(value, list):
-        return value
-    if not isinstance(value, dict):
-        raise ValueError(
-            "generationConfig.thinkingConfig must be an object or wire array"
-        )
-
-    raw_level = value.get(
-        "thinkingLevel", value.get("thinking_level", value.get("level"))
+    from aistudio_api.application.gggateway_catalog import (
+        THINKING_RANK, clamp_thinking_level, effective_thinking_levels,
     )
-    raw_budget = value.get(
-        "thinkingBudget", value.get("thinking_budget", value.get("budget"))
-    )
-    raw_mode = value.get("mode")
-    raw_include = value.get("includeThoughts", value.get("include_thoughts"))
 
-    if isinstance(raw_level, str) and raw_level.strip().upper() in (
-        "NONE",
-        "OFF",
-        "DISABLE",
-        "DISABLED",
-    ):
-        return None
-    if (
-        raw_include is False
-        and raw_level is None
-        and raw_budget is None
-        and raw_mode is None
-    ):
-        return None
+    if isinstance(value, list):
+        raw_mode, raw_budget, _, raw_level = (value + [None] * 4)[:4]
+    elif isinstance(value, dict):
+        raw_level = value.get("thinkingLevel", value.get("thinking_level", value.get("level")))
+        raw_budget = value.get("thinkingBudget", value.get("thinking_budget", value.get("budget")))
+        raw_mode = value.get("mode")
+    elif value is None:
+        raw_level = raw_budget = raw_mode = None
+    else:
+        raise ValueError("generationConfig.thinkingConfig must be an object or wire array")
 
     level = _parse_thinking_level(raw_level)
-    budget: int | None = None
+    budget = None
     if raw_budget is not None and not isinstance(raw_budget, bool):
-        budget = int(str(raw_budget))
-        if budget == 0 and level is None and raw_mode is None:
+        try:
+            budget = int(str(raw_budget))
+        except ValueError:
+            if not governed:
+                raise ValueError("Invalid thinking budget") from None
+            budget = -1
+    if budget == 0 or (raw_level is not None and str(raw_level).strip().upper() in _OFF_LEVELS):
+        return AistudioThinkingConfig(budget=0).to_wire()
+
+    if governed:
+        if level is ThinkingLevel.MINIMAL:
+            supported = {s.upper() for s in effective_thinking_levels(model, discovered_info)}
+            if "MINIMAL" not in supported:
+                level = ThinkingLevel.LOW
+        high = level is not None and THINKING_RANK[level.name] > THINKING_RANK["MEDIUM"]
+        dynamic = budget is not None and not 0 < budget <= 8192
+        if high or dynamic:
+            logger.info("思考降档 model=%s level=%s budget=%s -> MEDIUM", model, level, budget)
+            level = ThinkingLevel.MEDIUM
+            if dynamic:
+                budget = 8192
+        elif level is None and budget is None:
+            level = ThinkingLevel.LOW
+        mode = 1
+    else:
+        if level is None and budget is None and raw_mode is None:
             return None
-
-    if level is None and budget is None and raw_mode is None:
-        return None
-
-    mode = (
-        int(str(raw_mode))
-        if raw_mode is not None and not isinstance(raw_mode, bool)
-        else 1
-    )
+        if level is not None and model:
+            supported_level = clamp_thinking_level(level.name, model, discovered_info)
+            if supported_level:
+                level = _parse_thinking_level(supported_level)
+        mode = int(str(raw_mode)) if raw_mode is not None else 1
     return AistudioThinkingConfig(level=level, mode=mode, budget=budget).to_wire()
 
 
@@ -708,54 +704,16 @@ def _normalize_gemini_safety_settings(
 
 
 logger = logging.getLogger(__name__)
-_CJK = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf\U00020000-\U0002ebe0\u3040-\u30ff\uac00-\ud7af\uff00-\uffef]")
-
-
-def estimate_tokens_cjk(text: str) -> int:
-    count = 0 if text.isascii() else sum(1 for _ in _CJK.finditer(text))
-    return (len(text) + 2 * count + 2) // 4
-
-
-def _guard_carbon_thinking(model, system_instruction, contents, tools, overrides):
-    if "carbon" not in model.lower() or not overrides:
-        return
-    wire = overrides.get("thinking_config")
-    if not isinstance(wire, list):
-        return
-    high = len(wire) > 3 and wire[3] in (ThinkingLevel.HIGH, ThinkingLevel.XHIGH)
-    large = len(wire) > 1 and isinstance(wire[1], (float, int)) and wire[1] > 12288
-    if not (high or large):
-        return
-    thresh = int(get_pool_capacity_settings().get("carbon_long_context_token_threshold", 60000))
-    texts = [
-        part.text for content in (system_instruction, *contents) if content
-        for part in content.parts if part.text
-    ]
-    if tools:
-        texts.append(json.dumps(tools, ensure_ascii=False))
-    est_tokens = estimate_tokens_cjk("".join(texts))
-    if est_tokens <= thresh:
-        return
-    capped = wire.copy()
-    if high:
-        capped[3] = int(ThinkingLevel.MEDIUM)
-    if large:
-        capped[1] = 8192
-    overrides["thinking_config"] = capped
-    logger.info(
-        "4C 超长上下文自适应护栏生效: model=%s, est_input_tokens=%d (>%d), thinking -> medium",
-        model, est_tokens, thresh,
-    )
 
 
 def normalize_gemini_request(
-    req: GeminiGenerateContentRequest, requested_model: str
+    req: GeminiGenerateContentRequest, requested_model: str, *, is_admin: bool = False
 ) -> NormalizedGeminiRequest:
     if not req.contents:
         raise ValueError("contents is required")
 
     from aistudio_api.application.gggateway_catalog import (
-        clamp_thinking_level,
+        APPROVED_UPSTREAM_MODELS,
         parse_model_name,
     )
     from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
@@ -1055,19 +1013,6 @@ def normalize_gemini_request(
             generation_config_overrides["media_resolution"] = (
                 generation_config.mediaResolution
             )
-        if generation_config.thinkingConfig is not None:
-            tc_raw = generation_config.thinkingConfig
-            if isinstance(tc_raw, dict):
-                raw_lv = tc_raw.get("thinkingLevel", tc_raw.get("thinking_level", tc_raw.get("level")))
-                if isinstance(raw_lv, str) and raw_lv.strip().upper() not in ("NONE", "OFF", "DISABLE", "DISABLED"):
-                    clamped_tc = clamp_thinking_level(raw_lv, upstream_id, disc_info)
-                    if clamped_tc:
-                        tc_raw = {**tc_raw, "thinkingLevel": clamped_tc}
-            normalized_thinking = _normalize_gemini_thinking_config(tc_raw)
-            if normalized_thinking is not None:
-                generation_config_overrides["thinking_config"] = normalized_thinking
-            elif "thinking_config" in generation_config_overrides:
-                generation_config_overrides["thinking_config"] = None
         if generation_config.responseModalities is not None:
             norm_modalities = _normalize_gemini_modalities(
                 generation_config.responseModalities,
@@ -1111,62 +1056,41 @@ def normalize_gemini_request(
         if "speech_config" not in generation_config_overrides:
             generation_config_overrides["speech_config"] = [[["Zephyr"]]]
 
-    effective_effort = (
-        generation_config.reasoningEffort if generation_config else None
-    ) or req.reasoningEffort
-    # 客户端没指定时，用面板上配置的全局默认思考强度
-    if effective_effort is None:
-        try:
+    governed = upstream_id in APPROVED_UPSTREAM_MODELS and not is_admin
+    thinking = generation_config.thinkingConfig if generation_config else None
+    effort = generation_config.reasoningEffort if generation_config else None
+    if effort is None:
+        effort = req.reasoningEffort
+    if suffix_thinking_level is not None:
+        thinking = {"thinkingLevel": suffix_thinking_level}
+    elif thinking is None:
+        if effort is None and not governed:
             from aistudio_api.application import thinking_settings
 
-            _lv = thinking_settings.level_for(model)
-            if _lv == "off":
-                # 面板选「关闭」：必须显式发 thinkingBudget=0。
-                # 只把 thinking_config 置 None 等于「不指定」，Gemini 会退回模型默认（仍然思考）。
-                if generation_config_overrides is None:
-                    generation_config_overrides = {}
-                generation_config_overrides["thinking_config"] = (
-                    AistudioThinkingConfig(budget=0).to_wire()
-                )
-            elif _lv:
-                effective_effort = _lv
-        except Exception:  # noqa: BLE001
-            pass
-    if suffix_thinking_level is not None:
-        clamped_suffix = clamp_thinking_level(suffix_thinking_level, upstream_id, disc_info) or suffix_thinking_level
-        parsed_lv = _parse_thinking_level(clamped_suffix)
-        if parsed_lv is not None:
-            if generation_config_overrides is None:
-                generation_config_overrides = {}
-            generation_config_overrides["thinking_config"] = AistudioThinkingConfig(
-                level=parsed_lv, mode=1
-            ).to_wire()
-    elif effective_effort is not None and (
-        generation_config is None or generation_config.thinkingConfig is None
-    ):
-        clamped_eff = clamp_thinking_level(str(effective_effort), upstream_id, disc_info)
-        level = _parse_thinking_level(clamped_eff or effective_effort)
-        if clamped_eff is None and level is ThinkingLevel.MINIMAL:
-            level = ThinkingLevel.LOW
-        if level is not None:
-            if generation_config_overrides is None:
-                generation_config_overrides = {}
-            generation_config_overrides["thinking_config"] = AistudioThinkingConfig(
-                level=level, mode=1
-            ).to_wire()
-        elif (
-            generation_config_overrides is not None
-            and "thinking_config" in generation_config_overrides
-        ):
-            generation_config_overrides["thinking_config"] = None
+            effort = thinking_settings.level_for(model)
+        if effort is not None:
+            thinking = {"thinkingLevel": effort}
+    if governed or thinking is not None:
+        wire = _normalize_gemini_thinking_config(
+            thinking, governed=governed, model=upstream_id, discovered_info=disc_info,
+        )
+        if wire is not None or (generation_config_overrides and "thinking_config" in generation_config_overrides):
+            generation_config_overrides = generation_config_overrides or {}
+            generation_config_overrides["thinking_config"] = wire
+
+    max_tokens = generation_config.maxOutputTokens if generation_config else None
+    if generation_config_overrides:
+        limit = generation_config_overrides.get("max_tokens")
+        if isinstance(limit, int) and limit > 65536:
+            generation_config_overrides["max_tokens"] = 65536
+            max_tokens = 65536
     if generation_config_overrides is not None and generation_config_overrides.get(
         "response_modalities"
     ) == [3]:
         # 纯语音生成时，上游 AI Studio 严格禁止携带 thinking_config 与通用 max_output_tokens
         generation_config_overrides["thinking_config"] = None
         generation_config_overrides["max_tokens"] = None
-    elif not is_tts_model:
-        _guard_carbon_thinking(model, system_instruction, contents, tools, generation_config_overrides)
+        max_tokens = None
     return NormalizedGeminiRequest(
         model=model,
         contents=contents,
@@ -1182,6 +1106,6 @@ def normalize_gemini_request(
         temperature=generation_config.temperature if generation_config else None,
         top_p=generation_config.topP if generation_config else None,
         top_k=generation_config.topK if generation_config else None,
-        max_tokens=generation_config.maxOutputTokens if generation_config else None,
+        max_tokens=max_tokens,
         generation_config_overrides=generation_config_overrides or None,
     )

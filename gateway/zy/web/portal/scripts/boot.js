@@ -20,7 +20,7 @@ function renderStatus(stRes) {
     document.title = stRes.site_title;
   }
   const maintClosed = Boolean(stRes.maintenance_closed);
-  const maintMsg = String(stRes.maintenance_message || '').trim() || '雲妈小锅饭当前处于技术性闭站维护与号池调优中，期间暂停摇号与社区调用（已中签未用额度自动豁免违规审计），整备完成后重新开锅！';
+  const maintMsg = String(stRes.maintenance_message || '').trim() || '雲猫小锅饭当前处于技术性闭站维护与号池调优中，期间暂停摇号与社区调用（已中签未用额度自动豁免违规审计），整备完成后重新开锅！';
   STATE.maintenanceClosed = maintClosed;
   STATE.maintenanceMessage = maintMsg;
   const pMaintBox = document.getElementById('portalMaintenanceBox');

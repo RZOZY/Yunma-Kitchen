@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from gateway.zy.tests.matrix_samples import sample_capacity
 from gateway.zy import backup_mgr, discord_auth, token_crypto
 from gateway.zy.buckets import is_model_allowed, normalize_base_model, resolve_bucket
 from gateway.zy.db import ZyStore
@@ -124,6 +125,41 @@ def test_default_buckets_and_model_matching(tmp_path: Path) -> None:
     assert is_model_allowed("gemini-4-carbon-high", ["gemini-4-carbon"], buckets) is True
 
 
+def test_site_brand_defaults_and_migration(tmp_path: Path) -> None:
+    store = ZyStore(tmp_path / "egg.db")
+    suffix = (
+        "当前处于技术性闭站维护与号池调优中，期间暂停摇号与社区调用"
+        "（已中签未用额度自动豁免违规审计），整备完成后重新开锅！"
+    )
+    expected = "雲猫小锅饭" + suffix
+    assert store.get_setting("site_title") == "雲猫小锅饭"
+    assert store.get_setting("site_maintenance_message") == expected
+    store.set_settings({"site_maintenance_message": ""})
+    assert store.get_maintenance_message() == expected
+
+    for title in ("雲妈小锅饭", "云妈小锅饭", "云猫小锅饭"):
+        settings = {"site_title": title}
+        if title != "云猫小锅饭":
+            settings["site_maintenance_message"] = title + suffix
+        store.set_settings(settings)
+        store._init_db()
+        assert store.get_setting("site_title") == "雲猫小锅饭"
+        assert store.get_setting("site_maintenance_message") == expected
+
+    with closing(sqlite3.connect(store.db_path)) as conn:
+        keys = "WHERE key IN ('site_title', 'site_maintenance_message')"
+        conn.execute("UPDATE system_settings SET updated_at = 1 " + keys)
+        conn.commit()
+        store._init_db()
+        assert conn.execute("SELECT updated_at FROM system_settings " + keys).fetchall() == [(1,), (1,)]
+
+    custom = {"site_title": "社区食堂", "site_maintenance_message": "雲妈小锅饭" + suffix + "预计今晚恢复。"}
+    store.set_settings(custom)
+    store._init_db()
+    for key, value in custom.items():
+        assert store.get_setting(key) == value
+
+
 def test_site_announcement_default_and_migration(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("SITE_MAINTENANCE_CLOSED", "1")
     store = ZyStore(tmp_path / "egg.db")
@@ -131,6 +167,7 @@ def test_site_announcement_default_and_migration(tmp_path: Path, monkeypatch) ->
     assert store.pick_active_announcement() is None
 
     for legacy in (
+        "欢迎来到雲猫小锅饭！请通过 Discord 验证目标服务器成员身份领取专属 Key。",
         "欢迎来到雲妈小锅饭！请通过 Discord 验证目标服务器成员身份领取专属 Key，每日北京时间 15:00 或 16:00 自动刷新。",
         "欢迎来到雲妈小锅饭！请通过 Discord 验证目标服务器成员身份领取专属 Key，每日太平洋时间 00:00 自动刷新。",
         "欢迎来到公益站！请通过 Discord 验证目标服务器成员身份领取专属 Key。",
@@ -158,7 +195,8 @@ def test_appeal_and_lottery_activity_avatars(tmp_path: Path, monkeypatch) -> Non
     store = ZyStore(tmp_path / "egg.db")
     store.issue_or_get_discord_key(discord_id="1001", username="alice", avatar="a_" + "1" * 32)
     now = time.time()
-    day = pt_date_key(now)
+    from gateway.zy.time_utils import bjt_date_key
+    day = bjt_date_key(now)
     # Records can outlive the corresponding Discord user.
     avatars = {"1001": "a_" + "1" * 32, "1002": ""}
     with closing(store._connect()) as conn, conn:
@@ -216,6 +254,7 @@ def test_discord_key_rotation_preserves_daily_usage(tmp_path: Path) -> None:
     assert key1["save_payload"] is False
 
     # Grant an active 25-call pg-gemini-4-carbon ticket; rotating the key preserves the won ticket & used count!
+    sample_capacity(store)
     store.grant_direct_ticket("123456789", "pg-gemini-4-carbon", 25)
 
     # Use 2 calls on pg-gemini-4-carbon
@@ -244,6 +283,7 @@ def test_discord_key_rotation_preserves_daily_usage(tmp_path: Path) -> None:
 def test_failure_does_not_deduct_and_concurrency_never_overspends(tmp_path: Path) -> None:
     store = ZyStore(tmp_path / "egg.db")
     _, mk = store.issue_or_get_discord_key(discord_id="10002", username="burst-test")
+    sample_capacity(store)
     store.grant_direct_ticket("10002", "pg-gemini-4-neon", 2)
     kv = mk["key_value"]
 
@@ -292,6 +332,7 @@ def test_pt_midnight_automatic_reset(tmp_path: Path) -> None:
     assert 20 <= seconds_until_pt_midnight(before_midnight) <= 35
 
     model = "pg-gemini-4-carbon"
+    sample_capacity(store, before_midnight)
     store.grant_direct_ticket("10003", model, 1, now=before_midnight)
     d1 = store.acquire_quota_slot(kv, model, now=before_midnight)
     assert d1.allowed is True
@@ -302,6 +343,7 @@ def test_pt_midnight_automatic_reset(tmp_path: Path) -> None:
     assert d2.status_code == 403 and d2.error_type == "no_active_claim"
 
     assert not store.resolve_effective_policy(mk, now=after_midnight)["has_claim"]
+    sample_capacity(store, after_midnight)
     grant = store.grant_direct_ticket("10003", model, 1, now=after_midnight)
     assert grant["pt_date"] == "2026-12-18"
     d3 = store.acquire_quota_slot(kv, model, now=after_midnight)
@@ -315,6 +357,7 @@ def test_rpm_limit_and_privacy_isolation_and_hot_backup(tmp_path: Path) -> None:
     store.update_discord_user("10004", {"custom_rpm_limit": 2})
     kv = mk["key_value"]
     t0 = 1_760_000_000.0
+    sample_capacity(store, t0)
     store.grant_direct_ticket("10004", "pg-gemini-4-neon", 5, now=t0)
     d1 = store.acquire_quota_slot(kv, "gemini-4-neon", now=t0)
     d2 = store.acquire_quota_slot(kv, "gemini-4-neon", now=t0 + 1)

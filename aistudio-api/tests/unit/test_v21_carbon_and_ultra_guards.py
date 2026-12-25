@@ -7,7 +7,8 @@ from fastapi import HTTPException
 from aistudio_api.application import account_orchestrator as pool
 from aistudio_api.application import api_service_gemini as api
 from aistudio_api.application import chat_service as chat
-from aistudio_api.infrastructure.gateway.wire_types import AistudioContent, ThinkingLevel as Level
+from aistudio_api.api.schemas import GeminiGenerateContentRequest
+from aistudio_api.infrastructure.gateway.wire_types import ThinkingLevel as Level
 
 
 @pytest.mark.asyncio
@@ -23,9 +24,9 @@ async def test_ultra_queue(monkeypatch):
     monkeypatch.setattr(pool, "runtime_state", SimpleNamespace(account_service=service, rotator=None))
     assert pool.account_concurrency_limit("ultra") == 1
     assert pool.account_concurrency_limit("pro") == 4
-    async with pool.acquire_account_generation_slot("ultra"):
+    async with pool.acquire_account_generation_slot("ultra", model="gemini-4-carbon"):
         with pytest.raises(HTTPException) as caught:
-            async with pool.acquire_account_generation_slot("ultra"):
+            async with pool.acquire_account_generation_slot("ultra", model="gemini-4-carbon"):
                 pytest.fail("second lease")
         assert caught.value.status_code == 429
         assert "当前唯一 4C Ultra 灶台" in caught.value.detail["message"]
@@ -66,26 +67,27 @@ async def test_generation_deadline(monkeypatch):
     import asyncio
 
     monkeypatch.setattr(api, "GENERATION_TIMEOUT_SEC", 0)
-    monkeypatch.setattr(api, "_generate_with_retries", lambda *args: asyncio.sleep(1))
+    monkeypatch.setattr(api, "_generate_with_retries", lambda *args, **kwargs: asyncio.sleep(1))
     with pytest.raises(HTTPException) as caught:
         await api._do_generate_content("models/gemini-4-carbon", None, None)
     assert caught.value.status_code == 504
 
 
 @pytest.mark.parametrize("name,size,level,budget,expected,cap", [
-    ("carbon", 80000, Level.HIGH, None, Level.HIGH, None),
+    ("carbon", 80000, Level.HIGH, None, Level.MEDIUM, None),
     ("carbon", 80001, Level.HIGH, None, Level.MEDIUM, None),
     ("carbon", 80001, Level.XHIGH, 12289, Level.MEDIUM, 8192),
-    ("carbon", 80001, None, 16000, None, 8192),
+    ("carbon", 80001, None, 16000, Level.MEDIUM, 8192),
     ("carbon", 80001, Level.LOW, None, Level.LOW, None),
     ("carbon", 80001, None, 0, None, 0),
-    ("neon", 80001, Level.HIGH, 16000, Level.HIGH, 16000),
+    ("neon", 80001, Level.HIGH, 16000, Level.MEDIUM, 8192),
 ])
-def test_thinking(monkeypatch, name, size, level, budget, expected, cap):
-    monkeypatch.setattr(chat, "get_pool_capacity_settings", lambda: {})
-    overrides = {"thinking_config": chat.AistudioThinkingConfig(level=level, budget=budget).to_wire()}
-    content = AistudioContent.from_user_prompt("中" * size)
-    chat._guard_carbon_thinking("pg-gemini-4-" + name, None, [content], None, overrides)
+def test_thinking(name, size, level, budget, expected, cap):
+    req = GeminiGenerateContentRequest.model_validate({
+        "contents": [{"parts": [{"text": "中" * size}]}],
+        "generationConfig": {"thinkingConfig": chat.AistudioThinkingConfig(level=level, budget=budget).to_wire()},
+    })
+    overrides = chat.normalize_gemini_request(req, "pg-gemini-4-" + name).generation_config_overrides
     assert overrides["thinking_config"] == chat.AistudioThinkingConfig(level=expected, budget=cap).to_wire()
 
 

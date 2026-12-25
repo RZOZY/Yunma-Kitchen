@@ -201,7 +201,7 @@ def qr_svg(text: str) -> str:
 
 def totp_setup():
     secret = base64.b32encode(secrets.token_bytes(20)).decode()
-    issuer = quote("雲妈小锅饭")
+    issuer = quote("雲猫小锅饭")
     uri = f"otpauth://totp/{issuer}:Admin?secret={secret}&issuer={issuer}&algorithm=SHA1&digits=6&period=30"
     return {"secret": secret, "otpauth_uri": uri, "qr_svg": qr_svg(uri)}
 
@@ -374,8 +374,8 @@ def options(keys, ticket, register):
         if attachment in ("platform", "cross-platform"):
             selection["authenticatorAttachment"] = attachment
         result.update(
-            rp={"name": "雲妈小锅饭 Admin", "id": ticket["rp_id"]},
-            user={"id": b64(USER_ID), "name": f"admin@{ticket['rp_id']}", "displayName": "雲妈管理员"},
+            rp={"name": "雲猫小锅饭 Admin", "id": ticket["rp_id"]},
+            user={"id": b64(USER_ID), "name": f"admin@{ticket['rp_id']}", "displayName": "雲猫管理员"},
             pubKeyCredParams=[{"type": "public-key", "alg": alg} for alg in (-7, -257)],
             attestation="none", authenticatorSelection=selection,
             excludeCredentials=creds,

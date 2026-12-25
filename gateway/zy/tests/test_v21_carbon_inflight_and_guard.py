@@ -1,6 +1,7 @@
 import sqlite3
 from contextlib import closing
 
+from gateway.zy.tests.matrix_samples import sample_capacity
 from gateway.zy.db import ZyStore
 
 
@@ -10,6 +11,7 @@ def test_carbon_inflight(tmp_path):
     _, row = store.issue_or_get_discord_key(discord_id="10002", username="carbon")
     key = row["key_value"]
     model = "pg-gemini-4-carbon"
+    sample_capacity(store)
     store.grant_direct_ticket("10002", model, 2)
     first = store.acquire_quota_slot(key, model)
     assert first.allowed

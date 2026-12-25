@@ -6,6 +6,7 @@ import random
 from typing import Any
 
 from .. import db
+from .schema import DEFAULT_MAINTENANCE_MESSAGE
 
 
 _WEBP_PREFIX = "data:image/webp;base64,"
@@ -208,6 +209,8 @@ class AdminSettingsMixin:
         with self._lock:
             conn = self._connect()
             try:
+                if db.THRESHOLDS.keys() & updates.keys():
+                    db.thresholds({**dict(conn.execute("SELECT key,value FROM system_settings")), **updates})
                 for k, v in updates.items():
                     if v is None:
                         continue
@@ -254,4 +257,4 @@ class AdminSettingsMixin:
 
     def get_maintenance_message(self) -> str:
         msg = self.get_setting("site_maintenance_message", "").strip()
-        return msg or "雲妈小锅饭当前处于技术性闭站维护与号池调优中，期间暂停摇号与社区调用（已中签未用额度自动豁免违规审计），整备完成后重新开锅！"
+        return msg or DEFAULT_MAINTENANCE_MESSAGE

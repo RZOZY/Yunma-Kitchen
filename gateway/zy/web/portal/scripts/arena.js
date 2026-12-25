@@ -200,8 +200,20 @@ function arenaPoolBounds(pool, my) {
   const sameInPool = Boolean(my.applied && pool && arenaBucketId(pool) === myBid);
   const minQ = Math.max(1, arenaNum(pool && pool.min_claim, 1));
   const rawMax = arenaNum(pool && (pool.effective_max_claim ?? pool.max_claim), sameInPool ? Math.max(minQ, arenaNum(my.requested_quota, minQ)) : minQ);
-  const claimable = Boolean(pool) && !(rawMax <= 0 || rawMax < minQ);
-  return { minQ, maxQ: claimable ? Math.max(minQ, Math.floor(rawMax)) : minQ, claimable, sameInPool };
+  const isExhausted = Boolean(pool && pool.all_daily_exhausted === true);
+  const isCooldown = Boolean(pool && !isExhausted && (pool.health === 'cooldown' || pool.health === 'down' || pool.block_reason === 'upstream_unavailable' || pool.block_reason === 'upstream_daily_exhausted'));
+  const isUnknown = Boolean(pool && (pool.health === 'unknown' || pool.block_reason === 'snapshot_unavailable'));
+  const isHeadroom = Boolean(pool && !isExhausted && (pool.block_reason === 'insufficient_headroom'));
+  const isPoolLow = Boolean(pool && !isExhausted && (pool.block_reason === 'insufficient_pool'));
+  const canApply = pool ? pool.can_apply !== false : true;
+  const claimable = Boolean(pool) && canApply && !(rawMax <= 0 || rawMax < minQ || isExhausted || isCooldown || isUnknown || isHeadroom || isPoolLow);
+  return { minQ, maxQ: claimable ? Math.max(minQ, Math.floor(rawMax)) : minQ, claimable, sameInPool, isExhausted, isCooldown, isUnknown, isHeadroom, isPoolLow, canApply };
+}
+/* 持票状态：blocked 为旧票在本锅开奖后仍有效；early 为旧票用到开奖、可提前入锅 */
+function arenaHoldState(d) {
+  const my = (d && d.my_state) || {};
+  const early = Boolean(d && d.window_open) && my.can_apply_early === true;
+  return { early, blocked: !early && my.expires_at != null && lotGrantOutlivesDraw(my.expires_at, d && d.window) };
 }
 function arenaResetSimProb() {
   ARENA_STATE.simSeq++;
@@ -352,8 +364,18 @@ function arenaUpdateSimReadout() {
   const myBid = String(my.bucket_id || my.bucket || '');
   const simPool = arenaPickActivePool(d);
   if (!simPool) return;
-  if (!arenaPoolBounds(simPool, my).claimable || ARENA_STATE.simQuota == null) {
-    el.textContent = '该池当前暂不可申领';
+  const bnd = arenaPoolBounds(simPool, my);
+  if (!bnd.claimable || ARENA_STATE.simQuota == null) {
+    let msg = '该池当前暂不可申领';
+    const rLabel = simPool.next_reset_bjt_label || '16:00';
+    if (bnd.isExhausted) msg = `今日物理额度已耗尽（${rLabel} 刷新）`;
+    else if (bnd.isCooldown) msg = '当前号池临时冷却中（请稍后重试）';
+    else if (bnd.isUnknown) msg = '上游状态同步中';
+    else if (bnd.isHeadroom) msg = '本锅余量不足停发（已持票可继续短请求）';
+    else if (bnd.isPoolLow) msg = '本锅余量低于起申线';
+    else if (arenaHoldState(d).blocked) msg = LOT_HOLD_BLOCK_TEXT;
+    else if (!bnd.canApply) msg = '当前暂不可申报该模型';
+    el.textContent = msg;
     if (qEl) qEl.textContent = '--';
     return;
   }
@@ -423,7 +445,11 @@ function arenaRenderPoolPills(d, selBid, myBid, applied) {
     const bid = arenaBucketId(p);
     const cls = bid === selBid ? 'btn-primary' : 'btn-ghost';
     const mine = applied && bid === myBid ? ' · 已入锅' : '';
-    return `<button type="button" class="btn ${cls} btn-sm" aria-pressed="${bid === selBid ? 'true' : 'false'}" data-arena-action="select" data-arena-bid="${escHtml(bid)}">${escHtml(arenaPoolLabel(p))}${escHtml(mine)}</button>`;
+    const bnd = arenaPoolBounds(p, d.my_state);
+    let tag = '';
+    if (bnd.isExhausted) tag = ' · 已耗尽';
+    else if (bnd.isCooldown) tag = ' · 冷却中';
+    return `<button type="button" class="btn ${cls} btn-sm" aria-pressed="${bid === selBid ? 'true' : 'false'}" data-arena-action="select" data-arena-bid="${escHtml(bid)}">${escHtml(arenaPoolLabel(p))}${escHtml(mine)}${tag}</button>`;
   }).join('');
   return `<div class="arena-pool-pills" role="group" aria-label="切换模型池" style="display:flex;flex-wrap:wrap;gap:6px;margin:0 0 10px;">${pills}</div>`;
 }
@@ -446,7 +472,8 @@ function arenaRenderHero(d) {
   if (!selPool) {
     return `<div class="arena-card">${head}<div class="empty-state">${ARENA_EMPTY_CAT}<div class="empty-title">暂无开放模型池</div><div class="empty-sub">请稍后刷新查看。</div></div></div>`;
   }
-  const pills = arenaRenderPoolPills(d, selBid, myBid, applied);
+  const earlyNote = arenaHoldState(d).early ? `<div class="lot-early-note">${lotEarlyNoteHtml(my.expires_at)}</div>` : '';
+  const pills = earlyNote + arenaRenderPoolPills(d, selBid, myBid, applied);
   const bnd = arenaSyncSimQuota(selPool, my, false);
   const claimable = bnd.claimable;
   const minQ = bnd.minQ;
@@ -456,6 +483,18 @@ function arenaRenderHero(d) {
   let primaryLbl = '入锅参战';
   if (applied) primaryLbl = sameInPool ? '确认改额' : '转投该池';
   const cancelBtn = applied ? `<button type="button" class="btn btn-ghost btn-sm" data-arena-action="cancel">撤单换池</button>` : '';
+  let disHint = '该池当前无可申领额度，暂不可申领';
+  let disBtnLbl = '暂不可申领';
+  if (!claimable) {
+    const rLabel = selPool.next_reset_bjt_label || '16:00';
+    if (bnd.isExhausted) { disHint = `今日物理额度已耗尽（${rLabel} 刷新）`; disBtnLbl = '物理耗尽'; }
+    else if (bnd.isCooldown) { disHint = '当前号池临时冷却中（请稍后重试）'; disBtnLbl = '临时冷却'; }
+    else if (bnd.isUnknown) { disHint = '上游状态同步中'; disBtnLbl = '状态同步'; }
+    else if (bnd.isHeadroom) { disHint = '本锅余量不足停发（已持票可继续短请求）'; disBtnLbl = '余量不足'; }
+    else if (bnd.isPoolLow) { disHint = '本锅余量低于起申线'; disBtnLbl = '余量不足'; }
+    else if (arenaHoldState(d).blocked) { disHint = LOT_HOLD_BLOCK_TEXT; disBtnLbl = '持票中'; }
+    else if (!bnd.canApply) { disHint = '当前暂不可申报该模型'; disBtnLbl = '暂不可申'; }
+  }
   const simBox = `<div class="arena-sim-box">
         <div class="arena-sim-head">
           <span>选中 <b>${escHtml(arenaPoolLabel(selPool))}</b> · <span data-arena-sim="readout">拖动滑块试算不同额度胜率</span></span>
@@ -463,9 +502,9 @@ function arenaRenderHero(d) {
         </div>
         <input type="range" class="arena-sim-range" min="${minQ}" max="${maxQ}" step="1" value="${curQ}" oninput="arenaOnSimInput(this.value)" aria-label="试算申领次数"${dis} />
         <div class="arena-sim-foot">
-          <span class="muted" style="font-size:0.74rem;">${claimable ? `范围 ${minQ}–${maxQ} 次 · 滑动试算 · 自动同步服务端精确概率` : '该池当前无可申领额度，暂不可申领'}</span>
+          <span class="muted" style="font-size:0.74rem;">${claimable ? `范围 ${minQ}–${maxQ} 次 · 滑动试算 · 自动同步服务端精确概率` : escHtml(disHint)}</span>
           <div class="arena-sim-btns">
-            <button type="button" class="btn btn-primary btn-sm" data-arena-action="apply" data-arena-bid="${escHtml(selBid)}"${dis}>${claimable ? primaryLbl : '暂不可申领'}</button>
+            <button type="button" class="btn btn-primary btn-sm" data-arena-action="apply" data-arena-bid="${escHtml(selBid)}"${dis}>${claimable ? primaryLbl : escHtml(disBtnLbl)}</button>
             ${cancelBtn}
           </div>
         </div>

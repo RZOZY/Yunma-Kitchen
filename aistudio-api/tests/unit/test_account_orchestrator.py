@@ -93,7 +93,7 @@ def test_record_rotator_event():
 
         record_rotator_event("success", model="gemini-2.5-flash")
         mock_rotator.record_success.assert_called_with(
-            "acc_1", model="gemini-2.5-flash", usage=None
+            "acc_1", model="gemini-2.5-flash", usage=None, attempt_pt_date=None, update_health=True
         )
 
         record_rotator_event("rate_limited", model="gemini-2.5-flash")

@@ -27,6 +27,9 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from .token_estimator import THRESHOLDS, thresholds
+from ._db.capacity import CapacityMixin
+from ._db.leases import LeaseMixin
 from .peer_sync import PeerConfig, PeerSync
 from .buckets import (
     DEFAULT_MODEL_BUCKETS,
@@ -140,6 +143,8 @@ def _json_dumps(obj: Any) -> str:
 
 
 class ZyStore(
+    CapacityMixin,
+    LeaseMixin,
     _SchemaMixin,
     _LogsVpsMixin,
     _AdminSettingsMixin,
@@ -154,15 +159,28 @@ class ZyStore(
                  data_dir: Path | None = None) -> None:
         self.db_path = Path(db_path) if db_path is not None else default_db_path()
         self._lock = threading.RLock()
-        self._inflight: dict[tuple[str, str, str], int] = {}
-        self._inflight_total: dict[tuple[str, str], int] = {}
-        self._inflight_lifetime: dict[int, int] = {}
-        self._inflight_grants: dict[int, int] = {}
+        self._inflight: dict[tuple[str, str, str], int] = Counter()
+        self._inflight_total: dict[tuple[str, str], int] = Counter()
+        self._inflight_lifetime: dict[int, int] = Counter()
+        self._inflight_grants_by_gen: dict[tuple[int, int], int] = Counter()
+        self._live_reservations: dict[str, QuotaReservation] = {}
+        self._matrix_refresher = None
+        self._last_429_refresh = -math.inf
+        self._matrix_task = None
         self._last_audited_pt_date: str = ""
         self._last_metrics_prune = -math.inf
         self.rpm_limiter = SlidingWindowRateLimiter(window_seconds=60.0)
         self.peer = PeerSync(self, data_dir or get_data_dir(), peer_config)
         self._init_db()
+        self.peer.load_epoch()
+
+    @property
+    def _inflight_grants(self) -> Counter:
+        c: Counter = Counter()
+        for (gid, _gen), cost in self._inflight_grants_by_gen.items():
+            if cost > 0:
+                c[gid] += cost
+        return c
 
 
 _GLOBAL_STORE: ZyStore | None = None

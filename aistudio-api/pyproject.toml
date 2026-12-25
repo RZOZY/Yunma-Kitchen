@@ -69,6 +69,8 @@ testpaths = ["tests"]
 norecursedirs = [
     ".git",
     ".venv",
+    ".*",
+    ".v24*",
     "web",
     "data",
     "data2",

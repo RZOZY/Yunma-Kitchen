@@ -7,7 +7,7 @@
     background: var(--surface-low); border: 1px solid var(--outline-variant, var(--border));
     transition: background .18s ease, border-color .18s ease;
     display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
-    flex: 0 1 calc((100% - 20px) / 3); min-width: 180px; max-width: 340px; box-sizing: border-box;
+    flex: 0 1 calc((100% - 30px) / 4); min-width: 150px; max-width: 340px; box-sizing: border-box;
   }
   .lot-win-pill.w-open {
     background: var(--primary-soft); border-color: var(--primary-border);
@@ -87,6 +87,57 @@
   .lot-pool-sub { font-size: 0.76rem; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
   .lot-pool-tags { display: flex; align-items: center; justify-content: center; gap: 5px; flex-wrap: wrap; }
 
+  /* Rules Transparency & Multi-ticket / Paused Grants */
+  .lot-rules-card { margin-top: 14px; margin-bottom: 12px; padding: 14px 18px; text-align: left; }
+  .lot-rules-head { display: flex; align-items: center; gap: 8px; font-weight: 700; color: var(--primary-ink); margin-bottom: 10px; font-size: 0.92rem; }
+  .lot-rules-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .lot-rule-item {
+    min-width: 0; border-radius: 14px; padding: 12px 14px; font-size: 0.78rem; line-height: 1.6; overflow-wrap: anywhere;
+    background: var(--liquid-sheen), var(--liquid-bg-soft, var(--surface-low)); border: 1px solid var(--glass-border);
+    box-shadow: inset 0 1px 0 var(--glass-rim);
+  }
+  .lot-rule-k { font-weight: 700; color: var(--text); margin-bottom: 4px; }
+  .lot-rule-v { color: var(--muted); }
+  .lot-rule-v b { color: var(--text); }
+  .lot-rule-v + .lot-rule-v { margin-top: 5px; }
+  .lot-unit-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 8px 0; }
+  .lot-unit {
+    min-width: 0; display: flex; flex-direction: column; gap: 1px; padding: 8px 10px; border-radius: 11px;
+    background: var(--primary-soft); border: 1px solid var(--primary-border); color: var(--muted); font-size: 0.73rem;
+  }
+  .lot-unit.wide { grid-column: 1 / -1; }
+  .lot-unit b { font-size: 0.95rem; line-height: 1.35; color: var(--primary-ink); }
+  .lot-audit-list { list-style: none; margin: 6px 0; padding: 0; }
+  .lot-audit-list li { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 3px 0; color: var(--muted); }
+  .lot-audit-list li + li { border-top: 1px solid var(--border); }
+  .lot-audit-list i { font-style: normal; }
+  .lot-audit-list b { color: var(--text); white-space: nowrap; }
+  .lot-audit-list b.err { color: var(--err); }
+  .lot-audit-list b.warn { color: var(--warn); }
+  .lot-audit-list b.ok { color: var(--ok); }
+
+  /* 持票提前报名提示与饭票到期时刻 */
+  .lot-early-note {
+    display: flex; align-items: flex-start; gap: 8px; box-sizing: border-box; min-width: 0;
+    margin: 0 0 12px; padding: 10px 14px; border-radius: 14px; text-align: left;
+    font-size: 0.79rem; line-height: 1.6; color: var(--text); overflow-wrap: anywhere;
+    background: var(--liquid-sheen), var(--primary-soft); border: 1px solid var(--primary-border);
+    box-shadow: inset 0 1px 0 var(--glass-rim);
+  }
+  .lot-early-note.hidden { display: none; }
+  .lot-early-note > svg { flex: 0 0 auto; margin: 3px 0 0; color: var(--primary-ink); }
+  .lot-early-note > span { min-width: 0; }
+  .bowl-card .lot-early-note { margin: 0; max-width: 560px; }
+  .bowl-expire { display: flex; flex-wrap: wrap; justify-content: center; gap: 2px 12px; font-size: 0.8rem; color: var(--muted); }
+  .bowl-expire b, #bowlExpireCd { color: var(--primary-ink); font-weight: 700; }
+  .paused-grants-box {
+    width: 100%; border: 1px dashed var(--ok); background: rgba(40, 167, 69, 0.08);
+    border-radius: 14px; padding: 12px 16px; text-align: left; margin-top: 6px; box-sizing: border-box;
+  }
+  .paused-grants-head { display: flex; align-items: center; gap: 6px; font-weight: 700; color: var(--ok); font-size: 0.86rem; margin-bottom: 6px; }
+  .paused-grant-row { font-size: 0.78rem; color: var(--text); line-height: 1.5; padding: 4px 0; border-top: 1px solid rgba(40, 167, 69, 0.15); }
+  .paused-grant-row:first-of-type { border-top: none; }
+
   /* Interactive Quota Slider & Real-time Weight Calculator */
   .lot-apply-box {
     margin-top: 12px; background: var(--surface); border: 1.5px solid var(--primary-border);
@@ -164,6 +215,8 @@
   }
 
   @media (max-width: 640px) {
+    .lot-rules-card { padding: 14px 12px; }
+    .lot-rules-grid { grid-template-columns: minmax(0, 1fr); }
     .lot-win-pill { flex: 1 1 calc(50% - 5px); min-width: 130px; max-width: none; }
     .lot-pool-grid > .lot-pool-card { flex: 1 1 100%; min-width: 0; max-width: 100%; }
     .gate-card { padding: 28px 20px 22px; border-radius: 18px; }

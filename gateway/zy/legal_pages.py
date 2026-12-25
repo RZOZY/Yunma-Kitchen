@@ -16,7 +16,7 @@ def _page(title: str, english: str, body: str) -> str:
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<title>雲妈小锅饭 · {title} / {english}</title>
+<title>雲猫小锅饭 · {title} / {english}</title>
 {FAVICON_LINK_HTML}
 {boot}
 {css}
@@ -43,7 +43,7 @@ body.legal {{ display:block; margin:0; min-height:100vh; height:auto; overflow:a
 </style>
 </head>
 <body class="legal"><main>
-<nav aria-label="站点导航"><strong>雲妈小锅饭</strong><a href="/portal">返回社区门户</a></nav>
+<nav aria-label="站点导航"><strong>雲猫小锅饭</strong><a href="/portal">返回社区门户</a></nav>
 <header><h1>{title}</h1><span lang="en">{english}</span></header>
 {body}
 <footer><a href="/terms">服务条款</a><a href="/privacy">隐私政策</a><a href="/portal">社区门户</a></footer>
@@ -51,7 +51,7 @@ body.legal {{ display:block; margin:0; min-height:100vh; height:auto; overflow:a
 
 
 TERMS_HTML = _page("非商业社区公益服务条款", "Terms of Service", """
-<p>雲妈小锅饭是由社区志愿者维护的非商业、非营利 AI 反向代理网关。服务仅向通过指定 Discord 社区成员身份及身份组验证的成员开放，供个人学习、创作与交流使用。</p>
+<p>雲猫小锅饭是由社区志愿者维护的非商业、非营利 AI 反向代理网关。服务仅向通过指定 Discord 社区成员身份及身份组验证的成员开放，供个人学习、创作与交流使用。</p>
 <h2>请妥善保管个人访问权限</h2>
 <p>请使用自己的账号和密钥。发现密钥泄露时，请立即在社区门户轮换密钥。离开社区或不再具备所需身份组后，访问权限可能失效。</p>
 <h2>禁止的行为</h2>
@@ -71,7 +71,7 @@ TERMS_HTML = _page("非商业社区公益服务条款", "Terms of Service", """
 
 
 PRIVACY_HTML = _page("隐私政策与数据最小化说明", "Privacy Policy", """
-<p>雲妈小锅饭以数据最小化为原则。我们使用必要的身份和调用记录来验证社区资格、分配公益额度、处理申诉并防止滥用。</p>
+<p>雲猫小锅饭以数据最小化为原则。我们使用必要的身份和调用记录来验证社区资格、分配公益额度、处理申诉并防止滥用。</p>
 <h2>Discord 身份验证</h2>
 <p>Discord OAuth2 仅申请 <code>identify</code> 和 <code>guilds.members.read</code>，用于确认你的身份、指定服务器成员资格及所需身份组，并在后续复核资格。我们不读取或保存 Discord 私信。</p>
 <p>门户保存 Discord 用户 ID、显示身份、身份组及验证状态。用于复核资格的 OAuth 访问令牌和刷新令牌在落盘前使用带认证的加密方式（AEAD）保护。</p>

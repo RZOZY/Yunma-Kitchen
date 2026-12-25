@@ -64,7 +64,8 @@ def test_parse_usage_metadata():
     parsed = parse_usage_metadata(raw)
     assert parsed["prompt_tokens"] == 10
     assert parsed["completion_tokens"] == 35  # visible (20) + reasoning (15)
-    assert parsed["total_tokens"] == 30
+    assert parsed["total_tokens"] == 45
+    assert parsed["upstream_total_tokens"] == 30
     assert parsed["cached_tokens"] == 5
     details = parsed.get("completion_tokens_details")
     assert isinstance(details, dict)

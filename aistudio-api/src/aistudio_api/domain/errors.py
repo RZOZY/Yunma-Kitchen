@@ -34,6 +34,10 @@ class StaleSessionError(AistudioError):
     """请求持有的凭据代际已被重新导入替换，重试时不得惩罚当前账号。"""
 
 
+class UltraBusyYieldToProError(AistudioError):
+    """Ultra 灶台繁忙或凭证失效，回退重新选择 Pro 账号。"""
+
+
 class UsageLimitExceeded(AistudioError):
     def __init__(self, message: str = "", *, quota_detail: str = "") -> None:
         super().__init__(message)

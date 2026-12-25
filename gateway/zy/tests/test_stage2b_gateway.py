@@ -9,6 +9,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from gateway.zy.tests.matrix_samples import sample_capacity
 from gateway import gateway as gw
 from gateway.zy import db, routes
 
@@ -32,6 +33,7 @@ def store(tmp_path, monkeypatch):
 def ticket(store, monkeypatch):
     store.set_settings({"lottery_mode_enabled": "1"})
     _, key = store.issue_or_get_discord_key(discord_id="123456", username="tester")
+    sample_capacity(store)
     grant = store.grant_direct_ticket("123456", "pg-gemini-4-carbon", 10)
     monkeypatch.setattr(gw, "INTERVAL", 0.01)
 
@@ -91,13 +93,17 @@ def test_facade_overrides(store, monkeypatch):
 
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("status", [429, 500, 503])
-def test_fast_errors_keep_http_status(ticket, monkeypatch, stream, status):
+def test_fast_errors_keep_http_status(store, ticket, monkeypatch, stream, status):
     headers, check = ticket
     upstream = Upstream(status)
+    refresh = Mock()
+    monkeypatch.setattr(store, "refresh_after_429", refresh)
     monkeypatch.setattr(gw, "_client", upstream)
     response = TestClient(gw.app).post(CHAT, headers=headers, json=body(stream))
     assert upstream.calls == 1
     assert response.status_code == status == response.json()["error"]["code"]
+    assert refresh.call_count == int(status == 429)
+    assert store.query_logs()[0]["ticket_cost"] == 0
     check()
 
 
@@ -148,7 +154,11 @@ def test_truncated_tail_after_valid_output(ticket, monkeypatch):
     check()
 
 
-def test_disconnect_cancels_reader_before_next_ping(ticket, monkeypatch):
+@pytest.mark.parametrize(("event", "cost", "reason"), [
+    (b'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n', 0, "client_closed"),
+    (EVENT, 1, "client_closed_after_output"),
+])
+def test_disconnect_cancels_reader_before_next_ping(store, ticket, monkeypatch, event, cost, reason):
     headers, check = ticket
     monkeypatch.setattr(gw, "INTERVAL", 30)
 
@@ -158,7 +168,7 @@ def test_disconnect_cancels_reader_before_next_ping(ticket, monkeypatch):
 
         async def frames():
             try:
-                yield EVENT
+                yield event
                 await asyncio.Event().wait()
             finally:
                 closed.set()
@@ -180,14 +190,17 @@ def test_disconnect_cancels_reader_before_next_ping(ticket, monkeypatch):
             return {"type": "http.disconnect"}
 
         async def send(message):
-            if message.get("body") == EVENT:
+            if message.get("body") == event:
                 disconnect.set()
 
         await asyncio.wait_for(gw.app(scope, receive, send), timeout=2)
         assert disconnect.is_set() and closed.is_set()
 
     asyncio.run(scenario())
-    check()
+    check(cost)
+    log, = store.query_logs()
+    assert (log["status_code"], log["error_type"], log["ticket_cost"]) == (499, reason, cost)
+    assert log["est_input_tokens"] > 0
 
 
 def test_pool_health_and_actions(store, monkeypatch):

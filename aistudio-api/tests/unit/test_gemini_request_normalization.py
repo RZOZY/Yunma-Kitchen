@@ -226,7 +226,7 @@ def test_normalize_gemini_request_does_not_inject_unrequested_default_tools(no_p
 
 
 def test_normalize_gemini_request_thinking_and_reasoning_effort(no_panel_thinking_default):
-    # 1. No thinkingConfig or reasoningEffort -> no thinking_config injected
+    # 1. No explicit thinking level -> LOW for a governed pool
     req_plain = GeminiGenerateContentRequest.model_validate(
         {
             "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
@@ -234,7 +234,7 @@ def test_normalize_gemini_request_thinking_and_reasoning_effort(no_panel_thinkin
         }
     )
     norm_plain = normalize_gemini_request(req_plain, "models/gemini-4-neon")
-    assert norm_plain.generation_config_overrides == {"temperature": 0.7}
+    assert norm_plain.generation_config_overrides == {"temperature": 0.7, "thinking_config": [1, None, None, 1]}
 
     # 2. Empty thinkingConfig or includeThoughts=False or thinkingBudget=0 -> never forces HIGH
     for empty_tc in (
@@ -251,7 +251,8 @@ def test_normalize_gemini_request_thinking_and_reasoning_effort(no_panel_thinkin
             }
         )
         norm_tc = normalize_gemini_request(req_tc, "models/gemini-4-neon")
-        assert norm_tc.generation_config_overrides is None
+        off = "thinkingBudget" in empty_tc or "thinkingLevel" in empty_tc
+        assert norm_tc.generation_config_overrides == {"thinking_config": [1, 0] if off else [1, None, None, 1]}
 
     # 3. Positive thinkingBudget -> [1, budget]
     req_budget = GeminiGenerateContentRequest.model_validate(
@@ -282,14 +283,14 @@ def test_normalize_gemini_request_thinking_and_reasoning_effort(no_panel_thinkin
     ("model", "wire_level"),
     [("gemini-4-neon", 6), ("gemini-4-carbon", 3), ("gemini-3.1-pro-preview", 3)],
 )
-def test_xhigh_is_clamped_to_model_thinking_levels(model, wire_level):
+def test_admin_xhigh_is_clamped_to_model_thinking_levels(model, wire_level):
     req = GeminiGenerateContentRequest.model_validate(
         {
             "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
             "generationConfig": {"thinkingConfig": {"thinkingLevel": "XHIGH"}},
         }
     )
-    normalized = normalize_gemini_request(req, f"models/{model}")
+    normalized = normalize_gemini_request(req, f"models/{model}", is_admin=True)
     assert normalized.generation_config_overrides == {"thinking_config": [1, None, None, wire_level]}
 
 
