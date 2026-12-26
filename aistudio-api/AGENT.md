@@ -18,6 +18,8 @@
 
 `aistudio-api` 是雲猫小锅饭的无头内部引擎，提供 Gemini（`/v1beta/...`）和 OpenAI 兼容接口（`/v1/...`）。
 
+- **无头部署**　引擎已移除 `web/`、`static/` 和交互式文档 `/docs`。访问根路径 `/`、`/docs` 或已退役的 HTML 页面时，引擎返回 JSON 格式的 `HTTP 404`。用户门户和管理控制台由网关提供。
+- **生成总期限**　流式生成默认限时 `600` 秒，可通过 `AISTUDIO_STREAM_TIMEOUT_SEC` 调整。非流式生成限时 `180` 秒。
 - **Gemini 协议实现**：保留 Gemini 原生 `/v1beta/...` 接口（包含 thinking、multimodal、image-generation、function calling 等）与独立的 `/v1/...` 兼容路由。
 - **无浏览器 WAA 签名架构**：通过本地 `waa-signer` 子进程（嵌入式 SpiderMonkey 152 + Firefox 152 DOM 宿主）经 `stdin`/`stdout` 多路复用 NDJSON IPC 生成 `!proof` 令牌，配合 `httpx` HTTP/2 异步连接池直连 Google AI Studio。
 - **代码即事实标准（Code as Ground Truth）**：以通过测试验证的代码为准。当文档与代码逻辑不一致时，以代码为准并同步更新文档。
@@ -162,9 +164,10 @@ bash start.sh
 > 1. **原子化文件写入**：所有 JSON 状态文件（`registry.json`、`auth.json`、`meta.json`、`stats.json`、`rotator_state.json`）必须使用 `common.atomic_write_json`（写入临时文件后通过 `Path.replace` 替换），防止并发写入截断。
 > 2. **内存会话切换**：切换账号时，`GatewaySession` 直接加载目标账号的 Cookie 与 `auth_user` / `tier` 元数据并更新 `SessionContext`。
 > 3. **单请求独立快照签名**：每次请求根据 `contents` 计算 SHA-256 摘要，并调用 `WaaSigner` 生成新的一次性 `!` 前缀证明令牌，不跨请求复用。
-> 4. **403 阶梯自愈与代际隔离**：遇到 `The caller does not have permission` (403) 时，由 `Auth403RetryManager` 执行 5 级重试（第 1~2 次原地重放，第 3~4 次尝试 `RotateCookies` 轮换并 `forceRecreate` 冷重建 Worker 后重签，第 5 次切号故障转移），同时累加 `auth_errors`（调度惩罚权重 +200）。所有异步重试、轮换与写回操作均校验 `cookie_id` 代际（过期请求抛出 `StaleSessionError`），防止旧结果覆盖新导入凭据。
-> 5. **Cookie 过滤与轮换**：导入 Cookie 时通过 `DISCARDABLE_IMPORT_COOKIE_NAMES` 过滤遥测/设备绑定项（`OSID`、`__Secure-OSID`、`_ga`、`_gid`、`NID`、`AEC` 等）与非白名单 `__Host-*` 项；保留 `SIDCC`、`__Secure-1PSIDCC`、`__Secure-3PSIDCC`、`__Secure-1PSIDTS`、`__Secure-3PSIDTS` 等滚动会话凭据并每 7 分钟通过 `RotateCookies` 续期同步至同源兄弟账号；向上游发请求时通过 `MINIMAL_COOKIE_WHITELIST` 仅携带核心认证项。
-> 6. **接口路由与缓存控制**：账号管理接口位于 `/api/accounts`（兼容 `/accounts`），保留 `Vary: Accept` 与 `Cache-Control: no-store`。对 `/accounts` 的 HTML 请求先鉴权，通过后返回 JSON 404。
+> 4. **认证重试与代际隔离**　对可重试的 `HTTP 403` 认证错误，`api_service_gemini.py` 设置 `AUTH_403_MAX_RETRIES = 1`。尚未输出数据时，`Auth403RetryManager` 丢弃被拒的证明，重建签名器并重新签名，最多重试 `1` 次。若认证仍失败，`account_orchestrator.py` 在 `_switch_lock` 保护下校验凭据代际并协调故障转移。签名期间若请求快照的 `cookie_id` 已过期，签名层抛出 `StaleSessionError`。已输出数据的请求不得重放。
+> 5. **Cookie 导入与域隔离**　`cookie_parser.py` 将 `OSID` 和 `__Secure-OSID` 归入 `AISTUDIO_HOST_ONLY_COOKIES`，导入时按域保留，供 `aistudio.google.com` 页面和 WAA 签名使用。导入时丢弃 `DISCARDABLE_IMPORT_COOKIE_NAMES` 中的 `_ga`、`_gid`、`NID`、`AEC` 等项及未获准的 `__Host-*` 项。常规上游 RPC 只发送 `MINIMAL_COOKIE_WHITELIST` 中的凭据。
+> 6. **接口路由与缓存控制**　账号管理接口位于 `/api/accounts`（兼容 `/accounts`），保留 `Vary: Accept` 与 `Cache-Control: no-store`。对 `GET /accounts` 和 `GET /accounts/`，引擎先鉴权。鉴权通过后，若 `Accept` 包含 `text/html` 且不含 `application/json`，则返回 JSON 格式的 `HTTP 404`。
+> 7. **生成期限与中断用量**　流式生成的总期限默认是 `600` 秒，可通过 `AISTUDIO_STREAM_TIMEOUT_SEC` 调整。各次重试共用同一截止时间，收到新数据块不会重置计时。非流式生成的总期限是 `180` 秒。上游请求发出后，若请求超时、被取消或遇到断流等传输错误，引擎可能记录 `partial_usage`，供审计和对账。实际扣票以网关结算结果为准。
 
 ## 5. 代码结构索引
 

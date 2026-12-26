@@ -26,6 +26,7 @@
 | 推理客户端 | 网关 `/v1/models`、`/v1/chat/completions` | 携带个人密钥，模型 ID 取自网关返回的 `pg-*` 目录 |
 | 网关推理服务 | 引擎 `/v1/*`、`/v1beta/*` | 使用 `GATEWAY_UPSTREAM_API_KEY`，与管理凭据分开配置 |
 | 网关管理服务 | 引擎 `/auth/check`、`/stats`、`/rotation/*`、`/api/accounts*` 等 | `GATEWAY_UPSTREAM_ADMIN_PASSWORD` 与引擎的 `AISTUDIO_WEB_PASSWORD` 对应 |
+| 网关内部转发 | 引擎身份签名校验 | 网关与引擎须配置相同的 `EGG_INTERNAL_RELAY_SECRET`，建议使用独立于管理密码的密钥，仅在服务端注入 |
 
 ### 2.1 模型与流式请求
 
@@ -49,18 +50,14 @@
     ]
   }
   ```
-- **路由与隔离约束**：
-  1. 在 `chat_completions` 中解析 `real_model, mode = split_model_alias(raw_model)` 后、**执行 `Depends(get_client)` 与 `openai_to_gemini_request()` 之前**先匹配独立上游（按最长 `prefix` 匹配）。
-  2. 命中独立上游后：
-     - 调用 `request_log.set_request_account(f"upstream:{id}", f"{name}独立上游", tier=...)`，防止日志中间件回退显示本地 Cookie 账号名；
-     - **禁止强制走 Google AI Studio 专用住宅代理（`settings.proxy_url`）**，避免第三方上游超时/降速；
-     - 在引擎内完成模型别名与上游前缀解析，客户端始终使用网关目录中的模型 ID。
-     - 使用按 `(event_loop, upstream_id)` 隔离的 `asyncio.Semaphore(max_concurrency)`：**流式请求必须在 `StreamingResponse` 生成器 `finally:` 中释放信号量**（不可在建连时释放）。
+- **路由** `routes_openai.py` 的 `chat_completions` 先用 `split_model_alias(raw_model)` 解析别名，再由 `moon_upstream.match_upstream(real_model)` 在已启用的上游中按最长非空 `prefix` 匹配。命中后直接进入独立转发，跳过 `openai_to_gemini_request()`。
+- **隔离** 客户端沿用网关目录中的模型 ID。引擎校验调用权限、去除路由前缀，按独立上游的代理配置转发。日志归属为 `upstream:{id}`，不计入本地 Cookie 账号。
+- **并发** `moon_upstream.py` 按 `(event_loop, upstream_id)` 隔离 `asyncio.Semaphore`，上限由 `max_concurrency` 控制。流式请求从获取许可到流结束全程占用名额。正常结束、客户端断开或转发异常时，`finally` 调用 `_cleanup()` 释放信号量。
 - **管理与观测** 由管理员在 `/admin/zy` 完成。引擎管理凭据只保存在服务端。
 
 ---
 
-## 3. 分机部署可选的内网组网与端口转发（Windows ↔ 云节点）
+## 3. 分机部署可选的内网组网与端口转发（Windows 与云节点）
 
 1. **Windows 侧安装并无界面常驻 Tailscale**：
    ```powershell
@@ -173,12 +170,19 @@ ingress:
 
 ## 5. Linux 服务启动与托管
 
-在项目根目录执行 `bash scripts/linux/run_stack.sh start`，随后执行 `bash scripts/linux/run_stack.sh status` 查看状态。需要开机启动时，参阅 `scripts/linux/install_systemd_units.sh`。单机安装与容器部署步骤见[部署与管理手册](DEPLOY_AND_ADMIN_GUIDE.md)。
+**`scripts/linux/run_stack.sh` 仅适用于单机回环部署。** 脚本会启动本机引擎，并将 `GATEWAY_UPSTREAM` 覆盖为 `http://127.0.0.1:$AISTUDIO_PORT`，默认地址为 `http://127.0.0.1:8080`。
+
+- **单机** 在项目根目录执行 `bash scripts/linux/run_stack.sh start`，再用 `bash scripts/linux/run_stack.sh status` 查看状态。开机启动参阅 `scripts/linux/install_systemd_units.sh`。
+- **分机** 分别托管引擎与网关。按第 4.2 节设置私网 `GATEWAY_UPSTREAM`，单独启动网关进程，勿用 `run_stack.sh` 启动网关。
+
+单机安装与容器部署步骤见[部署与管理手册](DEPLOY_AND_ADMIN_GUIDE.md)。
 
 ## 6. 自动化验收检查清单
 
-1. **引擎** 在引擎主机请求 `GET http://127.0.0.1:8080/health`，应返回 `200` 和 JSON。带 `Accept: text/html` 请求根路径、`/requests` 和 `/assets/app.js`，应返回 `404` 和 JSON。
-2. **网关** 请求 `GET http://127.0.0.1:3001/healthz`，应返回 `200`。分机部署时另从网关节点验证私网引擎的 `/health`。
-3. **门户隔离** 用户域名的 `/portal` 应能打开。未登录访问该域名的 `/login`、`/admin/zy` 应返回 `404`。通过管理域名登录后，应能访问 `/admin/zy`。
-4. **引擎状态** 携带有效管理员会话请求 `GET /__gateway/upstream/status`，检查 `reachable` 是否为 `true`，并核对账号总数、可用账号数和鉴权结果。仅收到 HTTP `200` 不能证明引擎可用。
+1. **健康检查** 在各自主机请求 `GET http://127.0.0.1:8080/health` 和 `GET http://127.0.0.1:3001/healthz`，均应返回 `HTTP 200`。检查引擎的 JSON 响应。分机部署时另从网关节点验证私网引擎的 `/health`。
+2. **退役路径** 在对应主机带 `Accept: text/html` 逐项发送 `GET`，不跟随重定向。以下五处均须直接返回 `HTTP 404`。
+   - 引擎 `http://127.0.0.1:8080/`、`http://127.0.0.1:8080/requests`、`http://127.0.0.1:8080/static/index.html`
+   - 网关 `http://127.0.0.1:3001/upstream`、`http://127.0.0.1:3001/upstream/`
+3. **门户隔离** 用户域名的 `/portal` 应能打开。未登录访问该域名的 `/login`、`/admin/zy` 应返回 `HTTP 404`。通过管理域名登录后，应能访问 `/admin/zy`。
+4. **引擎状态** 携带有效管理员会话请求 `GET /__gateway/upstream/status`，检查 `reachable` 是否为 `true`，并核对账号总数、可用账号数和鉴权结果。仅收到 `HTTP 200` 不能证明引擎可用。
 5. **推理** 使用有额度的测试密钥请求网关 `GET /v1/models`。选择返回的 `pg-*` 模型，向 `POST /v1/chat/completions` 发送短消息，核对正文、调用记录和额度变化。启用独立上游时，另核对请求归属和 `max_concurrency` 限制。

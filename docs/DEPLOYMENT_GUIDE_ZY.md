@@ -4,7 +4,7 @@
 
 ## 1. 安装并保留恢复入口
 
-准备一台至少 1 GB 内存的 amd64 或 arm64 主机、可用的私网 SSH 和带外控制台。以下假设仓库已放在 `/opt/Yunma-Kitchen`，由同一服务用户管理。先确认目录中没有待迁移的旧库。以有权限的账号安装系统依赖，再以服务用户执行项目脚本。
+准备一台至少 `1 GB` 内存的 `amd64` 或 `arm64` 主机、可用的私网 SSH 和带外控制台。以下假设仓库已放在 `/opt/Yunma-Kitchen`，由同一服务用户管理。先确认目录中没有待迁移的旧库。以有权限的账号安装系统依赖，再以服务用户执行项目脚本。
 
 ```bash
 sudo apt-get update
@@ -39,7 +39,8 @@ DISCORD_REDIRECT_URI=https://charity.example.org/auth/discord/callback
 UA_FILTER_MODE=audit
 ```
 
-- 新站用密码管理器生成三份独立的 32 字节随机值，分别保存为 `GATEWAY_ADMIN_SECRET`、`GATEWAY_PORTAL_SECRET`、`GATEWAY_PEER_SECRET`。单机留空 `GATEWAY_PEER_URL`。迁机沿用原密钥。
+- 新站用密码管理器生成三份独立的 `32` 字节随机值，分别保存为 `GATEWAY_ADMIN_SECRET`、`GATEWAY_PORTAL_SECRET`、`GATEWAY_PEER_SECRET`。单机留空 `GATEWAY_PEER_URL`。迁机沿用原密钥。
+- 按[部署与管理手册](DEPLOY_AND_ADMIN_GUIDE.md)核对引擎管理密码和推理密钥，另设网关与引擎共享的 `EGG_INTERNAL_RELAY_SECRET`。
 - 在 Discord 应用中登记以下两个完整回调。填写 `DISCORD_CLIENT_ID`、`DISCORD_CLIENT_SECRET`、`DISCORD_ALLOWED_GUILD_IDS` 和 `DISCORD_GUILD_NAME`。多个 Guild ID 用逗号分隔。按社区规则填写 `DISCORD_REQUIRED_ROLE_IDS` 与 `DISCORD_BLOCKED_ROLE_IDS`。
   - 成员登录用 `https://charity.example.org/auth/discord/callback`，授权范围为 `identify guilds.members.read`。
   - 管理员登录用 `https://admin.charity.example.org/auth/discord/admin-callback`，授权范围为 `identify`。
@@ -78,31 +79,32 @@ curl -sS -o /dev/null -w '%{http_code}\n' https://admin.charity.example.org/logi
 
 主域依次应为 `200 / 401 / 404 / 404`，管理域登录页应为 `200`。若额外配置了边缘访问控制，先通过该层认证。再验证成员能授权、非成员无法领取密钥。域名迁移后核对「站点设置」中已保存的固定地址，旧值可能仍然生效。
 
-## 4. 十个平级后台页
+## 4. 管理后台的九项主侧栏
 
 | 入口 | 日常操作 |
 | --- | --- |
 | 账号蓄池 | 在「模型额度」查看各模型余量，在「账号」录入、停用、核对档位 |
-| 用户密钥 | 核对密钥状态、用户档位与有效期，按需重置 |
-| 模型配额 | 设置 Free、Pro、Ultra 配额上限，调整四锅池量、申请范围和摇号窗口 |
-| 站点设置 | 核对公告、公开地址、Discord 社区与身份组、饭票续期周期 |
+| 用户管理 | 核对成员与密钥状态，打开「身份组」弹窗设置等级线及四种状态（`ranked`、`whitelist`、`cosmetic`、`blocked`） |
+| 模型配额 | 设置 `Free`、`Pro`、`Ultra` 配额上限，调整四锅池量、申请范围和摇号窗口 |
+| 站点设置 | 核对公告和公开地址，在「用户站点登录页面展示内容」配置登录大门页 |
 | FLClash | 管理出站订阅、策略组、全节点测速和服务探测 |
 | VPS监控 | 查看七天趋势、组件日志、主备状态，执行「设为主站」 |
 | 调用日志 | 按时间、模型、状态码和耗时定位异常 |
-| 用户审计 | 核查用户行为、摇号记录与申诉工单，记录处理理由 |
-| 风险黑名单 | 审核可疑 UA、封禁原因和解封申请，复核误判 |
+| 用户审计 | 「申诉工单」处理申诉，「违规调控」复核处罚或解封，「预设禁入」按数字 Discord ID 添加或移除禁入记录 |
 | 管理员后台 | 管理密码、Discord 绑定、Passkey、TOTP 和会话 |
 
 ## 5. 首次开锅与日常维护
 
 1. **先通出口。** 在「FLClash」导入合规 Clash YAML，执行全节点并发测速，选定出口后检查 Gemini、Claude、ChatGPT、Discord、Google 五项服务。确认代理和控制口仍仅本机可达。
 2. **再录账号。** 在管理员自己的 Windows 电脑访问「账号蓄池 → 本地抓号」，下载并运行 `.bat`。在洁净临时 Chrome / Edge 沙盒中登录获授权的账号。每次确认入库后按回车继续，单次下载可在两小时内多号连抓。用完立即删除脚本。手动录入可选「导入 Cookie」，核对目标账号后开始探测。不要把 Cookie 发给他人，也不要在小内存 VPS 上运行浏览器。
-3. **按余量开锅。** 先用一个测试成员完成一次小额调用，在日志和配额页核对扣减。全站配额日统一按北京时间 **16:00**（`Asia/Shanghai`）重置，以页面倒计时为准。四锅模板默认按北京时间 `16:00、20:00、00:00、10:00` 开窗。查看「博弈」实时竞技场和结算结果后再逐步放量。
+3. **按余量开锅。** 用测试成员完成一次小额调用，在「调用日志」和「模型配额」核对扣减。核对「博弈」中的结算结果后再逐步放量。
+   - **配额日**按美国太平洋时间 `00:00`（`America/Los_Angeles`）重置。美国实行夏令时期间为北京时间 `15:00`，标准时期间为北京时间 `16:00`。
+   - **摇号窗口**按北京时间（`Asia/Shanghai`）排定，默认 `16:00`、`20:00`、`00:00`、`10:00` 开放报名。
 4. **维护进程。** 修改环境后用 `bash scripts/linux/run_stack.sh restart`，停机用 `bash scripts/linux/run_stack.sh stop`。重启主机后确认已执行 `start`。排错先查 `status` 与 `data/logs/watchdog.log`，只分享脱敏片段。
 
 ## 6. 增加热备与切主
 
-两端使用相同代码版本、同一公网隧道令牌、三把按用途对应相同的密钥。另建两条独立同步隧道，各回源到所在机器的 `http://127.0.0.1:3001`，只匹配 `^/__zy/peer/.*`，允许 GET 和 POST，其他路径返回 404。保持系统时钟同步。
+两端使用相同代码版本、同一公网隧道令牌，管理员会话、门户和主备同步的三把密钥按用途对应一致。另建两条独立同步隧道，各回源到所在机器的 `http://127.0.0.1:3001`，只匹配 `^/__zy/peer/.*`，允许 `GET` 和 `POST`，其他路径返回 `HTTP 404`。保持系统时钟同步。
 
 | 配置 | A 机 | B 机 |
 | --- | --- | --- |
@@ -116,7 +118,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' https://admin.charity.example.org/logi
 
 先让 A 初始化历史用量分片，再启动空库 B 拉取。两端同步隧道指标均为 `127.0.0.1:20242`。在「VPS监控」核对两端最近同步时间、节点身份、账号和配额。已保存的切主记录优先于环境默认值。正常时备机公网隧道待命，同步隧道保持在线。
 
-手动切换时先点击目标节点「设为主站」，验证新连接承流、旧端待命后再维护旧机。主站失联时备机连续三次健康检查失败后接管，通常约 30 秒，公网恢复还取决于隧道建连。详见[演练与滚动发布步骤](AGENT_BUILD_AND_OPS_GUIDE.md)。
+手动切换时先点击目标节点「设为主站」，验证新连接承流、旧端待命后再维护旧机。主站失联时备机连续 `3` 次健康检查失败后接管，通常约 `30` 秒，公网恢复还取决于隧道建连。详见[演练与滚动发布步骤](AGENT_BUILD_AND_OPS_GUIDE.md)。
 
 ## 7. 无损迁机与失败回退
 
