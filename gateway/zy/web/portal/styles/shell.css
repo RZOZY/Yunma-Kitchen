@@ -4,7 +4,7 @@
   }
   nav.p-side {
     width: 200px; flex-shrink: 0; background: var(--side); border-right: 1px solid var(--outline-variant, var(--border));
-    padding: 18px 10px 14px; display: flex; flex-direction: column; gap: 6px;
+    padding: 18px 10px 16px; display: flex; flex-direction: column; gap: 6px;
     position: sticky; top: 0; height: 100vh; overflow-y: auto;
   }
   .p-side-brand {
@@ -64,12 +64,31 @@
   .p-nav-dot.err { background: var(--err); }
   .p-side-foot {
     padding-top: 12px; border-top: 1px solid var(--border);
-    display: flex; flex-direction: column; align-items: center; gap: 9px;
+    display: flex; flex-direction: column; align-items: center; gap: 6px;
   }
   .p-side-foot > * { max-width: 100%; }
+  #headerActions { display: flex; align-items: center; justify-content: center; gap: 6px; flex-wrap: wrap; }
+  /* Older boot scripts also inject a logout button beside the user chip. */
+  #headerActions > button[onclick="logoutPortal()"] { display: none; }
+  .p-refresh, .p-logout {
+    display: inline-grid; place-items: center; flex: none; width: 36px; height: 36px;
+    margin: 0; padding: 0; border: 0; border-radius: 50%; cursor: pointer;
+    color: var(--text); background: var(--liquid-sheen), var(--liquid-bg-soft, var(--surface-high));
+  }
+  .p-refresh { border: 1px solid var(--glass-border); }
+  .p-refresh:hover { color: var(--primary-ink); background: var(--primary-soft); }
+  .p-refresh:disabled { opacity: 0.42; cursor: not-allowed; }
+  .p-refresh svg, .p-logout svg {
+    width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.75;
+    stroke-linecap: round; stroke-linejoin: round;
+  }
+  .p-logout { color: var(--err); background: color-mix(in srgb, var(--err) 10%, transparent); }
+  .p-logout:hover { background: color-mix(in srgb, var(--err) 18%, transparent); }
+  .p-logout svg { width: 20px; height: 20px; stroke-width: 2.4; }
+  .p-mob-top .p-refresh, .p-mob-top .p-logout { width: 34px; height: 34px; }
   .p-side-legal {
-    display: flex; align-items: center; justify-content: center; gap: 6px;
-    font-size: 0.7rem; color: var(--muted); opacity: 0.85; padding-top: 2px;
+    display: flex; align-items: center; justify-content: center; gap: 6px; height: 40px;
+    font-size: 0.7rem; color: var(--muted); opacity: 0.85;
   }
   .p-side-legal a { color: inherit; text-decoration: none; white-space: nowrap; }
   .p-side-legal a:hover { color: var(--primary-ink); text-decoration: underline; }

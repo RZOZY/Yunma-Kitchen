@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from .. import db
-from ..token_estimator import GOVERNED, POOL_MIN_BM, pool_prefix, slots_bound, ticket_count, worst_total_tokens
+from ..token_estimator import GOVERNED, pool_prefix, slots_bound, snapshot_benchmark, ticket_count, worst_total_tokens
 
 
 class LeaseMixin:
@@ -33,9 +33,9 @@ class LeaseMixin:
 
     def _reserve_locked(self, conn, res, ts, output_limit, grant, origin):
         row = conn.execute("SELECT payload FROM matrix_snapshots WHERE bucket_id=?", (res.bucket_id,)).fetchone()
-        benchmark = int(db._json_loads(row[0], {}).get("min_benchmark_tokens") or 0) if row else 0
+        benchmark = snapshot_benchmark(db._json_loads(row[0], {})) if row else 0
         if benchmark <= 0 and res.bucket_id in GOVERNED:
-            benchmark = POOL_MIN_BM[pool_prefix(res.bucket_id)]
+            benchmark = self.pool_min_benchmarks(conn)[pool_prefix(res.bucket_id)]
         admin = grant is None
         tokens = ((5*res.est_input_tokens + 3)//4 + max(output_limit, 131072) if admin
                   else worst_total_tokens(res.est_input_tokens, output_limit))
@@ -79,8 +79,8 @@ class LeaseMixin:
         cost = reserved if locked else debit
         # Late settlement must leave the replacement generation's balance untouched.
         credit = cost if old else 0
-        refund = debit if not old and (g["status"] in ("released", "returned")
-                                       or g["status"].startswith("revoked_")) else 0
+        refund = cost if not old and (g["status"] in ("released", "returned")
+                                      or g["status"].startswith("revoked_")) else 0
         conn.execute("""UPDATE quota_grants SET used_valid=used_valid+?, calls_valid=calls_valid+?,
             granted_quota=granted_quota+?, gen_used_offset=gen_used_offset+?,
             orphaned_locked_quota=orphaned_locked_quota+?,
@@ -105,10 +105,6 @@ class LeaseMixin:
                 success_count=success_count+excluded.success_count, error_count=error_count+excluded.error_count,
                 updated_at=excluded.updated_at""", (subject, day, bid, int(success), int(not success), now))
             self.peer.bump(conn, "daily_usage", f"{subject}|{day}|{bid}", now, a=int(success), b=int(not success))
-        if success:
-            conn.execute("UPDATE api_keys SET total_used=total_used+1,updated_at=COALESCE(?,updated_at) WHERE key_id=?",
-                         (None if self.peer.enabled else now, lease["key_id"]))
-            self.peer.bump(conn, "api_key_used", lease["key_id"], now)
 
     def _transition_locked(self, conn, lease_id, state, *, forwarded=False, total_tokens=0, record_error=False):
         if state not in ("committed", "released", "orphaned_locked"):
@@ -129,8 +125,12 @@ class LeaseMixin:
         cost = lease["reserve_cost"] if state == "orphaned_locked" else actual_cost
         conn.execute("UPDATE quota_grant_leases SET actual_cost=?,cost=? WHERE lease_id=?",
                      (actual_cost, cost, lease_id))
+        if state == "committed":
+            conn.execute("UPDATE api_keys SET total_used=total_used+1,updated_at=COALESCE(?,updated_at) WHERE key_id=?",
+                         (None if self.peer.enabled else now, lease["key_id"]))
+            self.peer.bump(conn, "api_key_used", lease["key_id"], now)
         if state == "committed" or record_error:
-            self._record_call_locked(conn, lease, state == "committed", now)
+            self._record_call_locked(conn, lease, success=(state == "committed" and not record_error), now=now)
         if forwarded or total_tokens > 0 or state != "released":
             bound = (slots_bound(total_tokens, lease["benchmark"]) if total_tokens > 0
                      else max(lease["reserve_cost"], lease["est_slots_bound"]))

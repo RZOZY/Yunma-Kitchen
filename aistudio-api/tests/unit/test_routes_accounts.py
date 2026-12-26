@@ -48,16 +48,15 @@ def _client() -> httpx.AsyncClient:
 
 
 @pytest.mark.asyncio
-async def test_accounts_html_navigation_headers():
-    """Verify that visiting /accounts as HTML returns the SPA HTML with cache isolation headers."""
+async def test_accounts_html_navigation_returns_json_404():
     async with _client() as client:
         for path in ("/accounts", "/accounts/"):
             resp = await client.get(
                 path, headers={"Accept": "text/html,application/xhtml+xml"}
             )
-            assert resp.status_code == 200
-            assert "<!DOCTYPE html>" in resp.text
-            assert "text/html" in resp.headers.get("Content-Type", "")
+            assert resp.status_code == 404
+            assert resp.headers["content-type"] == "application/json"
+            assert resp.json() == {"detail": "Not Found"}
             assert "Accept" in resp.headers.get("Vary", "")
             assert "no-store" in resp.headers.get("Cache-Control", "")
 
@@ -166,14 +165,11 @@ async def test_api_accounts_and_legacy_accounts_parity():
 
 @pytest.mark.asyncio
 async def test_issue_5_cache_isolation_regression():
-    """Regression test for Issue #5:
-    Ensure that a client requesting HTML followed by JSON (or vice-versa) receives distinct
-    content types and both responses carry Vary: Accept and Cache-Control: no-store headers.
-    """
+    """An HTML request must not affect the next JSON account listing."""
     async with _client() as client:
         html_resp = await client.get("/accounts", headers={"Accept": "text/html"})
-        assert html_resp.status_code == 200
-        assert "<!DOCTYPE html>" in html_resp.text
+        assert html_resp.status_code == 404
+        assert html_resp.json() == {"detail": "Not Found"}
         assert "Accept" in html_resp.headers.get("Vary", "")
         assert "no-store" in html_resp.headers.get("Cache-Control", "")
 

@@ -59,9 +59,13 @@ function openModal(id) {
   if (box) box.scrollTop = 0;
   syncModalScrollLock();
 }
+/* 关闭即清空的敏感输入，避免成员标识或原因残留在隐藏弹窗 */
+const MODAL_SENSITIVE_INPUTS = { modalGrantDirect: 'gdDiscordId', modalBanReason: 'banReasonInput', modalAdmReason: 'admReasonInput' };
 function closeModal(id) {
   const bg = document.getElementById(id);
   if (bg) bg.classList.remove('open');
+  const input = MODAL_SENSITIVE_INPUTS[id] ? document.getElementById(MODAL_SENSITIVE_INPUTS[id]) : null;
+  if (input) input.value = '';
   syncModalScrollLock();
 }
 document.addEventListener('keydown', e => {
@@ -71,7 +75,7 @@ document.addEventListener('keydown', e => {
     if (top) {
       if (top.id === 'modalStepUp') cancelStepUp();
       else if (top.id === 'modalAdmReason' && typeof admReasonDone === 'function') admReasonDone(false);
-      else { top.classList.remove('open'); syncModalScrollLock(); }
+      else closeModal(top.id);
     }
   }
 });
@@ -156,6 +160,13 @@ function startFlPoll() {
 }
 
 /* ---------- Global refresh / save router ---------- */
+/* 用户审计当前子视图：'appeals' | 'penalty' | 'pre_blacklist' */
+let AUDIT_ACTIVE_VIEW = 'appeals';
+function loadAuditActiveView() {
+  if (AUDIT_ACTIVE_VIEW === 'pre_blacklist') return loadPreBlacklist();
+  if (AUDIT_ACTIVE_VIEW === 'penalty') return loadPenaltiesList();
+  return loadAppealsList();
+}
 const ADM_GLOBAL_ACTIONS = {
   accounts: { refresh: () => loadAccountsTab(), save: () => savePoolCapacity() },
   keys: { refresh: () => loadKeysTab(), save: null },
@@ -164,12 +175,15 @@ const ADM_GLOBAL_ACTIONS = {
   mihomo: { refresh: () => loadMihomoTab(false), save: () => saveFcStickyPolicy(false) },
   monitor: { refresh: () => loadMonitorTab(), save: null },
   logs: { refresh: () => loadLogsTab(), save: null },
-  audit: { refresh: () => loadSecurityTab(), save: null },
+  audit: { refresh: () => loadAuditActiveView(), save: null },
   'admin-security': { refresh: () => loadAdminAuthConfig(), save: null },
 };
 const ADM_GLOBAL_BTNS = { refresh: ['admGlobalRefreshBtn', 'admMobRefreshBtn'], save: ['admGlobalSaveBtn', 'admMobSaveBtn'] };
 let ADM_ACTIVE_TAB = 'accounts';
-const ADM_GLOBAL_BUSY = { refresh: false, save: false };
+let ADM_GLOBAL_BUSY = false;
+function admToggleGlobalActions(button) {
+  button.setAttribute('aria-expanded', button.getAttribute('aria-expanded') !== 'true' ? 'true' : 'false');
+}
 function admGlobalBtns(kind) {
   return ADM_GLOBAL_BTNS[kind].map(id => document.getElementById(id)).filter(Boolean);
 }
@@ -177,33 +191,29 @@ function admSyncGlobalActions(tabName) {
   if (tabName && ADM_GLOBAL_ACTIONS[tabName]) ADM_ACTIVE_TAB = tabName;
   const route = ADM_GLOBAL_ACTIONS[ADM_ACTIVE_TAB] || {};
   const canSave = typeof route.save === 'function';
-  admGlobalBtns('save').forEach(b => {
-    const off = !canSave || ADM_GLOBAL_BUSY.save;
-    b.disabled = off;
-    b.setAttribute('aria-disabled', off ? 'true' : 'false');
-    b.title = canSave ? '保存当前页配置' : '当前页无需保存';
-  });
-  admGlobalBtns('refresh').forEach(b => {
-    b.disabled = ADM_GLOBAL_BUSY.refresh;
-    b.setAttribute('aria-disabled', ADM_GLOBAL_BUSY.refresh ? 'true' : 'false');
-  });
+  for (const kind of Object.keys(ADM_GLOBAL_BTNS)) {
+    for (const b of admGlobalBtns(kind)) {
+      b.disabled = ADM_GLOBAL_BUSY || (kind === 'save' && !canSave);
+      b.setAttribute('aria-disabled', String(b.disabled));
+      b.setAttribute('aria-busy', String(ADM_GLOBAL_BUSY));
+      b.classList.toggle('is-busy', ADM_GLOBAL_BUSY);
+      if (kind === 'save') b.title = canSave ? '保存当前页配置' : '当前页无需保存';
+    }
+  }
 }
 async function admRunGlobalAction(kind) {
-  if (ADM_GLOBAL_BUSY[kind]) return;
+  if (ADM_GLOBAL_BUSY) return;
   const tab = ADM_ACTIVE_TAB;
   const fn = (ADM_GLOBAL_ACTIONS[tab] || {})[kind];
   if (typeof fn !== 'function') return;
-  ADM_GLOBAL_BUSY[kind] = true;
-  const btns = admGlobalBtns(kind);
-  btns.forEach(b => { b.classList.add('is-busy'); b.setAttribute('aria-busy', 'true'); });
-  admSyncGlobalActions();
+  ADM_GLOBAL_BUSY = true;
   try {
+    admSyncGlobalActions();
     await fn();
   } catch (e) {
     if (typeof toast === 'function') toast((kind === 'save' ? '保存失败: ' : '刷新失败: ') + ((e && e.message) || e));
   } finally {
-    ADM_GLOBAL_BUSY[kind] = false;
-    btns.forEach(b => { b.classList.remove('is-busy'); b.removeAttribute('aria-busy'); });
+    ADM_GLOBAL_BUSY = false;
     admSyncGlobalActions();
   }
 }
@@ -220,9 +230,106 @@ function admSyncMobGlobalBar() {
 
 const ADM_TABS = ['accounts', 'keys', 'quotas', 'settings', 'mihomo', 'monitor', 'logs', 'audit', 'admin-security'];
 const ADM_LEGACY_TABS = { models: 'quotas', security: 'audit', ops: 'monitor' };
+const ADM_TAB_LOADED = new Map();
+/* 清空未提交的敏感草稿，避免明文 ID 残留在隐藏面板 */
+const ADM_AUDIT_DRAFT_IDS = ['preBlacklistTargetsInput', 'preBlacklistReasonInput'];
+const ADM_SENSITIVE_DRAFT_IDS = ['aasDiscordId', ...ADM_AUDIT_DRAFT_IDS, 'gdDiscordId'];
+function admClearDrafts(ids) {
+  ids.forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.value = '';
+  });
+}
+/* 离开时清空含 15-22 位数字 ID 的搜索条件，普通关键词保留 */
+const ADM_NUMERIC_ID_RE = /\d{15,22}/;
+/* 输入框与已生效的查询分别判断：输入框只在自身含数字 ID 时清空；任一命中都取消待触发回调并重置查询 */
+function admResetNumericSearch(inputId, query, reset) {
+  const input = document.getElementById(inputId);
+  const inputHit = ADM_NUMERIC_ID_RE.test((input && input.value) || '');
+  if (!inputHit && !ADM_NUMERIC_ID_RE.test(query || '')) return;
+  if (inputHit) input.value = '';
+  reset();
+}
+/* 配额页含未保存的排班草稿，切回时只重载抽奖明细，不整页回填 */
+let ADM_LOT_ITEMS_STALE = false;
+function admClearNumericSearchFilters(leavingTab, leavingSubView) {
+  if (leavingTab || leavingSubView) {
+    const preBl = typeof PRE_BL === 'undefined' ? null : PRE_BL;
+    admResetNumericSearch('preBlacklistSearchInput', preBl && preBl.q, () => {
+      if (!preBl) return;
+      preBl.q = '';
+      // 同步重绘，避免切回时搜索框已空而表格仍是旧筛选结果
+      if (preBl.loaded) renderPreBlacklistTable();
+    });
+    const pen = typeof SEC_PEN === 'undefined' ? null : SEC_PEN;
+    admResetNumericSearch('penSearchInput', pen && pen.q, () => {
+      if (typeof onPenSearchInput === 'function' && typeof onPenSearchInput.cancel === 'function') onPenSearchInput.cancel();
+      if (pen) {
+        pen.q = '';
+        pen.page = 1;
+        pen.sel.clear();
+      }
+      // 子视图切换本身会重新加载；跨标签页离开时需标记下次进入重载
+      if (leavingTab) ADM_TAB_LOADED.delete('audit');
+    });
+    const appeal = typeof APPEAL === 'undefined' ? null : APPEAL;
+    admResetNumericSearch('appealSearchInput', appeal && appeal.q, () => {
+      if (typeof onAppealSearchInput === 'function' && typeof onAppealSearchInput.cancel === 'function') onAppealSearchInput.cancel();
+      if (appeal) {
+        appeal.q = '';
+        appeal.page = 1;
+        appeal.sel.clear();
+      }
+      if (leavingTab) ADM_TAB_LOADED.delete('audit');
+    });
+  }
+  if (leavingTab) {
+    const logs = typeof LOGS_STATE === 'undefined' ? null : LOGS_STATE;
+    admResetNumericSearch('logsFilterMember', logs && logs.member, () => {
+      if (logs) {
+        clearTimeout(logs.memberTimer);
+        logs.memberTimer = null;
+        logs.member = '';
+      }
+      // 下次进入日志页时按已清空的条件重新加载
+      ADM_TAB_LOADED.delete('logs');
+    });
+    const du = typeof DU_STATE === 'undefined' ? null : DU_STATE;
+    admResetNumericSearch('duSearchInput', du && du.q, () => {
+      if (typeof _duSearchTimer !== 'undefined') {
+        clearTimeout(_duSearchTimer);
+        _duSearchTimer = null;
+      }
+      if (du) {
+        du.q = '';
+        du.page = 1;
+      }
+      if (typeof duSelectedIds !== 'undefined') duSelectedIds.clear();
+      ADM_TAB_LOADED.delete('keys');
+    });
+    const lot = typeof LOT_ITEMS === 'undefined' ? null : LOT_ITEMS;
+    admResetNumericSearch('lotItemsSearch', lot && lot.q, () => {
+      if (typeof _lotItemsSearchTimer !== 'undefined') {
+        clearTimeout(_lotItemsSearchTimer);
+        _lotItemsSearchTimer = null;
+      }
+      if (lot) {
+        lot.q = '';
+        lot.page = 1;
+        lot.sel.clear();
+      }
+      ADM_LOT_ITEMS_STALE = true;
+    });
+  }
+}
 function showTab(name, btn) {
   name = ADM_LEGACY_TABS[name] || name;
   if (!ADM_TABS.includes(name) || !document.getElementById('tab-' + name)) name = 'accounts';
+  const isTabSwitch = ADM_ACTIVE_TAB && name !== ADM_ACTIVE_TAB;
+  if (isTabSwitch) {
+    admClearDrafts(ADM_SENSITIVE_DRAFT_IDS);
+    admClearNumericSearchFilters(true, false);
+  }
   stopFlPoll();
   stopMonitorPoll();
   document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
@@ -230,30 +337,45 @@ function showTab(name, btn) {
   document.getElementById('tab-' + name).classList.add('active');
   const navBtn = btn || document.getElementById('nav-' + name);
   if (navBtn) navBtn.classList.add('active');
-  if (name === 'accounts') loadAccountsTab();
-  if (name === 'keys') loadKeysTab();
-  if (name === 'quotas') loadModelsTab();
-  if (name === 'settings') loadSettingsTab();
-  if (name === 'mihomo') { loadMihomoTab(false); startFlPoll(); }
-  if (name === 'monitor') { loadMonitorTab(); startMonitorPoll(); }
-  if (name === 'logs') loadLogsTab();
-  if (name === 'audit') loadSecurityTab();
-  if (name === 'admin-security') loadAdminAuthConfig();
+  // 首次进入才回填表单，切回时保留非敏感草稿。手动刷新仍走全局路由。
+  if (!ADM_TAB_LOADED.has(name)) {
+    ADM_TAB_LOADED.set(name, true);
+    if (name === 'quotas') loadModelsTab();
+    else ADM_GLOBAL_ACTIONS[name].refresh();
+  } else if (name === 'quotas' && ADM_LOT_ITEMS_STALE) {
+    loadLotteryItems(1);
+  }
+  if (name === 'quotas') ADM_LOT_ITEMS_STALE = false;
+  if (name === 'mihomo') startFlPoll();
+  if (name === 'monitor') startMonitorPoll();
   syncAdmMobNav(name);
   admSyncGlobalActions(name);
   admSyncMobGlobalBar();
 }
 function setAuditView(view) {
-  const penalty = view === 'penalty';
-  const a = document.getElementById('auditSegAppeals');
-  const b = document.getElementById('auditSegPenalty');
-  if (a) { a.classList.toggle('active', !penalty); a.setAttribute('aria-selected', penalty ? 'false' : 'true'); }
-  if (b) { b.classList.toggle('active', penalty); b.setAttribute('aria-selected', penalty ? 'true' : 'false'); }
-  const va = document.getElementById('auditAppealsView');
-  const vb = document.getElementById('auditPenaltyView');
-  if (va) va.classList.toggle('hidden', penalty);
-  if (vb) vb.classList.toggle('hidden', !penalty);
-  if (penalty) loadSecurityTab(); else loadAppealsList();
+  const targetView = view === 'penalty' || view === 'pre_blacklist' ? view : 'appeals';
+  const isViewSwitch = targetView !== AUDIT_ACTIVE_VIEW;
+  if (isViewSwitch) {
+    admClearDrafts(ADM_AUDIT_DRAFT_IDS);
+    admClearNumericSearchFilters(false, true);
+  }
+  AUDIT_ACTIVE_VIEW = targetView;
+  [
+    ['appeals', 'auditSegAppeals', 'auditAppealsView'],
+    ['penalty', 'auditSegPenalty', 'auditPenaltyView'],
+    ['pre_blacklist', 'auditSegPreBlacklist', 'auditPreBlacklistView'],
+  ].forEach(([key, segId, viewId]) => {
+    const on = key === AUDIT_ACTIVE_VIEW;
+    const seg = document.getElementById(segId);
+    const panel = document.getElementById(viewId);
+    if (seg) { seg.classList.toggle('active', on); seg.setAttribute('aria-selected', on ? 'true' : 'false'); }
+    if (panel) panel.classList.toggle('hidden', !on);
+  });
+  loadAuditActiveView();
+}
+function openPreBlacklistView() {
+  showTab('audit', document.getElementById('nav-audit'));
+  setAuditView('pre_blacklist');
 }
 
 /* ---------- Mobile portrait shell ---------- */
@@ -678,7 +800,9 @@ function renderAdminAuth(cfg) {
       : (cfg.has_custom_password ? '修改密码属于高危操作，提交时可能需要完成二次验证。' : '当前使用部署时的初始密码，建议尽快设置自定义密码。');
   }
 
-  const adminUname = cfg.admin_discord_username || cfg.admin_username || '';
+  const rawAdminUname = String(cfg.admin_discord_username || cfg.admin_username || '');
+  /* 用户名字段若含 15-22 位数字 ID，则视为空，避免泄露 */
+  const adminUname = /\d{15,22}/.test(rawAdminUname) ? '' : rawAdminUname;
   const adminHandle = adminUname ? (adminUname.startsWith('@') ? adminUname : '@' + adminUname) : '';
   const dEl = document.getElementById('aasDiscordStatus');
   if (dEl) {
@@ -763,6 +887,7 @@ async function postAdminDiscord(id, okMsg) {
 }
 function saveAdminDiscord() {
   const id = String(document.getElementById('aasDiscordId').value || '').trim();
+  document.getElementById('aasDiscordId').value = '';
   if (!id) { toast('请输入要绑定的目标成员（@username 或 Discord 数字 ID）'); return; }
   postAdminDiscord(id, '管理员 Discord 绑定已保存');
 }
@@ -772,6 +897,33 @@ function unbindAdminDiscord() {
 }
 
 let ADMIN_TOTP_SECRET = '';
+/* 仅接受纯 SVG 二维码：DOM 解析后按标签与属性白名单严格校验，任一不符即整体拒绝 */
+const TOTP_QR_TAGS = new Set(['svg', 'rect', 'path', 'g']);
+const TOTP_QR_ATTRS = new Set(['viewbox', 'xmlns', 'shape-rendering', 'width', 'height', 'fill', 'd', 'x', 'y']);
+function isSafeTotpQrDoc(doc) {
+  if (doc.querySelector('parsererror') || doc.documentElement.nodeName.toLowerCase() !== 'svg') return false;
+  const all = [doc.documentElement, ...doc.querySelectorAll('*')];
+  for (const el of all) {
+    if (!TOTP_QR_TAGS.has(el.nodeName.toLowerCase())) return false;
+    for (const attr of el.attributes) {
+      if (!TOTP_QR_ATTRS.has(attr.name.toLowerCase()) || attr.value.toLowerCase().includes('javascript:')) return false;
+    }
+  }
+  return true;
+}
+function renderSafeTotpQr(container, rawSvg) {
+  container.innerHTML = '';
+  if (typeof rawSvg !== 'string' || !rawSvg) {
+    container.innerHTML = '<span class="aas-note">未返回二维码</span>';
+    return;
+  }
+  const doc = new DOMParser().parseFromString(rawSvg, 'image/svg+xml');
+  if (!isSafeTotpQrDoc(doc)) {
+    container.innerHTML = '<span class="aas-note">未返回二维码</span>';
+    return;
+  }
+  container.appendChild(document.importNode(doc.documentElement, true));
+}
 async function setupAdminTotp() {
   const btn = document.getElementById('aasTotpSetupBtn');
   btn.disabled = true;
@@ -780,11 +932,12 @@ async function setupAdminTotp() {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
     });
     ADMIN_TOTP_SECRET = j.secret || '';
-    document.getElementById('aasTotpQr').innerHTML = j.qr_svg || '<span class="aas-note">未返回二维码</span>';
+    renderSafeTotpQr(document.getElementById('aasTotpQr'), j.qr_svg);
     document.getElementById('aasTotpSecret').textContent = ADMIN_TOTP_SECRET || '--';
     const link = document.getElementById('aasTotpUri');
-    link.href = j.otpauth_uri || '#';
-    link.classList.toggle('hidden', !j.otpauth_uri);
+    const otpUri = typeof j.otpauth_uri === 'string' && j.otpauth_uri.startsWith('otpauth://') ? j.otpauth_uri : '';
+    link.href = otpUri || '#';
+    link.classList.toggle('hidden', !otpUri);
     document.getElementById('aasTotpCode').value = '';
     document.getElementById('aasTotpSetup').classList.remove('hidden');
     setTimeout(() => document.getElementById('aasTotpCode').focus(), 80);

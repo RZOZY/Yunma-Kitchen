@@ -6,10 +6,14 @@ from typing import Any
 from .. import db
 from ..identity import identity, matches
 from ..ua_security import UAVerdict
-from .standing import PermanentBanError, StandingMixin, WEEK
+from .standing import PermanentBanError, PreBlacklistError, StandingMixin, WEEK
 
 
 DESTROYED_KEY_PREVIEW = "已销毁（空窗保护中）"
+
+
+class RoleGateConflict(ValueError):
+    """The administrator edited an older revision of the role gate."""
 
 
 def is_destroyed_key_value(val: str | None) -> bool:
@@ -54,6 +58,7 @@ class UsersKeysMixin(StandingMixin):
         raw = conn.execute("SELECT value FROM system_settings WHERE key='discord_role_gate_json'").fetchone()
         gate = db.json.loads(raw[0])
         gate.setdefault("require_gate", False)
+        gate.setdefault("pre_ranked_access", {})
         return gate
 
     def role_gate(self):
@@ -92,10 +97,41 @@ class UsersKeysMixin(StandingMixin):
             AND discord_id<>COALESCE((SELECT TRIM(value) FROM system_settings WHERE key='admin_discord_id'),'')""",
                             (db.time.time(),)).fetchall()
 
+    @staticmethod
+    def _updated_role_gate(current, changes):
+        gate = current.copy()
+        for key in ("roles", "min_ranked_priority", "require_gate"):
+            if key in changes:
+                gate[key] = changes[key]
+        was_ranked = current["min_ranked_priority"] is not None
+        previous = {r["role_id"]: r["access"] for r in current["roles"]}
+        snapshot = dict(current["pre_ranked_access"])
+        if gate["min_ranked_priority"] is not None:
+            if not was_ranked or not snapshot:
+                snapshot = {rid: "whitelist" if access == "whitelist" else "cosmetic"
+                            for rid, access in previous.items() if access != "blocked"}
+            for role in gate["roles"]:
+                if role["access"] != "blocked":
+                    snapshot.setdefault(role["role_id"], "cosmetic")
+            gate["pre_ranked_access"] = snapshot
+        elif was_ranked:
+            restored = []
+            for role in gate["roles"]:
+                rid = role["role_id"]
+                if role["access"] == "blocked" or previous.get(rid) == "blocked":
+                    access = "blocked"
+                else:
+                    # Older ranked configurations may predate snapshots.
+                    fallback = "whitelist" if role["access"] == "whitelist" else "cosmetic"
+                    access = snapshot.get(rid, fallback)
+                restored.append({**role, "access": access})
+            gate.update(roles=restored, pre_ranked_access={})
+        return gate
+
     def preview_role_gate(self, changes):
         with self._lock, db.closing(self._connect()) as conn, conn:
             conn.execute("BEGIN")
-            gate = {**self._role_gate_locked(conn), **changes}
+            gate = self._updated_role_gate(self._role_gate_locked(conn), changes)
             members = self._gate_members_locked(conn)
         return dict(total_active_users=len(members),
                     local_non_compliant_count=sum(bool(self.evaluate_role_gate(
@@ -107,7 +143,17 @@ class UsersKeysMixin(StandingMixin):
         with self._lock, db.closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             current = self._role_gate_locked(conn)
-            gate = {**current, **changes, "version": current["version"] + 1}
+            if "expected_version" in changes:
+                if type(changes["expected_version"]) is not int:
+                    raise ValueError("expected_version 必须为整数")
+                if changes["expected_version"] != current["version"]:
+                    raise RoleGateConflict("版本冲突，请刷新后重试")
+            gate = self._updated_role_gate(current, changes)
+            if (current["min_ranked_priority"] is not None and gate["min_ranked_priority"] is None
+                    and changes.get("allow_open_gate") is not True
+                    and not any(r["access"] == "whitelist" for r in gate["roles"])):
+                raise ValueError("关闭准入线将导致门禁完全开放，请勾选确认或保留至少一个白名单身份组")
+            gate["version"] = current["version"] + 1
             conn.execute("""UPDATE system_settings SET value=?,updated_at=?
                 WHERE key='discord_role_gate_json'""", (db._json_dumps(gate), db.time.time()))
             members = self._gate_members_locked(conn) if evict else []
@@ -274,6 +320,8 @@ class UsersKeysMixin(StandingMixin):
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                if self.is_pre_blacklisted_locked(conn, did, username):
+                    raise PreBlacklistError()
                 ledger = conn.execute("SELECT * FROM user_standing_ledger WHERE discord_id=?", (did,)).fetchone()
                 standing = dict(ledger) if ledger else {}
                 if standing.get("permanent_banned") or standing.get("ban_count", 0) >= 3:
@@ -599,6 +647,8 @@ class UsersKeysMixin(StandingMixin):
         kid = db.compute_key_id(value)
         with self._lock, db.closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
+            if self.is_pre_blacklisted_locked(conn, did):
+                raise PreBlacklistError()
             row = conn.execute(
                 "SELECT id, key_id FROM api_keys WHERE owner_type='discord' AND discord_id=? ORDER BY id LIMIT 1",
                 (did,),
@@ -674,7 +724,8 @@ class UsersKeysMixin(StandingMixin):
                       page=1, page_size=100):
         page, page_size = max(1, page), min(500, max(1, page_size))
 
-        roles = self.primary_roles()
+        gate = self.role_gate()
+        roles = gate["roles"]
         q, role_id = q.strip().casefold(), role_id.strip()
         counts = CountsDict(all=0, normal=0, risk=0, banned=0, frozen=0, expired=0)
         users = []
@@ -741,6 +792,7 @@ class UsersKeysMixin(StandingMixin):
         counts["total_all"] = counts["all"]
         items = users[(page-1)*page_size:page*page_size]
         return dict(buckets=self.list_buckets(), primary_roles=roles, counts=counts, discord_users=items,
+                    min_ranked_priority=gate["min_ranked_priority"],
                     items=items, pagination=dict(page=page, page_size=page_size, filtered_total=len(users)))
 
     def update_discord_user(self, discord_id: str, patch: dict[str, Any]) -> dict[str, Any] | None:

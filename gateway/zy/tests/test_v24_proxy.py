@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 from starlette.requests import Request
 
 from gateway.zy.tests.matrix_samples import sample_capacity
+from gateway.zy.tests.test_v21_phase2_backend import ADMIN, HOST, login_admin
 from gateway import gateway as gw
 from gateway.zy import db
 
@@ -154,6 +155,73 @@ def test_thresholds_and_denied_input_log(store, headers, upstream):
     upstream.request.assert_not_awaited()
 
 
+def test_dynamic_pool_benchmarks_apply_to_writes_lottery_and_requests(store, headers, upstream):
+    assert store.pool_min_benchmarks() == {"carbon": 133333, "neon_pro": 150000}
+    snap = dict(limit=500, remaining=500, effective_remaining=500, settled_effective_remaining=500)
+    store.save_matrix_snapshots({
+        BODY["model"]: dict(snap, min_benchmark_tokens=220000),
+        "pg-gemini-4-neon": dict(snap, min_benchmark_tokens=200000),
+        "pg-gemini-3.1-pro-preview": dict(snap, min_benchmark_tokens=180000),
+    })
+    assert store.pool_min_benchmarks() == {"carbon": 220000, "neon_pro": 180000}
+    settings = dict(carbon_ticket_tokens=200000, carbon_hard_max=300000, neon_pro_ticket_tokens=180000)
+    store.set_settings(settings)
+    with pytest.raises(ValueError, match="180000"):
+        store.set_settings({"neon_pro_ticket_tokens": 180001})
+    assert settings.items() <= store.get_lottery_config().items()
+    assert TestClient(gw.app).post(CHAT, headers=headers, json=BODY).status_code == 200
+    assert store.peer.finish_request.await_args.args[0].unit_tokens == 200000
+
+
+def test_admin_tier_quota_proxy_and_reference(store, monkeypatch):
+    monkeypatch.setenv("GATEWAY_ADMIN_PASSWORD", "fixture-password")
+    monkeypatch.setenv("GATEWAY_ADMIN_SECRET", "test-only-kitchen-admin-secret")
+    monkeypatch.setattr(gw, "GATEWAY_ADMIN_HOST", HOST)
+    monkeypatch.setattr(store, "refresh_upstream_matrix", AsyncMock())
+    monkeypatch.setattr(store.peer, "schedule_notify", Mock())
+    admin = login_admin("https://" + HOST)
+    path = ADMIN + "tier-quotas"
+    carbon = dict(daily_limit=200, daily_token_limit=12_000_000)
+    regular = dict(daily_limit=100, daily_token_limit=20_000_000)
+    editable = {"carbon": {"ultra": carbon}, "neon": {"pro": regular, "ultra": regular},
+                "pro": {"pro": regular, "ultra": dict(regular, daily_token_limit=11_000_000)}}
+    quotas = {"Ultra": {"carbon_models": carbon}, "Free": {"neon_models": regular}}
+    writes = []
+
+    def handle(req):
+        if req.url.path == "/rotation/matrix":
+            return httpx.Response(200, json={"tier_quotas": quotas})
+        if req.url.path == "/v1beta/models":
+            return httpx.Response(200, json={"models": []})
+        assert req.url.path == "/rotation/tier-quotas"
+        if req.method == "PUT":
+            writes.append(json.loads(req.content))
+        return httpx.Response(200, json=dict(ok=True, tier_quotas=quotas, editable_quotas=editable))
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    monkeypatch.setattr(gw, "_client", client)
+    try:
+        assert admin.get(path).json()["editable_quotas"] == editable
+        assert admin.put(path, json=editable).status_code == 400
+        partial = {"neon": {"pro": {"daily_limit": 101}}}
+        assert admin.put(path, json={**partial, "pending_ticket_tokens": {
+            "neon_pro_ticket_tokens": 110001}}).status_code == 400
+        assert not writes
+        store.refresh_upstream_matrix.assert_not_awaited()
+        pending = dict(carbon_ticket_tokens=60000, neon_pro_ticket_tokens=110000)
+        assert admin.put(path, json=dict(editable_quotas=editable, pending_ticket_tokens=pending)).status_code == 200
+        assert writes == [editable]
+        store.refresh_upstream_matrix.assert_awaited_once_with(sync_caps=True)
+        store.peer.schedule_notify.assert_called_once()
+        rows = admin.get(ADMIN + "tier-reference?refresh=1").json()["reference_rows"]
+        assert rows[0]["editable"] == {"pro": None, "ultra": carbon}
+        assert rows[0]["ultra"] == "200 次 / 12M tok"
+        assert rows[1]["free"] == "100 次 / 20M tok"
+        assert rows[2]["editable"]["pro"] == dict(daily_limit=50, daily_token_limit=13_000_000)
+    finally:
+        asyncio.run(client.aclose())
+
+
 def test_cache_replay_releases_without_upstream_attempt(store, headers, upstream):
     gw.cache_store.take.return_value = {"text": "replay"}
     response = TestClient(gw.app).post(CHAT, headers=headers, json=BODY)
@@ -186,7 +254,7 @@ def _sse(*frames):
     return b"".join(b"data: " + json.dumps(frame).encode() + b"\n\n" for frame in frames)
 
 
-def test_generator_exit_after_output_keeps_latest_usage(store, headers, monkeypatch):
+def test_generator_exit_without_asgi_send_keeps_usage_but_releases(store, headers, monkeypatch):
     data = _sse(OUTPUT, {"usage": USAGE})
 
     async def scenario():
@@ -200,23 +268,22 @@ def test_generator_exit_after_output_keeps_latest_usage(store, headers, monkeypa
     asyncio.run(scenario())
     store.peer.finish_request.assert_awaited_once()
     log, = store.query_logs()
-    assert (log["status_code"], log["total_tokens"], log["ticket_cost"]) == (499, 13, 1)
+    assert (log["status_code"], log["total_tokens"], log["ticket_cost"]) == (499, 13, 0)
 
 
 TWO_TICKET_USAGE = {"prompt_tokens": 6, "completion_tokens": 39995, "total_tokens": 40001}
 
 
-@pytest.mark.parametrize(("reply", "cost", "kind", "total"), [
-    (httpx.Response(200, json={**OUTPUT, "usage": TWO_TICKET_USAGE}), 2, "client_closed_after_output", 40001),
+@pytest.mark.parametrize(("reply", "total"), [
+    (httpx.Response(200, json={**OUTPUT, "usage": TWO_TICKET_USAGE}), 40001),
     (httpx.Response(200, content=_sse({"choices": [{"delta": {"reasoning_content": "thought"}}]},
                                      {"usage": {"total_tokens": 8}}, {"usage": TWO_TICKET_USAGE})),
-     2, "client_closed_after_output", 40001),
+     40001),
     (httpx.Response(200, content=_sse({"candidates": [{"content": {"parts": [{"thoughtSignature": "x"}]}}]},
-                                     {"usageMetadata": {"totalTokenCount": 9}})), 0, "client_closed", 9),
-    (httpx.Response(200, content=_sse(OUTPUT, {"usage": USAGE}, {"error": {"code": 429}})),
-     0, "client_closed_after_output", 13),
+                                     {"usageMetadata": {"totalTokenCount": 9}})), 9),
+    (httpx.Response(200, content=_sse(OUTPUT, {"usage": USAGE}, {"error": {"code": 429}})), 13),
 ])
-def test_stop_at_headers_uses_producer_state(store, headers, monkeypatch, reply, cost, kind, total):
+def test_stop_at_headers_never_charges(store, headers, monkeypatch, reply, total):
     store.set_settings({"carbon_ticket_tokens": 40000})
     stream = "application/json" not in reply.headers.get("content-type", "")
 
@@ -237,15 +304,96 @@ def test_stop_at_headers_uses_producer_state(store, headers, monkeypatch, reply,
     store.peer.finish_request.assert_awaited_once()
     call = store.peer.finish_request.await_args
     assert call.args[0].forwarded_to_upstream and call.kwargs["total_tokens"] == total
-    assert call.kwargs["commit"] == bool(cost)
+    assert call.kwargs["commit"] is False
     assert store.refresh_after_429.call_count == int(b"429" in reply.content)
     log, = store.query_logs()
-    assert (log["status_code"], log["error_type"], log["total_tokens"]) == (499, kind, total)
-    assert (log["ticket_cost"], log["est_input_tokens"]) == (cost, 6)
+    assert (log["status_code"], log["error_type"], log["total_tokens"]) == (499, "client_closed", total)
+    assert (log["ticket_cost"], log["est_input_tokens"]) == (0, 6)
     with closing(store._connect()) as conn:
-        assert tuple(conn.execute("SELECT used_valid,calls_valid FROM quota_grants").fetchone()) == (cost, int(bool(cost)))
+        assert tuple(conn.execute("SELECT used_valid,calls_valid FROM quota_grants").fetchone()) == (0, 0)
         assert conn.execute("SELECT COUNT(*) FROM upstream_attempt_events").fetchone()[0] == 1
         assert conn.execute("SELECT COUNT(*) FROM quota_grant_leases WHERE state='reserved'").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_failed_first_content_send_is_free(store, headers, monkeypatch, stream):
+    data = (_sse({"choices": [{"delta": {"role": "assistant"}}]}, OUTPUT)
+            if stream else json.dumps(OUTPUT).encode())
+
+    async def scenario():
+        request = _request(headers, stream, asyncio.Event())
+
+        async def send(message):
+            if b"solar eclipse" in message.get("body", b""):
+                raise OSError("client closed")
+
+        transport = httpx.MockTransport(lambda req: httpx.Response(200, content=data))
+        async with httpx.AsyncClient(transport=transport) as client:
+            monkeypatch.setattr(gw, "_client", client)
+            response = await gw.proxy(request, CHAT[1:])
+            with pytest.raises(OSError):
+                await response(request.scope, request.receive, send)
+
+    asyncio.run(scenario())
+    assert not store.peer.finish_request.await_args.kwargs["commit"]
+    assert store.query_logs()[0]["ticket_cost"] == 0
+
+
+def test_disconnect_after_thought_excludes_unsent_bytes(store, headers, monkeypatch):
+    data = _sse({"candidates": [{"content": {"parts": [{"thought": True, "text": "思考"}]}}]}, OUTPUT)
+
+    async def scenario():
+        request = _request(headers, True, asyncio.Event())
+
+        async def send(message):
+            if b"solar eclipse" in message.get("body", b""):
+                raise OSError("client closed")
+
+        transport = httpx.MockTransport(lambda req: httpx.Response(200, content=data))
+        async with httpx.AsyncClient(transport=transport) as client:
+            monkeypatch.setattr(gw, "_client", client)
+            response = await gw.proxy(request, CHAT[1:])
+            with pytest.raises(OSError):
+                await response(request.scope, request.receive, send)
+            assert response.settlement.meaningful_output_bytes == 6
+
+    asyncio.run(scenario())
+    assert store.peer.finish_request.await_args.kwargs == {"commit": True, "record_error": False, "total_tokens": 10}
+
+
+@pytest.mark.parametrize(("output", "usage", "status", "completion"), [
+    ({"choices": [{"delta": {"reasoning_content": "思" * 40000, "content": "abc"}}]},
+     {"usage": USAGE}, 504, 40001),
+    ({"candidates": [{"content": {"parts": [{"thought": True, "text": "思考"}, {"text": "abc"}]}}]},
+     {"usageMetadata": {"promptTokenCount": 6, "candidatesTokenCount": 3, "thoughtsTokenCount": 8}}, 502, 11),
+    (OUTPUT, {"usage": {"completion_tokens": 11, "reasoning_tokens": 8}}, 502, 19),
+    (OUTPUT, {"usage": {"prompt_tokens": 6, "completion_tokens": 11, "reasoning_tokens": 8,
+                        "total_tokens": 17}}, 502, 11),
+    (OUTPUT, {"usage": {"completion_tokens": 11, "completion_tokens_details": {"reasoning_tokens": 8}}},
+     504, 11),
+])
+def test_partial_delivery_charges_and_records_error(store, headers, monkeypatch, output, usage, status, completion):
+    store.set_settings({"carbon_ticket_tokens": 40000})
+    data = _sse(output, usage, {"error": {"code": status, "message": "interrupted"}})
+
+    async def scenario():
+        transport = httpx.MockTransport(lambda req: httpx.Response(200, content=data))
+        async with httpx.AsyncClient(transport=transport) as client:
+            monkeypatch.setattr(gw, "_client", client)
+            request = _request(headers, True, asyncio.Event())
+            response = await gw.proxy(request, CHAT[1:])
+            await response(request.scope, request.receive, AsyncMock())
+
+    asyncio.run(scenario())
+    store.peer.finish_request.assert_awaited_once()
+    assert store.peer.finish_request.await_args.kwargs == {
+        "commit": True, "record_error": True, "total_tokens": 8 + completion}
+    log, = store.query_logs()
+    assert (log["status_code"], log["ticket_cost"]) == (status, 2 if completion > 40000 else 1)
+    with closing(store._connect()) as conn:
+        assert tuple(conn.execute("SELECT success_count,error_count FROM daily_usage").fetchone()) == (0, 1)
+        assert conn.execute("SELECT total_used FROM api_keys").fetchone()[0] == 1
+        assert conn.execute("SELECT used_valid FROM quota_grants").fetchone()[0] == log["ticket_cost"]
 
 
 @pytest.mark.parametrize("stream", [True, False])

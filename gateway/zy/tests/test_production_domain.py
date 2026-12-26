@@ -74,9 +74,18 @@ def test_oauth_origin(domain, base, headers, expected):
     assert ("secure" in response.headers["set-cookie"].lower()) == (base.startswith("https:") or headers == CF)
 
 
+def assert_console_paths_missing(client):
+    for path in ("/upstream", "/upstream/", "/upstream/console", "/assets/app.js"):
+        response = client.get(path, headers={"Accept": "text/html"}, follow_redirects=False)
+        assert response.status_code == 404, path
+        assert response.headers["content-type"].startswith("application/json"), path
+        assert isinstance(response.json(), dict)
+
+
 def test_public_entry_and_cookie_origin(domain):
     client = TestClient(gw.app, base_url=PUBLIC, headers=CF, client=("127.0.0.1", 51000))
-    for path in ("/login", "/admin", "/upstream", "/upstream/console"):
+    assert_console_paths_missing(client)
+    for path in ("/login", "/admin"):
         assert client.get(path, follow_redirects=False).status_code == 404
     credentials = {"password": "test-password"}
     assert client.post("/__gateway/login", json=credentials).status_code == 404
@@ -86,7 +95,7 @@ def test_public_entry_and_cookie_origin(domain):
     cookies = resp.headers.get_list("set-cookie")
     assert len(cookies) == 2 and all("secure" in cookie.lower() for cookie in cookies)
     assert client.get("/admin").status_code == 200
-    assert client.get("/upstream", follow_redirects=False).status_code == 302
+    assert_console_paths_missing(client)
     csrf = {"X-CSRF-Token": client.cookies["gw_csrf"]}
     for origin in ("https://other.example.org", "http://charity.example.org", PUBLIC + ":8443"):
         assert client.post("/__gateway/logout", headers={**csrf, "Origin": origin}).status_code == 403
@@ -94,6 +103,7 @@ def test_public_entry_and_cookie_origin(domain):
     assert client.get("/admin", follow_redirects=False).status_code == 404
     local = TestClient(gw.app, base_url=LOCAL, client=("127.0.0.1", 51001))
     assert local.get("/login").status_code == 200
+    assert_console_paths_missing(local)
 
 
 def test_only_configured_admin_subdomain_exempt(domain, monkeypatch):

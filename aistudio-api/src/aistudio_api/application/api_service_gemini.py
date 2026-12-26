@@ -11,7 +11,7 @@ import time
 from asyncio import get_running_loop, timeout, timeout_at
 from collections.abc import AsyncGenerator, Callable
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -196,7 +196,8 @@ async def _prepare_content_request(
     """显式持有本次签名快照，普通与流式请求共用相同的上下文绑定。"""
     if prepared is not None and not force_recreate_signer:
         if _is_prepared_binding_current(prepared):
-            return prepared
+            # Reuse the signed payload, never a previous attempt's dispatch flags.
+            return replace(prepared)
         logger.info("缓存签名的账户绑定已变化，重新准备请求")
     if isinstance(ctx, SessionContext):
         return await client.prepare_request(
@@ -275,6 +276,7 @@ class Auth403RetryManager:
         client: AIStudioClient | None,  # noqa: ARG002 - retained for existing callers
         request_ctx: SessionContext | None = None,
         has_yielded_data: bool = False,
+        generation: _GenerationAttempt | None = None,
     ) -> bool:
         if request_ctx is None and self.current_prepared is not None:
             request_ctx = self.current_prepared.ctx
@@ -339,16 +341,18 @@ class Auth403RetryManager:
             return await _expire_and_switch(exc, model, request_ctx, True)
 
         if self.count == 0 and self.max_retries > 0:
-            _record_request_rotator_event("auth_error", model=model, request_ctx=request_ctx)
+            if generation is None or not generation.usage_accounted:
+                _record_request_rotator_event("auth_error", model=model, request_ctx=request_ctx)
             self.count = 1
             self.pinned_ctx = request_ctx
             self.force_recreate_signer = True
             return True
-        return await _expire_and_switch(exc, model, request_ctx, has_yielded_data)
+        return await _expire_and_switch(exc, model, request_ctx, has_yielded_data, generation)
 
 
 async def _expire_and_switch(
     exc: Exception, model: str, ctx: SessionContext | None, has_yielded_data: bool,
+    generation: _GenerationAttempt | None = None,
 ) -> bool:
     _, failed_id = _request_account(ctx)
     if not _is_request_generation_current(ctx):
@@ -360,6 +364,8 @@ async def _expire_and_switch(
             model=model, failed_account_id=failed_id, is_session_expired=True,
             expected_cookie_id=ctx.cookie_id if ctx else None,
         )
+        if generation is not None and generation.rpc_dispatched:
+            generation.mark_accounted()  # record_session_expired counted this RPC.
         if switched and not has_yielded_data and _retry_limit() > 1:
             return True
     status = 401 if isinstance(exc, SessionExpiredError) else 403
@@ -547,6 +553,7 @@ async def handle_attempt_exception(
     has_yielded_data: bool = False,
     quota_switches: int = 0,
     auth_manager: Auth403RetryManager | None = None,
+    generation: _GenerationAttempt | None = None,
 ) -> bool:
     """Handle per-attempt error classification and account switching.
 
@@ -586,10 +593,17 @@ async def handle_attempt_exception(
         raise HTTPException(503, detail="Request credentials were replaced.") from exc
     account_svc = runtime_state.account_service
     active_acc, failed_id = _request_account(request_ctx)
+
+    def retry_after_refresh() -> bool:
+        # A successful credential refresh bypasses record_session_expired.
+        if generation is not None:
+            generation.record_error()
+        return True
+
     if isinstance(exc, AuthError) and not _is_request_generation_current(request_ctx):
         if not has_yielded_data:
             logger.info("忽略旧 Cookie 代际的认证结果: account=%s", failed_id)
-            return True
+            return retry_after_refresh()
         raise HTTPException(503, detail="Request credentials were replaced.") from exc
 
     if isinstance(exc, ValueError):
@@ -627,7 +641,7 @@ async def handle_attempt_exception(
                     if rot_res.get(
                         "stale"
                     ) is True or not _is_request_generation_current(request_ctx):
-                        return True
+                        return retry_after_refresh()
                     new_cookies = rot_res.get("cookies")
                     after_ts = (
                         new_cookies.get("__Secure-1PSIDTS", "")
@@ -656,7 +670,7 @@ async def handle_attempt_exception(
                                 "账号 %s 触发 401 后完成 PSIDTS 轮换并通过校验，原地重试",
                                 active_acc.id,
                             )
-                            return True
+                            return retry_after_refresh()
             except Exception as rot_err:
                 logger.debug("401 Cookie 轮换探测异常: %s", rot_err)
 
@@ -673,18 +687,18 @@ async def handle_attempt_exception(
                     )
                     if still_alive:
                         if not _is_request_generation_current(request_ctx):
-                            return True
+                            return retry_after_refresh()
                         session = getattr(runtime_state.client, "session", None)
                         if session is not None:
                             try:
                                 await session.transition_to_account(str(verify_path), force_refresh=True)
                             except Exception:
                                 logger.debug("Could not reload verified session", exc_info=True)
-                        return True
+                        return retry_after_refresh()
             except Exception:
                 logger.debug("401 disk credential verification failed", exc_info=True)
 
-        return await _expire_and_switch(exc, target_model, request_ctx, has_yielded_data)
+        return await _expire_and_switch(exc, target_model, request_ctx, has_yielded_data, generation)
 
     if isinstance(exc, (AccountVerificationRequiredError, AccountRestrictedError)):
         rotator = runtime_state.rotator
@@ -726,12 +740,15 @@ async def handle_attempt_exception(
         runtime_state.record(target_model, "rate_limited")
         upstream_detail = clean_upstream_error_message(str(exc))
         # 把 Google 原文传下去，让 rotator 解析「resets in 11 hours」并据此冷却
-        _record_request_rotator_event(
-            "rate_limited",
-            model=target_model,
-            request_ctx=request_ctx,
-            message=exc.quota_detail,
-        )
+        if generation is None or not generation.usage_accounted:
+            if generation is not None:
+                generation.mark_accounted()
+            _record_request_rotator_event(
+                "rate_limited",
+                model=target_model,
+                request_ctx=request_ctx,
+                message=exc.quota_detail,
+            )
         logger.warning(
             "账号触发 429 限流: model=%s, detail=%s", target_model, upstream_detail
         )
@@ -805,6 +822,14 @@ async def handle_attempt_exception(
             clean_upstream_error_message(str(exc)),
         )
         return True
+
+    def record_failure() -> None:
+        runtime_state.record(target_model, "errors")
+        if generation is None or not generation.usage_accounted:
+            if generation is not None:
+                generation.mark_accounted()
+            _record_request_rotator_event("error", model=target_model, request_ctx=request_ctx)
+
     if is_transport_error(exc):
         # 传输失败只能使用普通预算，最后一次失败或已发出内容时不再切号。
         if not has_yielded_data and attempt < retry_limit - 1:
@@ -819,10 +844,7 @@ async def handle_attempt_exception(
             ):
                 logger.info("已切换账号重试 (%d/%d)", attempt + 1, retry_limit)
                 return True
-        runtime_state.record(target_model, "errors")
-        _record_request_rotator_event(
-            "error", model=target_model, request_ctx=request_ctx
-        )
+        record_failure()
         logger.warning("上游传输中断 (502): %s", exc)
         raise HTTPException(
             502, detail={"message": str(exc), "type": "upstream_error"}
@@ -845,17 +867,13 @@ async def handle_attempt_exception(
         ) from exc
 
     if isinstance(exc, AistudioError):
-        runtime_state.record(target_model, "errors")
-        _record_request_rotator_event(
-            "error", model=target_model, request_ctx=request_ctx
-        )
+        record_failure()
         logger.warning("服务端处理异常: %s", exc)
         raise HTTPException(
             500, detail={"message": str(exc), "type": "server_error"}
         ) from exc
 
-    runtime_state.record(target_model, "errors")
-    _record_request_rotator_event("error", model=target_model, request_ctx=request_ctx)
+    record_failure()
     logger.error("请求处理发生未捕获异常: %s", exc)
     logger.debug("异常堆栈详情:", exc_info=True)
     raise HTTPException(
@@ -874,7 +892,12 @@ class _GenerationAttempt:
     thinking: list[str] = field(default_factory=list)
     tools: list = field(default_factory=list)
     media_count: int = 0
-    settled: bool = False
+    prepared: PreparedRequest | None = None
+    usage_accounted: bool = False
+
+    @property
+    def rpc_dispatched(self) -> bool:
+        return self.prepared is not None and self.prepared.rpc_dispatched is True
 
     @property
     def has_meaningful_generation(self) -> bool:
@@ -889,21 +912,68 @@ class _GenerationAttempt:
             self.tools.extend(call for call in value if call)
         elif kind in ("images", "reasoning_images") and isinstance(value, list):
             self.media_count += len(value)
+        if self.prepared is not None:
+            self.prepared.has_meaningful_generation = self.has_meaningful_generation
+
+    def mark_accounted(self) -> None:
+        self.usage_accounted = True
+        if self.prepared is not None:
+            self.prepared.usage_accounted = True
 
     def settle(self, *, partial: bool = False, had_error: bool = False) -> dict:
-        if not self.settled:
+        if not self.usage_accounted:
             self.usage = merge_or_estimate_usage(
                 self.usage, est_input=self.est_input, visible_text="".join(self.visible),
                 thinking_text="".join(self.thinking), tool_calls=self.tools,
                 media_count=self.media_count,
             )
-            self.settled = True
+            if partial and not self.usage["prompt_tokens"] and not self.usage["upstream_total_tokens"]:
+                self.usage["prompt_tokens"] = max(0, self.est_input)
+                self.usage["total_tokens"] = max(
+                    1, self.usage["prompt_tokens"] + self.usage["completion_tokens"],
+                )
+            self.mark_accounted()
             _record_request_rotator_event(
                 "partial_usage" if partial else "success", model=self.model,
                 request_ctx=self.ctx, usage=self.usage, attempt_pt_date=self.pt_date,
                 message="interrupted" if had_error else None,
             )
         return self.usage or {}
+
+    def record_error(self) -> None:
+        if not self.rpc_dispatched or self.usage_accounted:
+            return
+        self.mark_accounted()
+        _record_request_rotator_event("error", model=self.model, request_ctx=self.ctx)
+
+    def _account_interruption(self, exc: BaseException, auth_manager: Auth403RetryManager) -> None:
+        if self.usage_accounted or not (self.rpc_dispatched or self.has_meaningful_generation):
+            return
+        if self.has_meaningful_generation or isinstance(
+            exc, (TimeoutError, asyncio.CancelledError, GeneratorExit, TransportError)
+        ):
+            self.settle(partial=True, had_error=isinstance(exc, Exception))
+            return
+
+        status = exc.status if isinstance(exc, RequestError) else getattr(exc, "status_code", None)
+        if isinstance(exc, UsageLimitExceeded) or status == 429:
+            self.mark_accounted()
+            _record_request_rotator_event(
+                "rate_limited", model=self.model, request_ctx=self.ctx,
+                message=exc.quota_detail if isinstance(exc, UsageLimitExceeded) else str(exc),
+            )
+            return
+
+        # Expiring a session already increments requests and errors in the rotator.
+        expires_session = (
+            (status in (401, 403) and isinstance(exc, RequestError))
+            or isinstance(exc, SessionExpiredError)
+            or (type(exc) is AuthError and auth_manager.count >= auth_manager.max_retries)
+        )
+        if expires_session and _request_account(self.ctx)[1]:
+            return
+        if isinstance(exc, (RequestError, HTTPException, AuthError)):
+            self.record_error()
 
     @asynccontextmanager
     async def open(
@@ -939,6 +1009,7 @@ class _GenerationAttempt:
                             **({"ctx": request_ctx} if request_ctx.auth_file or request_ctx.account_id else {}),
                         )
                     self.ctx = prepared.ctx or request_ctx
+                    self.prepared = prepared
                     _bind_request_account_log(self.ctx)
                     _, slot_acc_id = _request_account(self.ctx)
                     auth_manager.current_prepared = prepared
@@ -976,14 +1047,17 @@ class _GenerationAttempt:
             try:
                 yield prepared
             except BaseException as exc:
-                if self.has_meaningful_generation:
-                    self.settle(partial=True, had_error=isinstance(exc, Exception))
+                try:
+                    self._account_interruption(exc, auth_manager)
+                except Exception:
+                    logger.exception("上游请求记账失败: model=%s", self.model)
                 raise
             finally:
                 auth_manager.current_prepared = None
 
 
 GENERATION_TIMEOUT_SEC = 180
+STREAM_GENERATION_TIMEOUT_SEC = int(os.getenv("AISTUDIO_STREAM_TIMEOUT_SEC", "600"))
 
 
 async def _do_generate_content(
@@ -1080,7 +1154,7 @@ async def _generate_with_retries(
                 responseId=output.response_id or None,
             )
         except Exception as exc:
-            if state.settled or state.has_meaningful_generation:
+            if state.has_meaningful_generation:
                 raise
             request_ctx = state.ctx
             last_error = exc
@@ -1094,7 +1168,8 @@ async def _generate_with_retries(
             ):
                 target_m = normalized.model if normalized else model_path
                 if await auth_manager.handle_403(
-                    exc, model=target_m, client=client, request_ctx=request_ctx
+                    exc, model=target_m, client=client, request_ctx=request_ctx,
+                    generation=state,
                 ):
                     if not auth_manager.force_recreate_signer:
                         ordinary_attempt += 1
@@ -1104,6 +1179,7 @@ async def _generate_with_retries(
                 exc,
                 attempt=ordinary_attempt,
                 auth_manager=auth_manager,
+                generation=state,
                 model_path=model_path,
                 normalized_model=normalized.model if normalized else None,
                 request_ctx=request_ctx,
@@ -1469,7 +1545,7 @@ def _build_gemini_streaming_response(
                     break
                 except Exception as exc:
                     # An emitted standalone signature cannot be replayed, but is not billable.
-                    if state.has_meaningful_generation or state.settled or has_yielded_data:
+                    if state.has_meaningful_generation or has_yielded_data:
                         raise
                     request_ctx = state.ctx
                     last_stream_error = exc
@@ -1491,6 +1567,7 @@ def _build_gemini_streaming_response(
                             client=client,
                             request_ctx=request_ctx,
                             has_yielded_data=state.has_meaningful_generation,
+                            generation=state,
                         ):
                             if not auth_manager.force_recreate_signer:
                                 ordinary_attempt += 1
@@ -1500,6 +1577,7 @@ def _build_gemini_streaming_response(
                         exc,
                         attempt=ordinary_attempt,
                         auth_manager=auth_manager,
+                        generation=state,
                         model_path=model_path,
                         normalized_model=normalized.model if normalized else None,
                         request_ctx=request_ctx,
@@ -1547,7 +1625,7 @@ def _build_gemini_streaming_response(
             yield format_sse_error(exc)
 
     async def bounded_stream():
-        deadline = get_running_loop().time() + GENERATION_TIMEOUT_SEC
+        deadline = get_running_loop().time() + STREAM_GENERATION_TIMEOUT_SEC
         stream = stream_with_retries()
         try:
             while True:
@@ -1623,7 +1701,7 @@ async def handle_gemini_decisions(
                 ),
             )
         except Exception as exc:
-            if state.settled or state.has_meaningful_generation:
+            if state.has_meaningful_generation:
                 raise
             request_ctx = state.ctx
             last_error = exc
@@ -1636,7 +1714,8 @@ async def handle_gemini_decisions(
                 ),
             ):
                 if await auth_manager.handle_403(
-                    exc, model=norm_model, client=client, request_ctx=request_ctx
+                    exc, model=norm_model, client=client, request_ctx=request_ctx,
+                    generation=state,
                 ):
                     if not auth_manager.force_recreate_signer:
                         ordinary_attempt += 1
@@ -1646,6 +1725,7 @@ async def handle_gemini_decisions(
                 exc,
                 attempt=ordinary_attempt,
                 auth_manager=auth_manager,
+                generation=state,
                 model_path=norm_model,
                 normalized_model=norm_model,
                 request_ctx=request_ctx,

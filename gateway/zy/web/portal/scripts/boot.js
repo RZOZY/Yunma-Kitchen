@@ -98,6 +98,7 @@ function toggleStandingBanner() {
 /* 头像仅允许站内代理路径（如 /api/portal/avatar/...），禁止外部直连 */
 function portalSafeAvatar(url) {
   const u = String(url || '').trim();
+  if (/\d{15,22}/.test(u)) return '';
   if ((u.startsWith('/api/portal/avatar/') || u.startsWith('/__zy/admin/avatar/')) && !u.includes('..') && !u.includes('\\')) return u;
   return '';
 }
@@ -173,6 +174,72 @@ function renderStandingNotice(sn) {
   el.classList.remove('hidden');
 }
 
+async function refreshSessionGate(reason, message) {
+  const previous = STATE.lastGate;
+  try {
+    const response = await fetch('/api/portal/gate', { cache: 'no-store' });
+    if (!response.ok) return;
+    const gate = await response.json();
+    // 只更新触发请求的这次门禁，避免迟到的响应覆盖新会话。
+    if (gate && gate.ok !== false && STATE.view === 'gate' && STATE.lastGate === previous) {
+      showGateView(gate, reason, message);
+    }
+  } catch {
+    // 网络异常时保留首次渲染的门禁和登录失效原因。
+  }
+}
+
+function showBannedSession(meRes) {
+  stopLotteryPoll();
+  clearPortalAppealDrafts();
+  STATE.lastUser = meRes.user;
+  STATE.rawKey = '';
+  STATE.maskedKey = '';
+  STATE.showKey = false;
+  STATE.keyDestroyed = false;
+  const keyDisplay = document.getElementById('myKeyDisplay');
+  if (keyDisplay) keyDisplay.textContent = 'sk-••••••••';
+  renderBannedView(meRes);
+  switchView('banned');
+}
+
+function renderConnectInfo(meRes) {
+  // Populate authenticated user, key, activation, and personal quota.
+  STATE.lastUser = meRes.user;
+  STATE.lastQuota = meRes.quota || {};
+  STATE.activation = meRes.activation || null;
+  STATE.keyDestroyed = Boolean(meRes.key.destroyed);
+  STATE.rawKey = STATE.keyDestroyed ? '' : (meRes.key.key_value || '');
+  STATE.maskedKey = meRes.key.key_preview || 'sk-••••••••';
+  STATE.showKey = false;
+  STATE.resetSec = Number((meRes.quota && meRes.quota.seconds_until_reset) || 0);
+  if (meRes.quota && (meRes.quota.reset_bjt_hm || meRes.quota.seconds_until_reset)) STATE.resetHm = getBjtResetHm(meRes.quota);
+
+  renderKeyStateUI();
+  const rawUname = meRes.user.display_name || meRes.user.global_name || meRes.user.username || '社区成员';
+  const uname = /^\d{15,22}$/.test(rawUname) ? '社区成员' : (typeof portalScrubText === 'function' ? portalScrubText(rawUname) : rawUname);
+  const tierName = (meRes.quota && meRes.quota.tier_name) || meRes.user.tier_name || '默认档';
+  const rpm = (meRes.quota && meRes.quota.rpm_limit) ?? '--';
+  const isAdmin = meRes.user.is_admin === true;
+  const adminBadgeHtml = isAdmin ? '<span class="badge b-ultra admin-badge" title="免闭站与摇号直通特权">管理员直通</span>' : '';
+  document.getElementById('userMeta').innerHTML = `${escHtml(`${uname} · 档位 ${tierName} · 限速 ${rpm} 次/分`)}${adminBadgeHtml ? ` ${adminBadgeHtml}` : ''}`;
+  renderActivationCard();
+  syncCountdownText();
+
+  document.getElementById('oaiBaseUrl').textContent = `${STATE.baseOrigin}/v1`;
+  document.getElementById('gemBaseUrl').textContent = STATE.baseOrigin;
+  renderHeroEndpoint(STATE.baseOrigin);
+
+  // 顶栏身份与个人名片随最新会话同步，切换账号后刷新接入页即时生效。
+  const safeAvatar = portalSafeAvatar(meRes.user.avatar_url);
+  renderProfileCard(uname, tierName, safeAvatar);
+
+  const iniChar = escHtml(String(uname).replace(/^[@#]+/, '').trim().slice(0, 1).toUpperCase() || '社');
+  const avatarEl = `<span class="user-avatar" aria-hidden="true"><span class="user-avatar-ini">${iniChar}</span>${safeAvatar ? `<img src="${escHtml(safeAvatar)}" alt="" referrerpolicy="no-referrer" onerror="this.remove()" />` : ''}</span>`;
+  document.getElementById('headerActions').innerHTML = `
+    <span class="user-chip" title="${escHtml(uname)}">${avatarEl}<span class="user-chip-name">${escHtml(uname)}</span></span>${adminBadgeHtml}`;
+}
+
 async function loadPortal(preferredPage) {
   const wantPage = (typeof preferredPage === 'string' && VALID_PORTAL_PAGES.includes(preferredPage)) ? preferredPage : '';
   switchView('boot');
@@ -194,8 +261,10 @@ async function loadPortal(preferredPage) {
   }
 
   // 2) HTTP 401 or not logged_in -> render full-screen Gate View in-place (never call /api/portal/status).
-  const gateReason = urlReason || meRes.reason || 'unauthenticated';
-  const gateMsg = urlError || (urlReason ? REASON_MESSAGES[urlReason] : (meRes.reason && meRes.reason !== 'unauthenticated' ? meRes.message : ''));
+  const meReason = typeof meRes.reason === 'string' ? meRes.reason : '';
+  const meMessage = typeof meRes.message === 'string' ? meRes.message.trim() : '';
+  const gateReason = urlReason || meReason || 'unauthenticated';
+  const gateMsg = urlError || (urlReason ? getReasonMessage(urlReason) : (meReason && meReason !== 'unauthenticated' ? meMessage : ''));
   if (meStatus === 401 || !meRes.logged_in || !meRes.user) {
     showGateView(meRes.gate, gateReason, gateMsg);
     return;
@@ -203,14 +272,8 @@ async function loadPortal(preferredPage) {
 
   // 2b) Banned within 7-day appeal window -> dedicated banned view (no key, never call /api/portal/status).
   if (meRes.user_state === 'banned') {
-    stopLotteryPoll();
-    STATE.lastUser = meRes.user;
-    STATE.rawKey = '';
-    STATE.maskedKey = '';
-    STATE.keyDestroyed = false;
     if (loginOk || urlReason || urlError) window.history.replaceState({}, '', window.location.pathname);
-    renderBannedView(meRes);
-    switchView('banned');
+    showBannedSession(meRes);
     return;
   }
   STATE.banInfo = null;
@@ -228,47 +291,10 @@ async function loadPortal(preferredPage) {
     if (loginOk) showToast('欢迎回来！饭票已为你刷新');
   }
 
-  // Populate authenticated user, key, activation, and personal quota.
-  STATE.lastUser = meRes.user;
-  STATE.lastQuota = meRes.quota || {};
-  STATE.activation = meRes.activation || null;
-  STATE.keyDestroyed = Boolean(meRes.key.destroyed);
-  STATE.rawKey = STATE.keyDestroyed ? '' : (meRes.key.key_value || '');
-  STATE.maskedKey = meRes.key.key_preview || 'sk-••••••••';
-  STATE.showKey = false;
-  STATE.resetSec = Number((meRes.quota && meRes.quota.seconds_until_reset) || 0);
-  if (meRes.quota && (meRes.quota.reset_bjt_hm || meRes.quota.seconds_until_reset)) { STATE.resetHm = getBjtResetHm(meRes.quota); syncResetHmLabels(); }
-
-  renderKeyStateUI();
-  const rawUname = meRes.user.display_name || meRes.user.global_name || meRes.user.username || '社区成员';
-  const uname = /^\d{15,22}$/.test(rawUname) ? '社区成员' : (typeof portalScrubText === 'function' ? portalScrubText(rawUname) : rawUname);
-  const tierName = (meRes.quota && meRes.quota.tier_name) || meRes.user.tier_name || '默认档';
-  const rpm = (meRes.quota && meRes.quota.rpm_limit) ?? '--';
-  const isAdmin = meRes.user.is_admin === true;
-  const adminBadgeHtml = isAdmin ? '<span class="badge b-ultra admin-badge" title="免闭站与摇号直通特权">管理员直通</span>' : '';
-  document.getElementById('userMeta').innerHTML = `${escHtml(`${uname} · 档位 ${tierName} · 限速 ${rpm} 次/分`)}${adminBadgeHtml ? ` ${adminBadgeHtml}` : ''}`;
-  const safeAvatar = portalSafeAvatar(meRes.user.avatar_url);
-  renderProfileCard(uname, tierName, safeAvatar);
-
-  const iniChar = escHtml(String(uname).replace(/^[@#]+/, '').trim().slice(0, 1).toUpperCase() || '社');
-  const avatarEl = `<span class="user-avatar" aria-hidden="true"><span class="user-avatar-ini">${iniChar}</span>${safeAvatar ? `<img src="${escHtml(safeAvatar)}" alt="" referrerpolicy="no-referrer" onerror="this.remove()" />` : ''}</span>`;
-  document.getElementById('headerActions').innerHTML = `
-    <span class="user-chip" title="${escHtml(uname)}">${avatarEl}<span class="user-chip-name">${escHtml(uname)}</span></span>${adminBadgeHtml}
-    <button class="btn btn-ghost btn-sm" type="button" onclick="logoutPortal()">退出</button>`;
-
+  renderConnectInfo(meRes);
   renderQuotaBoxes('myQuotaGrid', meRes.quota);
   renderStandingNotice(meRes.standing_notice || (meRes.lottery && meRes.lottery.my_status && meRes.lottery.my_status.standing_notice) || null);
-  renderActivationCard();
-  syncCountdownText();
-
-  document.getElementById('oaiBaseUrl').textContent = `${STATE.baseOrigin}/v1`;
-  document.getElementById('gemBaseUrl').textContent = STATE.baseOrigin;
-  renderHeroEndpoint(STATE.baseOrigin);
-  if (meRes.lottery) {
-    renderLotteryHall(meRes.lottery);
-  } else {
-    renderLotteryHall(null);
-  }
+  renderLotterySnapshot(meRes.lottery || null);
   switchView('portal');
   const initHash = (window.location.hash || '').replace(/^#/, '');
   if (wantPage) switchPortalPage(wantPage, true);
@@ -312,7 +338,10 @@ function renderBanAppealBlock() {
   const ap = bi.active_appeal || null;
   const statusEl = document.getElementById('banAppealStatus');
   const formEl = document.getElementById('banAppealForm');
+  const input = document.getElementById('banAppealInput');
   if (ap && (!ap.status || ap.status === 'pending')) {
+    /* 提交期间的编辑不得滞留在隐藏表单中 */
+    if (input) { input.value = ''; input.disabled = true; }
     const ts = ap.created_at || ap.submitted_at || ap.ts || '';
     const tsStr = ts ? fmtBjtDateTime(ts) : '';
     if (statusEl) {
@@ -325,6 +354,7 @@ function renderBanAppealBlock() {
   } else {
     if (statusEl) { statusEl.classList.add('hidden'); statusEl.innerHTML = ''; }
     if (formEl) formEl.classList.remove('hidden');
+    if (input) input.disabled = false;
   }
 }
 
@@ -344,18 +374,22 @@ function renderBannedView(meRes) {
 async function submitBanAppeal() {
   const input = document.getElementById('banAppealInput');
   const btn = document.getElementById('banAppealSubmitBtn');
+  /* 提交进行中不重复处理，避免校验分支提前解锁输入框 */
+  if (btn && btn.disabled) return;
   const reason = String((input && input.value) || '').trim();
+  /* 取值后立即清空并锁定，避免原始数字 ID 在 401 或网络错误后滞留页面 */
+  STATE.appealDraft = '';
+  if (input) { input.value = ''; input.disabled = true; }
   if (reason.length < 6) {
     showToast('申诉理由请至少输入 6 个字');
-    if (input) input.focus();
+    if (input) { input.disabled = false; input.focus(); }
     return;
   }
   if (reason.length > 800) {
     showToast('申诉理由不能超过 800 字');
-    if (input) input.focus();
+    if (input) { input.disabled = false; input.focus(); }
     return;
   }
-  if (btn && btn.disabled) return;
   if (btn) { btn.disabled = true; btn.textContent = '提交中…'; }
   try {
     const r = await fetch('/api/portal/appeals', {
@@ -365,14 +399,16 @@ async function submitBanAppeal() {
     });
     const j = await r.json().catch(() => ({}));
     if (r.status === 401) {
+      clearPortalAppealDrafts();
       showGateView(STATE.lastGate, j.reason || 'unauthenticated', j.message || '登录态已失效，请重新登录。');
       return;
     }
     if (!r.ok || j.ok === false) {
+      clearPortalAppealDrafts();
+      if (input) input.disabled = false;
       showToast(j.message || '申诉提交失败，请稍后重试');
       return;
     }
-    if (input) input.value = '';
     if (j && j.ban_info) {
       renderBannedView({ ban_info: (j && j.ban_info) || STATE.banInfo });
     } else if (typeof loadPortal === 'function') {
@@ -382,6 +418,8 @@ async function submitBanAppeal() {
     }
     showToast(j.message || '申诉已提交，请耐心等待管理员审核');
   } catch {
+    clearPortalAppealDrafts();
+    if (input) input.disabled = false;
     showToast('网络错误，请稍后重试');
   } finally {
     if (btn) { btn.disabled = false; btn.textContent = '提交申诉'; }
@@ -392,7 +430,7 @@ window.submitBanAppeal = submitBanAppeal;
 setInterval(() => {
   if (STATE.resetSec > 0) STATE.resetSec -= 1;
   syncCountdownText();
-  if (STATE.lottery && STATE.lottery.lottery_mode_enabled) {
+  if (STATE.view === 'portal' && STATE.lottery && STATE.lottery.lottery_mode_enabled) {
     if (STATE.lottery.current_open_window && STATE.lotWindowRemSec > 0) {
       STATE.lotWindowRemSec -= 1;
       if (STATE.lotWindowRemSec === 0) refreshLotterySilent();
@@ -401,8 +439,9 @@ setInterval(() => {
       if (STATE.lotNextOpenSec === 0) refreshLotterySilent();
     }
     renderLotteryClockOnly();
+    syncTicketExpiryClock();
   }
-  if (STATE.banInfo && STATE.banRemSec > 0) {
+  if (STATE.view === 'banned' && STATE.banInfo && STATE.banRemSec > 0) {
     STATE.banRemSec -= 1;
     syncBanCountdown();
     if (STATE.banRemSec === 0) loadPortal();

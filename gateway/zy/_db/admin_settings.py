@@ -6,7 +6,7 @@ import random
 from typing import Any
 
 from .. import db
-from .schema import DEFAULT_MAINTENANCE_MESSAGE
+from .schema import DEFAULT_GATE_RULES, DEFAULT_MAINTENANCE_MESSAGE
 
 
 _WEBP_PREFIX = "data:image/webp;base64,"
@@ -25,6 +25,27 @@ def _validate_webp(value: str) -> None:
         raise ValueError("公告图片 Base64 编码无效") from exc
     if not (12 <= len(data) <= _MAX_WEBP_BYTES and data[:4] == b"RIFF" and data[8:12] == b"WEBP"):
         raise ValueError("公告图片必须为不超过 64 KB 的 WebP")
+
+
+def normalize_gate_rules(raw: Any) -> list[dict[str, Any]]:
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except (ValueError, RecursionError) as exc:
+            raise ValueError("门禁规则必须为有效的 JSON 数组") from exc
+    if not isinstance(raw, list) or len(raw) > 6:
+        raise ValueError("门禁规则必须为数组且最多 6 条")
+    rules = []
+    for item in raw:
+        if not isinstance(item, dict) or set(item) != {"icon", "text", "enabled"}:
+            raise ValueError("每条门禁规则须包含 icon、text、enabled 三个字段")
+        if item["icon"] not in ("shield", "lock", "clock", "spark") or type(item["enabled"]) is not bool:
+            raise ValueError("门禁规则图标或启用状态无效")
+        text = item["text"]
+        if not isinstance(text, str) or not text.strip() or len(text) > 80:
+            raise ValueError("每条门禁规则须为 1 至 80 字的文本")
+        rules.append({**item, "text": text.strip()})
+    return rules
 
 
 def normalize_announcements(raw: Any) -> list[dict[str, Any]]:
@@ -65,6 +86,12 @@ def normalize_announcements(raw: Any) -> list[dict[str, Any]]:
 
 class AdminSettingsMixin:
     normalize_announcements = staticmethod(normalize_announcements)
+
+    def get_gate_rules(self):
+        try:
+            return normalize_gate_rules(self.get_setting("gate_rules_json"))
+        except ValueError:
+            return DEFAULT_GATE_RULES
 
     def get_announcements(self, *, enabled_only: bool = False) -> list[dict[str, Any]]:
         try:
@@ -210,12 +237,14 @@ class AdminSettingsMixin:
             conn = self._connect()
             try:
                 if db.THRESHOLDS.keys() & updates.keys():
-                    db.thresholds({**dict(conn.execute("SELECT key,value FROM system_settings")), **updates})
+                    conn.execute("BEGIN IMMEDIATE")
+                    db.thresholds({**dict(conn.execute("SELECT key,value FROM system_settings")), **updates},
+                                  self.pool_min_benchmarks(conn))
                 for k, v in updates.items():
                     if v is None:
                         continue
                     key_str = str(k)
-                    val = str(v)
+                    val = db._json_dumps(normalize_gate_rules(v)) if key_str == "gate_rules_json" else str(v)
                     # Community policy: never persist or expose Discord server invite links
                     if key_str == "discord_guild_invite_url":
                         val = ""

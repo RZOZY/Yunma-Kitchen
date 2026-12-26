@@ -24,6 +24,40 @@
   .modal > h3 { margin: 0 0 14px; font-size: 1rem; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
   .modal-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
   .modal-grid-2 > * { min-width: 0; }
+  .pr-gate .pr-switch {
+    position: relative; display: flex; align-items: center; justify-content: space-between;
+    min-height: 36px; gap: 12px; margin: 0; font-size: 0.9rem; font-weight: 600; cursor: pointer;
+  }
+  .pr-switch input[type="checkbox"] {
+    position: absolute; width: 1px; height: 1px; margin: 0; padding: 0;
+    clip-path: inset(50%); overflow: hidden;
+  }
+  .pr-track {
+    flex: none; box-sizing: border-box; width: 44px; height: 26px; padding: 3px; border-radius: 20px;
+    background: var(--liquid-sheen), var(--track);
+    box-shadow: inset 0 0 0 1px var(--border), 0 1px 0 var(--glass-rim);
+  }
+  .pr-track::before {
+    content: ""; display: block; width: 20px; height: 20px; border-radius: 50%;
+    background: var(--liquid-sheen), var(--glass-bg);
+    box-shadow: inset 0 0 0 1px var(--glass-border), 0 1px 4px var(--border);
+  }
+  .pr-switch input:checked + .pr-track { background: var(--liquid-sheen), var(--primary); }
+  .pr-switch input:checked + .pr-track::before { transform: translateX(18px); }
+  .pr-switch input:focus-visible + .pr-track { outline: 2px solid var(--primary); outline-offset: 3px; }
+  .pr-switch:has(input:disabled) { opacity: 0.6; cursor: default; }
+  .pr-gate .pr-threshold {
+    display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 8px;
+    margin: 8px 0 0; font-size: 0.82rem; color: var(--text);
+  }
+  .pr-gate .pr-hint { margin: 8px 0 0; color: var(--muted); font-size: 0.76rem; line-height: 1.55; }
+  .pr-gate .pr-gate-sum { border-top: 1px solid var(--border); padding-top: 8px; }
+  @media (prefers-reduced-motion: no-preference) {
+    .pr-track::before { transition: transform 160ms ease; }
+  }
+  @media (max-width: 440px) {
+    .pr-gate .pr-threshold { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+  }
   @media (max-width: 640px) {
     .modal {
       padding: 16px 15px calc(18px + env(safe-area-inset-bottom));

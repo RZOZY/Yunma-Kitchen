@@ -265,8 +265,8 @@ function renderLotWindows() {
 const LOT_ITEMS = { kind: 'applications', bucket: '', status: '', source: '', q: '', page: 1, pageSize: 100, items: new Map(), sel: new Set(), busy: false, seq: 0 };
 const LOT_APP_STATUSES = [['', '全部状态'], ['pending', '待开奖'], ['won', '已中签'], ['lost', '未中签'], ['cancelled', '已撤回']];
 const LOT_GRANT_STATUSES = [['', '全部状态'], ['active', '生效中'], ['returned', '已退回'], ['revoked_admin', '管理员吊销'], ['revoked_junk', '水字吊销'], ['expired_reclaimed', '周期到点自动收回'], ['expired_upstream_exhausted', '上游耗尽免责'], ['expired', '已过期']];
-const LOT_APP_BADGE = { pending: ['b-primary', '待开奖'], won: ['b-ok', '已中签'], lost: ['b-dim', '未中签'], cancelled: ['b-dim', '已撤回'], disqualified: ['b-err', '取消资格'] };
-const LOT_GRANT_BADGE = { active: ['b-ok', '生效中'], returned: ['b-dim', '已退回'], revoked_admin: ['b-err', '管理员吊销'], revoked_junk: ['b-err', '水字吊销'], revoked: ['b-err', '已吊销'], expired_reclaimed: ['b-dim', '周期到点自动收回'], expired_upstream_exhausted: ['b-ok', '上游耗尽免责'], expired: ['b-dim', '已过期'], exhausted: ['b-dim', '已用完'] };
+const LOT_APP_BADGE = Object.assign(Object.create(null), { pending: ['b-primary', '待开奖'], won: ['b-ok', '已中签'], lost: ['b-dim', '未中签'], cancelled: ['b-dim', '已撤回'], disqualified: ['b-err', '取消资格'] });
+const LOT_GRANT_BADGE = Object.assign(Object.create(null), { active: ['b-ok', '生效中'], returned: ['b-dim', '已退回'], revoked_admin: ['b-err', '管理员吊销'], revoked_junk: ['b-err', '水字吊销'], revoked: ['b-err', '已吊销'], expired_reclaimed: ['b-dim', '周期到点自动收回'], expired_upstream_exhausted: ['b-ok', '上游耗尽免责'], expired: ['b-dim', '已过期'], exhausted: ['b-dim', '已用完'] });
 
 function lotItemsIsGrants() { return LOT_ITEMS.kind === 'grants'; }
 /* 统一走 admDisplayName：display_name 优先，且对所有候选值做原始 ID 清洗 */
@@ -326,7 +326,10 @@ function lotItemRowHtml(it) {
   const on = LOT_ITEMS.sel.has(id);
   const nm = lotName(it);
   const grants = lotItemsIsGrants();
-  const [cls, txt] = (grants ? LOT_GRANT_BADGE : LOT_APP_BADGE)[it.status] || ['b-dim', String(it.status || '--')];
+  const stMap = grants ? LOT_GRANT_BADGE : LOT_APP_BADGE;
+  const rawStatus = typeof it.status === 'string' ? it.status : '';
+  const badgeInfo = Object.prototype.hasOwnProperty.call(stMap, rawStatus) ? stMap[rawStatus] : null;
+  const [cls, txt] = badgeInfo || ['b-dim', escAttr(rawStatus || '--')];
   let amount;
   let extra = '';
   if (grants) {
@@ -754,6 +757,7 @@ function openGrantDirectModal() {
 
 async function submitGrantDirect() {
   const discord_id = document.getElementById('gdDiscordId').value.trim();
+  document.getElementById('gdDiscordId').value = '';
   const bucket_id = document.getElementById('gdBucketId').value;
   const quota = Number(document.getElementById('gdQuota').value || 20);
   if (!discord_id || !bucket_id) return toast('请填写目标成员并选择模型池');
@@ -886,140 +890,9 @@ async function loadModelsTab(refresh = false) {
     window._LOT_POOL_MAP = lotPoolMap;
     renderBucketsGrid();
 
-    const cntBadge = document.getElementById('liveModelCountBadge');
-    if (d.live_model_count > 0) {
-      cntBadge.textContent = `AI Studio 实时同步 (${d.live_model_count} 个在线模型)`;
-      cntBadge.className = 'badge b-primary';
-    } else {
-      cntBadge.textContent = '配置基准表';
-      cntBadge.className = 'badge b-dim';
-    }
-    window._TIER_REF_DATA = d;
-    renderTierQuotaPanel(d);
     syncLotItemsStatusOptions();
     loadLotteryItems();
   } catch (e) { toast(e.message); }
-}
-let _TQ_TIER = 'pro';
-let _TQ_EXPANDED = new Set();
-function setTierRefTab(tier) {
-  _TQ_TIER = ['free', 'pro', 'ultra'].includes(tier) ? tier : 'pro';
-  [['tqSegFree', 'free'], ['tqSegPro', 'pro'], ['tqSegUltra', 'ultra']].forEach(([id, k]) => {
-    const el = document.getElementById(id);
-    if (!el) return;
-    el.classList.toggle('active', k === _TQ_TIER);
-    el.setAttribute('aria-selected', k === _TQ_TIER ? 'true' : 'false');
-  });
-  if (window._TIER_REF_DATA) renderTierQuotaPanel(window._TIER_REF_DATA);
-}
-function toggleTqExpand(id) {
-  if (_TQ_EXPANDED.has(id)) _TQ_EXPANDED.delete(id);
-  else _TQ_EXPANDED.add(id);
-  if (window._TIER_REF_DATA) renderTierQuotaPanel(window._TIER_REF_DATA);
-}
-function fmtTierQuotaVal(r, tier) {
-  const obj = r && r.tiers && (r.tiers[tier] ?? r.tiers[tier.toUpperCase()] ?? r.tiers[tier[0].toUpperCase() + tier.slice(1)]);
-  if (obj != null) {
-    if (typeof obj === 'object') {
-      if (obj.supported === false) return { text: '不可用', na: true };
-      const lim = obj.limit ?? obj.requests ?? obj.daily_requests;
-      const tok = obj.token_limit ?? obj.tokens ?? obj.daily_tokens;
-      if (lim == null && tok == null) {
-        const s = String(obj.text || obj.label || '').trim();
-        return s ? { text: s, na: s === '—' || s === '-' || s === '不可用' } : { text: '未知', na: true };
-      }
-      const parts = [];
-      if (lim != null) parts.push(`次数 ${Number(lim).toLocaleString()}`);
-      if (tok != null) parts.push(`Token ${Number(tok).toLocaleString()}`);
-      return { text: parts.join(' · '), na: false };
-    }
-    const s = String(obj).trim();
-    if (!s || s === '—' || s === '-') return { text: '不可用', na: true };
-    return { text: s, na: false };
-  }
-  const raw = String((r && r[tier]) ?? '').trim();
-  if (!raw || raw === '—' || raw === '-') return { text: '不可用', na: true };
-  if (/未知|unknown/i.test(raw)) return { text: '未知', na: true };
-  const m = raw.match(/(\d+)\s*次\s*\/\s*([\d.]+\s*[KMGT]?)\s*tok/i);
-  if (m) return { text: `次数 ${m[1]} · Token ${m[2]}`, na: false };
-  return { text: raw, na: false };
-}
-function renderTierQuotaPanel(d) {
-  const rows = (d && Array.isArray(d.reference_rows)) ? d.reference_rows : [];
-  const cntEl = document.getElementById('tqPoolStat');
-  const subEl = document.getElementById('tqSubHead');
-  const listEl = document.getElementById('tierRefTable');
-  if (listEl && !listEl.dataset.tqBound) {
-    listEl.dataset.tqBound = '1';
-    listEl.addEventListener('click', ev => {
-      const btn = ev.target.closest('.tq-row-btn[data-tq-id]');
-      if (btn && listEl.contains(btn)) toggleTqExpand(btn.dataset.tqId);
-    });
-  }
-  const tierLabel = _TQ_TIER === 'ultra' ? 'Ultra' : (_TQ_TIER === 'free' ? 'Free' : 'Pro');
-  const rawCounts = (d && d.account_tier_counts) || {};
-  const totals = (window._ACC_MATRIX && window._ACC_MATRIX.pool_totals) || {};
-  const parts = [];
-  for (const [k, label] of [['ultra', 'Ultra'], ['pro', 'Pro'], ['free', 'Free']]) {
-    const n = Number(rawCounts[k] ?? rawCounts[label] ?? rawCounts[k.toUpperCase()] ?? 0);
-    if (n > 0) parts.push(`${label} ×${n}`);
-  }
-  if (cntEl) cntEl.textContent = parts.length ? `当前号池：${parts.join(' · ')}` : '当前号池：暂无启用账号';
-  if (subEl) subEl.textContent = `${tierLabel} · ${rows.length} 个模型`;
-  if (!listEl) return;
-  if (!rows.length) {
-    listEl.innerHTML = `<div class="muted tc" style="padding:18px 10px;">暂无模型配额基准</div>`;
-    return;
-  }
-  listEl.innerHTML = rows.map(r => {
-    const id = String(r.model_id || r.family || '');
-    const exp = _TQ_EXPANDED.has(id);
-    const cur = fmtTierQuotaVal(r, _TQ_TIER);
-    const fVal = fmtTierQuotaVal(r, 'free').text;
-    const pVal = fmtTierQuotaVal(r, 'pro').text;
-    const uVal = fmtTierQuotaVal(r, 'ultra').text;
-    const dotCls = r.live_discovered === false ? 'tq-dot off' : 'tq-dot';
-    const rawId = String(id || '').replace(/^pg-/, '');
-    const accPt = totals[id] || totals[rawId] || null;
-    const lotPt = (window._LOT_POOL_MAP && (window._LOT_POOL_MAP[id] || window._LOT_POOL_MAP['pg-' + id])) || null;
-    let dualInfo = '';
-    const eff = accPt?.effective_remaining ?? lotPt?.effective_remaining ?? accPt?.remaining ?? lotPt?.remaining ?? null;
-    const tokU = accPt ? (accPt.tokens_used != null ? accPt.tokens_used : accPt.token_used) : null;
-    const tokL = accPt ? accPt.token_limit : null;
-    const tokStr = (tokL != null && tokL > 0) ? ` · Token ${fmtTok(tokU || 0)}/${fmtTok(tokL)}` : '';
-    const commVal = (lotPt && lotPt.outstanding_committed != null) ? lotPt.outstanding_committed : (accPt && accPt.outstanding_committed != null ? accPt.outstanding_committed : null);
-    const commStr = (commVal != null) ? ` · 在途承诺 ${commVal} 票` : '';
-    const slotVal = (lotPt && lotPt.active_reserved_slots != null) ? ` · 物理槽位 ${lotPt.active_reserved_slots}` : '';
-    const idleVal = (lotPt && lotPt.idle_unspent_grants != null) ? ` · 闲置未用 ${lotPt.idle_unspent_grants} 票` : '';
-    if (eff != null) {
-      dualInfo = `<span>号池双木桶：<b>有效余 ${escHtml(eff)} 次${escHtml(tokStr)}${escHtml(commStr)}${escHtml(slotVal)}${escHtml(idleVal)}</b></span>`;
-    }
-    return `<div class="tq-item${exp ? ' expanded' : ''}">
-      <button type="button" class="tq-row-btn" data-tq-id="${escAttr(id)}" aria-expanded="${exp ? 'true' : 'false'}">
-        <div class="tq-main">
-          <div class="tq-name-line">
-            <span class="${dotCls}" title="${r.live_discovered === false ? '未在线发现' : '在线'}"></span>
-            <span class="tq-name mono" title="${escAttr(id)}">${escAttr(id)}</span>
-          </div>
-          <div class="tq-val${cur.na ? ' na' : ''}">${escAttr(cur.text)}</div>
-        </div>
-        <svg class="tq-arrow" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
-      </button>
-      <div class="tq-detail">
-        <div class="tq-meta-line">
-          <span>思考档位：<b>${escAttr(r.thinking_levels || '--')}</b></span>
-          ${dualInfo}
-          ${r.upstream_id ? `<span>上游 ID：<b class="mono">${escAttr(r.upstream_id)}</b></span>` : ''}
-          ${r.min_tier ? `<span>最低门槛：<b>${escAttr(r.min_tier)}</b></span>` : ''}
-        </div>
-        <div class="tq-tier-grid">
-          <div class="tq-tier-box"><div class="k">Free</div><div class="v">${escAttr(fVal)}</div></div>
-          <div class="tq-tier-box"><div class="k">Pro</div><div class="v">${escAttr(pVal)}</div></div>
-          <div class="tq-tier-box"><div class="k">Ultra</div><div class="v">${escAttr(uVal)}</div></div>
-        </div>
-      </div>
-    </div>`;
-  }).join('');
 }
 function editBucket(b) {
   document.getElementById('bkId').value = b.id || '';

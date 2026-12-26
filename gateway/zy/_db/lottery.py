@@ -8,6 +8,7 @@ from .. import db
 from ..identity import _AVATAR, identity
 from ..lottery_engine import BJT_TZ, parse_window_times_bjt
 from ..time_utils import bjt_date_key
+from .standing import PreBlacklistError
 
 
 def evenly_spaced_window_times(count: int | str) -> str:
@@ -40,7 +41,10 @@ class LotteryMixin:
         return True
 
     def get_lottery_config(self) -> dict[str, Any]:
-        settings = self.get_all_settings()
+        with self._lock, db.closing(self._connect()) as conn:
+            conn.execute("BEGIN")
+            settings = dict(conn.execute("SELECT key,value FROM system_settings"))
+            limits = db.thresholds(settings, self.pool_min_benchmarks(conn))
 
         def _f(key: str, default: float, lo: float, hi: float) -> float:
             try:
@@ -57,7 +61,7 @@ class LotteryMixin:
 
         times = settings.get("lottery_window_times_bjt") or db.DEFAULT_WINDOW_TIMES_BJT
         return {
-            **db.thresholds(settings),
+            **limits,
             "enabled": self.is_lottery_mode_enabled(),
             "window_times_bjt": times,
             "daily_window_count": len(parse_window_times_bjt(times)),
@@ -920,6 +924,8 @@ class LotteryMixin:
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                if self.is_pre_blacklisted_locked(conn, did):
+                    raise PreBlacklistError()
                 if expire_mode == "cycle":
                     self._ensure_day_windows_locked(conn, self.get_lottery_config(), ts)
                     expires_at = self._next_regular_end_locked(conn, ts)
@@ -1007,6 +1013,8 @@ class LotteryMixin:
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                if self.is_pre_blacklisted_locked(conn, did):
+                    raise PreBlacklistError()
                 urow = conn.execute("SELECT * FROM discord_users WHERE discord_id=?", (did,)).fetchone()
                 if urow is None:
                     raise ValueError("用户不存在，请重新登录。")

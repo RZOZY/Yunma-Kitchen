@@ -5,13 +5,12 @@
   <a href="https://hub.docker.com/r/bedrockblock/aistudio-api"><img src="https://img.shields.io/badge/Docker-bedrockblock%2Faistudio--api-2496ED?style=flat-square&logo=docker" alt="Docker Hub"></a>
   <a href="https://deepwiki.com/DeconstructedCube/aistudio-api"><img src="https://img.shields.io/badge/DeepWiki-Docs-5B68E4?style=flat-square" alt="DeepWiki"></a>
   <a href="https://fastapi.tiangolo.com/"><img src="https://img.shields.io/badge/Framework-FastAPI-009688?style=flat-square&logo=fastapi" alt="FastAPI"></a>
-  <a href="https://vuejs.org/"><img src="https://img.shields.io/badge/Frontend-Vue%203%20%2B%20Vite-4FC08D?style=flat-square&logo=vuedotjs" alt="Vue 3"></a>
   <a href="https://docs.astral.sh/uv/"><img src="https://img.shields.io/badge/Python-3.11%2B%20%7C%20uv-261230?style=flat-square&logo=python" alt="Python uv"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License"></a>
 </p>
 
 <p align="center">
-  Google AI Studio reverse proxy gateway that exposes native Google Gemini API interfaces.
+  Headless engine for Yunma Kitchen with Gemini and OpenAI-compatible APIs.
 </p>
 
 <p align="center">
@@ -36,7 +35,7 @@
   - [cURL](#curl)
   - [Python SDK (google-genai)](#python-sdk-google-genai)
   - [Function Calling](#function-calling)
-- [Web Management Console](#web-management-console)
+- [Management API](#management-api)
 - [Development & Testing](#development--testing)
 - [Credits & Acknowledgments](#credits--acknowledgments)
 - [License](#license)
@@ -55,7 +54,7 @@
 | **Multi-Account Probing** | Extracts and verifies sub-accounts (`u/0`, `u/1`...) automatically when importing a multi-session Cookie |
 | **Built-in Tools** | Supports official tools such as Google Search, Google Maps, URL Context, and Code Execution sandbox |
 | **Local WAA IPC Signing** | Browserless architecture powered by local Go `waa-signer` (SpiderMonkey 152) over multiplexed stdio NDJSON IPC, aligned with Firefox 152 User-Agent/headers and 5-stage 403 recovery |
-| **Web Management Console** | Built-in web dashboard for account management (groups, presets, text/JSON bundle imports), live request metrics, logging/dump controls, and `config.yaml` hot reloading |
+| **Management API** | JSON endpoints for accounts, request metrics, rotation, quotas, and configuration |
 > [!NOTE]
 > **Memory Footprint**: Operating completely browserless, resident memory is only ~35 - 50 MB with sub-second cold start, running smoothly even on lightweight mobile Termux environments or entry-level servers.
 ## Architecture & Documentation
@@ -93,7 +92,7 @@ Technical reference documentation:
 
 ## Quick Start
 
-Except for Docker, all native platforms use a unified one-command installer and launcher that automatically configures Python 3.11+, `uv`, Go, Zig, SpiderMonkey static libraries, and builds `waa-signer`.
+Run the following commands from the Yunma Kitchen repository root. After startup, check `GET http://127.0.0.1:8080/health` for `"status": "ok"`. The gateway serves the user portal at `/portal` and the admin console at `/admin/zy`. The engine serves API requests only.
 
 ### Android (Termux)
 
@@ -103,41 +102,30 @@ Except for Docker, all native platforms use a unified one-command installer and 
 Open Termux and run:
 
 ```bash
-pkg update -y && pkg install -y git
-git clone https://github.com/DeconstructedCube/aistudio-api.git
 cd aistudio-api
 bash install.sh
 bash start.sh
 ```
 
-Once started:
-1. Open your phone's browser and go to **`http://localhost:8080`** to access the Web Console;
-2. Follow the [Cookie Import Guide](#obtaining--importing-account-credentials-cookies) below to import your credentials;
-3. **Background Persistence Tip**: Pull down Android's notification bar, tap `Acquire Wakelock` on Termux's notification, and disable battery optimization for Termux in phone system settings.
+For background operation, tap `Acquire Wakelock` in the Termux notification and disable battery optimization for Termux.
 
 ---
 
 ### Windows
 
-Recommended: [Git](https://git-scm.com/) installed (or download and extract the repository ZIP).
-
-Double-click **`install.bat`** (or run `.\install.bat`) to set up dependencies and compile `waa-signer.exe` automatically, then double-click **`start.bat`** (or run `.\start.bat`) to launch:
+Run these commands to install dependencies, build the signer, and start the engine.
 
 ```bat
-git clone https://github.com/DeconstructedCube/aistudio-api.git
 cd aistudio-api
 .\install.bat
 .\start.bat
 ```
-
-Open **`http://localhost:8080`** in your browser to access the Web Console.
 
 ---
 
 ### Linux / macOS
 
 ```bash
-git clone https://github.com/DeconstructedCube/aistudio-api.git
 cd aistudio-api
 bash install.sh
 bash start.sh
@@ -145,75 +133,47 @@ bash start.sh
 
 > Useful flags: `bash install.sh --start` (launch right after build), `bash install.sh --proxy http://127.0.0.1:7890`, `bash install.sh --rebuild`.
 
-Open **`http://localhost:8080`** in your browser to access the Web Console.
-
 ---
 
 ### Docker Deployment
 
-> [!NOTE]
-> The project's `Dockerfile` uses a multi-stage build that **automatically downloads dependencies and compiles** `waa-signer` inside the image. The container starts with the native local signing daemon enabled out of the box—no manual build steps required.
+Build the image from this checkout to run the headless engine. Publish the port on the loopback interface.
 
 ```bash
+cd aistudio-api
+docker build -t aistudio-api:local .
 docker run -d \
   --name aistudio-api \
   --restart unless-stopped \
-  -p 8080:8080 \
+  -p 127.0.0.1:8080:8080 \
   -v aistudio-api-data:/app/data \
-  ghcr.io/deconstructedcube/aistudio-api:latest
+  aistudio-api:local
 ```
-Or run with Docker Compose:
-
-```bash
-docker compose up -d
-```
-Open **`http://localhost:8080`** in your browser to access the Web Console.
 
 ---
 
 ## Obtaining & Importing Account Credentials (Cookies)
 
-This service does not store your Google account password. It uses standard web session credentials with automated periodic Cookie rotation.
-
-### Step 1: Obtain Google AI Studio Cookies
-
-1. Visit and log in to [Google AI Studio](https://aistudio.google.com/) in your browser, ensuring you can reach the chat workspace;
-2. Install the free **Cookie-Editor** browser extension (available on Chrome Web Store, Edge Add-ons, or Firefox Add-ons);
-3. On the `aistudio.google.com` tab, click the Cookie-Editor extension icon;
-4. Click **Export** in the bottom-right and select **Export as JSON** (or Export as Header); the data is automatically copied to your clipboard.
-
-### Step 2: Import into Web Console
-
-1. Access the Web Console (default `http://localhost:8080`);
-2. Click **Accounts** in the left sidebar;
-3. Click **"+ Import Credentials"** in the top right;
-4. Paste your clipboard data into the input box and click **Confirm Import**;
-5. The service will automatically test connectivity and probe any multi-login sub-accounts (`u/0`, `u/1`...) to register them for load balancing.
+In the gateway admin console at `/admin/zy`, use `yunma-kitchen-local-login.bat` or import existing cookies. Check the resulting account list through the engine's authenticated `GET /api/accounts` endpoint.
 
 ---
 
 ## Third-Party Client Setup Guide (NextChat / Cherry Studio / One API)
 
-> [!WARNING]
-> **Strictly Gemini Protocol Required**!
-> This project is a dedicated reverse proxy strictly adhering to the Google Gemini API specification. It **does NOT provide OpenAI-compatible routes** (such as `/v1/chat/completions`). In all third-party clients, you MUST select **Google Gemini** (or **Gemini**) as the model provider type.
+For local testing, use the configured API key and choose a model returned by the matching model list.
 
-| Setting | Value | Description |
+| Protocol | Local base URL | Model list |
 |---|---|---|
-| **Provider / Model Type** | **Google Gemini** | Do NOT select OpenAI or custom OpenAI formats |
-| **API Base URL** | `http://localhost:8080` | If the client mandates a version prefix, enter `http://localhost:8080/v1beta` |
-| **API Key** | Any string (e.g. `aistudio-api`) | If `api_keys` is not set in `config.yaml`, any non-empty string works; otherwise enter your configured key |
-| **Supported Models** | `gemini-3.7-flash`<br/>`gemini-3.8-flash`<br/>`gemini-4-argon`<br/>`gemini-3.1-flash-image` | Supports all active models discovered dynamically from Google AI Studio |
+| Gemini | `http://127.0.0.1:8080/v1beta` | `GET /v1beta/models` |
+| OpenAI-compatible | `http://127.0.0.1:8080/v1` | `GET /v1/models` |
 
 ## Configuration & Environment Variables
-
-Open `http://localhost:8080` in your browser to access the Web Console.
 
 ### Environment Variables
 | Variable | Type | Default | Description |
 |---|---|---|---|
 | `AISTUDIO_PORT` | int | `8080` | HTTP service listening port |
-| `AISTUDIO_WEB_PASSWORD` | string | `""` | Web Console access password (also checks `AISTUDIO_ADMIN_PASSWORD`) |
+| `AISTUDIO_WEB_PASSWORD` | string | `""` | Password for authenticated management API calls |
 | `AISTUDIO_PROXY` | string | `""` | Outbound proxy URL (`http://`, `https://`, or `socks5://`) |
 | `AISTUDIO_DATA_DIR` | string | `data/` | Main data directory for persistent files (`/app/data` in Docker) |
 | `AISTUDIO_ACCOUNTS_DIR` | string | `data/accounts` | Directory for storing account credentials |
@@ -371,29 +331,21 @@ if response.function_calls:
 
 ---
 
-## Web Management Console
+## Management API
 
-The service includes a built-in static Web Console served at `http://localhost:8080`:
+Use `GET /auth/check` to check whether authentication is enabled. Send `Authorization: Bearer <AISTUDIO_WEB_PASSWORD>` with protected requests.
 
-- **Dashboard**: Real-time view of service health, per-model request stats, success rates, and rate-limit cooldown status.
-- **Accounts**: Import Cookie credentials (single text or bundle files), auto-probe multiple accounts, organize groups and one-click presets, switch the active account, or reset rate limits.
-- **Settings**: Online editor for `config.yaml` with instant hot-reloading, local WAA IPC signer status, API key management, and dynamic log/dump settings.
-- **Access Control**: Enable authentication by setting `AISTUDIO_WEB_PASSWORD`.
+| Endpoint | Purpose |
+|---|---|
+| `GET /stats` | Usage statistics |
+| `GET /api/requests` | Request history |
+| `GET /rotation` | Account rotation status |
+| `GET /rotation/tier-quotas`, `PUT /rotation/tier-quotas` | Read and update tier quotas |
+| `GET /config` | Current engine settings |
 
 ---
 
 ## Development & Testing
-
-Frontend code is located in `web/` (Vue 3 + TypeScript + Vite + Tailwind CSS):
-
-```bash
-cd web
-bun install
-bun run dev          # Start local Vite dev server (localhost:3000 -> 8080)
-bun run type-check   # Run TypeScript type check
-bun run lint         # Run ESLint check
-bun run build        # Build production assets into src/aistudio_api/static
-```
 
 Python quality checks and tests:
 

@@ -6,7 +6,7 @@ import time
 from dataclasses import dataclass
 
 from .. import db
-from ..token_estimator import GOVERNED, POOL_MIN_BM, pool_prefix
+from ..token_estimator import GOVERNED, POOL_MIN_BM, pool_prefix, snapshot_benchmark
 
 
 @dataclass(frozen=True)
@@ -34,25 +34,30 @@ class CapacityMixin:
                 self._reclaim_and_audit_due_grants_locked(conn, time.time(), terminal_grant=grant)
         return result
 
+    def pool_min_benchmarks(self, conn=None):
+        """Use the smallest positive snapshot per ticket pool, even above the shipped defaults."""
+        if conn is None:
+            with db.closing(self._connect()) as reader:
+                return self.pool_min_benchmarks(reader)
+        observed = {}
+        for bid, payload in conn.execute("SELECT bucket_id,payload FROM matrix_snapshots"):
+            if bid not in GOVERNED:
+                continue
+            bm = snapshot_benchmark(db._json_loads(payload, {}))
+            if not bm:
+                continue
+            prefix = pool_prefix(bid)
+            observed[prefix] = min(observed.get(prefix, bm), bm)
+        return {**POOL_MIN_BM, **observed}
+
     def set_settings(self, updates):
-        # Both Neon and Pro use the smaller of their cached physical benchmarks.
+        # Normalize legacy names before AdminSettingsMixin validates in its write transaction.
         updates = dict(updates)
         for prefix in POOL_MIN_BM:
             legacy = prefix + "_tier1_max"
             if legacy in updates:
                 updates.setdefault(prefix + "_ticket_tokens", updates[legacy])
-        if not db.THRESHOLDS.keys() & updates.keys():
-            return super().set_settings(updates)
-        with self._lock:
-            benchmarks = POOL_MIN_BM.copy()
-            with db.closing(self._connect()) as conn:
-                for bid, payload in conn.execute("SELECT bucket_id,payload FROM matrix_snapshots"):
-                    bm = int(db._json_loads(payload, {}).get("min_benchmark_tokens") or 0)
-                    if bid in GOVERNED and bm > 0:
-                        prefix = pool_prefix(bid)
-                        benchmarks[prefix] = min(benchmarks[prefix], bm)
-            db.thresholds({**self.get_all_settings(), **updates}, benchmarks)
-            return super().set_settings(updates)
+        return super().set_settings(updates)
 
     def set_matrix_refresher(self, refresher):
         self._matrix_refresher = refresher
@@ -166,7 +171,7 @@ class CapacityMixin:
             key = prefix + "_ticket_tokens"
             row = conn.execute("SELECT value FROM system_settings WHERE key=?", (key,)).fetchone()
             unit = int(row[0]) if row else db.THRESHOLDS[key]
-            bm = int(snap.get("min_benchmark_tokens") or POOL_MIN_BM[prefix])
+            bm = self.pool_min_benchmarks(conn)[prefix]
             idle = max(idle, (idle * unit + bm - 1) // bm)
         remaining = int(snap.get("remaining") or 0)
         effective = int(snap.get("effective_remaining") or 0)

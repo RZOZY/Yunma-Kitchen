@@ -11,9 +11,11 @@ from fastapi.responses import Response
 from .. import routes
 from ..request_origin import _origin_key
 from .context import RouteContext
-from ..identity import avatar_response, identity, resolve
+from ..identity import avatar_response, identity, member_token, resolve
 from .._db.panels import direct, lottery_action, panel
 from .._db.lottery import evenly_spaced_window_times
+from .._db.users_keys import RoleGateConflict
+from .._db.admin_settings import normalize_gate_rules
 
 ROLE_SETTINGS = {"discord_role_gate_json", "discord_primary_roles_json",
                  "discord_required_role_ids", "discord_blocked_role_ids"}
@@ -35,6 +37,14 @@ def _normalize_lottery_schedule(updates):
 
 
 def _validate_site_settings(store, updates: dict[str, Any]) -> list[dict[str, Any]] | None:
+    for key, limit in (("gate_subtitle", 120), ("gate_login_btn_text", 40), ("gate_foot_hint", 80)):
+        if key in updates:
+            value = updates[key]
+            if not isinstance(value, str) or len(value) > limit:
+                raise ValueError(f"{key} 必须为不超过 {limit} 字的文本")
+            updates[key] = value.strip()
+    if "gate_rules_json" in updates:
+        updates["gate_rules_json"] = normalize_gate_rules(updates["gate_rules_json"])
     if "site_tagline" in updates:
         tagline = updates["site_tagline"]
         if not isinstance(tagline, str) or len(tagline.strip()) > 120:
@@ -66,6 +76,78 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         if deny is not None:
             return deny
         return {"csrf": deps.get_admin_csrf(request)}
+
+    def _pre_blacklist_public_uid(uid):
+        # Locally generated UUIDs are already safe. Legacy peer keys may contain a Snowflake.
+        return "bl_" + member_token(uid) if re.search(r"\d{15,22}", uid) else uid
+
+    def _pre_blacklist_items():
+        def masked(value):
+            return re.sub(r"\d{15,22}", "***", value or "")
+
+        items = []
+        for row in routes.get_store().list_pre_blacklist():
+            did = row["discord_id"]
+            ref = member_token(did)
+            uid = _pre_blacklist_public_uid(row["entry_uid"])
+            name = masked(row["username_norm"])
+            member = identity(dict(row, username=name), admin=True)
+            items.append({
+                "id": uid, "entry_uid": uid,
+                "username_norm": name, "handle": f"@{name}" if name else ref,
+                "id_locked": True, "member_ref": ref,
+                "display_name": masked(member["display_name"]), "reason": masked(row["reason"]),
+                "hit_count": row["hit_count"], "last_hit_at": row["last_hit_at"],
+                "locked_at": row["locked_at"], "created_at": row["created_at"], "updated_at": row["updated_at"],
+            })
+        return items
+
+    @router.get("/__zy/admin/pre-blacklist")
+    async def admin_pre_blacklist(request: Request):
+        if (deny := deps.require_admin_api(request)) is not None:
+            return deny
+        return {"ok": True, "items": _pre_blacklist_items()}
+
+    @router.post("/__zy/admin/pre-blacklist")
+    async def admin_add_pre_blacklist(request: Request):
+        if (deny := deps.require_admin_api(request)) is not None:
+            return deny
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError("请求必须为 JSON 对象")
+            store = routes.get_store()
+            result = store.add_pre_blacklist_entries(body.get("targets"), body.get("reason", ""))
+            added = int(result.get("added", 0))
+            updated = int(result.get("updated", result.get("merged", 0)))
+            evicted = int(result.get("evicted", 0))
+            total = added + updated
+            items = _pre_blacklist_items()
+            msg = f"已处理 {total} 条规则（新增 {added}，更新 {updated}，即时清退 {evicted} 人）"
+            return {
+                "ok": True,
+                "added": added,
+                "updated": updated,
+                "evicted": evicted,
+                "total_processed": total,
+                "items": items,
+                "message": msg,
+            }
+        except ValueError as exc:
+            return routes.JSONResponse({"detail": str(exc)}, status_code=400)
+
+    @router.delete("/__zy/admin/pre-blacklist/{entry_id}")
+    async def admin_delete_pre_blacklist(request: Request, entry_id: str):
+        if (deny := deps.require_admin_api(request)) is not None:
+            return deny
+        store = routes.get_store()
+        uid = entry_id
+        if entry_id.startswith("bl_m_"):
+            uid = next((row["entry_uid"] for row in store.list_pre_blacklist()
+                        if _pre_blacklist_public_uid(row["entry_uid"]) == entry_id), None)
+        if not uid or not store.remove_pre_blacklist_entry(uid):
+            return routes.JSONResponse({"detail": "未找到预设禁入记录"}, status_code=404)
+        return {"ok": True, "deleted": True, "entry_uid": _pre_blacklist_public_uid(uid), "message": "已移除预设禁入规则"}
 
     @router.get("/__zy/admin/portal-bridge")
     @router.post("/__zy/admin/portal-bridge")
@@ -219,14 +301,16 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         return routes.get_store().role_gate()
 
     def parse_gate(store, body, *, preview=False):
-        fields = {"roles", "min_ranked_priority", "require_gate"}
+        fields = {"roles", "min_ranked_priority", "require_gate", "expected_version", "allow_open_gate"}
         if not preview:
             fields.add("evict_non_compliant")
         if not isinstance(body, dict) or "roles" not in body or body.keys() - fields:
             raise ValueError("请提供 roles 数组及门禁配置")
         if body.get("min_ranked_priority") is not None and type(body["min_ranked_priority"]) is not int:
             raise ValueError("min_ranked_priority 必须为整数或 null")
-        for key in ("require_gate", "evict_non_compliant"):
+        if "expected_version" in body and type(body["expected_version"]) is not int:
+            raise ValueError("expected_version 必须为整数")
+        for key in ("require_gate", "evict_non_compliant", "allow_open_gate"):
             if key in body and type(body[key]) is not bool:
                 raise ValueError(f"{key} 必须为布尔值")
         return {**body, "roles": store.normalize_primary_roles(body["roles"])}
@@ -243,7 +327,12 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         return {"ok": True, **store.preview_role_gate(changes)}
 
     async def save_and_enforce(store, changes, evict):
-        gate, members = store.save_role_gate(changes, evict=evict)
+        try:
+            gate, members = store.save_role_gate(changes, evict=evict)
+        except RoleGateConflict as exc:
+            return routes.JSONResponse({"detail": str(exc)}, status_code=409)
+        except ValueError as exc:
+            return routes.JSONResponse({"detail": str(exc)}, status_code=400)
         result = {"ok": True, **gate}
         if not evict:
             return result
@@ -814,7 +903,9 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         deny = deps.require_admin_api(request)
         if deny is not None:
             return deny
-        data = routes.get_store().get_all_settings(mask_secrets=True)
+        store = routes.get_store()
+        data = store.get_all_settings(mask_secrets=True)
+        data["pool_min_bm"] = store.pool_min_benchmarks()
         for key in ROLE_SETTINGS:
             data.pop(key, None)
         data["discord_guild_invite_url"] = ""

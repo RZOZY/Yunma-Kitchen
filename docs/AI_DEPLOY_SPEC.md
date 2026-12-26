@@ -1,52 +1,38 @@
-# AI 中转站全栈复现蓝图（AI-Executable Deployment Spec）
+# 雲猫小锅饭部署规格与验收清单
 
-> **用途**：本文档面向另一位 AI 工程代理，提供从零复现整套「本地住宅上游 + 云端中转站 + 内网穿透 + 抗截断 + 固定时间重启」系统的完整技术规格、文件结构、核心代码契约、避坑规则与验收清单。所有密钥、域名与设备 IP 均以 `<PLACEHOLDER>` 脱敏。
-
----
+本文供部署代理使用。域名、IP 和凭据均为占位符。执行前从部署环境读取配置，验收记录中只保留状态码及脱敏结果。
 
 ## 1. 系统拓扑与端口分配
 
 ```text
-[Client / 酒馆]
-   │ HTTPS
-   ▼
-[Cloudflare Edge] (免费版 100s 无字节超时限制)
-   │ cloudflared (protocol: http2, edge-ip-version: 4)
-   ▼
-[Cloud Node: InstaBox / VPS Linux /data/relay]
-   ├─ gateway (`gateway/gateway.py`)  0.0.0.0:3001 / 127.0.0.1:3001  (CF 心跳保活 / 独立鉴权与配额 / 隔离缓存 / 7周期日志 / /admin + /upstream/* 统一控制台 / /portal-<令牌> 私密公网入口)
-   └─ tailscaled                      <CLOUD_TS_IP>   (状态持久化于 /data/relay/tailscale-state)
-   │
-   │ Tailscale WireGuard 内网直连 (无 CF 100s 限制)
-   ▼
-[Home Node: Windows PC]
-   ├─ tailscale          <HOME_TS_IP>    (--unattended 模式常驻)
-   ├─ ts_forward.py     <HOME_TS_IP>:8080 ──▶ 127.0.0.1:8080
-   ├─ (旧 keeper/ 已于 V2.3 彻底清理，由 Linux systemd 统一接管)
-   └─ aistudio-api       127.0.0.1:8080
-        ├─ Cookie 账号池 ──▶ 本地住宅代理 (如 http://127.0.0.1:17897) ──▶ Google AI Studio
-        └─ 独立上游模块  ──▶ 直连/系统网络 (按前缀路由 + 独立并发信号量) ──▶ 第三方 OpenAI 上游
+用户域名   /portal     /v1/*    /v1beta/* ──┐
+管理域名   /login      /admin/zy          ──┴─ gateway (127.0.0.1:3001)
+                                                │ 内部 API
+                                                ▼
+                                           aistudio-api (127.0.0.1:8080)
+                                                │
+                                                ▼
+                                           Google AI Studio
 ```
 
----
+两个域名的隧道均指向网关。网关负责用户验证、密钥、配额、日志和双端页面。`aistudio-api` 是无头内部引擎，负责账号调度、模型调用和内部管理 API，不提供网页。单机部署优先使用回环地址。若网关与引擎分处两台主机，按第 3 节配置私网连接，仅允许网关节点访问引擎。
 
-## 2. 本地上游层规格（`aistudio-api :8080`）
+## 2. 接口与凭据
 
-### 2.1 抗截断双模式（已彻底移除 `续写- / continuation`）
-1. **`抗截断-<model>`**（Gemini 原生通道 `transport_tool.py`）：
-   - 请求注入 `transport_text(content: string)`，设 `toolConfig.functionCallingConfig = { mode: "ANY", allowedFunctionNames: ["transport_text"] }`。
-   - 若开启 `AISTUDIO_TRANSPORT_MARKER=1`，提示模型先输出纯文本标记 `[[AISTUDIO_GENERATING]]`，服务端用 `MarkerStripper` 剥离后再从 `functionCall.args.content` 还原正文。
-2. **`流式扛截断-<model>`**（OpenAI 通道 `reply_tool.py` + `routes_openai.py`）：
-   - **模型展开**：`/v1/models` 遍历所有基础模型（含本地 Cookie 模型和独立上游模型，跳过已带 `抗截断-` / `流式扛截断-` 前缀者），追加 `流式扛截断-<model>`。
-   - **请求注入（`inject_reply_tool`）**：
-     - 将 `body["model"]` 还原为真实模型名；
-     - 当 `tool_choice != "none"` 且客户端未自带 `final` 工具时，注入 `final(idx: int, content: str, more: bool)` 工具（每段 `120–260` 字、硬上限 `320` 字、禁空行）、双语 `SYSTEM_RULES` 与 Depth-0 `TAIL_ANCHOR`。
-   - **响应解包（`_wrap_segmented_response`）**：
-     - **非流式**：调用 `unwrap_nonstream_response(raw_bytes, requested_model=orig_model)`；
-     - **流式**：实例化 `SseSegmentedUnwrapper(requested_model=orig_model)`，对上游每个 `bytes` 分片调用 `unwrapper.feed(chunk_bytes)`，流结束调用 `unwrapper.finish()`；
-     - **状态机约束**：`IncrementalContentExtractor` 逐字符解析跨分片 JSON（`SEEK_KEY → IN_KEY → SEEK_COLON → SEEK_VAL → IN_VAL / SKIP_VAL → DONE`），必须正确处理跨包转义（`\"`、`\\`、`\n`、`\uXXXX` 代理对）与 `final` / `default_api:final` / `defaultapi:final` 命名空间，非 `final` 工具调用原样透传，最后将 `finish_reason="tool_calls"` 改写为 `"stop"`。
+| 调用方 | 目标 | 验收要点 |
+|---|---|---|
+| 用户浏览器 | 用户域名 `/portal` | 登录、饭票和个人额度均在用户门户处理 |
+| 管理员浏览器 | 管理域名 `/admin/zy` | 通过网关身份验证后管理站点、账号池和模型 |
+| 推理客户端 | 网关 `/v1/models`、`/v1/chat/completions` | 携带个人密钥，模型 ID 取自网关返回的 `pg-*` 目录 |
+| 网关推理服务 | 引擎 `/v1/*`、`/v1beta/*` | 使用 `GATEWAY_UPSTREAM_API_KEY`，与管理凭据分开配置 |
+| 网关管理服务 | 引擎 `/auth/check`、`/stats`、`/rotation/*`、`/api/accounts*` 等 | `GATEWAY_UPSTREAM_ADMIN_PASSWORD` 与引擎的 `AISTUDIO_WEB_PASSWORD` 对应 |
 
-### 2.2 多独立上游模块（完全解耦本地 Cookie 凭证）
+### 2.1 模型与流式请求
+
+从 `GET /v1/models` 的 `data[].id` 选取完整 ID，例如 `pg-gemini-4-carbon`。切换流式和非流式时保持模型 ID 不变，由请求体中的 `stream` 控制输出方式。发布模型列表时只展示当前可用目录，保留服务端对历史请求的兼容解析。
+
+### 2.2 独立上游调度（可选）
+
 - **持久化文件**：`data/independent_upstreams.json`
   ```json
   {
@@ -68,16 +54,13 @@
   2. 命中独立上游后：
      - 调用 `request_log.set_request_account(f"upstream:{id}", f"{name}独立上游", tier=...)`，防止日志中间件回退显示本地 Cookie 账号名；
      - **禁止强制走 Google AI Studio 专用住宅代理（`settings.proxy_url`）**，避免第三方上游超时/降速；
-     - 若请求为 `抗截断-<prefix><model>` 且未走 `流式扛截断-`，向第三方上游透传 `抗截断-<model>`；否则剥离 `<prefix>` 透传 `<model>`；
+     - 在引擎内完成模型别名与上游前缀解析，客户端始终使用网关目录中的模型 ID。
      - 使用按 `(event_loop, upstream_id)` 隔离的 `asyncio.Semaphore(max_concurrency)`：**流式请求必须在 `StreamingResponse` 生成器 `finally:` 中释放信号量**（不可在建连时释放）。
-- **管理接口与前端面板**：
-  - 受管理密码保护接口：`GET /api/upstreams`、`POST /api/upstreams`、`PUT /api/upstreams/{id}`、`DELETE /api/upstreams/{id}`、`POST /api/upstreams/{id}/refresh`。
-  - 前端 SPA 路由：`/upstreams`（`UpstreamsView.vue`），支持在线新增、修改保存（`API Key` 留空保留原密钥）、单上游刷新拉取模型（自动过滤上游自带的 `流式扛截断-` / `抗截断-` 重复项）、删除与实时并发/耗时观测。
-  - **SPA 刷新坑点**：后端 `spa_navigation_middleware` 仅对含 `Accept: text/html` 的浏览器请求返回 `index.html`，用 `curl`/PowerShell 验证 `/upstreams` 时必须显式带 `Accept: text/html`。
+- **管理与观测** 由管理员在 `/admin/zy` 完成。引擎管理凭据只保存在服务端。
 
 ---
 
-## 3. 内网组网与端口转发（Windows ↔ InstaBox）
+## 3. 分机部署可选的内网组网与端口转发（Windows ↔ 云节点）
 
 1. **Windows 侧安装并无界面常驻 Tailscale**：
    ```powershell
@@ -154,21 +137,25 @@ sleep 2
 sudo tailscale up --hostname=instabox-relay
 ```
 
-### 4.2 启动独立中转网关 `gateway`（`:3001`）
-```bash
-cd /data/relay/gateway
-GATEWAY_HOST=0.0.0.0 \
-GATEWAY_UPSTREAM=http://<HOME_TS_IP>:8080 \
-GATEWAY_UPSTREAM_API_KEY=<AISTUDIO_INTERNAL_KEY> \
-GATEWAY_UPSTREAM_ADMIN_PASSWORD=<AISTUDIO_WEB_PASSWORD> \
-GATEWAY_ADMIN_PASSWORD=<ADMIN_PASSWORD> \
-GATEWAY_DOMAIN_SUFFIX=.<YOUR_DOMAIN> \
-nohup /data/relay/.venv/bin/python /data/relay/gateway/gateway.py >/data/relay/gateway/gw.out.log 2>/data/relay/gateway/gw.err.log &
-```
-> 若不配置自定义域名，保留 `GATEWAY_DOMAIN_SUFFIX=.example.com` 且保持 `GATEWAY_QUICK_ALLOW_ADMIN=0` 即可：管理员通过 Tailscale IP、平台预览域名或 `/portal-<GATEWAY_ADMIN_PORTAL_TOKEN>` 登录，登录后通过统一控制台 `/admin` 与内嵌 `/upstream/*` 同时管理中转站与上游反代。
+### 4.2 配置网关
 
-### 4.3 配置 `cloudflared` 隧道（可选，无域名时自动走 Quick Tunnel）
-若拥有自定义域名，在 `/data/relay/cloudflared/config.yml` 配置固定隧道（**必须强制 `http2` 与 IPv4**）：
+单机部署时将 `GATEWAY_UPSTREAM` 设为 `http://127.0.0.1:8080`。下例使用分机私网地址。替换占位符，并单独注入第 2 节的引擎凭据、网关管理密码和签名密钥。
+
+```dotenv
+GATEWAY_HOST=127.0.0.1
+GATEWAY_PORT=3001
+GATEWAY_UPSTREAM=http://<HOME_TS_IP>:8080
+GATEWAY_ADMIN_HOST=admin.<YOUR_DOMAIN>
+GATEWAY_PUBLIC_REQUIRE_PORTAL=1
+PUBLIC_BASE_URL=https://<YOUR_DOMAIN>
+DISCORD_REDIRECT_URI=https://<YOUR_DOMAIN>/auth/discord/callback
+AUTO_QUICK_TUNNEL=0
+```
+
+### 4.3 配置固定隧道
+
+在 `/data/relay/cloudflared/config.yml` 中分别指定用户域名和管理域名。以下示例假设隧道与网关运行在同一主机。
+
 ```yaml
 tunnel: <TUNNEL_UUID>
 credentials-file: /data/relay/cloudflared/<TUNNEL_UUID>.json
@@ -181,40 +168,17 @@ ingress:
     service: http://127.0.0.1:3001
   - hostname: <YOUR_DOMAIN>
     service: http://127.0.0.1:3001
-  - hostname: "*.<YOUR_DOMAIN>"
-    service: http://127.0.0.1:3001
   - service: http_status:404
 ```
-> 若无 `/data/relay/cloudflared/config.yml`（且未设 `AUTO_QUICK_TUNNEL=0`），`start.sh` 会自动拉起 `cloudflared tunnel --url http://127.0.0.1:3001 --protocol http2 --edge-ip-version 4 --no-autoupdate`，将 `https://<slug>.trycloudflare.com` 写入 `cloudflared/current-url.txt`，并打印管理员私密入口 `https://<slug>.trycloudflare.com/portal-<token>`（未持有效私密口令或管理 Cookie 访问 Quick Tunnel 的 `/login`、`/admin`、`/upstream/*` 一律返回 `404`）。
-> 若本机 Windows 有代理软件（Clash）且也在跑 `cloudflared`，启动前必须清空 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` 并设 `NO_PROXY=*`，并将 `*.argotunnel.com` 与 `cloudflared.exe` 设为 `DIRECT` + 加入 `fake-ip-filter`。
 
-### 4.4 云端一键启动脚本（`/data/relay/run_stack.sh`，仓库源 `scripts/linux/run_stack.sh`）
-每次 InstaBox 实例恢复运行后幂等检查并拉起各组件：`tailscaled` → `aistudio-api`（如本地一体部署）→ `gateway/gateway.py`（无 `config.yml` 时默认监听 `0.0.0.0` 并对齐 `GATEWAY_QUICK_URL_FILE`/`GATEWAY_QUICK_LOG_FILE`）→ 固定 `cloudflared tunnel run <tunnel>` 或自动拉起 Quick Tunnel，并在末尾输出 Tailscale 管理面板、私密 `/portal-<token>` 入口、朋友 `/v1` 地址与 `.admin_password` 路径。
+## 5. Linux 服务启动与托管
 
----
+在项目根目录执行 `bash scripts/linux/run_stack.sh start`，随后执行 `bash scripts/linux/run_stack.sh status` 查看状态。需要开机启动时，参阅 `scripts/linux/install_systemd_units.sh`。单机安装与容器部署步骤见[部署与管理手册](DEPLOY_AND_ADMIN_GUIDE.md)。
 
-## 5. 云端与 VPS 服务自启托管（`scripts/linux/install_systemd_units.sh`）
+## 6. 自动化验收检查清单
 
-V2.3 起已彻底清理旧版 InstaBox 外部调度脚本（`keeper/`）。Linux VPS 生产环境统一采用 systemd cgroup v2 单元托管服务自启与崩溃拉起，详见 `scripts/linux/install_systemd_units.sh` 与 `scripts/linux/run_stack.sh`。
-
----
-
-## 6. 自动化验收检查清单（AI 自检命令）
-
-部署完成后，按以下 5 项顺序验收，全部命中即视为复现成功：
-
-1. **本地反代健康与模型清单**：
-   - `GET http://127.0.0.1:8080/health` → `200 {"status":"ok"}`
-   - `GET http://127.0.0.1:8080/v1/models`（带内部 Key）→ 包含基础模型、`抗截断-*`、`流式扛截断-*` 及独立上游 `<prefix>*`（**不得出现 `续写-*`**）
-   - `GET http://127.0.0.1:8080/upstreams`（带 `Accept: text/html`）→ `200`
-2. **Tailscale 内网穿透**：
-   - InstaBox 内执行 `curl -sf http://<HOME_TS_IP>:8080/health` → `200`
-3. **云端网关与统一管理台本地端口**：
-   - `curl -sf http://127.0.0.1:3001/__gateway/health` → `200`
-   - 携带管理员 Cookie 访问 `GET http://127.0.0.1:3001/upstream/`（带 `Accept: text/html`）→ `200` 且注入 `window.__AISTUDIO_BASE__='/upstream'`；未登录访问 `/upstream/` → `302`
-4. **公网穿透与私密入口隔离**：
-   - 自定义域名模式：`GET https://admin.<YOUR_DOMAIN>/login` → `200`；`GET https://<ACTIVE_SLUG>.<YOUR_DOMAIN>/v1/models`（无鉴权）→ `401`
-   - 无域名 Quick Tunnel 模式：`GET https://<QUICK_HOST>/login` 与 `/admin`（无 Cookie）→ `404`；`GET https://<QUICK_HOST>/portal-<TOKEN>` → `200`；`POST /__gateway/login`（带有效 `password` + `portal`）→ `200` 且签发 Cookie 后可访问 `/admin` 与 `/upstream/`；字面 IP 带 `cf-connecting-ip` 访问 `/login` → `404`
-5. **端到端对话 & 独立上游隔离**：
-   - 通过公网 `/v1/chat/completions` 调用非 `4a` 模型（如 `gemini-3.8-flash` 或 `流式扛截断-<prefix>gemini-4-neon`）正常返回正文；
-   - 独立上游请求在 `aistudio-api` 请求明细的 `凭证` 列显示为 `<名称>独立上游`，且并发数不超过 `max_concurrency`。
+1. **引擎** 在引擎主机请求 `GET http://127.0.0.1:8080/health`，应返回 `200` 和 JSON。带 `Accept: text/html` 请求根路径、`/requests` 和 `/assets/app.js`，应返回 `404` 和 JSON。
+2. **网关** 请求 `GET http://127.0.0.1:3001/healthz`，应返回 `200`。分机部署时另从网关节点验证私网引擎的 `/health`。
+3. **门户隔离** 用户域名的 `/portal` 应能打开。未登录访问该域名的 `/login`、`/admin/zy` 应返回 `404`。通过管理域名登录后，应能访问 `/admin/zy`。
+4. **引擎状态** 携带有效管理员会话请求 `GET /__gateway/upstream/status`，检查 `reachable` 是否为 `true`，并核对账号总数、可用账号数和鉴权结果。仅收到 HTTP `200` 不能证明引擎可用。
+5. **推理** 使用有额度的测试密钥请求网关 `GET /v1/models`。选择返回的 `pg-*` 模型，向 `POST /v1/chat/completions` 发送短消息，核对正文、调用记录和额度变化。启用独立上游时，另核对请求归属和 `max_concurrency` 限制。

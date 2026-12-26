@@ -225,7 +225,6 @@ _CN_ERROR_HINTS = [
 ]
 CACHE_SUFFIXES = ("-缓存", "-cache")
 _MODELS_CACHE: dict[str, Any] = {"at": 0.0, "ids": []}
-_MODELS_TTL = 60.0
 LOGIN_HTML = LOGIN_ZY_HTML
 _LOGIN_FAILS: dict[str, list[float]] = {}
 _LOGIN_MAX_FAILS = 5
@@ -309,16 +308,6 @@ app.post("/api/token/{token_id}/toggle")(api_token_toggle)
 app.post("/api/token/{token_id}/toggle-search")(api_token_toggle_search)
 app.delete("/api/token/{token_id}")(api_token_delete)
 app.post("/__gateway/my-quota")(my_quota_api)
-app.api_route("/upstream", methods=["GET", "HEAD"])(upstream_root_redirect)
-app.api_route(
-    "/upstream/",
-    methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"],
-)(upstream_root_proxy)
-app.api_route(
-    "/upstream/{subpath:path}",
-    methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"],
-)(upstream_subpath_proxy)
-app.api_route("/assets/{subpath:path}", methods=["GET", "HEAD"])(upstream_vite_assets_fallback)
 app.get("/__zy/admin/ssh-sso")(zy_admin_ssh_sso)
 
 

@@ -4,6 +4,7 @@ import httpx
 import pytest
 from fastapi import Depends, FastAPI, HTTPException, Request
 
+from aistudio_api.api.app import app as engine_app
 from aistudio_api.api.dependencies import require_api_key, require_web_auth
 from aistudio_api.config import settings
 
@@ -125,3 +126,22 @@ def test_require_web_auth_rejects_html_accept_spoofing(monkeypatch):
     with pytest.raises(HTTPException) as exc_info:
         require_web_auth(req_spoof)
     assert exc_info.value.status_code == 401
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/accounts", "/accounts/"])
+async def test_accounts_html_checks_auth_before_returning_404(monkeypatch, path):
+    monkeypatch.setattr(settings, "web_password", "test-admin")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=engine_app),
+        base_url="http://test",
+        headers={"Accept": "text/html"},
+    ) as client:
+        denied = await client.get(path)
+        assert denied.status_code == 401
+        assert denied.headers["content-type"] == "application/json"
+
+        authorized = await client.get(path, headers={"Authorization": "Bearer test-admin"})
+        assert authorized.status_code == 404
+        assert authorized.headers["content-type"] == "application/json"
+        assert authorized.json() == {"detail": "Not Found"}

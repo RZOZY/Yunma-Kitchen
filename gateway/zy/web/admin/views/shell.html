@@ -14,14 +14,14 @@
       __ACCENT_PICKER_HTML__
       <div class="adm-appear-links">
         <a class="btn btn-ghost btn-sm" href="/__zy/admin/portal-bridge" target="_blank" rel="noopener">打开门户</a>
-        <button type="button" class="btn btn-red btn-sm" onclick="logoutAdmin()">退出登录</button>
+        <button type="button" class="adm-logout" onclick="logoutAdmin()" aria-label="退出登录" title="退出登录"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
       </div>
     </div>
   </div>
 </header>
 <div class="adm-mob-global" id="admMobGlobalBar" aria-hidden="true">
-  <button type="button" class="adm-glass-btn" id="admMobRefreshBtn" onclick="admGlobalRefresh()"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg><span>刷新</span></button>
-  <button type="button" class="adm-glass-btn" id="admMobSaveBtn" onclick="admGlobalSave()"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg><span>保存</span></button>
+  <button type="button" class="adm-glass-btn" id="admMobRefreshBtn" onclick="admGlobalRefresh()" aria-label="刷新" title="刷新"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg></button>
+  <button type="button" class="adm-glass-btn" id="admMobSaveBtn" onclick="admGlobalSave()" aria-label="保存" title="保存"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg></button>
 </div>
 <nav class="adm-mob-dock" id="admMobDock" aria-label="移动端导航">
   <button type="button" class="adm-dock-toggle" id="admDockToggle" aria-label="切换导航分组" aria-expanded="false" onclick="admDockToggle(event)"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path class="dt-bars" d="M4 6h16M4 12h16M4 18h16"/><path class="dt-x" d="M6 6l12 12M18 6L6 18"/></svg></button>
@@ -88,19 +88,19 @@
 
   <div class="side-foot">
     <div class="side-global-actions">
-      <button type="button" class="btn btn-ghost btn-sm" id="admGlobalRefreshBtn" onclick="admGlobalRefresh()"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg><span>刷新</span></button>
-      <button type="button" class="btn btn-primary btn-sm" id="admGlobalSaveBtn" onclick="admGlobalSave()"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg><span>保存</span></button>
+      <button type="button" class="btn btn-ghost btn-sm" id="admGlobalToggleBtn" onclick="admToggleGlobalActions(this)" aria-expanded="false" aria-controls="admGlobalRefreshBtn admGlobalSaveBtn" aria-label="当前页操作" title="当前页操作"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
+      <button type="button" class="btn btn-ghost btn-sm" id="admGlobalRefreshBtn" onclick="admGlobalRefresh()" aria-label="刷新" title="刷新"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg></button>
+      <button type="button" class="btn btn-primary btn-sm" id="admGlobalSaveBtn" onclick="admGlobalSave()" aria-label="保存" title="保存"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg></button>
     </div>
-    __THEME_SWITCHER_HTML__
-    <div style="display:flex;justify-content:center;padding:2px 0;">__ACCENT_PICKER_HTML__</div>
+    <div class="side-appear">
+      __THEME_SWITCHER_HTML__
+      __ACCENT_PICKER_HTML__
+    </div>
     <a class="nav-btn" href="/__zy/admin/portal-bridge" target="_blank" rel="noopener">
       <svg viewBox="0 0 24 24"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
       <span>打开小锅饭门户</span>
     </a>
-    <button class="nav-btn" onclick="logoutAdmin()">
-      <svg viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
-      <span>退出登录</span>
-    </button>
+    <button type="button" class="adm-logout" onclick="logoutAdmin()" aria-label="退出登录" title="退出登录"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
   </div>
 </nav>
 

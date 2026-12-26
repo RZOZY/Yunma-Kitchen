@@ -71,7 +71,6 @@ norecursedirs = [
     ".venv",
     ".*",
     ".v24*",
-    "web",
     "data",
     "data2",
     "build",
@@ -94,8 +93,6 @@ src = ["src", "tests"]
 exclude = [
     ".git",
     ".venv",
-    "web",
-    "src/aistudio_api/static",
     "build",
     "dist",
 ]

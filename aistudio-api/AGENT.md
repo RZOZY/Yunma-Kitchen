@@ -16,9 +16,9 @@
 
 ## 1. 核心架构与设计原则
 
-`aistudio-api` 是 Google AI Studio 反向代理网关，提供原生 **Gemini API 兼容接口**（`/v1beta/...`）。
+`aistudio-api` 是雲猫小锅饭的无头内部引擎，提供 Gemini（`/v1beta/...`）和 OpenAI 兼容接口（`/v1/...`）。
 
-- **Gemini 协议实现**：实现 Gemini 官方 `/v1beta/...` 接口规范（包含 thinking、multimodal、image-generation、function calling 等），不引入其他厂商的协议转译层。
+- **Gemini 协议实现**：保留 Gemini 原生 `/v1beta/...` 接口（包含 thinking、multimodal、image-generation、function calling 等）与独立的 `/v1/...` 兼容路由。
 - **无浏览器 WAA 签名架构**：通过本地 `waa-signer` 子进程（嵌入式 SpiderMonkey 152 + Firefox 152 DOM 宿主）经 `stdin`/`stdout` 多路复用 NDJSON IPC 生成 `!proof` 令牌，配合 `httpx` HTTP/2 异步连接池直连 Google AI Studio。
 - **代码即事实标准（Code as Ground Truth）**：以通过测试验证的代码为准。当文档与代码逻辑不一致时，以代码为准并同步更新文档。
 - **接口契约优先（Contract over Brittle Mocks）**：测试应对齐公共接口契约，避免耦合私有属性。
@@ -40,11 +40,10 @@ bash start.sh
 
 > [!NOTE]
 > `uv` 会解析预编译 wheel 源，避免在 Termux 环境因编译 Rust 消耗过多内存导致 OOM。
-### 2.2 前端构建与管理
 
-- 前端位于 `web/` 目录，基于 Vite + Vue 3 + TypeScript + Tailwind CSS。
-- 依赖管理与构建使用 `bun`（`bun run dev`、`bun run build`、`bun run lint`、`bun run type-check`）。
-- 生产构建产物直接输出至 `src/aistudio_api/static/`，由 FastAPI 静态托管。
+### 2.2 管理接口
+
+用户门户 `/portal` 与管理控制台 `/admin/zy` 由网关提供。引擎仅提供 API，可通过 `GET /health` 检查运行状态。管理接口使用 `require_web_auth` 校验 `AISTUDIO_WEB_PASSWORD`。
 
 ### 2.3 常见排错
 
@@ -149,9 +148,6 @@ bash start.sh
 | **Python 代码格式化** | `uv run ruff format --check .` | 全部文件已格式化 |
 | **Python 类型检查** | `uv tool run pyright src tests` | 0 errors（以根目录 `pyrightconfig.json` 为准） |
 | **Python 单元测试** | `uv run pytest` | 全部通过 |
-| **前端代码规范** | `cd web && bun run lint` | 0 errors, 0 warnings |
-| **前端类型检查** | `cd web && bun run type-check` | 0 errors |
-| **前端生产构建** | `cd web && bun run build` | 构建成功并更新 static 产物 |
 > [!NOTE]
 > **跨平台原生二进制依赖与开发工具**：
 > - `pydantic-core` 等依赖在 PyPI 上无预编译 Android wheel，而 Termux 的 TUR 源无桌面端 wheel。因此 `uv.lock` 纳入 `.gitignore`：桌面端直接从 PyPI 安装对应 wheel；Termux 端通过 `setup-env.sh` 生成本地 `uv.toml` 使用 TUR 源，避免不同平台的 wheel 源锁定冲突，各平台均直接使用二进制 wheel 避免源码编译。
@@ -168,24 +164,15 @@ bash start.sh
 > 3. **单请求独立快照签名**：每次请求根据 `contents` 计算 SHA-256 摘要，并调用 `WaaSigner` 生成新的一次性 `!` 前缀证明令牌，不跨请求复用。
 > 4. **403 阶梯自愈与代际隔离**：遇到 `The caller does not have permission` (403) 时，由 `Auth403RetryManager` 执行 5 级重试（第 1~2 次原地重放，第 3~4 次尝试 `RotateCookies` 轮换并 `forceRecreate` 冷重建 Worker 后重签，第 5 次切号故障转移），同时累加 `auth_errors`（调度惩罚权重 +200）。所有异步重试、轮换与写回操作均校验 `cookie_id` 代际（过期请求抛出 `StaleSessionError`），防止旧结果覆盖新导入凭据。
 > 5. **Cookie 过滤与轮换**：导入 Cookie 时通过 `DISCARDABLE_IMPORT_COOKIE_NAMES` 过滤遥测/设备绑定项（`OSID`、`__Secure-OSID`、`_ga`、`_gid`、`NID`、`AEC` 等）与非白名单 `__Host-*` 项；保留 `SIDCC`、`__Secure-1PSIDCC`、`__Secure-3PSIDCC`、`__Secure-1PSIDTS`、`__Secure-3PSIDTS` 等滚动会话凭据并每 7 分钟通过 `RotateCookies` 续期同步至同源兄弟账号；向上游发请求时通过 `MINIMAL_COOKIE_WHITELIST` 仅携带核心认证项。
-> 6. **接口路由与缓存控制**：账号管理 REST 接口位于 `/api/accounts`（兼容 `/accounts`），SPA 与 API 响应下发 `Vary: Accept` 与 `Cache-Control: no-store`。
+> 6. **接口路由与缓存控制**：账号管理接口位于 `/api/accounts`（兼容 `/accounts`），保留 `Vary: Accept` 与 `Cache-Control: no-store`。对 `/accounts` 的 HTML 请求先鉴权，通过后返回 JSON 404。
 
 ## 5. 代码结构索引
 
 ```text
 aistudio-api/
-├── web/                           # Web 管理控制台 (Vite + Vue 3 + TS + Tailwind)
-│   ├── src/
-│   │   ├── api/                   # REST 请求封装 (auth, accounts, system, client)
-│   │   ├── types/                 # TypeScript 类型契约
-│   │   ├── stores/                # Pinia 状态管理
-│   │   ├── components/            # UI 与业务解耦组件
-│   │   ├── views/                 # 页面路由视图 (Dashboard, Accounts, Settings, Login)
-│   │   └── router/                # Vue Router 路由与守卫
-│   └── vite.config.ts             # 构建配置 (输出至 src/aistudio_api/static)
 ├── src/aistudio_api/
 │   ├── api/                       # HTTP 接口层 (FastAPI)
-│   │   ├── app.py                 # 应用生命周期与静态托管
+│   │   ├── app.py                 # 应用生命周期、路由注册与请求日志
 │   │   ├── dependencies.py        # API Key 与 Token 鉴权注入
 │   │   ├── routes_gemini.py       # /v1beta/models/*:generateContent 路由
 │   │   ├── routes_models.py       # /v1beta/models 模型发现路由

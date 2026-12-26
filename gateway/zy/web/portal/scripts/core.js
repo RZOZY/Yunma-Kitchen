@@ -17,6 +17,8 @@ document.addEventListener('click', e => {
 document.addEventListener('keydown', e => { if (e.key === 'Escape') toggleAppearPop(false); });
 
 const STATE = {
+  view: 'boot',
+  refreshBusy: false,
   rawKey: '',
   maskedKey: '',
   showKey: false,
@@ -36,7 +38,7 @@ const STATE = {
   banRemSec: 0,
 };
 
-const REASON_MESSAGES = {
+const REASON_MESSAGES = Object.assign(Object.create(null), {
   discord_not_configured: '管理员尚未配置 Discord OAuth2 登录，请稍后再试。',
   oauth_cancelled: '你取消了 Discord 授权，如需进入请重新点击登录。',
   invalid_oauth_state: '授权会话已过期或重复提交，请重新点击登录。',
@@ -52,7 +54,15 @@ const REASON_MESSAGES = {
   guild_revoked: '社区身份复核未通过，重新合规后再次点击 Discord 登录即可恢复。',
   lease_expired: '7 天登录租约已到期，请重新使用 Discord 登录即可恢复调用。',
   permanent_banned: '你的账号累计封禁已达 3 次，已被永久禁入本站。',
-};
+  user_blacklisted: '该账号已被列入站点禁入名单，拒绝进入站点。',
+});
+
+/* reason 可能来自 URL：只认自有字符串条目，其余一律返回空串 */
+function getReasonMessage(reason) {
+  if (typeof reason !== 'string' || !Object.prototype.hasOwnProperty.call(REASON_MESSAGES, reason)) return '';
+  const text = REASON_MESSAGES[reason];
+  return typeof text === 'string' ? text : '';
+}
 
 const WARN_REASONS = new Set([
   'guild_revoked', 'role_required', 'role_blocked', 'not_in_guild',
@@ -230,7 +240,19 @@ function fmtLocalTime(ts) {
   return fmtBjtDateTime(ts);
 }
 
+/* 申诉草稿可能含原始数字 ID，离开门户视图时一并清空内存与输入框 */
+function clearPortalAppealDrafts() {
+  STATE.appealDraft = '';
+  const ar = document.getElementById('appealReasonInput');
+  if (ar) { ar.value = ''; ar.defaultValue = ''; }
+  const ba = document.getElementById('banAppealInput');
+  if (ba) { ba.value = ''; ba.defaultValue = ''; }
+}
+
 function switchView(view) {
+  STATE.view = view;
+  /* gate、banned、boot 均不保留申诉草稿 */
+  if (view !== 'portal') clearPortalAppealDrafts();
   document.getElementById('bootView').classList.toggle('hidden', view !== 'boot');
   document.getElementById('gateView').classList.toggle('hidden', view !== 'gate');
   const bv = document.getElementById('bannedView');
@@ -240,13 +262,14 @@ function switchView(view) {
 
 function renderGateAlert(reason, message) {
   const el = document.getElementById('gateAlert');
-  const text = (message || '').trim() || REASON_MESSAGES[reason] || '';
+  const rawText = (typeof message === 'string' ? message.trim() : '') || getReasonMessage(reason);
+  const text = portalScrubText(rawText);
   if (!text) {
     el.classList.add('hidden');
     el.innerHTML = '';
     return;
   }
-  const isWarn = WARN_REASONS.has(reason);
+  const isWarn = typeof reason === 'string' && WARN_REASONS.has(reason);
   el.className = `notice ${isWarn ? 'notice-warn' : 'notice-err'}`;
   const icon = isWarn
     ? '<svg viewBox="0 0 24 24"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>'
@@ -254,8 +277,42 @@ function renderGateAlert(reason, message) {
   el.innerHTML = `${icon}<span>${escHtml(text)}</span>`;
 }
 
+const GATE_RULE_PATHS = new Map([
+  ['shield', 'M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z'],
+  ['lock', 'M5 11h14a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2zM7 11V7a5 5 0 0 1 10 0v4'],
+  ['clock', 'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M12 6v6l4 2'],
+  ['spark', 'M10 3l2.5 6.5L19 12l-6.5 2.5L10 21l-2.5-6.5L1 12l6.5-2.5zM19 2v6M16 5h6'],
+]);
+
+function renderGateRules(rules) {
+  const list = document.getElementById('gateRulesList');
+  list.replaceChildren();
+  for (const rule of Array.isArray(rules) ? rules : []) {
+    if (!rule || rule.enabled === false || typeof rule.text !== 'string' || !rule.text.trim()) continue;
+    const row = document.createElement('div');
+    row.className = 'gate-rule';
+    const icon = document.createElement('span');
+    icon.className = 'gate-rule-ic';
+    icon.setAttribute('aria-hidden', 'true');
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    const path = document.createElementNS(svg.namespaceURI, 'path');
+    path.setAttribute('d', GATE_RULE_PATHS.get(rule.icon) || GATE_RULE_PATHS.get('shield'));
+    svg.appendChild(path);
+    icon.appendChild(svg);
+    const label = document.createElement('span');
+    label.textContent = rule.text;
+    row.append(icon, label);
+    list.appendChild(row);
+    if (list.childElementCount === 6) break;
+  }
+  list.parentElement.classList.toggle('hidden', !list.childElementCount);
+}
+
 function showGateView(gate, reason, message) {
+  const sessionEnded = STATE.view === 'portal' || STATE.view === 'banned';
   stopLotteryPoll();
+  if (sessionEnded && STATE.activePage === 'arena') window.leaveArenaPage();
   const g = gate || STATE.lastGate || {};
   STATE.lastGate = g;
   STATE.activation = null;
@@ -263,21 +320,34 @@ function showGateView(gate, reason, message) {
   STATE.maskedKey = '';
   STATE.showKey = false;
   STATE.keyDestroyed = false;
+  /* 会话结束时同步清掉 DOM 中可能已显示的明文 Key，仅清 STATE 不会更新页面节点 */
+  const keyDisplay = document.getElementById('myKeyDisplay');
+  if (keyDisplay) keyDisplay.textContent = 'sk-••••••••';
+  const keyEl = document.getElementById('apiKeyText');
+  if (keyEl) keyEl.textContent = '••••••••••••••••••••••••••••••••';
+  const keyBox = document.getElementById('apiKeyBox');
+  if (keyBox) keyBox.classList.add('hidden');
+  clearPortalAppealDrafts();
 
   const title = g.site_title || '雲猫小锅饭';
   document.getElementById('gateTitle').textContent = title;
   document.title = title;
 
-  const gname = g.discord_guild_name || '类脑ΟΔΥΣΣΕΙΑ';
-  document.getElementById('gateGuildName').textContent = gname;
-
-  const cycleEl = document.getElementById('gateCycleRule');
-  if (cycleEl) cycleEl.textContent = '每次登录仅7天有效';
+  const subtitle = document.getElementById('gateSubtitle');
+  subtitle.textContent = String(g.gate_subtitle || '').trim();
+  subtitle.classList.toggle('hidden', !subtitle.textContent);
+  renderGateRules(g.gate_rules);
   renderAnnouncementCard(document.getElementById('gateAnnouncementBox'), g.active_announcement);
 
   const loginBtn = document.getElementById('gateLoginBtn');
   const loginSpan = loginBtn ? loginBtn.querySelector('span') : null;
-  const loginUrl = g.login_url || '/auth/discord/login';
+  /* 仅允许同源绝对路径；反斜杠与控制字符会被浏览器规范化为跨域地址，一并拒绝 */
+  const rawLoginUrl = g.login_url;
+  const loginUrl = typeof rawLoginUrl === 'string'
+    && rawLoginUrl.startsWith('/')
+    && !rawLoginUrl.startsWith('//')
+    && !/[\\\u0000-\u001f]|javascript:/i.test(rawLoginUrl)
+    ? rawLoginUrl : '/auth/discord/login';
   loginBtn.href = loginUrl.includes('?') ? loginUrl : `${loginUrl}?return_to=/portal`;
   const configured = g.discord_configured !== false;
   const maintClosed = Boolean(g.maintenance_closed);
@@ -298,10 +368,11 @@ function showGateView(gate, reason, message) {
     loginBtn.setAttribute('aria-disabled', 'true');
     loginBtn.setAttribute('tabindex', '-1');
   }
-  if (loginSpan) loginSpan.textContent = (maintClosed && configured) ? '管理员维护通道登录' : '用 Discord 验证类脑身份进入';
+  if (loginSpan) loginSpan.textContent = maintClosed ? '管理员维护通道登录'
+    : (g.gate_login_btn_text || '用 Discord 验证类脑身份进入');
   document.getElementById('gateFootHint').textContent = !configured
     ? '等待管理员配置 Discord OAuth2'
-    : (maintClosed ? '闭站维护期间仅开放管理员登录' : '通过 OAuth2 安全授权进入');
+    : (maintClosed ? '闭站维护期间仅开放管理员登录' : (g.gate_foot_hint ?? '通过 OAuth2 安全授权进入'));
 
   // Only show alert when explicit reason/error comes from URL or non-trivial 401 reason
   if (reason === 'unauthenticated') {
@@ -311,6 +382,92 @@ function showGateView(gate, reason, message) {
   }
 
   switchView('gate');
+  if (sessionEnded) void refreshSessionGate(reason, message);
+}
+
+// 记录接口同时返回调用和摇号流水，手动刷新只更新当前子视图的缓存和 DOM。
+function renderRefreshedRecords(data, view) {
+  const previous = REC.data || recNormalize(null);
+  const current = recNormalize(data);
+  document.getElementById('recNotice').classList.add('hidden');
+  if (view === 'lotlog') {
+    REC.data = { ...previous, lottery_history: current.lottery_history };
+    renderRecLottery();
+  } else {
+    REC.data = { ...current, lottery_history: previous.lottery_history };
+    renderRecFilters();
+    renderRecStats();
+    renderRecList();
+  }
+}
+
+async function portalGlobalRefresh() {
+  if (STATE.refreshBusy || STATE.view !== 'portal') return;
+  const page = STATE.activePage;
+  const view = STATE.profileView || 'calls';
+  const buttons = document.querySelectorAll('#portalGlobalRefreshBtn, #portalMobRefreshBtn');
+  STATE.refreshBusy = true;
+  buttons.forEach(btn => {
+    btn.disabled = true;
+    btn.setAttribute('aria-busy', 'true');
+  });
+  try {
+    if (page === 'arena') {
+      await loadArenaData(false);
+      return;
+    }
+    let path;
+    let recordSeq;
+    if (page === 'lottery' || page === 'ticket' || (page === 'profile' && view === 'reputation')) {
+      path = '/api/portal/lottery';
+    } else if (page === 'connect') {
+      path = '/api/portal/me';
+    } else if (page === 'profile') {
+      if (REC.loading) return;
+      recordSeq = REC.seq;
+      const params = new URLSearchParams({
+        range: REC.range, status: REC.status, protocol: REC.protocol,
+        model: REC.model, q: REC.q, limit: String(REC.limit),
+      });
+      path = '/api/portal/records?' + params;
+    } else {
+      return;
+    }
+
+    const response = await fetch(path, { cache: 'no-store' });
+    const data = await response.json().catch(() => null);
+    if (STATE.view !== 'portal') return;
+    if (response.status === 401) {
+      const reason = data?.reason || 'unauthenticated';
+      showGateView(data?.gate || STATE.lastGate, reason, data?.message || getReasonMessage(reason) || '登录态已失效，请重新登录。');
+      return;
+    }
+    if (STATE.activePage !== page || (page === 'profile' && (STATE.profileView || 'calls') !== view)) return;
+    if (!response.ok || !data || data.ok === false) {
+      showToast(data?.message || '刷新失败，请稍后重试');
+      return;
+    }
+    if (page === 'lottery') renderLotteryHall(data);
+    else if (page === 'ticket') renderMyTicketSection(data);
+    else if (page === 'connect') {
+      if (data.user_state === 'banned') showBannedSession(data);
+      else if (!data.logged_in || !data.user || !data.key) showGateView(data.gate, data.reason, data.message);
+      else renderConnectInfo(data);
+    } else if (view === 'reputation') {
+      renderReputationSection(data);
+      renderProfileRep();
+    } else if (REC.seq === recordSeq) {
+      renderRefreshedRecords(data, view);
+    }
+  } catch {
+    showToast('刷新失败，请稍后重试');
+  } finally {
+    STATE.refreshBusy = false;
+    buttons.forEach(btn => {
+      btn.disabled = false;
+      btn.removeAttribute('aria-busy');
+    });
+  }
 }
 
 function renderHeroEndpoint(origin) {
@@ -337,5 +494,4 @@ function renderActivationCard() {
     svcDot.className = 'dot-st dot-ok';
     svcDot.textContent = '运行中';
   }
-  syncNavBadges();
 }

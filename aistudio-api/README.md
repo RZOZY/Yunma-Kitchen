@@ -1,8 +1,7 @@
-# AI Studio 反代网关 —— 本地搭建全记录
+# 雲猫小锅饭 · aistudio-api 内部引擎
 
-> 把 Google AI Studio 的 Gemini 接口变成本地 OpenAI 兼容网关，
-> 带多账号分模型轮换、抗截断、请求监控。
-> 这份文档记录：怎么搭起来的、踩了哪些坑、最后长什么样。
+引擎提供 Gemini 和 OpenAI 兼容接口，支持多账号轮换、抗截断与请求监控。
+用户门户 `/portal` 和管理控制台 `/admin/zy` 由网关提供。引擎不提供网页或交互式 API 文档。
 
 ---
 
@@ -19,7 +18,7 @@
 | OpenAI 兼容层 | `/v1/chat/completions`、`/v1/models`，SillyTavern 等客户端可直接用 |
 | 抗截断 | 三种模式：工具包裹 / 断点续写 / 直连，用模型名前缀选择 |
 | 多账号轮换 | **每个模型一个独立号池指针**，A 模型用 1 号后只影响 A |
-| 请求监控页 | Vue 页面，5 个可折叠分区，历史落盘 |
+| 请求监控 | `GET /api/requests` 返回请求明细和统计，支持历史落盘 |
 | 响应缓存 | 每模型保留最新正文，可武装成"下次直接返回" |
 | HTTP/2 心跳 | 解决上游 125 秒空闲断连 |
 
@@ -35,13 +34,11 @@
 | uv | 0.9.18 | 依赖管理与运行 |
 | Go | 1.27.0 | 编译本地签名器 |
 | Zig | 0.16.0 | 签名器的链接器 |
-| Node/npm | — | 前端构建（Vue 3 + Vite 6） |
 
-### 2. 拉代码 + 装依赖
+### 2. 从雲猫小锅饭仓库根目录安装依赖
 
 ```powershell
 irm https://astral.sh/uv/install.ps1 | iex
-git clone https://github.com/DeconstructedCube/aistudio-api
 cd aistudio-api
 uv sync
 ```
@@ -55,7 +52,8 @@ uv sync
 $env:GOPROXY = "https://goproxy.cn,direct"
 $env:GONOSUMDB = "golang.org/toolchain"
 cd waa-signer
-go build -tags mozjs ./cmd/waa-signer
+go build -tags mozjs -o bin/waa-signer.exe ./cmd/waa-signer
+cd ..
 ```
 
 产物放到 `waa-signer/bin/waa-signer.exe`，网关启动时会拉起它（**stdio NDJSON IPC，不占端口**）。
@@ -81,7 +79,7 @@ uv run python main.py server --port 8080
 ```ini
 AISTUDIO_HOST=127.0.0.1
 AISTUDIO_PROXY=http://127.0.0.1:7897
-AISTUDIO_WEB_PASSWORD=<管理后台密码>
+AISTUDIO_WEB_PASSWORD=<引擎管理接口密码>
 AISTUDIO_ANTI_TRUNCATION_MODE=transport_tool
 AISTUDIO_MAX_OUTPUT_TOKENS=65536
 AISTUDIO_MAX_RETRIES=1                    # 失败不自动换号重试
@@ -92,51 +90,12 @@ AISTUDIO_H2_HEARTBEAT=1                   # HTTP/2 PING 心跳
 
 ### 6. 导入账号
 
-**方式 A：CDP 全自动（推荐，一次配置之后零操作）**
+在网关管理控制台 `/admin/zy` 使用 `yunma-kitchen-local-login.bat` 或导入已有的 Cookie。通过引擎的 `GET /api/accounts` 可检查账号列表。
 
-不用装扩展、不用点导出。原理是浏览器开调试端口，网关直接通过 CDP 读 Cookie。
+### 7. 检查服务与接入客户端
 
-```powershell
-.\tools\edge-debug.ps1        # 双击也行，会开一个独立的 Edge 窗口
-```
-
-1. 脚本启动一个**专用 profile 的 Edge**（不影响日常用的那个），带 `--remote-debugging-port=9222`
-2. 在这个窗口里**登录一次** `aistudio.google.com`
-3. 之后随时调 `POST /api/accounts/cdp-import`，或点后台「自动抓取」
-
-```bash
-GET  /api/accounts/cdp-status       # 查调试端口
-→ {"endpoint":"http://127.0.0.1:9222","available":true,"detail":"Edg/156.0.4314.58"}
-
-POST /api/accounts/cdp-import       # 一键抓取并导入
-→ {"account_id":"acc_xxxxxxxx","name":"xxx@gmail.com","cookie_count":23,"tier":"Pro"}
-```
-
-**为什么必须开调试端口**（三条路都试过）：
-
-| 方式 | 结果 |
-|---|---|
-| `document.cookie` / Tampermonkey | ✗ `__Secure-1PSID` 等是 httpOnly |
-| 直接读 `Network/Cookies` SQLite | ✗ Edge 运行时**独占锁**该文件；`robocopy /B` 需要备份特权 |
-| 解密 SQLite 里的 cookie | ✗ Edge 156 启用 **App-Bound Encryption**，`v20` 密文离开 Edge 进程解不开 |
-| **CDP `Storage.getCookies`** | ✓ 实测能读 httpOnly |
-
-**为什么用专用 profile**：新版 Edge 在**默认 profile** 下会静默忽略 `--remote-debugging-port`（安全限制），
-所以必须 `--user-data-dir` 指独立目录。代价是那个窗口要登录一次 Google。
-
-**方式 B：手动**
-
-浏览器登录后，用 Cookie-Editor 扩展导出 JSON，粘贴到管理后台 `/accounts` 的导入框。
-
-### 7. 接客户端
-
-```
-Base URL: http://127.0.0.1:8080
-API Key:  <AISTUDIO_WEB_PASSWORD>
-模型名:    抗截断-gemini-4-argon   （工具包裹）
-          续写-gemini-4-argon     （断点续写）
-          gemini-4-argon          （直连）
-```
+在本机请求 `GET http://127.0.0.1:8080/health`，确认响应中的 `status` 为 `ok`。
+客户端使用配置的 API Key，通过 `/v1/models` 或 `/v1beta/models` 获取可用模型名。
 
 ---
 
@@ -149,7 +108,6 @@ API Key:  <AISTUDIO_WEB_PASSWORD>
 | Go 版本要求过高 | `go.mod` 要 1.27，下载 toolchain 失败 | `GOPROXY=https://goproxy.cn,direct` + `GONOSUMDB=golang.org/toolchain`（只设 `GOSUMDB=off` 不够） |
 | 链接器缺符号 | `lld-link: undefined symbol __declspec(dllimport) _vsnwprintf` | 加 `waa-signer/internal/waa/mozjs/crt_shim.c`，提供 `void *__imp__vsnwprintf` 转 `vswprintf` |
 | 证书吊销检查失败 | `CRYPT_E_REVOCATION_OFFLINE` | 用 .NET `Invoke-WebRequest` 替代 curl.exe/scoop，配阿里云镜像 + HTTP Range 续传 |
-| npm 跨平台包报错 | `EBADPLATFORM` on `@rollup/rollup-android-arm64` | 从 `web/package.json` devDependencies 移除 `@rollup/rollup-*` 非本平台包 |
 
 ### B. 编码 / 脚本
 
@@ -157,32 +115,10 @@ API Key:  <AISTUDIO_WEB_PASSWORD>
 |---|---|---|
 | `.bat` 里有中文 | `cmd.exe` 按 OEM 936 读，`timeout /t` 后面乱码 | 批处理文件**只用 ASCII** |
 | PS 脚本里有中文路径 | PowerShell 按 GBK 读源文件，字符串乱码 | 从 `$PSScriptRoot` 推导，或内联写 |
-| UTF-8 BOM | `vite` 报 `Unexpected token '\ufeff'` | `[System.IO.File]::WriteAllText(..., UTF8Encoding($false))` |
 
-### C. 前端构建（同一个坑踩了两次）
+### C. 接口返回 404
 
-| 坑 | 现象 | 解法 |
-|---|---|---|
-| 旧哈希文件残留 | 改动前端不生效，浏览器拿到旧 chunk | `vite.config.ts` 改成内容哈希 `assets/[name]-[hash].js` |
-| **清理产物时删错文件** | 页面白屏，`Failed to fetch dynamically imported module` | 见下方「同一个坑踩了三次」 |
-
-**同一个坑踩了三次**：
-
-1. 第一次：正则漏 `./` 前缀 → 删了 `format` / `useClipboard` / `vendor-yaml`
-2. 第二次：写了 `check_assets.py` 做 BFS，但正则字符类 `[A-Za-z0-9_\-]` **不含点号**
-   → 匹配不到 `StatCard.vue_vue_type_..._lpPNScQP.js` → 把它删了
-   → 页面白屏、`Failed to fetch dynamically imported module`、控制台 404
-3. 第三次（2026-11-21 22:2x）：用户报「网页卡」，实际就是第 2 次造成的白屏
-
-**最终修法**（三处都改了）：
-
-- 正则放宽：任意前缀 + **可含点号**
-- Vite 有 4 种引用格式，全都要覆盖：静态 `"./x.js"`、动态 `import("./x.js")`、
-  预加载表 `"assets/x.js"`、index.html 的 `/assets/x.js`
-- **`--clean` 改成移到 `static/_trash/` 而不是 `unlink()`** —— 删错了还能捞回来
-
-**教训**：判断「哪些文件没被引用」时，**宁可多算可达，不可少算**。
-漏算会删错文件（页面白屏），多算只是留下垃圾。
+引擎根路径返回 JSON 404 属于正常行为。检查服务状态请请求 `/health`，查询账号请使用 `/api/accounts`。兼容路径 `/accounts` 保留 JSON 查询，启用鉴权时，未提供有效凭据会先返回 401。
 
 ### D. 协议 / 兼容性
 
@@ -297,19 +233,17 @@ httpx 不暴露发 PING 的接口，所以 patch `httpcore` 的 `AsyncHTTP2Conne
 
 ## 四、最终效果
 
-### 监控页（`http://localhost:8080/requests`）
+### 内部监控接口
 
-5 个分区，全部可折叠（状态存 localStorage）：
+管理请求使用 `Authorization: Bearer <AISTUDIO_WEB_PASSWORD>`。
 
-```
-统计概览  →  按模型汇总  →  响应缓存  →  请求明细  →  分模型号池
-```
-
-- **统计概览**：总数 / 成功率 / 平均耗时 / 平均首字 / Token 收支
-- **按模型汇总**：每模型请求数、成功率、耗时、TTFT、token，点行筛选明细
-- **响应缓存**：每模型最新正文，一键"武装"成下次直接返回
-- **请求明细**：时间/模型/通道/端点/状态/耗时/首字/入/出/凭证，可排序、可展开看完整错误
-- **分模型号池**：每模型的独立指针，冷却中的号标红+删除线，点一下手动恢复
+| 接口 | 用途 |
+|---|---|
+| `GET /stats` | 查询用量与请求统计 |
+| `GET /api/requests` | 查询请求明细 |
+| `GET /api/response-cache` | 查看响应缓存状态 |
+| `GET /rotation/matrix` | 查看模型与账号的轮换状态 |
+| `GET /rotation/tier-quotas` | 查看各档位配额 |
 
 ### 运行时快照（2026-11-21 18:04）
 
@@ -362,8 +296,6 @@ H2 心跳       installed=true, interval=30s, pings_sent=14
 
 | 文件 | 作用 |
 |---|---|
-| `LOCAL_DEPLOY.md` | 完整部署笔记（59KB，含所有实测数据） |
-| `scripts/check_assets.py` | 前端产物引用闭合检查（只读） |
 | `scripts/verify_openai.py` | OpenAI 兼容层验证 |
 | `scripts/verify_tools.py` | 工具调用验证 |
 | `scripts/verify_rotation.py` | 轮换验证 |
@@ -375,4 +307,3 @@ H2 心跳       installed=true, interval=30s, pings_sent=14
 | `src/aistudio_api/application/request_log.py` | 请求历史（落盘 + 错误提取） |
 | `src/aistudio_api/application/response_cache.py` | 响应缓存 / 一键重放 |
 | `src/aistudio_api/infrastructure/gateway/h2_heartbeat.py` | HTTP/2 PING 心跳 |
-| `web/src/views/RequestsView.vue` | 监控页前端 |

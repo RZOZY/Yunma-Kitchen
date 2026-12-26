@@ -1,185 +1,89 @@
-# Egg Relay 搭建与管理运维手册（给搭建人）
+# 雲猫小锅饭部署与管理手册
 
-本手册面向自建与维护整套中转系统的管理员，涵盖 **本地反代（`aistudio-api`）+ 云端中转网关（`gateway`）+ 内网穿透（Tailscale）+ 公网入口（Cloudflare Tunnel）** 的完整搭建与日常管理流程。
+## 一、确认入口和部署方式
 
----
+| 用途 | 入口示例 | 使用者 |
+|---|---|---|
+| 用户门户 | `https://charity.example.org/portal` | 社区成员登录、领取饭票、获取密钥和查看额度 |
+| 管理控制台 | `https://admin.charity.example.org/admin/zy` | 管理员配置站点、账号池、模型和配额 |
+| 推理 API | `https://charity.example.org/v1` | 客户端使用个人密钥请求模型列表和对话 |
+| 无头引擎 `aistudio-api` | `http://127.0.0.1:8080` | 仅供网关调用内部 API，不提供网页登录入口 |
 
-## 一、整体架构
+两个门户都由 `gateway` 提供，默认监听 `127.0.0.1:3001`。单机部署时，网关通过本机回环地址访问引擎。分机部署时，可通过 Tailscale 私网连接两台主机。公网隧道只转发到网关。
 
-```text
-下游客户端 (SillyTavern / Cherry Studio / ChatBox 等)
-    │
-    ▼  HTTPS (朋友专用域名 / 临时隧道 /v1/*)
-Cloudflare Tunnel (cloudflared) —— 无自定义域名时，管理员走私密 /portal-<令牌> 或 Tailscale 直连
-    │
-    ▼  HTTP :3001
-Egg Relay 独立网关 (gateway/gateway.py)
-  ├─ 密钥鉴权与管理 (token_store.py -> cache/tokens.json)
-  ├─ 模型次数配额 (quota_store.py -> cache/quotas.json)
-  ├─ 响应缓存与 -缓存 重放 (cache_store.py -> cache/responses.json)
-  ├─ 调用日志与周期统计 (log_store.py -> cache/logs.json)
-  ├─ 流式 / 非流式防断连保活 + 短时连续报错自动冷却熔断
-  └─ 统一管理控制台 (/login 或 /portal-<令牌> -> /admin + /upstream/* 内嵌管理上游)
-    │
-    ▼  Tailscale 私网 (例如 http://100.x.x.x:8080) 或本机 127.0.0.1:8080
-本地反代 aistudio-api (:8080)
-  ├─ Google AI Studio 账号池轮换 + WAA 签名 + 每日额度/429 冷却
-  ├─ 模型白名单、思考深度、联网搜索（全局 & 单密钥）
-  ├─ 流式扛截断- / 抗截断- 长正文防截断
-  ├─ 独立 OpenAI 兼容上游 (/upstreams，独立并发控制)
-  └─ 直连专属 <模型>-缓存 与「模型额度总量」监控 (/quotas)
-```
-
----
-
-## 二、环境准备与部署
+## 二、安装与启动
 
 ### 1. 获取源码
+
 ```bash
-git clone https://github.com/sumoyunran/egg-relay.git
-cd egg-relay
+git clone https://github.com/RZOZY/Yunma-Kitchen.git
+cd Yunma-Kitchen
+umask 077
 ```
 
-### 2. 部署本地反代 `aistudio-api`（运行在有代理、可访问 Google 的本机）
-1. 进入 `aistudio-api/`，配置环境变量（复制 `.env.example` 为 `.env`）：
-   - `AISTUDIO_PORT=8080`
-   - `AISTUDIO_WEB_PASSWORD=<你的后台管理密码>`（若留空，非测试环境下首次启动会自动生成高熵随机密码并写入 `aistudio-api/data/.web_password`，且默认只绑定 `127.0.0.1`）
-   - `AISTUDIO_PROXY=<你的本地 HTTP/SOCKS5 代理，如 http://127.0.0.1:7890>`
-2. 一键初始化依赖、编译 `waa-signer` 签名器并启动服务（推荐）：
-   - **Windows**：运行 `.\start.bat`（或双击 `start-gui.bat`）
-   - **Linux / macOS / Termux**：运行 `bash start.sh`
-   > 说明：`aistudio-api` 运行 AI Studio 请求需要本地编译的 `waa-signer` 签名器。上述一键脚本会自动安装 Python/`uv`/Go/Zig 并完成编译；如需手工安装，请先执行 `pip install -e .` 后再运行 `waa-signer\build.ps1`（Windows）或 `bash waa-signer/build.sh`（Linux/macOS）。
-3. 打开 `http://127.0.0.1:8080`，使用上面设置的密码登录控制台：
-   - **账号管理（Cookie 获取与导入）**：支持 **Edge 扩展自动同步（推荐）** 与 **手动导入** 两种方式，详见下方「Cookie 获取与账号导入详解」。
-   - **系统与模型配置**：
-     - 在 **API 密钥管理** 中新建至少 1 个上游密钥（供云端网关调用），可按密钥单独开关 **允许搜索 / 禁止搜索**。
-     - 按需调整 **模型白名单**（默认已包含 `gemini-3.1-flash-lite`、`gemini-3.8-flash`、`gemini-4-argon`、`gemini-4-carbon`、`gemini-4-hydrogen`、`gemini-4-neon`）、**思考深度**、**联网搜索总开关**。
-   - **模型额度总量**：左侧可查看所有已启用账号汇总后的每个模型每日总量与剩余次数/Token（北京时间 16:00 重置）。
-   - **独立上游**（可选）：可接入其他 OpenAI 兼容中转站，按前缀路由并严格限制并发数。
+### 2. 选择部署方式
 
-#### Cookie 获取与账号导入详解（本地反代必看）
+**Linux VPS 原生部署**
 
-Google AI Studio 鉴权依赖 `HttpOnly` 关键 Cookie（如 `__Secure-1PSID`、`__Secure-1PSIDTS`、`LSID` 等），普通网页控制台 JS 无法直接读取，推荐优先使用仓库自带的 Edge 扩展自动获取：
-
-1. **方式一：Edge 扩展全自动导入 + 后台自动保活（推荐）**
-   - **安装扩展**：
-     1. 打开 Microsoft Edge 浏览器，地址栏输入 `edge://extensions/` 并回车；
-     2. 打开右上角/左侧的 **「开发人员模式」** 开关；
-     3. 点击 **「加载解压缩的扩展」**，选择本仓库内的 `extension/edge-cookie-sync` 目录。
-   - **使用方式（全自动）**：
-     1. 先在 Edge 中打开并登录 `https://aistudio.google.com/`（支持同浏览器多账号 `u/0`、`u/1`、`u/2`...），并在 Edge 登录过一次 `aistudio-api` 后台（扩展会自动读取后台凭据）；
-     2. 扩展默认开启 **「全自动获取与保活同步」**：每分钟自动巡检号池，检测到号池为空、重新登录或 Cookie 变化时，会**自动探测当前浏览器所有 Google 账号（`u/0`、`u/1`...）及订阅等级并直接导入/更新**，无需手动复制粘贴；
-     3. 如果想**立即手动触发**，也可以点扩展图标里的 **「一键获取并导入全部账号」**；
-     4. **InstaBox 一体部署模式（`aistudio-api` 跑在 InstaBox 里）**：既可以在扩展面板 **「连接与自动保活设置」** 里把 **「网关地址」** 改为 Tailscale / 暴露出的 `8080` 地址自动同步，也可以不额外暴露 `8080`，直接点击 **「复制 Cookie JSON」** 后在 Egg Relay 统一管理台 **「本地反代 (`aistudio-api`) → 账号池与 Cookie」** 粘贴导入。
-   - **后台自愈续期**：当短效 `__Secure-1PSIDTS` 过期或无 429 冷却触发 90 分钟预保活时，扩展会自动静默刷新或后台临时刷新页面并重新同步 Cookie，全程免人工干预。
-
-2. **方式二：手动导出 Cookie 导入（备用）**
-   - 如果不使用 Edge 扩展，可安装支持导出 `HttpOnly` 的 Cookie 管理扩展（如 Cookie-Editor），在 `https://aistudio.google.com/` 页面导出完整 Cookie JSON（需确保包含 `HttpOnly` 字段及 `accounts.google.com` 域关键 Cookie）；
-   - 打开 `http://127.0.0.1:8080` → **「账号管理」** → 点击导入/新增账号，粘贴 Cookie 内容并启用账号即可。
-
-### 3. 打通内网穿透（Tailscale）
-1. 在运行 `aistudio-api` 的本机与云端中转机分别安装并登录同一 Tailscale 账号。
-2. 确保本机 `aistudio-api` 监听或被转发到 Tailscale IP 的 `8080` 端口（如 `http://100.x.x.x:8080/health` 可从云端访问返回 `{"status":"ok"}`）。
-
-### 4. 部署云端中转网关 `gateway`
-支持 **Docker Compose** 或 **直接 Python 运行**：
-
-#### 方式 A：直接运行（InstaBox / Linux VPS 推荐）
 ```bash
-cd gateway
-python3 -m venv venv
-./venv/bin/pip install -r ../requirements.txt
-
-GATEWAY_UPSTREAM=http://100.x.x.x:8080 \
-GATEWAY_UPSTREAM_API_KEY=<你在本地反代创建的API密钥> \
-GATEWAY_ADMIN_PASSWORD=<中转站后台密码> \
-GATEWAY_DOMAIN_SUFFIX=.你的域名.com \
-python3 gateway.py
+bash scripts/linux/install_native.sh
+chmod 600 .env
 ```
 
-#### 方式 B：Docker Compose
-在项目根目录 `cp .env.example .env` 后按场景执行：
+按第 3 节检查项目根目录的 `.env`，保留已有部署的密钥和数据目录。配置完成后启动并检查服务。
+
 ```bash
-# 全栈模式（同时启动 aistudio-api + gateway）
+bash scripts/linux/run_stack.sh start
+bash scripts/linux/run_stack.sh status
+```
+
+开机启动及服务守护请参阅 `scripts/linux/install_systemd_units.sh`。容器或云实例重建前，先确认数据库、引擎账号数据及隧道配置已持久化。
+
+**Docker Compose 部署**
+
+首次部署且项目根目录没有 `.env` 时，从 `.env.example` 复制一份并按第 3 节填写。网关容器通过内部服务名访问引擎。
+
+```bash
 docker compose up -d --build
-
-# 混合模式（aistudio-api 在本地运行，Docker 内只启动 gateway；需在 .env 配置 GATEWAY_UPSTREAM）
-docker compose up -d --build gateway
+docker compose ps
 ```
-常用环境变量说明：
-| 变量名 | 说明 | 默认值 |
+
+**分机部署**
+
+在能访问 Google AI Studio 的主机上运行 `aistudio-api`。将引擎的本机端口转发到仅网关可访问的私网地址，具体步骤见[部署规格第 3 节](AI_DEPLOY_SPEC.md)。在网关主机确认 `http://<引擎私网 IP>:8080/health` 返回 JSON，再将 `GATEWAY_UPSTREAM` 指向同一地址的根路径。
+
+### 3. 配置网关和引擎
+
+| 配置项 | 用途 | 配置建议 |
 |---|---|---|
-| `GATEWAY_UPSTREAM` | 上游 `aistudio-api` 地址 | Compose 默认 `http://aistudio-api:8080`，直接运行 `gateway.py` 默认 `http://127.0.0.1:8080` |
-| `GATEWAY_UPSTREAM_API_KEY` | 请求上游 `/v1/*` 推理接口时使用的专用 API Key（不复用 `AISTUDIO_WEB_PASSWORD`） | Compose / 直接运行默认空（建议在上游新建专用推理 Key）；`start.sh` 自动生成独立推理 Key 于 `aistudio-api/data/.gateway_api_key` 并注册进 `config.yaml` |
-| `GATEWAY_UPSTREAM_ADMIN_PASSWORD` | 统一控制台 `/upstream/*` 内嵌管理上游时自动登录的密码 | Compose / `start.sh` 默认复用 `AISTUDIO_WEB_PASSWORD` |
-| `GATEWAY_TRUSTED_PROXIES` | 受信任的反代 IP/CIDR（逗号分隔；仅来自受信任代理时采信 `CF-Connecting-IP`/`X-Forwarded-For`） | 留空（仅自动信任回环/私网/Tailscale CGNAT 本地反代节点） |
-| `GATEWAY_ADMIN_PASSWORD` | `/admin` 管理后台登录密码 | 留空时首次启动自动生成随机密码并保存在 `gateway/cache/.admin_password`（`0o600`） |
-| `GATEWAY_ADMIN_PORTAL_TOKEN` | 无固定域名时用于临时隧道进入后台的私密路径 `/portal-<令牌>` | 留空时首次访问自动生成 16 位十六进制并保存在 `gateway/cache/.admin_portal_token`（`0o600`） |
-| `GATEWAY_QUICK_ALLOW_ADMIN` | 是否允许直接通过 `*.trycloudflare.com/login` 进入后台 | `0`（关闭，仅允许持私密 `/portal-<令牌>` 的管理员登录） |
-| `GATEWAY_DOMAIN_SUFFIX` | 朋友子域名后缀（如 `.example.com`） | `.example.com`（此默认值下额外放行 InstaBox 等平台预览域名登录页） |
-| `GATEWAY_HOST` / `GATEWAY_BIND_HOST` / `GATEWAY_PORT` | 监听地址、Compose 宿主机绑定与端口 | 直接运行 `gateway.py` 默认 `127.0.0.1` / `3001`；`start.sh` 无 `config.yml` 时默认 `0.0.0.0` |
-| `AUTO_QUICK_TUNNEL` | `start.sh` 未检测到 `cloudflared/config.yml` 时是否自动拉起 Quick Tunnel | `1`（开启） |
+| `GATEWAY_HOST` / `GATEWAY_PORT` | 网关监听地址和端口 | 本机隧道使用 `127.0.0.1:3001` |
+| `GATEWAY_UPSTREAM` | 引擎根地址 | 原生单机使用 `http://127.0.0.1:8080`，Compose 内部使用 `http://aistudio-api:8080` |
+| `GATEWAY_UPSTREAM_API_KEY` | 网关调用引擎的推理密钥 | 与引擎接受的专用推理密钥一致，仅保存在服务端 |
+| `GATEWAY_UPSTREAM_ADMIN_PASSWORD` | 引擎管理 API 鉴权 | 对应引擎的 `AISTUDIO_WEB_PASSWORD`，与推理密钥分开配置 |
+| `GATEWAY_ADMIN_PASSWORD` | 网关管理员登录密码 | 单独设置并妥善保存 |
+| `GATEWAY_ADMIN_HOST` | 管理域名 | 例如 `admin.charity.example.org`，仅填写主机名 |
+| `PUBLIC_BASE_URL` | 用户门户的站点根地址 | 例如 `https://charity.example.org` |
+| `DISCORD_REDIRECT_URI` | 用户登录回调 | 例如 `https://charity.example.org/auth/discord/callback`，与 Discord 应用登记值保持一致 |
+| `GATEWAY_PUBLIC_REQUIRE_PORTAL` | 公网入口访问限制 | 生产环境设为 `1` |
+| `GATEWAY_TRUSTED_PROXIES` | 可提供客户端地址的代理 IP 或 CIDR | 仅填写实际受信任的代理 |
+| `AUTO_QUICK_TUNNEL` | 启动时自动创建临时隧道 | 使用固定域名的生产环境设为 `0` |
+| `GATEWAY_ADMIN_PORTAL_TOKEN` | 临时隧道的私密登录路径令牌 | 仅管理员持有 |
 | `GATEWAY_MODEL_ERR_THRESHOLD` | 连续报错触发冷却的次数阈值 | `3` |
 | `GATEWAY_MODEL_ERR_WINDOW` | 连续报错统计窗口（秒） | `120` |
 | `GATEWAY_MODEL_COOLDOWN_SEC` | 触发熔断后的冷却禁用时长（秒） | `300` |
 
-### 5. InstaBox 云端部署与固定时间重启（免买 VPS 方案）
+分别配置管理员会话、用户门户和主备同步的独立随机密钥。安装、迁移和备份步骤见[人工部署手册](DEPLOYMENT_GUIDE_ZY.md)。
 
-InstaBox 支持两种部署方式：
-- **方式 A（混合模式，推荐抗风控）**：`aistudio-api` 跑在本地电脑（住宅 IP），InstaBox 只跑 `gateway` + `cloudflared`，通过 Tailscale 互通。
-- **方式 B（纯 InstaBox 一体模式）**：把 `aistudio-api`、`gateway`（`GATEWAY_UPSTREAM=http://127.0.0.1:8080`）和 `cloudflared` 全放进 InstaBox `/data/relay/` 启动；Cookie 可通过 Edge `extension/edge-cookie-sync` 扩展点「复制 Cookie JSON」，再登录统一控制台「本地反代 (`aistudio-api`) → 账号池与 Cookie」粘贴导入（若已开放 Tailscale `:8080` 也可扩展自动同步）。
+### 4. 接入 Cloudflare Tunnel
 
-> **关于部署环境的说明**：
-> 本仓库已全面移除历史旧版定时 Ping 探活与连续轮询续命。V2.3 起推荐使用自有 Linux VPS，并通过 `scripts/linux/install_systemd_units.sh` 进行 systemd 服务守护。历史 InstaBox 调度脚本（`keeper/`）已在 V2.3 中彻底归档清理。
+- **固定域名** 将用户域名和管理域名都指向 `http://127.0.0.1:3001`。管理员在专用域名的 `/login` 登录，通过验证后访问 `/admin/zy`。用未登录的浏览器确认用户域名可以打开 `/portal`，访问管理入口返回 `404`。
+- **临时隧道** 在未绑定专用管理域名且启用了临时入口时，用户访问当前有效域名的 `/portal`。管理员通过 `/portal-<令牌>` 登录，再进入 `/admin/zy`。临时域名变化后，用户需要更新客户端 Base URL。请勿向用户分发管理路径或令牌。
+- **本机调试** 可通过本机回环地址或 SSH 端口转发访问网关。引擎健康检查使用 `/health`，无须开放引擎端口。
 
-按下面配置即可全自动按固定时间运行：
+## 三、首次配置与日常管理
 
-1. **InstaBox 持久化目录（`/data/relay/`）**：
-   - 将仓库中的 `gateway/`（`gateway.py`、`token_store.py`、`cache_store.py`、`quota_store.py`、`log_store.py`）、`requirements.txt` 与 `scripts/linux/run_stack.sh`（放置为 `/data/relay/run_stack.sh`），连同 `cloudflared/` 与 `tailscale-state/` 放在 `/data/relay/` 下（InstaBox 重启/休眠恢复后 `/data` 数据不丢失）。
-   - 确保沙盒内**未运行**任何定时 `keep-alive` / `curl` 循环保活脚本；执行 `bash /data/relay/run_stack.sh` 只会按顺序幂等拉起业务进程：`tailscaled` → `aistudio-api`（如存在）→ `gateway/gateway.py`（无 `config.yml` 时自动监听 `0.0.0.0:3001`）→ 有 `config.yml` 则启动命名隧道，无 `config.yml` 则自动拉起 Cloudflare Quick Tunnel，并在终端末尾直接打印 **Tailscale 管理入口**、**私密 `/portal-<令牌>` 公网入口**、**朋友 `/v1` 地址** 以及 **`.admin_password` 文件路径**。
-2. **本地定时重启配置（`.env`）**：
-   在仓库根目录 `.env` 中填入：
-   ```env
-   INSTABOX_API_KEY=<你的 InstaBox API Key (ibk_...)>
-   INSTABOX_MACHINE_ID=<你的实例 ID (m_...)>
-   # 模式 1（默认推荐）：每日固定时刻重启并拉起服务（24 小时制，其余时间允许自然休眠）
-   INSTABOX_RESTART_TIMES=09:00,14:00,20:00
-   # 模式 2（可选）：按固定间隔重启（例如 4h、120m、7200s；填写后覆盖上面的时刻表）
-   INSTABOX_RESTART_INTERVAL=
-   RELAY_PROXY_URL=http://127.0.0.1:7897   # 可选，访问 InstaBox API 用本地代理
-   ```
-   > 提示：V2.3 起已由 Linux systemd 统一管理守护进程，详见 `scripts/linux/install_systemd_units.sh`。
-3. **Windows 后台启动说明**：
-   - 历史 `scripts/windows/start-relay.ps1` 与 `keeper/` 已随 V2.3 架构升级由 Linux systemd 与 `run_stack.sh` 统一接管；如需在 Windows 本地运行请直接使用根目录 `一键进入控制台.bat`。
-
-### 6. 管理面板访问方式与 Cloudflare Tunnel（可选公网入口）
-
-#### 方式一：放进 InstaBox / 不用 Cloudflare 域名进入统一管理面板（推荐）
-- **私密临时公网入口（InstaBox 自动就绪）**：无 `cloudflared/config.yml` 时，`bash scripts/linux/run_stack.sh` 会默认监听 `0.0.0.0:3001` 并自动拉起 Cloudflare Quick Tunnel，结束时在终端打印：
-  - **私密公网管理入口**：`https://xxx.trycloudflare.com/portal-<令牌>`（由 `GATEWAY_ADMIN_PORTAL_TOKEN` 或自动生成的 `gateway/cache/.admin_portal_token` 控制；仅知晓该私密路径的管理员可登录并获取管理 Cookie，朋友直接访问 `/login`、`/admin` 或 `/upstream` 仍返回 `404`；如需关闭自动拉起临时隧道可设 `AUTO_QUICK_TUNNEL=0`）。
-  - **密码提示**：首次运行会在 `gateway/cache/.admin_password` 生成随机密码，终端会打印文件路径。
-- **Tailscale / 局域网 / VPS IP 直连**：启用 Tailscale 或使用服务器 IP 时，直接通过 `http://<Tailscale IP 或 服务器 IP>:3001/admin` 登录（控制台「入口与朋友地址」页会自动列出本机检测到的全部直连地址及当前私密公网入口；Docker 部署如需开放外网 IP，在 `.env` 设 `GATEWAY_BIND_HOST=0.0.0.0`）。
-- **InstaBox 端口预览域名 / 本机**：本机或 SSH 端口转发直接访问 `http://127.0.0.1:3001/login`；若沙盒平台为 `3001` 端口分配了非 `.example.com` 预览域名且尚未配置自定义 `RELAY_DOMAIN`，网关也会直接放行 `/login` 登录页。即使配置了自定义 `RELAY_DOMAIN` 或 `/login` 被同反代 IP 误触 5 次锁死，仍可随时通过私密路径 `/portal-<令牌>` 单独验证并登录（不与 `/login` 共享防爆破锁定）。
-- **兼容模式**：若仍希望所有人都能直接通过 `https://xxx.trycloudflare.com/login` 进入登录页（仍需密码与失败锁定），可在 `.env` 设置 `GATEWAY_QUICK_ALLOW_ADMIN=1`。
-
-#### 方式二：配置 Cloudflare Tunnel（自有固定域名）
-1. 将固定隧道流量指向 `http://127.0.0.1:3001`。
-2. 建议绑定两个域名规则：
-   - `admin.你的域名.com` → 统一管理后台入口（支持 `/login`、`/admin`、`/upstream/*`）。
-   - `*.你的域名.com` → 朋友 API 入口（仅放行当前生效前缀的 `/v1/*` 请求，无法访问管理后台）。
-
----
-
-## 三、日常管理指南（`/admin` 统一控制台）
-
-登录 `/admin` 后可一站式管理中转站与本地反代：
-
-1. **概览**：查看中转总请求数、保活次数、缓存条目与重放次数、最近总 Token，以及**本地反代 `aistudio-api` 在线状态与账号池健康汇总**。
-2. **密钥与配额**：
-   - **新建 / 复制 / 禁用 / 删除** 分发给朋友的 `sk-...` 密钥。
-   - **允许搜索 / 禁止搜索**：按每个密钥独立控制是否允许触发 Google 联网搜索（默认开启）。
-   - **配额**：点击任意密钥行的「配额」按钮，可单独设置该密钥的「默认每模型上限」及每个模型的调用次数上限、清零已用次数；下方「全局新密钥默认配额」可设置新建密钥的兜底上限与各模型默认上限。
-3. **调用日志**：按密钥、模型、周期（北京时间 16:00 分界，保留最近 7 天）和失败状态筛选查看 Token 消耗与错误详情。
-4. **入口与朋友地址**：一键复制无域名直连后台地址与私密公网入口；查看当前固定域名入口与临时隧道地址，支持一键切换随机前缀或生成 `*.trycloudflare.com` 临时地址（在临时隧道页面内触发切换时会保留几秒宽限并自动弹出/跳转新私密入口，避免把自己踢出）。
-5. **响应缓存**：查看每个 `(密钥, 模型)` 自动保存的最新一次成功回复，支持单条删除或清空全部缓存。
-6. **本地反代 (`aistudio-api`)**：直接在左侧菜单切换 **上游控制面板 / 账号池与 Cookie / 上游额度总量 / 模型与系统配置 / 独立上游 / 上游请求明细**，由网关 `/upstream/*` 安全反代并自动注入上游凭据，无需开放或记忆两套管理端口；独立打开 `:8080` 时侧栏底部也提供一键跳转回 `:3001/admin` 的链接。
+1. **管理员登录** 在 `/admin/zy` 检查站点配置和身份验证方式，按需绑定通行密钥或 TOTP。配置 Discord 应用、社区及身份组要求后，用普通成员账号验证 `/portal` 登录流程。
+2. **账号池** 在控制台的账号管理中按提示添加账号。使用本地采集工具时，在管理员自己的电脑上运行控制台生成的 `.bat`，完成浏览器登录后回到管理台核对邮箱、账号等级和可用状态。凭据过期时为对应账号重新登录。
+3. **模型与配额** 核对启用的模型和账号可用容量，设置分配规则及重置时间。用户可选的 `pg-*` 模型以网关 `GET /v1/models` 返回值为准，例如 `pg-gemini-4-carbon`。开启流式传输时保持模型 ID 不变。
+4. **密钥与日志** 核对用户饭票、密钥状态、搜索权限和模型剩余额度。排查失败请求时，按时间、模型与错误码查找记录。向用户提供[接入指南](USER_GUIDE.md)，只分享用户域名和 API 地址。
+5. **健康检查** 先检查网关 `/healthz`，再用管理员会话查询 `/__gateway/upstream/status`。若 `reachable` 为 `false`，检查引擎进程和私网连接。若 `auth_ok` 为 `false`，核对引擎管理密码。引擎可达但无法推理时，再检查推理密钥、账号池状态及模型配额。

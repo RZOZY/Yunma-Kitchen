@@ -9,7 +9,9 @@
 
 **Yunma-Kitchen（雲猫小锅饭）** 是一套专为技术与创作社区（如 SillyTavern / 酒馆角色扮演与开源 AI 社区）打造的**纯公益、非商业 AI Studio 共享网关系统**。
 
-它不仅解决了传统反代公益站常见的**「二道贩子白嫖转售、单账号某模型被瞬间吃空、机房 IP 无法远程网页登录 Google、单台低配 VPS 宕机全站瘫痪」**四大痛点，更从架构层面专为 **AI Coding Agent（Antigravity / Codex / Claude Code）** 协同运维而设计——任何愿意为社区做公益的贡献者，都可以将本仓库直接交给自己的 Agent，在半小时内拉起一座安全、公平、高颜值液态玻璃 UI 的双机高可用公益站。
+[用户门户](docs/USER_GUIDE.md)位于 `/portal`，用户在这里完成社区验证、领取饭票并查看额度。[管理控制台](docs/DEPLOY_AND_ADMIN_GUIDE.md)位于 `/admin/zy`，管理员在这里管理账号池、模型和配额。两个页面均由 `gateway` 提供。
+
+客户端使用网关的 `/v1` 地址和个人密钥，从 `GET /v1/models` 返回的 `pg-*` 目录中选择模型。`aistudio-api` 是内部无头引擎，仅通过 API 为网关提供推理、账号调度和状态查询服务。
 
 ---
 
@@ -26,13 +28,13 @@
 - **实时公开「博弈」大厅**：报名窗口期内 2.5 秒实时推送各模型池竞争热度、400 轮蒙特卡洛中签率心电波形图、犹豫调额滑块试算，以及社区公开的**中签公告栏、欧皇榜与非酋榜**。
 
 ### 3. 本地洁净沙盒抓号器（`.bat`）与非破坏性号池调度
-- **一次下载、2 小时无限连抓、零串号**：针对 1GB 低配 VPS 无法运行无头浏览器及机房 IP 易触发 Google 登录风控的问题，管理台一键生成零依赖 Windows `.bat` 抓号器——每轮在本机唤起全新临时空白 Chrome/Edge 沙盒（原生支持本机 Passkey / YubiKey），登录完成自动提取全套凭据与真实邮箱加密直传网关并回收临时目录，按回车即可继续连抓下一号。
+- **一次下载、2 小时无限连抓、零串号**：针对 1GB 低配 VPS 无法运行无头浏览器及机房 IP 易触发 Google 登录风控的问题，管理台一键生成零依赖 Windows `.bat` 抓号器——每轮在本机唤起全新临时空白浏览器沙盒（原生支持本机 Passkey / YubiKey），登录完成自动提取全套凭据与真实邮箱加密直传网关并回收临时目录，按回车即可继续连抓下一号。
 - **非破坏性生命周期铁律（对齐 GGGateway）**：任何网络抖动、被动重定向或凭据过期**绝不自动硬删账号**；仅在权威 `SAPISIDHASH` MakerSuite RPC 与 `RotateCookies` 双重确认失效时标记 `需重新登录`，重登同邮箱即可原地无损复活。
 - **按模型剩余比例均衡调度（`quota_balanced`）**：混放 `Free` / `Pro` / `Ultra` 多账号时，按各账号在 `pg-gemini-*` 各模型上的实时剩余次数与 Token 比例动态均衡分流，单模型 429 仅隔离该账号对应模型并毫秒级无感切号重试。
 
 ### 4. 内置本机 FlClash（Mihomo）分流与双 VPS 30 秒热备容灾
 - **纯本机回环代理（`127.0.0.1:7890`）**：内置单文件 Mihomo 内核与可视化 FlClash 面板（实时网速波形、5 项核心 AI/Discord 服务连通性探测、全节点 2 秒并发测速、规则覆写），严格锁定 `allow-lan: false`，绝不向公网暴露代理端口。
-- **Cloudflare Zero Trust 子域隔离**：主域名（如 `charity.example.org`）仅开放社区门户 `/portal` 与 `/v1`、`/v1beta` 推理接口，访问 `/login`、`/admin` 严格返回 `404`；管理后台独立绑定专用子域名（如 `admin.charity.example.org`），支持密码或已绑定 Discord 首步登录，配置后须通过 **WebAuthn 通行密钥（手机指纹 / FaceID / YubiKey）或 TOTP** 完成二步验证，已注册的 Passkey 也可直接一步登录。
+- **Cloudflare Zero Trust 子域隔离**：主域名（如 `charity.example.org`）仅开放社区门户 `/portal` 与 `/v1`、`/v1beta` 推理接口，未登录访问 `/login`、`/admin/zy` 返回 `404`；管理后台独立绑定专用子域名（如 `admin.charity.example.org`），支持密码或已绑定 Discord 首步登录，配置后须通过 **WebAuthn 通行密钥（手机指纹 / FaceID / YubiKey）或 TOTP** 完成二步验证，已注册的 Passkey 也可直接一步登录。
 - **主站固定承接 + 热备自动接管**：支持两台跨地域低配 VPS 通过独立私有隧道（`peer-a` / `peer-b`）双向增量同步 SQLite 账本、摇号状态与上游账号目录。日常公网流量锁定指定主站（零跨机抖动），热备节点静默驻车公网隧道并每 10 秒探活主站；连续 3 次失联后约 30 秒触发自动接管（实际公网恢复耗时取决于隧道建连；仅同步链路中断时需按运维手册先隔离再对账），主站恢复后 Make-Before-Break 平滑交回。
 
 ---
@@ -44,7 +46,7 @@ Yunma-Kitchen/
 ├── gateway/                  # 公益门户、管理控制台、四锅摇号博弈、Discord 门禁、主备同步与 /v1 网关
 │   ├── gateway.py            # FastAPI 网关主入口（含 100s 防 Cloudflare 524 流式心跳保活）
 │   └── zy/                   # 雲猫小锅饭核心业务层（SQLite 账本、液态玻璃双端 UI、FlClash、2FA、PeerSync）
-├── aistudio-api/             # Google AI Studio 本地协议反代引擎（WAA 签名守护、多号配额均衡矩阵）
+├── aistudio-api/             # 内部无头引擎（WAA 签名守护、多号配额均衡矩阵）
 ├── scripts/linux/            # 免 Docker 原生 Linux 一键安装、5 秒级进程守护 watchdog 与热备份迁移脚本
 ├── docs/
 │   ├── AGENT_BUILD_AND_OPS_GUIDE.md  # 【核心推荐】交给 AI Coding Agent 的全自动公益建站与双机运维指南

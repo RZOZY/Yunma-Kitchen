@@ -6,6 +6,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, Response
 
 from .. import routes
+from .._db.standing import PreBlacklistError
 from .context import RouteContext
 
 
@@ -99,14 +100,17 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
                     "user": identity, "ban_info": user["ban_info"]}
         key_row = store.get_discord_key(did)
         if not key_row:
-            user, key_row = store.issue_or_get_discord_key(
-                discord_id=did,
-                username=user["username"],
-                global_name=user["global_name"],
-                avatar=user["avatar"],
-                guild_id=user["guild_id"],
-                activate_lease=False,
-            )
+            try:
+                user, key_row = store.issue_or_get_discord_key(
+                    discord_id=did,
+                    username=user["username"],
+                    global_name=user["global_name"],
+                    avatar=user["avatar"],
+                    guild_id=user["guild_id"],
+                    activate_lease=False,
+                )
+            except PreBlacklistError:
+                return deps.pre_blacklist_gate(store)
         tier = store.get_tier(user["tier_id"])
         my_status = lottery.get("my_status") or {}
         return {
@@ -199,6 +203,8 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             res = store.submit_or_update_lottery_application(user["discord_id"], bucket_id, req_q)
             store.peer.schedule_notify()
             return {**res, "lottery": store.get_portal_lottery_state(user["discord_id"])}
+        except PreBlacklistError:
+            return deps.pre_blacklist_gate(store)
         except ValueError as exc:
             return routes.JSONResponse({"ok": False, "message": str(exc)}, status_code=400)
 
@@ -257,7 +263,10 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             return deny
         store = routes.get_store()
         replace = store.destroy_discord_key if destroy else store.rotate_discord_key
-        key = replace(user["discord_id"])
+        try:
+            key = replace(user["discord_id"])
+        except PreBlacklistError:
+            return deps.pre_blacklist_gate(store)
         if not key:
             return routes.JSONResponse({"ok": False, "message": "未找到绑定的密钥"}, status_code=404)
         store.peer.schedule_notify()
@@ -322,6 +331,8 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
 
     @router.get("/auth/discord/login")
     async def discord_login(request: Request, return_to: str = "/portal") -> Response:
+        if routes.discord_auth.is_oauth_prefetch(request.headers):
+            return Response(status_code=204, headers={"Cache-Control": "no-store"})
         ip = deps.resolve_ip(request)
         rl_ok, _rem, retry_after = routes.discord_auth.LOGIN_IP_LIMITER.check_and_hit(
             f"login:{ip}",
@@ -336,7 +347,10 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         client_secret = store.get_setting("discord_client_secret", "").strip()
         if not client_id or not client_secret:
             msg = routes.quote("管理员尚未配置 Discord OAuth2 应用，请联系管理员在后台设置。")
-            return routes.RedirectResponse(url=f"/portal?reason=discord_not_configured&error={msg}", status_code=302)
+            resp = routes.RedirectResponse(url=f"/portal?reason=discord_not_configured&error={msg}",
+                                           status_code=302, headers={"Cache-Control": "no-store"})
+            resp.delete_cookie(routes.discord_auth.PORTAL_COOKIE_NAME, path="/")
+            return resp
         ctx = (request.cookies.get("zy_oauth_ctx") or "").strip()
         has_valid_ctx = 16 <= len(ctx) <= 128 and ctx.isascii()
         if not has_valid_ctx:
@@ -349,6 +363,7 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             state=state,
         )
         resp = routes.RedirectResponse(url=url, status_code=302, headers={"Cache-Control": "no-store"})
+        resp.delete_cookie(routes.discord_auth.PORTAL_COOKIE_NAME, path="/")
         if not has_valid_ctx:
             resp.set_cookie(
                 "zy_oauth_ctx", ctx, max_age=86400 * 30, httponly=True,
@@ -363,11 +378,10 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
 
     @router.get("/auth/discord/callback")
     async def discord_callback(request: Request, code: str = "", state: str = "", error: str = "") -> Response:
+        if routes.discord_auth.is_oauth_prefetch(request.headers):
+            return Response(status_code=204, headers={"Cache-Control": "no-store"})
         if state.startswith("admin.") and deps.admin_oauth_callback:
             return await deps.admin_oauth_callback(request, code, state, error)
-        if error:
-            msg = routes.quote(f"Discord 授权已取消（{error}）")
-            return routes.RedirectResponse(url=f"/portal?reason=oauth_cancelled&error={msg}", status_code=302)
         digest = routes.hashlib.sha256(state.encode()).hexdigest()
         cookie_name = f"zy_oauth_{digest[:16]}"
         binding = request.cookies.get(cookie_name, "")
@@ -380,30 +394,55 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         )
         msg = routes.quote("登录状态已过期或已使用，请重新点击 Discord 登录。")
         invalid = routes.RedirectResponse(url=f"/portal?reason=invalid_oauth_state&error={msg}", status_code=302)
-        if routes.discord_auth.is_oauth_prefetch(request.headers):
-            return routes.Response(status_code=204, headers={"Cache-Control": "no-store"})
-        if not code.strip() or not cookie_bound:
+        if not cookie_bound or not (error or code.strip()):
             return invalid
-        client = deps.get_http_client()
-        if client is None:
-            msg = routes.quote("网关尚未初始化完成，请稍后重试。")
-            return routes.RedirectResponse(url=f"/portal?reason=discord_api_error&error={msg}", status_code=302)
         store = routes.get_store()
-        state_ok, return_to = routes.discord_auth.consume_oauth_state(state, store=store)
+        state_ok, return_to, state_iat, state_seq = routes.discord_auth.consume_oauth_state_with_meta(
+            state, store=store)
         if not state_ok:
             return invalid
+
+        # The request cookie is fixed at arrival. A newer tab can start while we await Discord.
+        session_iat = routes.discord_auth.parse_portal_session_iat(
+            request.cookies.get(routes.discord_auth.PORTAL_COOKIE_NAME))
+
+        def superseded():
+            return session_iat > state_iat or state_seq < routes.discord_auth.latest_oauth_sequence(expected_ctx)
+
+        def discard_callback():
+            resp = routes.RedirectResponse(url="/portal", status_code=302, headers={"Cache-Control": "no-store"})
+            resp.delete_cookie(cookie_name, path="/")
+            return resp
+
+        # Only a freshly consumed state bound to this browser can invalidate its session.
+        def failed(reason, message):
+            resp = routes.RedirectResponse(
+                url=f"/portal?reason={routes.quote(reason)}&error={routes.quote(message)}",
+                status_code=302, headers={"Cache-Control": "no-store"})
+            resp.delete_cookie(routes.discord_auth.PORTAL_COOKIE_NAME, path="/")
+            resp.delete_cookie(cookie_name, path="/")
+            return resp
+
+        if superseded():
+            return discard_callback()
+        if error:
+            return failed("oauth_cancelled", f"Discord 授权已取消（{error}）")
+        client = deps.get_http_client()
+        if client is None:
+            return failed("discord_api_error", "网关尚未初始化完成，请稍后重试。")
         await store.peer.sync_admin(notify=True)
+        if superseded():
+            return discard_callback()
         outcome = await routes.discord_auth.complete_discord_oauth_detailed(
             client=client,
             store=store,
             code=code,
             redirect_uri=deps.redirect_uri(request),
         )
+        if superseded():
+            return discard_callback()
         if not outcome.ok or outcome.user is None:
-            rc = routes.quote(outcome.reason_code or "discord_access_required")
-            resp = routes.RedirectResponse(url=f"/portal?reason={rc}&error={routes.quote(outcome.message)}", status_code=302)
-            resp.delete_cookie(cookie_name, path="/")
-            return resp
+            return failed(outcome.reason_code or "discord_access_required", outcome.message)
         store.peer.schedule_notify()
         resp = _portal_login_response(request, outcome.user, return_to)
         resp.delete_cookie(cookie_name, path="/")
@@ -419,5 +458,5 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             resp: Response = routes.JSONResponse({"ok": True})
         else:
             resp = routes.RedirectResponse(url="/portal", status_code=302)
-        resp.delete_cookie(routes.discord_auth.PORTAL_COOKIE_NAME)
+        resp.delete_cookie(routes.discord_auth.PORTAL_COOKIE_NAME, path="/")
         return resp
