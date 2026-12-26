@@ -72,7 +72,7 @@ AISTUDIO_PROXY=http://127.0.0.1:7897
 uv run python main.py server --port 8080
 ```
 
-**只绑 127.0.0.1**（`AISTUDIO_HOST=127.0.0.1`），避免别人扫到你的号池。
+通过 `AISTUDIO_HOST=127.0.0.1` 限制引擎仅监听本机回环地址。
 
 配置文件 `.env` 关键项：
 
@@ -82,11 +82,14 @@ AISTUDIO_PROXY=http://127.0.0.1:7897
 AISTUDIO_WEB_PASSWORD=<引擎管理接口密码>
 AISTUDIO_ANTI_TRUNCATION_MODE=transport_tool
 AISTUDIO_MAX_OUTPUT_TOKENS=65536
+AISTUDIO_STREAM_TIMEOUT_SEC=600
 AISTUDIO_MAX_RETRIES=1                    # 失败不自动换号重试
-AISTUDIO_QUOTA_RESET_HOUR=16              # 每天 16:00 配额重置
+AISTUDIO_QUOTA_RESET_HOUR=16              # 请求日志按本地时间 16:00 划分统计日
 AISTUDIO_REQUEST_LOG_PERSIST=1            # 请求历史落盘
 AISTUDIO_H2_HEARTBEAT=1                   # HTTP/2 PING 心跳
 ```
+
+`AISTUDIO_STREAM_TIMEOUT_SEC=600` 表示流式生成总期限默认为 `600` 秒。HTTP/2 PING 用于连接保活，不延长生成期限。非流式生成期限为 `180` 秒。
 
 ### 6. 导入账号
 
@@ -95,7 +98,7 @@ AISTUDIO_H2_HEARTBEAT=1                   # HTTP/2 PING 心跳
 ### 7. 检查服务与接入客户端
 
 在本机请求 `GET http://127.0.0.1:8080/health`，确认响应中的 `status` 为 `ok`。
-客户端使用配置的 API Key，通过 `/v1/models` 或 `/v1beta/models` 获取可用模型名。
+客户端使用配置的 API Key，通过 `GET /v1/models` 或 `GET /v1beta/models` 获取可用模型名，例如 `gemini-4-carbon`。
 
 ---
 
@@ -116,15 +119,15 @@ AISTUDIO_H2_HEARTBEAT=1                   # HTTP/2 PING 心跳
 | `.bat` 里有中文 | `cmd.exe` 按 OEM 936 读，`timeout /t` 后面乱码 | 批处理文件**只用 ASCII** |
 | PS 脚本里有中文路径 | PowerShell 按 GBK 读源文件，字符串乱码 | 从 `$PSScriptRoot` 推导，或内联写 |
 
-### C. 接口返回 404
+### C. 接口返回 `HTTP 404`
 
-引擎根路径返回 JSON 404 属于正常行为。检查服务状态请请求 `/health`，查询账号请使用 `/api/accounts`。兼容路径 `/accounts` 保留 JSON 查询，启用鉴权时，未提供有效凭据会先返回 401。
+引擎根路径 `/` 返回 `HTTP 404` 和 JSON 属于正常行为。检查服务状态请请求 `/health`，查询账号请使用 `/api/accounts`。兼容路径 `/accounts` 保留 JSON 查询，启用鉴权时，未提供有效凭据会先返回 `HTTP 401`。
 
 ### D. 协议 / 兼容性
 
 | 坑 | 现象 | 解法 |
 |---|---|---|
-| 流式吞错误 | HTTP 200 + 空回复，客户端无感 | `openai_stream()` 检测上游 `error` 帧，先发 `{"error":...}` 再发 `[DONE]` |
+| 流式吞错误 | `HTTP 200` + 空回复，客户端无感 | `openai_stream()` 检测上游 `error` 帧，先发 `{"error":...}` 再发 `[DONE]` |
 | 重复 finish 帧 | 客户端收到两个 `finish_reason=stop` | 合并成单个 |
 | usage 不自洽 | `total_tokens < completion_tokens` | 重算 `total = prompt + completion` |
 | `content: null` | 客户端空白气泡 | 固定输出 `""`；**只有思考没有正文时，把思考当正文兜底**（`AISTUDIO_THINKING_AS_CONTENT`） |
@@ -134,8 +137,8 @@ AISTUDIO_H2_HEARTBEAT=1                   # HTTP/2 PING 心跳
 | 坑 | 现象 | 解法 |
 |---|---|---|
 | 指针池不一致 | 某模型连续两次用同一个号 | `advance_model_cursor` 用全量池、`get_next_account` 用 tier 过滤池 → 统一用 `_model_pool` |
-| **指针靠 success 事件推进不可靠** | 界面全 200，但 cursor 永不前进，死磕同一个号 | 根因：`_record_request_rotator_event` 的 cookie 世代检查把 success 吞了（argon 四个号 `success=0` 但界面成功）。改成**派号即推进**，不再依赖 success |
-| 429 冷却太短 | Google 说 12 小时后恢复，我们 10 分钟后又派进去 → 反复 429 | 新增 `parse_quota_reset_seconds()` 解析「resets in 11 hours, 56 minutes」→ 42960 秒 |
+| **指针靠 success 事件推进不可靠** | 界面全为 `HTTP 200`，但 cursor 永不前进，死磕同一个号 | 根因：`_record_request_rotator_event` 的 cookie 世代检查把 success 吞了（argon 四个号 `success=0` 但界面成功）。改成**派号即推进**，不再依赖 success |
+| `HTTP 429` 冷却太短 | Google 说 12 小时后恢复，我们 10 分钟后又派进去 → 反复 `HTTP 429` | 新增 `parse_quota_reset_seconds()` 解析「resets in 11 hours, 56 minutes」→ 42960 秒 |
 | 自动重试烧配额 | 一次请求失败后换 4 个号，烧掉 4 份配额 | `AISTUDIO_MAX_RETRIES=1`，失败直接返回，由用户决定何时重发 |
 
 ### F. 抗截断（最曲折的一段）
@@ -151,11 +154,11 @@ AISTUDIO_H2_HEARTBEAT=1                   # HTTP/2 PING 心跳
 
 | 阶段 | 结论 | 是否成立 |
 |---|---|---|
-| 初判 | "9 万上下文吃完了额度" | ✗ 错。4-hydrogen 跑 51 次 0 次 429 |
-| 再判 | "是抗截断消耗配额" | ✗ 错。抗截断只多 ~180 prompt token |
-| 三判 | "减少上下文能降低 TTFT" | ✗ 错。10.8 万 token 的普通请求只要 14.7 秒 |
-| 四判 | "代理/节点掐的" | ✗ 错。US 和 JP 节点都精确 125.0 秒 |
-| **定论** | **Google 服务器端空闲超时 125 秒** | ✓ 有 A/B 实验支撑 |
+| 初判 | "9 万上下文吃完了额度" | 已排除。4-hydrogen 跑 51 次 0 次 `HTTP 429` |
+| 再判 | "是抗截断消耗配额" | 已排除。抗截断只多 ~180 prompt token |
+| 三判 | "减少上下文能降低 TTFT" | 已排除。10.8 万 token 的普通请求只要 14.7 秒 |
+| 四判 | "代理/节点掐的" | 已排除。US 和 JP 节点都精确 125.0 秒 |
+| **定论** | **Google 服务器端空闲超时 125 秒** | A/B 实验支持 |
 
 **关键实验**：
 
@@ -217,15 +220,15 @@ httpx 不暴露发 PING 的接口，所以 patch `httpcore` 的 `AsyncHTTP2Conne
 | 往请求体塞数据 | 请求体早发完，插进去破坏协议 |
 | TCP keepalive | 实测反而 20.2 秒就断（探测包不合 HTTP/2 语义） |
 | 换节点 | 已证明无效 |
-| 改本地超时 | 这是服务器端行为，没有本地配置项 |
+| 延长生成期限 | `AISTUDIO_STREAM_TIMEOUT_SEC` 不改变上游连接的空闲超时 |
 
 ### H. 其他
 
 | 坑 | 现象 | 解法 |
 |---|---|---|
-| 绑 0.0.0.0 | 局域网可访问，号池暴露 | 改 `--host` + `AISTUDIO_HOST=127.0.0.1` |
-| 长请求走保活流 | HTTP 200 先发出，错误藏在 body 里 → 记录一片绿 | 中间件不看状态码，一律扫 body 的 `error` 字段 |
-| SSE 错误藏在帧里 | 流式请求 200 但内容是 error | 扫尾部 64KB 找 `"error":{...}` 和 `finishReason` |
+| 绑定 `0.0.0.0` | 局域网可访问，号池暴露 | 改 `--host` + `AISTUDIO_HOST=127.0.0.1` |
+| 长请求走保活流 | `HTTP 200` 先发出，错误藏在 body 里 → 记录一片绿 | 中间件不看状态码，一律扫 body 的 `error` 字段 |
+| SSE 错误藏在帧里 | 流式请求返回 `HTTP 200` 但内容是 error | 扫尾部 64KB 找 `"error":{...}` 和 `finishReason` |
 | 服务重启杀在途请求 | 记录显示「22ms 上游报错」 | 启动时把遗留 `state="streaming"` 标为中断 |
 | waa-signer 偶发 EOF | `Local proof minting failed: unexpected EOF` | 独立 Go 进程的连接问题，重试即恢复；频繁出现需单独排查 |
 
@@ -250,7 +253,7 @@ httpx 不暴露发 PING 的接口，所以 patch `httpcore` 的 `AsyncHTTP2Conne
 ```
 账号数        4
 轮换模式      round_robin（分模型独立指针）
-配额重置      每天 16:00（下次 2026-11-22 16:00:00）
+日志统计分界  每天 16:00（下次 2026-11-22 16:00:00）
 H2 心跳       installed=true, interval=30s, pings_sent=14
 模型指针数    9
 请求记录      137 条（成功 89 / 失败 48）
@@ -260,12 +263,12 @@ H2 心跳       installed=true, interval=30s, pings_sent=14
 
 | 模型 | 请求 | 成功 | 成功率 | 最长耗时 |
 |---|---|---|---|---|
-| 抗截断-gemini-4-hydrogen | 41 | 31 | 76% | 156s |
-| 抗截断-gemini-4-argon | 33 | 13 | 39% | 444s |
-| gemini-4-argon | 21 | 14 | 67% | 208s |
-| 抗截断-gemini-3.5-flash-lite | 11 | 8 | 73% | 25s |
-| 抗截断-gemini-3.8-flash | 8 | 6 | 75% | 128s |
-| 续写-gemini-3.5-flash-lite | 2 | 2 | **100%** | 19s |
+| `抗截断-gemini-4-hydrogen` | 41 | 31 | 76% | 156s |
+| `抗截断-gemini-4-argon` | 33 | 13 | 39% | 444s |
+| `gemini-4-argon` | 21 | 14 | 67% | 208s |
+| `抗截断-gemini-3.5-flash-lite` | 11 | 8 | 73% | 25s |
+| `抗截断-gemini-3.8-flash` | 8 | 6 | 75% | 128s |
+| `续写-gemini-3.5-flash-lite` | 2 | 2 | **100%** | 19s |
 
 > `抗截断-gemini-4-argon` 的 39% 是修复前的历史数据。
 > 心跳上线后（17:53 之后）12 条记录里，**没有任何一条 126 秒断连**。
@@ -274,7 +277,7 @@ H2 心跳       installed=true, interval=30s, pings_sent=14
 
 ```
 修复前：所有 >126 秒的抗截断请求 100% 失败（19 次）
-修复后：抗截断-gemini-4-hydrogen 写 12958 字，耗时 155.6s → ✅ 成功
+修复后：抗截断-gemini-4-hydrogen 写 12958 字，耗时 155.6s → 成功
         期间发出 5 个 PING（pings_sent 3 → 8）
 短请求回归：4/4 全部成功
 ```

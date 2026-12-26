@@ -2,7 +2,6 @@
 
 <p align="center">
   <a href="https://github.com/DeconstructedCube/aistudio-api"><img src="https://img.shields.io/badge/API-Gemini%20v1beta-4285F4?style=flat-square&logo=google" alt="Gemini API"></a>
-  <a href="https://hub.docker.com/r/bedrockblock/aistudio-api"><img src="https://img.shields.io/badge/Docker-bedrockblock%2Faistudio--api-2496ED?style=flat-square&logo=docker" alt="Docker Hub"></a>
   <a href="https://deepwiki.com/DeconstructedCube/aistudio-api"><img src="https://img.shields.io/badge/DeepWiki-Docs-5B68E4?style=flat-square" alt="DeepWiki"></a>
   <a href="https://fastapi.tiangolo.com/"><img src="https://img.shields.io/badge/Framework-FastAPI-009688?style=flat-square&logo=fastapi" alt="FastAPI"></a>
   <a href="https://docs.astral.sh/uv/"><img src="https://img.shields.io/badge/Python-3.11%2B%20%7C%20uv-261230?style=flat-square&logo=python" alt="Python uv"></a>
@@ -48,12 +47,12 @@
 |---|---|
 | **Gemini API Compatibility** | Supports `/v1beta/...` endpoints including Thinking, multimodal inputs, function calling, image generation, TTS audio synthesis, and video generation |
 | **Dynamic Model Discovery** | Automatically synchronizes and discovers available models from upstream Google AI Studio |
-| **Multi-Account Rotation** | Manages multiple accounts with automatic failover, per-model 429 cooldown isolation, Pacific midnight reset, paid-tier preemption, and 7-minute periodic Cookie rotation (`RotateCookies`) |
-| **Runtime State Persistence** | Model usage statistics (`stats.json`) and account 429 cooldown & quota status (`rotator_state.json`) are automatically persisted to disk across restarts |
-| **Downstream Parameter Fault Tolerance** | `drop_unsupported_params` automatically drops unsupported safety categories (e.g. `HARM_CATEGORY_CIVIC_INTEGRITY`) and tools to prevent 400 errors |
+| **Multi-Account Rotation** | Manages multiple accounts with automatic failover, per-model `HTTP 429` cooldown isolation, Pacific midnight reset, paid-tier preemption, and 7-minute periodic Cookie rotation (`RotateCookies`) |
+| **Runtime State Persistence** | Model usage statistics (`stats.json`) and account `HTTP 429` cooldown & quota status (`rotator_state.json`) are automatically persisted to disk across restarts |
+| **Downstream Parameter Fault Tolerance** | `drop_unsupported_params` automatically drops unsupported safety categories (e.g. `HARM_CATEGORY_CIVIC_INTEGRITY`) and tools to prevent `HTTP 400` errors |
 | **Multi-Account Probing** | Extracts and verifies sub-accounts (`u/0`, `u/1`...) automatically when importing a multi-session Cookie |
 | **Built-in Tools** | Supports official tools such as Google Search, Google Maps, URL Context, and Code Execution sandbox |
-| **Local WAA IPC Signing** | Browserless architecture powered by local Go `waa-signer` (SpiderMonkey 152) over multiplexed stdio NDJSON IPC, aligned with Firefox 152 User-Agent/headers and 5-stage 403 recovery |
+| **Local WAA IPC Signing** | Browserless architecture powered by local Go `waa-signer` (SpiderMonkey 152) over multiplexed stdio NDJSON IPC, with Firefox 152 headers and up to one authentication retry on `HTTP 403` |
 | **Management API** | JSON endpoints for accounts, request metrics, rotation, quotas, and configuration |
 > [!NOTE]
 > **Memory Footprint**: Operating completely browserless, resident memory is only ~35 - 50 MB with sub-second cold start, running smoothly even on lightweight mobile Termux environments or entry-level servers.
@@ -181,8 +180,9 @@ For local testing, use the configured API key and choose a model returned by the
 | `AISTUDIO_ROTATOR_STATE_FILE` | string | `data/rotator_state.json` | Persistent storage file for account 429 cooldowns and dispatch states |
 | `AISTUDIO_CONFIG_FILE` | string | `config.yaml` | Path to model rules and default tools configuration YAML |
 | `AISTUDIO_PERSIST_STATS` | bool | `true` | Persist request and token usage metrics across service restarts |
-| `AISTUDIO_PERSIST_ROTATOR` | bool | `true` | Persist account 429 rate limit dates & cooldowns across restarts |
-| `AISTUDIO_DEFAULT_TEXT_MODEL` | string | `gemini-3.7-flash` | Default text model |
+| `AISTUDIO_PERSIST_ROTATOR` | bool | `true` | Persist account `HTTP 429` rate limit dates & cooldowns across restarts |
+| `AISTUDIO_DEFAULT_TEXT_MODEL` | string | `gemini-3.7-flash` | Code default in `config.py`. Check the live model list for availability. |
+| `AISTUDIO_STREAM_TIMEOUT_SEC` | int | `600` | Total streaming generation deadline in seconds |
 | `AISTUDIO_TIMEZONE` | string | Auto | Wire protocol timezone (`America/Los_Angeles` by default) |
 | `AISTUDIO_DUMP_REQUESTS` | bool | `false` | Dump API request/response exchanges to console logs (enabled via `DEBUG=1`) |
 | `AISTUDIO_DUMP_FILE` | bool | `false` | Dump request/response exchanges to individual disk files |
@@ -191,6 +191,8 @@ For local testing, use the configured API key and choose a model returned by the
 ---
 
 ## API Usage Examples
+
+The examples use `gemini-4-carbon`. Check `GET /v1beta/models` for available models. The default `AISTUDIO_STREAM_TIMEOUT_SEC=600` limits the full streaming generation to `600` seconds. Non-streaming generation has a separate `180`-second limit.
 
 Supported authentication methods:
 - Query param: `?key=YOUR_API_KEY`
@@ -211,7 +213,7 @@ curl http://localhost:8080/v1beta/models \
 <summary><b>2. Generate Content (Non-streaming)</b></summary>
 
 ```bash
-curl http://localhost:8080/v1beta/models/gemini-3.7-flash:generateContent \
+curl http://localhost:8080/v1beta/models/gemini-4-carbon:generateContent \
   -H "x-goog-api-key: your-api-key" \
   -H "Content-Type: application/json" \
   -d '{
@@ -229,7 +231,7 @@ curl http://localhost:8080/v1beta/models/gemini-3.7-flash:generateContent \
 <summary><b>3. Stream Generate Content (SSE)</b></summary>
 
 ```bash
-curl http://localhost:8080/v1beta/models/gemini-3.7-flash:streamGenerateContent?alt=sse \
+curl http://localhost:8080/v1beta/models/gemini-4-carbon:streamGenerateContent?alt=sse \
   -H "x-goog-api-key: your-api-key" \
   -H "Content-Type: application/json" \
   -d '{
@@ -262,7 +264,7 @@ client = genai.Client(
 
 # 1. Streaming response
 response = client.models.generate_content_stream(
-    model="gemini-3.7-flash",
+    model="gemini-4-carbon",
     contents="What is reactive programming?",
 )
 for chunk in response:
@@ -270,7 +272,7 @@ for chunk in response:
 
 # 2. Non-streaming response
 result = client.models.generate_content(
-    model="gemini-3.7-flash",
+    model="gemini-4-carbon",
     contents="Write a quicksort implementation in Python.",
 )
 print(result.text)
@@ -318,7 +320,7 @@ weather_tool = types.Tool(
 )
 
 response = client.models.generate_content(
-    model="gemini-3.7-flash",
+    model="gemini-4-carbon",
     contents="What is the weather in Tokyo right now?",
     config=types.GenerateContentConfig(tools=[weather_tool]),
 )
