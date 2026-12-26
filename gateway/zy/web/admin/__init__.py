@@ -51,12 +51,14 @@ VIEWS = (
 
 SCRIPTS = (
     "scripts/core_2fa.js",           # theme widget hook, api/CSRF, routing, mobile shell, peer cluster, 2FA / step-up
-    "scripts/accounts.js",           # 账号蓄池
+    "scripts/accounts_pool.js",      # 账号蓄池: pool summary, tier quota / ticket unit editor
+    "scripts/accounts.js",           # 账号蓄池: account list, import, probe, cards
     "scripts/keys.js",               # 用户密钥, member action bar, ban modal, 封禁名单
     "scripts/models_upstreams.js",   # 模型配额, lottery panel, buckets, upstreams
     "scripts/flclash.js",            # FlClash workbench
     "scripts/vps_monitor.js",        # VPS监控 dual nodes, history chart, monitor dashboard
-    "scripts/logs_settings_ops.js",  # UA audit, logs, settings, ops, web login, bootstrap
+    "scripts/logs_audit_ops.js",     # masked identity helpers, pager, UA audit, pre-blacklist, logs
+    "scripts/logs_settings_ops.js",  # settings, announcements, ops, web login, bootstrap
 )
 
 
