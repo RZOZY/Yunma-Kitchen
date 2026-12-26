@@ -86,8 +86,16 @@
   <div class="modal pr-modal" role="dialog" aria-label="身份组门禁">
     <h3><span>身份组门禁</span><button class="btn btn-ghost btn-sm" type="button" onclick="closeModal('modalPrimaryRoles')" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
     <div class="pr-gate">
-      <label class="fld" for="prMinRanked">最低准入等级线 <span class="tip" tabindex="0" data-tip="优先级数值越小等级越高，高阶自动放行">?</span></label>
-      <select id="prMinRanked" onchange="onPrMinRankedChange(this.value)"></select>
+      <label class="pr-switch">
+        <span>启用等级线准入</span>
+        <input id="prRankedEnabled" type="checkbox" role="switch" aria-controls="prMinRanked" onchange="onPrRankedToggle(this.checked)" disabled />
+        <span class="pr-track" aria-hidden="true"></span>
+      </label>
+      <label class="pr-threshold" for="prMinRanked">
+        <span>最低准入等级</span>
+        <select id="prMinRanked" aria-describedby="prRankedHint" onchange="onPrMinRankedChange(this.value)" disabled></select>
+      </label>
+      <p class="pr-hint" id="prRankedHint">优先级数值越小，等级越高。同级及以上自动设为等级阶梯，可手动改回「仅展示装饰」。线外白名单仍可通行。</p>
       <div class="pr-gate-sum" id="prGateSummary" aria-live="polite"></div>
     </div>
     <div id="prRolesList"></div>

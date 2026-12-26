@@ -151,7 +151,7 @@ def test_truncated_tail_after_valid_output(ticket, monkeypatch):
     assert result.content.startswith(EVENT) and result.content.endswith(DONE)
     error = json.loads(result.content[len(EVENT):-len(DONE)].removeprefix(b"data: "))["error"]
     assert error["type"] == "api_error" and error["code"] == 502
-    check()
+    check(1)
 
 
 @pytest.mark.parametrize(("event", "cost", "reason"), [

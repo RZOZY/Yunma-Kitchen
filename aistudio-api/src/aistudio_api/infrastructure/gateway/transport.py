@@ -10,9 +10,11 @@ import asyncio
 import contextlib
 import hashlib
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Iterator
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import httpx
 
@@ -32,7 +34,29 @@ from aistudio_api.infrastructure.gateway.headers import (
 )
 from aistudio_api.infrastructure.utils.logger import get_logger
 
+if TYPE_CHECKING:
+    from aistudio_api.infrastructure.gateway.client import PreparedRequest
+
 logger = get_logger("transport")
+
+_pending_rpc: ContextVar[PreparedRequest | None] = ContextVar("pending_rpc", default=None)
+
+
+@contextlib.contextmanager
+def track_rpc(request: PreparedRequest) -> Iterator[None]:
+    """Carry the attempt through the shared session without mutating its state."""
+    token = _pending_rpc.set(request)
+    try:
+        yield
+    finally:
+        _pending_rpc.reset(token)
+
+
+def _mark_dispatched(url: str) -> None:
+    request = _pending_rpc.get()
+    if request is not None and request.url == url:
+        request.rpc_dispatched = True
+
 
 # 这些头由本层重新计算或由 httpx 自行填充，必须整条剔除后再重建。
 _DROPPED_HEADER_NAMES = frozenset(
@@ -290,6 +314,7 @@ class HTTPStreamTransport:
                 "POST", url, headers=clean_headers, content=body.encode("utf-8")
             )
             req.headers.pop("accept-encoding", None)
+            _mark_dispatched(url)
             resp = await client.send(req)
             await _sync_response_cookies(
                 resp,
@@ -361,6 +386,7 @@ class HTTPStreamTransport:
                 "POST", url, headers=clean_headers, content=body.encode("utf-8")
             )
             req.headers.pop("accept-encoding", None)
+            _mark_dispatched(url)
             resp = await client.send(req, stream=True)
             await _sync_response_cookies(
                 resp,

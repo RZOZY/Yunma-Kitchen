@@ -10,15 +10,14 @@ import secrets
 import sys
 import time
 from contextlib import asynccontextmanager
-from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
-from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from aistudio_api.application.api_service_gemini import classify_gemini_error_payload
 from aistudio_api.application import request_log
@@ -401,7 +400,13 @@ async def lifespan(_app: FastAPI):
     runtime_state.rotator = None
 
 
-app = FastAPI(title="AI Studio API", lifespan=lifespan)
+app = FastAPI(
+    title="AI Studio API",
+    lifespan=lifespan,
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
+)
 
 # CORS：SillyTavern 等前端插件从别的端口（如 8000）调用本服务时需要跨域许可。
 # 用 Bearer token 鉴权，不依赖 Cookie，所以不需要 allow_credentials。
@@ -410,7 +415,7 @@ app = FastAPI(title="AI Studio API", lifespan=lifespan)
 # - 显式配置 AISTUDIO_CORS_ORIGINS 且不为 "*" 时，按配置白名单放行；
 # - 默认（未配置或配置为 "*"）仅对推理/健康路由（/v1/、/v1beta/、/health）保留
 #   allow_origins=["*"]，管理控制台路由（/api/、/config、/api-keys、/accounts、
-#   /upstreams、/stats、/rotation、/requests、/auth/ 等）禁止通配跨域，仅允许同源。
+#   /upstreams、/stats、/rotation、/auth/ 等）禁止通配跨域，仅允许同源。
 _CORS_PUBLIC_PATHS = ("/v1/", "/v1beta/", "/health")
 
 
@@ -545,7 +550,18 @@ app.include_router(system_protected_router, dependencies=[Depends(require_web_au
 app.include_router(
     accounts_router, prefix="/api", dependencies=[Depends(require_web_auth)]
 )
-app.include_router(accounts_router, dependencies=[Depends(require_web_auth)])
+
+
+async def _reject_accounts_html(request: Request) -> None:
+    if request.method == "GET" and request.url.path in ("/accounts", "/accounts/"):
+        accept = request.headers.get("accept", "").lower()
+        if "text/html" in accept and "application/json" not in accept:
+            raise StarletteHTTPException(status_code=404)
+
+
+app.include_router(
+    accounts_router, dependencies=[Depends(require_web_auth), Depends(_reject_accounts_html)]
+)
 
 
 async def _require_catalog_model(request: Request) -> None:
@@ -728,10 +744,9 @@ async def logging_and_dump_middleware(request, call_next):
     session_key = request.headers.get("x-session-id", "")
     response_cache.bind_scope(_attributed_account(None)[0], credential, session_key)
 
-    is_static = path.startswith(("/static", "/assets")) or path in ("/favicon.ico",)
-    is_gen_api = not is_static and _is_generation_log_path(path, request.method)
-    console_dump = is_dump_requests_enabled() and not is_static
-    file_dump = is_dump_to_file_enabled() and not is_static
+    is_gen_api = _is_generation_log_path(path, request.method)
+    console_dump = is_dump_requests_enabled()
+    file_dump = is_dump_to_file_enabled()
     dump_enabled = console_dump or file_dump
 
     req_id = ""
@@ -1189,7 +1204,7 @@ async def logging_and_dump_middleware(request, call_next):
                     response.status_code,
                     elapsed_ms,
                 )
-    elif not is_static:
+    else:
         logger.info(
             "HTTP %s %s -> %d (%.1fms)",
             request.method,
@@ -1198,18 +1213,10 @@ async def logging_and_dump_middleware(request, call_next):
             elapsed_ms,
         )
 
+    if path.startswith(("/accounts", "/api/accounts")):
+        response.headers.add_vary_header("Accept")
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
     return response
-
-
-# 挂载前端静态资源与 SPA 路由支持
-static_dir = Path(__file__).resolve().parents[1] / "static"
-index_html_path = static_dir / "index.html"
-
-if static_dir.is_dir():
-    app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
-    assets_dir = static_dir / "assets"
-    if assets_dir.is_dir():
-        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
 
 
 @app.get("/api/requests")
@@ -1307,79 +1314,10 @@ async def clear_response_cache(
     return {"ok": True}
 
 
-
-
 @app.get("/auth/check")
 async def auth_check():
-    """检查认证状态，用于前端判断是否需要登录。"""
-    from aistudio_api.config import settings
-
+    """报告管理接口是否启用鉴权。"""
     return {"auth_enabled": settings.auth_enabled}
-
-
-@app.middleware("http")
-async def spa_navigation_middleware(request: Request, call_next):
-    """统一处理前端 SPA 单页应用导航：浏览器页面直达/刷新响应 index.html，API 请求直通 JSON。"""
-    accept = request.headers.get("accept", "")
-    is_html_nav = (
-        request.method == "GET"
-        and "text/html" in accept
-        and "application/json" not in accept
-    )
-    is_api = request.url.path.startswith(
-        (
-            "/api",
-            "/v1",
-            "/v1beta",
-            "/auth",
-            "/assets",
-            "/static",
-            "/health",
-            "/stats",
-            "/rotation",
-            "/config",
-            "/api-keys",
-            "/thinking-config",
-            "/account-acl",
-            "/model-filter",
-        )
-    )
-    is_accounts_spa = request.url.path in ("/accounts", "/accounts/")
-    if is_html_nav and (is_accounts_spa or not is_api) and index_html_path.is_file():
-        response = FileResponse(index_html_path)
-        response.headers["Vary"] = "Accept"
-        response.headers["Cache-Control"] = (
-            "no-store, no-cache, must-revalidate, max-age=0"
-        )
-        return response
-
-    response = await call_next(request)
-
-    if request.url.path.startswith(("/accounts", "/api/accounts")) or is_html_nav:
-        existing_vary = response.headers.get("Vary")
-        if existing_vary:
-            if "Accept" not in [v.strip() for v in existing_vary.split(",")]:
-                response.headers["Vary"] = f"{existing_vary}, Accept"
-        else:
-            response.headers["Vary"] = "Accept"
-        response.headers["Cache-Control"] = (
-            "no-store, no-cache, must-revalidate, max-age=0"
-        )
-
-    return response
-
-
-@app.get("/")
-async def root_index():
-    """根路径兜底响应。"""
-    if index_html_path.is_file():
-        response = FileResponse(index_html_path)
-        response.headers["Vary"] = "Accept"
-        response.headers["Cache-Control"] = (
-            "no-store, no-cache, must-revalidate, max-age=0"
-        )
-        return response
-    return JSONResponse({"message": "AI Studio API Web UI"})
 
 
 def main():

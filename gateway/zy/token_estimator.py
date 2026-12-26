@@ -18,6 +18,13 @@ def pool_prefix(bucket_id):
     return "carbon" if bucket_id == CARBON else "neon_pro"
 
 
+def snapshot_benchmark(snapshot):
+    raw = snapshot.get("min_benchmark_tokens") if isinstance(snapshot, dict) else None
+    if isinstance(raw, str) and raw.isdecimal() and len(raw) <= 18:
+        raw = int(raw)
+    return raw if type(raw) is int and 0 < raw < 2**63 else 0
+
+
 def thresholds(settings, pool_min_bm=None):
     values = {}
     for key, default in THRESHOLDS.items():
@@ -27,9 +34,9 @@ def thresholds(settings, pool_min_bm=None):
         if not raw.isdecimal() or len(raw) > 10 or not 0 < int(raw) <= 2**31 - 1:
             raise ValueError("Token 阈值必须为正整数")
         values[key] = int(raw)
-    for prefix, ceiling in POOL_MIN_BM.items():
+    for prefix, fallback in POOL_MIN_BM.items():
         unit = values[prefix + "_ticket_tokens"]
-        benchmark = min(ceiling, (pool_min_bm or {}).get(prefix) or ceiling)
+        benchmark = (pool_min_bm or {}).get(prefix) or fallback
         if ((prefix + "_ticket_tokens" in settings and prefix + "_tier1_max" not in settings) and unit < 10000) or unit > benchmark:
             raise ValueError(f"{prefix} 单票当量须在 10000 至 {benchmark} Token 之间且小于输入硬上限")
         if unit >= values[prefix + "_hard_max"]:

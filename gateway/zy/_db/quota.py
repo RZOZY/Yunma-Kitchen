@@ -5,6 +5,7 @@ from typing import Any
 from .. import db
 from ..token_estimator import CARBON, GOVERNED, pool_prefix, request_budget, ticket_count, worst_total_tokens
 from .models import AccessDecision, QuotaReservation
+from .standing import PreBlacklistError
 
 
 class QuotaMixin:
@@ -96,6 +97,8 @@ class QuotaMixin:
         policy = self.resolve_effective_policy(key_row, now=ts)
         if not policy["bound"]:
             return False, 401, "authentication_error", "密钥未绑定有效的 Discord 账号。", policy
+        if not policy["is_admin"] and self.check_and_lock_pre_blacklist(key_row["discord_id"], now=ts):
+            return False, 403, PreBlacklistError.reason_code, PreBlacklistError.message, policy
         if policy["is_banned"]:
             return False, 403, "account_banned", "账号已封禁，请前往门户查看申诉信息。", policy
         if not policy["is_admin"]:
@@ -203,9 +206,13 @@ class QuotaMixin:
             if self.peer.is_fenced:
                 return AccessDecision(False, 409, "not_primary", "请通过主节点申请租约。")
             conn.execute("BEGIN IMMEDIATE")
+            if not policy["is_admin"] and self.is_pre_blacklisted_locked(conn, key_row["discord_id"]):
+                return AccessDecision(False, 403, PreBlacklistError.reason_code, PreBlacklistError.message,
+                                      key_row=key_row, policy=policy)
             if bucket_id in GOVERNED and not policy["is_admin"]:
                 prefix = pool_prefix(bucket_id)
-                limits = db.thresholds(dict(conn.execute("SELECT key,value FROM system_settings")))
+                limits = db.thresholds(dict(conn.execute("SELECT key,value FROM system_settings")),
+                                       self.pool_min_benchmarks(conn))
                 hard_max = limits[prefix + "_hard_max"]
                 if est_tokens > hard_max:
                     return AccessDecision(False, 400, "context_too_large",

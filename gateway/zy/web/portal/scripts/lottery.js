@@ -33,7 +33,7 @@ async function refreshLotterySilent() {
     if (r.ok) {
       const lot = await r.json().catch(() => null);
       if (lot) {
-        renderLotteryHall(lot);
+        renderLotterySnapshot(lot);
         /* 同步刷新信誉横幅：优先使用最新 standing_notice，否则合并最新 my_status */
         const my = lot.my_status || {};
         const sn = lot.standing_notice || my.standing_notice;
@@ -108,9 +108,15 @@ function syncLotReclaimClock() {
   const next = Number(lot.next_regular_end_ts) || 0;
   put('ruleReclaimAt', next ? fmtBjtDateTime(next) : '--');
   put('ruleReclaimCd', next ? (lotSecondsLeft(next) > 0 ? `还有 ${fmtCountdown(lotSecondsLeft(next))}` : '正在结算开奖') : '等待排班同步');
-  const g = (lot.my_status || {}).active_grant;
+}
+
+function syncTicketExpiryClock() {
+  const g = STATE.lottery && STATE.lottery.my_status && STATE.lottery.my_status.active_grant;
   const exp = Number(g && g.expires_at) || 0;
-  if (exp) put('bowlExpireCd', lotSecondsLeft(exp) > 0 ? `剩余 ${fmtCountdown(lotSecondsLeft(exp))}` : '正在结算收回');
+  if (!exp) return;
+  const el = document.getElementById('bowlExpireCd');
+  const left = lotSecondsLeft(exp);
+  if (el) el.textContent = left > 0 ? `剩余 ${fmtCountdown(left)}` : '正在结算收回';
 }
 
 function renderLotteryClockOnly() {
@@ -182,14 +188,33 @@ function renderWinNoticeCard(notice) {
   card.classList.remove('hidden');
 }
 
-function renderLotteryHall(lot) {
+// 首屏、轮询与操作结果同步完整快照，手动刷新只渲染当前页面。
+function renderLotterySnapshot(lot) {
+  renderLotteryHall(lot);
+  renderMyTicketSection(lot);
+  renderReputationSection(lot);
+  syncNavBadges();
+}
+
+function updateLotteryState(lot) {
+  if (STATE.lottery === lot) return;
   STATE.lottery = lot;
+  if (!lot || !lot.lottery_mode_enabled) return;
+  const openW = lot.current_open_window;
+  const nextW = lot.next_window;
+  STATE.lotServerSkew = Number(lot.server_now) > 0 ? Number(lot.server_now) - Date.now() / 1000 : 0;
+  STATE.lotWindowRemSec = openW ? Math.max(0, Number(openW.remaining_seconds || 0)) : 0;
+  STATE.lotNextOpenSec = nextW ? Math.max(0, Number(nextW.seconds_until_open || 0)) : 0;
+  if (lot.reset_bjt_hm || lot.seconds_until_reset) STATE.resetHm = getBjtResetHm(lot);
+}
+
+function renderLotteryHall(lot) {
+  updateLotteryState(lot);
   const sec = document.getElementById('lotterySection');
   const legacyQuota = document.getElementById('myQuotaSection');
   if (!lot || !lot.lottery_mode_enabled) {
     sec.classList.add('hidden');
     legacyQuota.classList.remove('hidden');
-    renderWinNoticeCard(null);
     return;
   }
   sec.classList.remove('hidden');
@@ -201,11 +226,6 @@ function renderLotteryHall(lot) {
   const openW = lot.current_open_window || null;
   const nextW = lot.next_window || null;
   const pools = lot.pools || [];
-
-  STATE.lotServerSkew = Number(lot.server_now) > 0 ? Number(lot.server_now) - Date.now() / 1000 : 0;
-  STATE.lotWindowRemSec = openW ? Math.max(0, Number(openW.remaining_seconds || 0)) : 0;
-  STATE.lotNextOpenSec = nextW ? Math.max(0, Number(nextW.seconds_until_open || 0)) : 0;
-  if (lot.reset_bjt_hm || lot.seconds_until_reset) { STATE.resetHm = getBjtResetHm(lot); syncResetHmLabels(); }
 
   // 1) Timeline pills
   document.getElementById('lotTimeline').innerHTML = wins.map(w => {
@@ -259,189 +279,10 @@ function renderLotteryHall(lot) {
     wSumEl.classList.toggle('hidden', !lot.my_status);
   }
 
-  // 3) Active Bowl Card (Page 2: #ticket)
-  renderWinNoticeCard(my.latest_win_notice || null);
-
-  const bowlEl = document.getElementById('lotBowlCard');
   const grant = my.active_grant || null;
   const hold = lotHoldState(my, openW);
   const wastePct = lotWastePct(cfg);
-  const pausedList = Array.isArray(my.paused_grants) ? my.paused_grants : [];
-  let pausedHtml = '';
-  if (pausedList.length > 0) {
-    const pRows = pausedList.map(pg => {
-      const expAt = Number(pg.expires_at) > 0 ? fmtBjtDateTime(pg.expires_at) : '';
-      return `<div class="paused-grant-row">
-        <span><b>${escHtml(shortBucketTitle(null, pg.bucket_id))}</b> (ID: ${escHtml(pg.id)})：今日该池物理耗尽暂停占坑 · 跨日余额 <b class="tnum">${escHtml(pg.remaining)}</b> 次完整保留${expAt ? ` · 有效期至 ${escHtml(expAt)}` : ''}</span>
-      </div>`;
-    }).join('');
-    pausedHtml = `<div class="paused-grants-box">
-      <div class="paused-grants-head">
-        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
-        <span>饭票暂停使用 · 已解锁健康池改抽</span>
-      </div>
-      <div class="muted" style="font-size:0.75rem;margin-bottom:6px;">以下饭票在上游池物理耗尽期间暂停扣减，跨日余额原样保留，不阻碍今日申领其他可用号池：</div>
-      ${pRows}
-    </div>`;
-  }
-
-  if (grant) {
-    const gTotal = Math.max(1, Number(grant.granted_quota || 1));
-    const gRem = Math.max(0, Number(grant.remaining ?? (gTotal - Number(grant.used_valid || 0))));
-    const gUsed = Math.max(0, Number(grant.used_valid || 0));
-    const gCalls = Number(grant.calls_valid != null ? grant.calls_valid : gUsed);
-    const pct = Math.min(100, Math.round((gRem / gTotal) * 100));
-    const relPrev = grant.release_preview || null;
-    const relBlocked = Boolean(relPrev && relPrev.can_release === false);
-    const exemptHint = relPrev && relPrev.hint
-      ? String(relPrev.hint)
-      : (grant.early_return_exempt
-        ? '当前退回可并入下锅并免计浪费度'
-        : '今日窗口已全部结束，此时退回不免计浪费度');
-    const relMeta = relPrev
-      ? `已用 ${Number(relPrev.used_pct || 0)}%${relPrev.can_release !== false ? ` · 可退 ${Number(relPrev.refundable_quota || 0)} 次` : ''}${Number(relPrev.free_deadline_ts) > 0 ? ` · 免责退票截止 ${fmtBjtDateTime(relPrev.free_deadline_ts)}` : ''}`
-      : '';
-    const eggQ = Number(grant.easter_egg_quota || 0);
-    const isManual = Number(grant.window_idx) === 0 || !!grant.is_manual;
-    const expAt = Number(grant.expires_at) > 0 ? fmtBjtDateTime(grant.expires_at) : '';
-    const expireHtml = expAt
-      ? `<div class="bowl-expire tnum"><span>${isManual ? '有效至' : '到点自动收回'}：北京时间 <b>${escHtml(expAt)}</b></span><span id="bowlExpireCd"></span></div>`
-      : `<div class="bowl-expire tnum"><span>有效至北京时间 <b>${escHtml(STATE.resetHm || '16:00')}</b></span></div>`;
-    const earlyHtml = hold.early ? `<div class="lot-early-note">${lotEarlyNoteHtml(grant.expires_at)}</div>` : '';
-    const bowlBadge = isManual
-      ? '<span class="badge b-primary">我的碗里饭票 · 管理员直发</span>'
-      : `<span class="badge b-primary">我的碗里饭票 · 第 ${escHtml(grant.window_idx)} 锅中签</span>`;
-    const bowlWarn = isManual
-      ? '<div class="bowl-warn">管理员直发饭票 · 到期未用完免计浪费度惩罚。刷新 <code class="inline">/v1/models</code> 即可选用 <code class="inline">pg-*</code> 模型。</div>'
-      : `<div class="bowl-warn">刷新 <code class="inline">/v1/models</code> 即可选用中签 <code class="inline">pg-*</code> 模型。${grant.shortened_exempt ? '本票因排班提前而缩短，到点收回时免审计。' : `到点未用余票自动收回：0 使用 +2 层，浪费超过 ${wastePct}% +1 层 DEBUFF，不超过 ${wastePct}% 免罚。`}</div>`;
-    bowlEl.className = 'bowl-card';
-    bowlEl.innerHTML = `
-      <div style="display:flex;align-items:center;justify-content:center;gap:6px;flex-wrap:wrap;">
-        ${bowlBadge}
-        ${eggQ > 0 ? `<span class="badge b-ok tnum" title="彩蛋额度免计浪费度">彩蛋免责 +${escHtml(eggQ)} 次</span>` : ''}
-      </div>
-      <div class="bowl-model mono" title="${escHtml(grant.display_name || grant.bucket_id)}">${escHtml(shortBucketTitle(grant.display_name, grant.bucket_id))}</div>
-      <div class="bowl-num">剩余 ${escHtml(gRem)} / ${escHtml(gTotal)} 次</div>
-      <div class="muted tnum" style="font-size:0.79rem;">有效调用 ${escHtml(gCalls)} 次 · 核销 ${escHtml(gUsed)} 票${grant.junk_strikes > 0 ? ` · <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/></svg>水字告警 ${escHtml(grant.junk_strikes)} 次` : ''}</div>
-      <div class="bar-track" style="max-width:360px;"><div class="bar-fill" style="width:${pct}%"></div></div>
-      ${expireHtml}
-      ${earlyHtml}
-      ${pausedHtml}
-      ${bowlWarn}
-      <div class="bowl-actions">
-        <button class="btn btn-primary btn-sm" type="button" onclick="switchPortalPage('connect');copyText(document.getElementById('oaiBaseUrl').textContent, '已复制酒馆接入地址')">复制酒馆地址并接入</button>
-        <button class="btn btn-tonal btn-sm" type="button" onclick="releaseLotteryGrant()"${relBlocked ? ` disabled aria-disabled="true" title="${escHtml(exemptHint)}"` : ` title="${escHtml(exemptHint)}"`}>退回剩余额度</button>
-      </div>
-      <div class="bowl-release-hint${relBlocked ? ' blocked' : ''}" role="note">
-        <span>${escHtml(exemptHint)}</span>
-        ${relMeta ? `<span class="muted tnum">${escHtml(relMeta)}</span>` : ''}
-      </div>
-    `;
-  } else if (pausedList.length > 0) {
-    bowlEl.className = 'bowl-card';
-    bowlEl.innerHTML = `
-      <div class="bowl-model">今日未持有效饭票</div>
-      ${pausedHtml}
-      <button class="btn btn-primary btn-sm" type="button" style="margin-top:8px;" onclick="switchPortalPage('lottery')">前往休栖厅申领健康号池</button>
-    `;
-  } else {
-    bowlEl.className = 'card';
-    bowlEl.innerHTML = `<div class="empty-state">
-      <div class="empty-cat-pad">__SLEEPY_CAT_SVG__</div>
-      <div class="empty-title">碗里还没有中签饭票</div>
-      <div class="empty-sub">前往休栖厅选择心仪的标准 pg-* 模型并调节份数，申请越少中签权重越高。</div>
-      <button class="btn btn-primary btn-sm" type="button" style="margin-top:6px;" onclick="switchPortalPage('lottery')">前往休栖厅</button>
-    </div>`;
-  }
-
-  syncLotReclaimClock();
-
-  // 4) Reputation KPI + Penalty & Appeal Card (Page 4: #reputation)
-  const repGrid = document.getElementById('repKpiGrid');
-  if (repGrid) {
-    const repStatus = my.application_frozen
-      ? '<span style="color:var(--err);"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m5.6 5.6 12.8 12.8"/></svg>申请已冻结</span>'
-      : (stacks > 0 ? `<span style="color:var(--warn);"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/></svg>DEBUFF ${stacks} 层</span>` : '<span style="color:var(--ok);"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></svg>履约良好</span>');
-    const repSub = my.application_frozen
-      ? '满 3 层已关闭申请，可下方申诉'
-      : (stacks > 0 ? `当前权重系数 ×${Math.pow(penFactor, stacks).toFixed(2)}` : '无惩罚 DEBUFF，权重满额');
-    repGrid.innerHTML = `
-      <div class="rep-kpi">
-        <span class="muted" style="font-size:0.76rem;">当前信誉状态</span>
-        <b style="font-size:1.15rem;">${repStatus}</b>
-        <span class="muted" style="font-size:0.75rem;">${repSub}</span>
-      </div>
-      <div class="rep-kpi">
-        <span class="muted" style="font-size:0.76rem;">当前综合权重倍率</span>
-        <b class="tnum" style="font-size:1.25rem;color:var(--primary-ink);">×${Number(my.user_weight_multiplier ?? 1).toFixed(2)}</b>
-        <span class="muted" style="font-size:0.75rem;">保底加成 × 惩罚系数</span>
-      </div>
-      <div class="rep-kpi">
-        <span class="muted" style="font-size:0.76rem;">今日连黑保底</span>
-        <b class="tnum" style="font-size:1.25rem;">${streak > 0 ? '×' + Math.pow(pityMult, streak).toFixed(2) : '0 锅'}</b>
-        <span class="muted" style="font-size:0.75rem;">${streak > 0 ? `连未中 ${streak} 锅，下锅概率提升` : '暂未触发连黑保底'}</span>
-      </div>
-    `;
-  }
-
-  const appealEl = document.getElementById('lotAppealCard');
-  const pens = my.recent_penalties || [];
-  const appeals = my.appeals || [];
-  const penHtml = pens.slice(0, 6).map(p => {
-    const tsStr = fmtLocalTime(p.created_at);
-    const snapTxt = portalScrubText(typeof p.snapshot === 'string' ? p.snapshot : (p.snapshot ? JSON.stringify(p.snapshot) : ''));
-    const dStacks = Number(p.delta_stacks) || 0;
-    const aStacks = Number(p.stacks_after) || 0;
-    return `<div class="pen-item">
-      <div>
-        <span class="badge b-warn">${escHtml(portalScrubText(p.reason_code || 'penalty'))}</span>
-        <span class="tnum" style="margin-left:6px;font-weight:600;">层数变化 ${dStacks > 0 ? '+' + escHtml(dStacks) : escHtml(dStacks)} → ${escHtml(aStacks)} 层</span>
-        ${snapTxt ? `<div class="muted mono" style="font-size:0.72rem;margin-top:3px;">${escHtml(snapTxt.slice(0, 140))}</div>` : ''}
-      </div>
-      <span class="muted tnum" style="font-size:0.74rem;">${escHtml(tsStr)}</span>
-    </div>`;
-  }).join('');
-  const appHtml = appeals.slice(0, 6).map(a => {
-    const stMap = {
-      pending: ['b-warn', '待审核'],
-      approved: ['b-ok', '已通过清零'],
-      reduced: ['b-info', '已减免'],
-      rejected: ['b-err', '已驳回'],
-    };
-    const [cls, txt] = stMap[a.status] || ['b-dim', escHtml(a.status || '--')];
-    return `<div class="pen-item">
-      <div style="flex:1;min-width:200px;">
-        <span class="badge ${cls}">${txt}</span>
-        <span style="margin-left:6px;">${escHtml(portalScrubText(a.user_reason || ''))}</span>
-        ${a.admin_reply ? `<div class="muted" style="font-size:0.75rem;margin-top:3px;">管理员回复：${escHtml(portalScrubText(a.admin_reply))}</div>` : ''}
-      </div>
-      <span class="muted tnum" style="font-size:0.74rem;">${escHtml(fmtLocalTime(a.created_at))}</span>
-    </div>`;
-  }).join('');
-  const hasPending = appeals.some(a => a.status === 'pending');
-  const curDraft = document.getElementById('appealReasonInput') ? document.getElementById('appealReasonInput').value : STATE.appealDraft;
-  appealEl.style.borderColor = (stacks > 0 || my.application_frozen) ? 'rgba(214, 54, 56, 0.28)' : 'var(--border)';
-  appealEl.innerHTML = `
-    <div class="kv-row" style="margin-bottom:10px;">
-      <div style="font-weight:700;font-size:0.93rem;color:${(stacks > 0 || my.application_frozen) ? 'var(--err)' : 'var(--text)'};">
-        ${my.application_frozen ? '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m5.6 5.6 12.8 12.8"/></svg>申请窗口已关闭（满 ' + Number(cfg.freeze_stacks || 3) + ' 层惩罚）' : (stacks > 0 ? '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/></svg>惩罚记录与在线申诉' : '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></svg>惩罚记录与在线申诉')}
-      </div>
-      <span class="badge ${my.application_frozen ? 'b-err' : (stacks > 0 ? 'b-warn' : 'b-ok')} tnum">当前 ${stacks} 层 DEBUFF</span>
-    </div>
-    ${my.freeze_reason ? `<div class="notice notice-err" style="margin-bottom:10px;"><span>冻结说明：${escHtml(portalScrubText(my.freeze_reason))}</span></div>` : ''}
-    ${penHtml ? `<div style="margin-bottom:12px;"><div class="muted" style="font-size:0.77rem;margin-bottom:5px;">最近惩罚记录</div>${penHtml}</div>` : ''}
-    ${(stacks > 0 || my.application_frozen) ? `
-      <div style="margin-bottom:12px;">
-        <textarea id="appealReasonInput" rows="3" placeholder="如因误判、临时断网或特殊情况导致未用完，请如实说明理由提交管理员复核..." oninput="STATE.appealDraft=this.value">${escHtml(curDraft)}</textarea>
-        <div style="display:flex;justify-content:flex-end;margin-top:8px;">
-          <button class="btn btn-primary btn-sm" type="button" onclick="submitAppeal()" ${hasPending ? 'disabled' : ''}>${hasPending ? '已有待审核申诉' : '提交申诉'}</button>
-        </div>
-      </div>
-    ` : `<div class="notice notice-ok" style="margin-bottom:10px;"><span>当前信誉满分，无需申诉。继续保持良性使用即可！</span></div>`}
-    ${appHtml ? `<div><div class="muted" style="font-size:0.77rem;margin-bottom:5px;">历史申诉进度</div>${appHtml}</div>` : ''}
-  `;
-
-  // 5) 10 Standard pg-* Model Pool Grid (Default to applied or first available pool!)
+  // 3) Model pool grid
   const curApp = my.current_application || null;
   const setRule = (id, txt) => { const el = document.getElementById(id); if (el) el.textContent = txt; };
   [['ruleC', true], ['ruleNP', false]].forEach(([id, isCarbon]) => {
@@ -549,22 +390,132 @@ function renderLotteryHall(lot) {
     gridEl.innerHTML = `<div class="card" style="grid-column:1/-1;"><div class="empty-state"><div class="empty-cat-pad">__SLEEPY_CAT_SVG__</div><div class="empty-title">暂无开放模型池</div><div class="empty-sub">请稍后刷新查看。</div></div></div>`;
   }
 
-  // 6) Keep modal content synced if currently open
+  // Keep modal content synced if currently open
   renderLotteryApplyBox();
+}
 
-  // 7) Today History & Fair Seed Verification (Page 2: #ticket)
+function renderMyTicketSection(lot) {
+  updateLotteryState(lot);
+  syncResetHmLabels();
+  if (!lot || !lot.lottery_mode_enabled) {
+    renderWinNoticeCard(null);
+    document.getElementById('lotBowlCard').replaceChildren();
+    document.getElementById('lotHistoryList').replaceChildren();
+    return;
+  }
+  const cfg = lot.config || {};
+  const my = lot.my_status || {};
+  const openW = lot.current_open_window || null;
+  renderWinNoticeCard(my.latest_win_notice || null);
+
+  const bowlEl = document.getElementById('lotBowlCard');
+  const grant = my.active_grant || null;
+  const hold = lotHoldState(my, openW);
+  const wastePct = lotWastePct(cfg);
+  const pausedList = Array.isArray(my.paused_grants) ? my.paused_grants : [];
+  let pausedHtml = '';
+  if (pausedList.length > 0) {
+    const pRows = pausedList.map(pg => {
+      const expAt = Number(pg.expires_at) > 0 ? fmtBjtDateTime(pg.expires_at) : '';
+      return `<div class="paused-grant-row">
+        <span><b>${escHtml(shortBucketTitle(null, pg.bucket_id))}</b> (ID: ${escHtml(pg.id)})：今日该池物理耗尽暂停占坑 · 跨日余额 <b class="tnum">${escHtml(pg.remaining)}</b> 次完整保留${expAt ? ` · 有效期至 ${escHtml(expAt)}` : ''}</span>
+      </div>`;
+    }).join('');
+    pausedHtml = `<div class="paused-grants-box">
+      <div class="paused-grants-head">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
+        <span>饭票暂停使用 · 已解锁健康池改抽</span>
+      </div>
+      <div class="muted" style="font-size:0.75rem;margin-bottom:6px;">以下饭票在上游池物理耗尽期间暂停扣减，跨日余额原样保留，不阻碍今日申领其他可用号池：</div>
+      ${pRows}
+    </div>`;
+  }
+
+  if (grant) {
+    const gTotal = Math.max(1, Number(grant.granted_quota || 1));
+    const gRem = Math.max(0, Number(grant.remaining ?? (gTotal - Number(grant.used_valid || 0))));
+    const gUsed = Math.max(0, Number(grant.used_valid || 0));
+    const gCalls = Number(grant.calls_valid != null ? grant.calls_valid : gUsed);
+    const pct = Math.min(100, Math.round((gRem / gTotal) * 100));
+    const relPrev = grant.release_preview || null;
+    const relBlocked = Boolean(relPrev && relPrev.can_release === false);
+    const exemptHint = relPrev && relPrev.hint
+      ? String(relPrev.hint)
+      : (grant.early_return_exempt
+        ? '当前退回可并入下锅并免计浪费度'
+        : '今日窗口已全部结束，此时退回不免计浪费度');
+    const relMeta = relPrev
+      ? `已用 ${Number(relPrev.used_pct || 0)}%${relPrev.can_release !== false ? ` · 可退 ${Number(relPrev.refundable_quota || 0)} 次` : ''}${Number(relPrev.free_deadline_ts) > 0 ? ` · 免责退票截止 ${fmtBjtDateTime(relPrev.free_deadline_ts)}` : ''}`
+      : '';
+    const eggQ = Number(grant.easter_egg_quota || 0);
+    const isManual = Number(grant.window_idx) === 0 || !!grant.is_manual;
+    const expAt = Number(grant.expires_at) > 0 ? fmtBjtDateTime(grant.expires_at) : '';
+    const expireHtml = expAt
+      ? `<div class="bowl-expire tnum"><span>${isManual ? '有效至' : '到点自动收回'}：北京时间 <b>${escHtml(expAt)}</b></span><span id="bowlExpireCd"></span></div>`
+      : `<div class="bowl-expire tnum"><span>有效至北京时间 <b>${escHtml(STATE.resetHm || '16:00')}</b></span></div>`;
+    const earlyHtml = hold.early ? `<div class="lot-early-note">${lotEarlyNoteHtml(grant.expires_at)}</div>` : '';
+    const bowlBadge = isManual
+      ? '<span class="badge b-primary">我的碗里饭票 · 管理员直发</span>'
+      : `<span class="badge b-primary">我的碗里饭票 · 第 ${escHtml(grant.window_idx)} 锅中签</span>`;
+    const bowlWarn = isManual
+      ? '<div class="bowl-warn">管理员直发饭票 · 到期未用完免计浪费度惩罚。刷新 <code class="inline">/v1/models</code> 即可选用 <code class="inline">pg-*</code> 模型。</div>'
+      : `<div class="bowl-warn">刷新 <code class="inline">/v1/models</code> 即可选用中签 <code class="inline">pg-*</code> 模型。${grant.shortened_exempt ? '本票因排班提前而缩短，到点收回时免审计。' : `到点未用余票自动收回：0 使用 +2 层，浪费超过 ${wastePct}% +1 层 DEBUFF，不超过 ${wastePct}% 免罚。`}</div>`;
+    bowlEl.className = 'bowl-card';
+    bowlEl.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:center;gap:6px;flex-wrap:wrap;">
+        ${bowlBadge}
+        ${eggQ > 0 ? `<span class="badge b-ok tnum" title="彩蛋额度免计浪费度">彩蛋免责 +${escHtml(eggQ)} 次</span>` : ''}
+      </div>
+      <div class="bowl-model mono" title="${escHtml(grant.display_name || grant.bucket_id)}">${escHtml(shortBucketTitle(grant.display_name, grant.bucket_id))}</div>
+      <div class="bowl-num">剩余 ${escHtml(gRem)} / ${escHtml(gTotal)} 次</div>
+      <div class="muted tnum" style="font-size:0.79rem;">有效调用 ${escHtml(gCalls)} 次 · 核销 ${escHtml(gUsed)} 票${grant.junk_strikes > 0 ? ` · <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/></svg>水字告警 ${escHtml(grant.junk_strikes)} 次` : ''}</div>
+      <div class="bar-track" style="max-width:360px;"><div class="bar-fill" style="width:${pct}%"></div></div>
+      ${expireHtml}
+      ${earlyHtml}
+      ${pausedHtml}
+      ${bowlWarn}
+      <div class="bowl-actions">
+        <button class="btn btn-primary btn-sm" type="button" onclick="switchPortalPage('connect');copyText(document.getElementById('oaiBaseUrl').textContent, '已复制酒馆接入地址')">复制酒馆地址并接入</button>
+        <button class="btn btn-tonal btn-sm" type="button" onclick="releaseLotteryGrant()"${relBlocked ? ` disabled aria-disabled="true" title="${escHtml(exemptHint)}"` : ` title="${escHtml(exemptHint)}"`}>退回剩余额度</button>
+      </div>
+      <div class="bowl-release-hint${relBlocked ? ' blocked' : ''}" role="note">
+        <span>${escHtml(exemptHint)}</span>
+        ${relMeta ? `<span class="muted tnum">${escHtml(relMeta)}</span>` : ''}
+      </div>
+    `;
+  } else if (pausedList.length > 0) {
+    bowlEl.className = 'bowl-card';
+    bowlEl.innerHTML = `
+      <div class="bowl-model">今日未持有效饭票</div>
+      ${pausedHtml}
+      <button class="btn btn-primary btn-sm" type="button" style="margin-top:8px;" onclick="switchPortalPage('lottery')">前往休栖厅申领健康号池</button>
+    `;
+  } else {
+    bowlEl.className = 'card';
+    bowlEl.innerHTML = `<div class="empty-state">
+      <div class="empty-cat-pad">__SLEEPY_CAT_SVG__</div>
+      <div class="empty-title">碗里还没有中签饭票</div>
+      <div class="empty-sub">前往休栖厅选择心仪的标准 pg-* 模型并调节份数，申请越少中签权重越高。</div>
+      <button class="btn btn-primary btn-sm" type="button" style="margin-top:6px;" onclick="switchPortalPage('lottery')">前往休栖厅</button>
+    </div>`;
+  }
+
+  syncTicketExpiryClock();
+
+  // 今日摇号记录
   const hist = my.today_history || [];
-  const stMap = {
+  const stMap = Object.assign(Object.create(null), {
     won: ['b-ok', '已中签'],
     expired_reclaimed: ['b-dim', '周期到点自动收回'],
     lost: ['b-dim', '未中签'],
     cancelled: ['b-dim', '已撤回'],
     disqualified: ['b-err', '已取消资格'],
     pending: ['b-primary', '等待开奖'],
-  };
+  });
   document.getElementById('lotHistoryList').innerHTML = hist.length ? hist.map(h => {
     const rawStatus = (h.grant_status === 'expired_reclaimed' || h.status === 'expired_reclaimed') ? 'expired_reclaimed' : (h.status || '--');
-    const [cls, txt] = stMap[rawStatus] || ['b-dim', escHtml(rawStatus)];
+    const [cls, txt] = (typeof rawStatus === 'string' && Object.prototype.hasOwnProperty.call(stMap, rawStatus))
+      ? stMap[rawStatus] : ['b-dim', escHtml(rawStatus)];
     const noteStr = String(h.note || '').trim();
     const eggBadge = noteStr.includes('彩蛋')
       ? `<span class="badge b-ok" style="margin-left:6px;" title="${escHtml(noteStr)}">${escHtml(noteStr.length <= 10 ? noteStr : '彩蛋')}</span>`
@@ -579,8 +530,115 @@ function renderLotteryHall(lot) {
       <span class="badge ${cls}">${txt}</span>
     </div>`;
   }).join('') : '<div class="muted" style="text-align:center;padding:8px 0;">今日暂无个人摇号记录</div>';
+}
 
-  syncNavBadges();
+function renderReputationSection(lot) {
+  updateLotteryState(lot);
+  if (!lot || !lot.lottery_mode_enabled) {
+    STATE.appealDraft = '';
+    const staleInput = document.getElementById('appealReasonInput');
+    if (staleInput) staleInput.value = '';
+    document.getElementById('repKpiGrid').replaceChildren();
+    document.getElementById('lotAppealCard').replaceChildren();
+    return;
+  }
+  const cfg = lot.config || {};
+  const my = lot.my_status || {};
+  const stacks = Number(my.penalty_stacks || 0);
+  /* 无惩罚且未冻结时不展示申诉框，草稿同步作废 */
+  if (!(stacks > 0 || my.application_frozen)) STATE.appealDraft = '';
+  const penFactor = Number(cfg.penalty_factor ?? 0.5);
+  const streak = Number(my.daily_loss_streak || 0);
+  const pityMult = Number(cfg.pity_multiplier ?? 1.25);
+  const repGrid = document.getElementById('repKpiGrid');
+  if (repGrid) {
+    const repStatus = my.application_frozen
+      ? '<span style="color:var(--err);"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m5.6 5.6 12.8 12.8"/></svg>申请已冻结</span>'
+      : (stacks > 0 ? `<span style="color:var(--warn);"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/></svg>DEBUFF ${stacks} 层</span>` : '<span style="color:var(--ok);"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></svg>履约良好</span>');
+    const repSub = my.application_frozen
+      ? '满 3 层已关闭申请，可下方申诉'
+      : (stacks > 0 ? `当前权重系数 ×${Math.pow(penFactor, stacks).toFixed(2)}` : '无惩罚 DEBUFF，权重满额');
+    repGrid.innerHTML = `
+      <div class="rep-kpi">
+        <span class="muted" style="font-size:0.76rem;">当前信誉状态</span>
+        <b style="font-size:1.15rem;">${repStatus}</b>
+        <span class="muted" style="font-size:0.75rem;">${repSub}</span>
+      </div>
+      <div class="rep-kpi">
+        <span class="muted" style="font-size:0.76rem;">当前综合权重倍率</span>
+        <b class="tnum" style="font-size:1.25rem;color:var(--primary-ink);">×${Number(my.user_weight_multiplier ?? 1).toFixed(2)}</b>
+        <span class="muted" style="font-size:0.75rem;">保底加成 × 惩罚系数</span>
+      </div>
+      <div class="rep-kpi">
+        <span class="muted" style="font-size:0.76rem;">今日连黑保底</span>
+        <b class="tnum" style="font-size:1.25rem;">${streak > 0 ? '×' + Math.pow(pityMult, streak).toFixed(2) : '0 锅'}</b>
+        <span class="muted" style="font-size:0.75rem;">${streak > 0 ? `连未中 ${streak} 锅，下锅概率提升` : '暂未触发连黑保底'}</span>
+      </div>
+    `;
+  }
+
+  const appealEl = document.getElementById('lotAppealCard');
+  const pens = my.recent_penalties || [];
+  const appeals = my.appeals || [];
+  const penHtml = pens.slice(0, 6).map(p => {
+    const tsStr = fmtLocalTime(p.created_at);
+    const snapTxt = portalScrubText(typeof p.snapshot === 'string' ? p.snapshot : (p.snapshot ? JSON.stringify(p.snapshot) : ''));
+    const dStacks = Number(p.delta_stacks) || 0;
+    const aStacks = Number(p.stacks_after) || 0;
+    return `<div class="pen-item">
+      <div>
+        <span class="badge b-warn">${escHtml(portalScrubText(p.reason_code || 'penalty'))}</span>
+        <span class="tnum" style="margin-left:6px;font-weight:600;">层数变化 ${dStacks > 0 ? '+' + escHtml(dStacks) : escHtml(dStacks)} → ${escHtml(aStacks)} 层</span>
+        ${snapTxt ? `<div class="muted mono" style="font-size:0.72rem;margin-top:3px;">${escHtml(snapTxt.slice(0, 140))}</div>` : ''}
+      </div>
+      <span class="muted tnum" style="font-size:0.74rem;">${escHtml(tsStr)}</span>
+    </div>`;
+  }).join('');
+  const appHtml = appeals.slice(0, 6).map(a => {
+    const stMap = Object.assign(Object.create(null), {
+      pending: ['b-warn', '待审核'],
+      approved: ['b-ok', '已通过清零'],
+      reduced: ['b-info', '已减免'],
+      rejected: ['b-err', '已驳回'],
+    });
+    const status = a.status;
+    const [cls, txt] = (typeof status === 'string' && Object.prototype.hasOwnProperty.call(stMap, status))
+      ? stMap[status] : ['b-dim', escHtml(status || '--')];
+    return `<div class="pen-item">
+      <div style="flex:1;min-width:200px;">
+        <span class="badge ${cls}">${txt}</span>
+        <span style="margin-left:6px;">${escHtml(portalScrubText(a.user_reason || ''))}</span>
+        ${a.admin_reply ? `<div class="muted" style="font-size:0.75rem;margin-top:3px;">管理员回复：${escHtml(portalScrubText(a.admin_reply))}</div>` : ''}
+      </div>
+      <span class="muted tnum" style="font-size:0.74rem;">${escHtml(fmtLocalTime(a.created_at))}</span>
+    </div>`;
+  }).join('');
+  const hasPending = appeals.some(a => a.status === 'pending');
+  /* 含 15-22 位数字 ID 的草稿不回填；已有待审核申诉时也不恢复旧草稿 */
+  if (/\d{15,22}/.test(STATE.appealDraft)) STATE.appealDraft = '';
+  const draftInput = document.getElementById('appealReasonInput');
+  const liveDraft = draftInput ? draftInput.value : STATE.appealDraft;
+  const curDraft = hasPending || /\d{15,22}/.test(liveDraft) ? '' : liveDraft;
+  appealEl.style.borderColor = (stacks > 0 || my.application_frozen) ? 'rgba(214, 54, 56, 0.28)' : 'var(--border)';
+  appealEl.innerHTML = `
+    <div class="kv-row" style="margin-bottom:10px;">
+      <div style="font-weight:700;font-size:0.93rem;color:${(stacks > 0 || my.application_frozen) ? 'var(--err)' : 'var(--text)'};">
+        ${my.application_frozen ? '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m5.6 5.6 12.8 12.8"/></svg>申请窗口已关闭（满 ' + Number(cfg.freeze_stacks || 3) + ' 层惩罚）' : (stacks > 0 ? '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/></svg>惩罚记录与在线申诉' : '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></svg>惩罚记录与在线申诉')}
+      </div>
+      <span class="badge ${my.application_frozen ? 'b-err' : (stacks > 0 ? 'b-warn' : 'b-ok')} tnum">当前 ${stacks} 层 DEBUFF</span>
+    </div>
+    ${my.freeze_reason ? `<div class="notice notice-err" style="margin-bottom:10px;"><span>冻结说明：${escHtml(portalScrubText(my.freeze_reason))}</span></div>` : ''}
+    ${penHtml ? `<div style="margin-bottom:12px;"><div class="muted" style="font-size:0.77rem;margin-bottom:5px;">最近惩罚记录</div>${penHtml}</div>` : ''}
+    ${(stacks > 0 || my.application_frozen) ? `
+      <div style="margin-bottom:12px;">
+        <textarea id="appealReasonInput" rows="3" placeholder="如因误判、临时断网或特殊情况导致未用完，请如实说明理由提交管理员复核..." oninput="STATE.appealDraft=this.value">${escHtml(curDraft)}</textarea>
+        <div style="display:flex;justify-content:flex-end;margin-top:8px;">
+          <button class="btn btn-primary btn-sm" type="button" onclick="submitAppeal()" ${hasPending ? 'disabled' : ''}>${hasPending ? '已有待审核申诉' : '提交申诉'}</button>
+        </div>
+      </div>
+    ` : `<div class="notice notice-ok" style="margin-bottom:10px;"><span>当前信誉满分，无需申诉。继续保持良性使用即可！</span></div>`}
+    ${appHtml ? `<div><div class="muted" style="font-size:0.77rem;margin-bottom:5px;">历史申诉进度</div>${appHtml}</div>` : ''}
+  `;
 }
 
 function selectLotteryPool(bid, openModalFlag = false) {
@@ -778,7 +836,7 @@ async function submitLotteryApply() {
     if (!r.ok || j.ok === false) return showToast(j.message || j.detail || '报名失败');
     showToast(`${j.message || '志愿已提交，关窗时统一公平摇号'} · 正在进入博弈台`);
     closeApplyModal();
-    if (j.lottery) renderLotteryHall(j.lottery);
+    if (j.lottery) renderLotterySnapshot(j.lottery);
     else await refreshLotterySilent();
     setTimeout(() => switchPortalPage('arena'), 450);
   } catch {
@@ -794,7 +852,7 @@ async function cancelLotteryApply() {
     if (!r.ok || j.ok === false) return showToast(j.message || j.detail || '撤回失败');
     showToast(j.message || '已撤回本锅申请');
     closeApplyModal();
-    if (j.lottery) renderLotteryHall(j.lottery);
+    if (j.lottery) renderLotterySnapshot(j.lottery);
     else await refreshLotterySilent();
   } catch {
     showToast('网络错误，请重试');
@@ -821,7 +879,7 @@ async function releaseLotteryGrant() {
     const j = await r.json().catch(() => ({}));
     if (!r.ok || j.ok === false) return showToast(j.message || j.detail || '退回失败');
     showToast(j.message || '已退回剩余额度');
-    if (j.lottery) renderLotteryHall(j.lottery);
+    if (j.lottery) renderLotterySnapshot(j.lottery);
     else await refreshLotterySilent();
   } catch {
     showToast('网络错误，请重试');
@@ -831,6 +889,9 @@ async function releaseLotteryGrant() {
 async function submitAppeal() {
   const inp = document.getElementById('appealReasonInput');
   const reason = (inp ? inp.value : STATE.appealDraft || '').trim();
+  /* 取值后立即清空，避免原始数字 ID 在请求失败后滞留页面 */
+  if (inp) inp.value = '';
+  STATE.appealDraft = '';
   if (!reason) return showToast('请先填写申诉理由');
   try {
     const r = await fetch('/api/portal/appeals', {
@@ -839,8 +900,11 @@ async function submitAppeal() {
       body: JSON.stringify({ reason }),
     });
     const j = await r.json().catch(() => ({}));
+    if (r.status === 401) {
+      showGateView(STATE.lastGate, j?.reason || 'unauthenticated', j?.message || '登录态已失效，请重新登录。');
+      return;
+    }
     if (!r.ok || j.ok === false) return showToast(j.message || j.detail || '提交申诉失败');
-    STATE.appealDraft = '';
     showToast(j.message || '申诉已提交，请等待管理员审核');
     await refreshLotterySilent();
   } catch {

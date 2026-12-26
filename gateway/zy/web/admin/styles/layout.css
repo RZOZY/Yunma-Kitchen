@@ -1,3 +1,29 @@
+  /* Keep the action row and logout aligned with the portal sidebar. */
+  nav.sidebar { padding-bottom: 16px; }
+  .side-foot .side-global-actions {
+    display: grid; grid-template-columns: repeat(3, 1fr); justify-items: center;
+    gap: 0; margin-bottom: 0;
+  }
+  #admGlobalToggleBtn { grid-area: 1 / 2; }
+  #admGlobalToggleBtn[aria-expanded="false"] ~ button { display: none; }
+  .side-foot .side-global-actions .btn {
+    width: 36px; height: 36px; padding: 0; border-radius: 50%;
+  }
+  .side-foot .side-global-actions svg { width: 18px; height: 18px; flex-basis: 18px; }
+  .side-appear {
+    width: 100%; display: flex; flex-direction: column; align-items: center;
+    padding: 9px; gap: 8px;
+  }
+  .adm-logout {
+    display: inline-grid; place-items: center; flex: none; width: 36px; height: 36px;
+    margin: 0; padding: 0; border: 0; border-radius: 50%; cursor: pointer;
+    color: var(--err); background: color-mix(in srgb, var(--err) 10%, transparent);
+  }
+  .adm-logout:hover { background: color-mix(in srgb, var(--err) 18%, transparent); }
+  .adm-logout svg {
+    width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 2.4; stroke-linecap: round;
+  }
+
   /* Main Content Area */
   main { flex: 1; min-width: 0; padding: 24px 28px 48px; max-width: 1440px; }
   .mobile-top { display: none; }

@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 import contextlib
-import os
 import re
-import socket
 import time
 from typing import TYPE_CHECKING
 
 import yaml
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Body, Depends, HTTPException
 from pydantic import BaseModel
 
 from aistudio_api.api.dependencies import get_runtime_state
@@ -21,8 +19,12 @@ from aistudio_api.api.response_models import (
     StatsTotalsResponse,
 )
 from aistudio_api.infrastructure.gateway.model_defaults import (
+    YAML_WRITE_LOCK,
     _resolve_config_path,
+    get_configured_tier_quotas,
+    get_editable_tier_quotas,
     invalidate_config_cache,
+    update_editable_tier_quotas,
 )
 from aistudio_api.infrastructure.utils.common import atomic_write_text
 from aistudio_api.infrastructure.utils.logger import get_logger
@@ -137,40 +139,6 @@ def stats_response() -> StatsResponse:
 @public_router.get("/health", response_model=HealthResponse)
 async def health():
     return health_response()
-
-
-@public_router.get("/auth/relay-info")
-async def relay_info(request: Request) -> dict[str, object]:
-    """返回关联 Egg Relay 中转控制台的连接信息，供界面双向一键切换。"""
-    configured_url = (os.getenv("EGG_RELAY_URL") or "").strip().rstrip("/")
-    port = int(os.getenv("GATEWAY_PORT", "3001"))
-
-    local_online = False
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.settimeout(0.15)
-            local_online = s.connect_ex(("127.0.0.1", port)) == 0
-    except OSError:
-        local_online = False
-
-    suggested_url = configured_url
-    if not suggested_url:
-        host = (request.headers.get("host") or "").strip()
-        hostname = host
-        if host.startswith("[") and "]" in host:
-            hostname = host[: host.index("]") + 1]
-        elif ":" in host:
-            hostname = host.split(":", 1)[0]
-        if hostname:
-            scheme = request.headers.get("x-forwarded-proto") or request.url.scheme or "http"
-            suggested_url = f"{scheme}://{hostname}:{port}/admin"
-
-    return {
-        "configured_url": configured_url,
-        "suggested_url": suggested_url,
-        "default_port": port,
-        "local_online": local_online,
-    }
 
 
 @protected_router.get("/stats", response_model=StatsResponse)
@@ -310,6 +278,38 @@ async def put_rotation_capacity(
     )
     return await get_rotation_capacity(runtime_state)
 
+
+def _tier_quota_response(changes: dict[str, object] | None = None) -> dict[str, object]:
+    try:
+        # Keep both views on the same revision, including immediately after a PUT.
+        with YAML_WRITE_LOCK:
+            editable = (
+                get_editable_tier_quotas() if changes is None
+                else update_editable_tier_quotas(changes)
+            )
+            return {
+                "ok": True,
+                "editable_quotas": editable,
+                "tier_quotas": get_configured_tier_quotas(),
+            }
+    except yaml.YAMLError as exc:
+        raise HTTPException(400, detail="无效的配额参数") from exc
+    except ValueError as exc:
+        raise HTTPException(400, detail=str(exc)) from exc
+
+
+@protected_router.get("/rotation/tier-quotas")
+async def get_rotation_tier_quotas() -> dict[str, object]:
+    return _tier_quota_response()
+
+
+@protected_router.put("/rotation/tier-quotas")
+async def put_rotation_tier_quotas(body: object = Body(None)) -> dict[str, object]:
+    if isinstance(body, dict) and len(body) == 1:
+        body = body.get("editable_quotas", body.get("tier_quotas", body))
+    if not isinstance(body, dict):
+        raise HTTPException(400, detail="tier_quotas 必须是字典结构")
+    return _tier_quota_response(body)
 
 
 @protected_router.get("/api/rotation")
@@ -761,8 +761,9 @@ async def update_config_yaml(req: ConfigYamlUpdateRequest) -> dict[str, object]:
             raise HTTPException(400, detail=f"配置校验失败: {e}") from e
     config_yaml_path = _resolve_config_path(None)
     try:
-        atomic_write_text(config_yaml_path, req.yaml_content, mode=0o600)
-        invalidate_config_cache()
+        with YAML_WRITE_LOCK:
+            atomic_write_text(config_yaml_path, req.yaml_content, mode=0o600)
+            invalidate_config_cache()
 
         if isinstance(parsed, dict):
             from aistudio_api.infrastructure.gateway.model_defaults import (

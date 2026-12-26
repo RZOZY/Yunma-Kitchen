@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from contextlib import aclosing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from aistudio_api.config import DEFAULT_TEXT_MODEL
 from aistudio_api.domain.errors import (
@@ -20,13 +20,14 @@ from aistudio_api.infrastructure.gateway.headers import (
     merge_header_case_insensitive,
 )
 from aistudio_api.infrastructure.gateway.session import (
-    get_count_tokens_url,
-    get_create_decision_url,
     DEFAULT_UPSTREAM_HEADERS,
-    get_generate_content_url,
     GatewaySession,
     SessionContext,
+    get_count_tokens_url,
+    get_create_decision_url,
+    get_generate_content_url,
 )
+from aistudio_api.infrastructure.gateway.transport import track_rpc
 from aistudio_api.infrastructure.gateway.wire_codec import (
     encode_count_tokens_body,
     encode_decision_request_body,
@@ -54,6 +55,9 @@ class PreparedRequest:
     ctx: SessionContext | None = None
     pool_state: str = ""
     signing_mode: str = ""
+    rpc_dispatched: bool = field(default=False, init=False)
+    has_meaningful_generation: bool = field(default=False, init=False)
+    usage_accounted: bool = field(default=False, init=False)
 
 
 class AIStudioClient:
@@ -196,8 +200,21 @@ class AIStudioClient:
                 model=model,
             )
         ) as events:
+            # Dispatch precedes the first event. Never carry a ContextVar token
+            # across yield: OpenAI preflight can resume the stream in another task.
+            with track_rpc(effective_prep):
+                first = await anext(events, None)
+            if first is None:
+                return
+            yield first
             async for event in events:
                 yield event
+
+    async def _send_prepared(self, prepared: PreparedRequest) -> tuple[int, bytes]:
+        with track_rpc(prepared):
+            return await self._session.send_request(
+                body=prepared.body, url=prepared.url, headers=prepared.headers, ctx=prepared.ctx,
+            )
 
     async def generate_content(
         self,
@@ -235,12 +252,7 @@ class AIStudioClient:
                 generation_config_overrides=generation_config_overrides,
                 force_recreate_signer=force_recreate_signer,
             )
-        status, raw = await self._session.send_request(
-            body=effective_prep.body,
-            url=effective_prep.url,
-            headers=effective_prep.headers,
-            ctx=effective_prep.ctx,
-        )
+        status, raw = await self._send_prepared(effective_prep)
         raw_text = raw.decode("utf-8", errors="replace")
         if status != 200:
             raise classify_error(status, raw_text)
@@ -335,12 +347,7 @@ class AIStudioClient:
             temperature=temperature,
             force_recreate_signer=force_recreate_signer,
         )
-        status, raw = await self._session.send_request(
-            body=effective_prep.body,
-            url=effective_prep.url,
-            headers=effective_prep.headers,
-            ctx=effective_prep.ctx,
-        )
+        status, raw = await self._send_prepared(effective_prep)
         raw_text = raw.decode("utf-8", errors="replace")
         if status != 200:
             raise classify_error(status, raw_text)

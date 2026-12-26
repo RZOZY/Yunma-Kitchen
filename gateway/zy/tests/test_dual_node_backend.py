@@ -164,7 +164,8 @@ def test_oauth_handoff_replay_and_restart(pair, monkeypatch):
         params = {"state": query["state"][0]}
         monkeypatch.setattr(db, "_GLOBAL_STORE", b)
         c.get(callback, params=params)
-        c.get(callback, params={**params, "error": "access_denied"})
+        if prefix:
+            c.get(callback, params={**params, "error": "access_denied"})
         params["code"] = "real"
         assert c.get(callback, params=params, headers={"Sec-Purpose": "prefetch"}).status_code == 204
         done = c.get(callback, params=params)
@@ -934,7 +935,7 @@ def test_v23_standing_clock_archive_and_portal(pair):
 @pytest.mark.parametrize("elapsed,used,allowed", [(10800, 0, True), (10801, 3, False), (10801, 4, True)])
 def test_v23_release_boundaries(pair, elapsed, used, allowed):
     store, _ = pair
-    did, ts = "246813579123456789", time.time()
+    did, ts = "246813579123456789", 1715300000.0
     store.issue_or_get_discord_key(discord_id=did, username="test")
     grant = store.grant_direct_ticket(did, "4C", 20, window_idx=1, now=ts, duration_minutes=300)
     with closing(store._connect()) as conn, conn:

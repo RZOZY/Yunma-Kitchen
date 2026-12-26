@@ -14,14 +14,14 @@ __all__ = (
     '_is_literal_ip', '_is_admin_host', '_local_admin', '_is_admin_entry',
     '_is_portal_login_allowed', 'custom_login_page', 'portal_login_page', '_write_private_text',
     '_is_trusted_proxy_peer', '_client_ip', '_is_https_request', '_login_blocked',
-    '_login_fail', '_login_success', '_resolve_login_role', '_admin_password',
+    '_login_fail', '_login_success', '_admin_password',
     '_admin_portal_token', 'gateway_login', 'gateway_logout', 'SLUG_ADMIN_HTML',
     '_admin_secret', '_csrf_token_for', '_extract_cookie', '_issue_admin_cookie',
     '_parse_admin_cookie', '_admin_cookie_ok', 'slug_admin_page', 'slug_get', 'slug_set',
     '_resolve_cloudflared_exe', '_terminate_proc', '_stop_quick_tunnels',
     '_next_quick_log_file', '_start_quick_tunnel', '_wait_quick_url', '_finish_quick_cleanup',
     '_rotate_quick_tunnel', 'quick_url_get', 'quick_url_rotate', '_check_admin_csrf',
-    '_require_admin_api', 'MY_QUOTA_HTML', '_rewrite_upstream_html', '_handle_upstream_console',
+    '_require_admin_api',
 )
 
 
@@ -89,7 +89,7 @@ def _is_admin_entry(request: Request, *, check_cookie: bool = True) -> bool:
         and not host.endswith(".example.com")
     ):
         return True
-    # 已通过 /portal-<令牌> 获发签名 Cookie 的管理员，允许在预览域名等非朋友入口继续操作 /admin 与 /upstream/*
+    # 已通过 /portal-<令牌> 获发签名 Cookie 的管理员，允许在预览域名等非朋友入口继续访问管理控制台
     if (
         check_cookie
         and not (gw()._is_public(request) and gw()._is_literal_ip(host))
@@ -201,74 +201,6 @@ def _login_fail(ip: str) -> None:
 
 def _login_success(ip: str) -> None:
     gw()._LOGIN_FAILS.pop(ip, None)
-
-
-async def _resolve_login_role(
-    payload: dict[str, Any], username: str, set_cookies: list[str] | None = None
-) -> tuple[int, int | None]:
-    uid_val: int | None = None
-    data = payload.get("data")
-    if isinstance(data, dict):
-        if data.get("id") is not None:
-            try:
-                uid_val = int(data["id"])
-            except (TypeError, ValueError):
-                pass
-        if data.get("role") is not None:
-            try:
-                return int(data["role"]), uid_val
-            except (TypeError, ValueError):
-                pass
-        nested = data.get("user")
-        if isinstance(nested, dict):
-            if uid_val is None and nested.get("id") is not None:
-                try:
-                    uid_val = int(nested["id"])
-                except (TypeError, ValueError):
-                    pass
-            if nested.get("role") is not None:
-                try:
-                    return int(nested["role"]), uid_val
-                except (TypeError, ValueError):
-                    pass
-    if gw()._client is not None and set_cookies:
-        cookie_hdr = "; ".join(c.split(";", 1)[0].strip() for c in set_cookies if "=" in c)
-        if cookie_hdr:
-            try:
-                self_resp = await gw()._client.get(
-                    f"{gw().UPSTREAM}/api/user/self",
-                    headers={"Cookie": cookie_hdr},
-                )
-                if self_resp.status_code == 200:
-                    sj = gw().json.loads(self_resp.content.decode("utf-8"))
-                    sdata = sj.get("data") if isinstance(sj, dict) else None
-                    if isinstance(sdata, dict):
-                        if uid_val is None and sdata.get("id") is not None:
-                            try:
-                                uid_val = int(sdata["id"])
-                            except (TypeError, ValueError):
-                                pass
-                        if sdata.get("role") is not None:
-                            return int(sdata["role"]), uid_val
-            except Exception:
-                pass
-    try:
-        import sqlite3
-
-        db = gw().os.getenv("GATEWAY_NEWAPI_DB") or "./new-api/one-api.db"
-        if gw().Path(db).is_file():
-            with gw().contextlib.closing(sqlite3.connect(db, timeout=5.0)) as c:
-                row = c.execute(
-                    "select role, id from users where username=? limit 1", (username,)
-                ).fetchone()
-            if row:
-                if uid_val is None and row[1] is not None:
-                    uid_val = int(row[1])
-                if row[0] is not None:
-                    return int(row[0]), uid_val
-    except Exception:
-        pass
-    return (100 if username == "root" else 0), uid_val
 
 
 def _admin_password() -> str:
@@ -950,205 +882,3 @@ def _require_admin_api(request: Request) -> Response | None:
     if csrf_deny is not None:
         return csrf_deny
     return None
-
-
-MY_QUOTA_HTML = """<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>我的额度查询 - Yunma-Kitchen</title>
-<style>
-  * { box-sizing: border-box; }
-  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f5f7fa; color: #111827; padding: 28px 16px; }
-  .wrap { max-width: 780px; margin: 0 auto; }
-  .card { background: #fff; border: 1px solid #e5e7eb; border-radius: 14px; padding: 18px 20px; margin-bottom: 16px; }
-  h1 { margin: 0 0 6px; font-size: 20px; }
-  .sub { color: #6b7280; font-size: 13px; margin-bottom: 16px; }
-  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
-  input { flex: 1; min-width: 240px; padding: 10px 12px; border: 1px solid #d1d5db; border-radius: 9px; font-size: 14px; font-family: ui-monospace, monospace; }
-  button { padding: 10px 18px; border-radius: 9px; border: 0; background: #2563eb; color: #fff; font-size: 14px; font-weight: 600; cursor: pointer; }
-  button:disabled { opacity: .6; cursor: default; }
-  table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 10px; }
-  th, td { padding: 9px 10px; border-bottom: 1px solid #e5e7eb; text-align: left; }
-  th { color: #6b7280; font-weight: 600; font-size: 12px; }
-  .mono { font-family: ui-monospace, monospace; font-size: 12px; }
-  .tag { display: inline-block; padding: 2px 8px; border-radius: 6px; font-size: 12px; font-weight: 600; }
-  .ok { background: #dcfce7; color: #166534; }
-  .warn { background: #fef3c7; color: #92400e; }
-  .err { background: #fee2e2; color: #991b1b; }
-  .hidden { display: none; }
-</style>
-</head>
-<body>
-<div class="wrap">
-  <div class="card">
-    <h1>我的 API 额度查询</h1>
-    <div class="sub">输入你自己的 sk- 密钥，查看剩余调用次数、联网搜索权限与模型冷却状态</div>
-    <form id="f" class="row">
-      <input id="k" type="password" placeholder="粘贴你的 sk-... 密钥" autocomplete="off" />
-      <button id="btn" type="submit">查询额度</button>
-    </form>
-    <div id="msg" style="margin-top:10px;font-size:13px;color:#dc2626"></div>
-  </div>
-  <div id="res" class="card hidden"></div>
-</div>
-<script>
-const $ = (id) => document.getElementById(id);
-const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-$('f').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const key = $('k').value.trim();
-  $('msg').textContent = '';
-  $('res').classList.add('hidden');
-  if (!key) { $('msg').textContent = '请输入 sk- 密钥'; return; }
-  $('btn').disabled = true;
-  try {
-    const r = await fetch('/__gateway/my-quota', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({key})
-    });
-    const d = await r.json();
-    if (!r.ok || !d.success) throw new Error(d.message || '查询失败');
-    const st = d.stats || {};
-    const rows = d.models || [];
-    $('res').innerHTML = `
-      <div class="row" style="justify-content:space-between;margin-bottom:10px">
-        <div><b>${esc(d.name)}</b> <span class="tag ${d.allow_web_search ? 'ok' : 'warn'}">${d.allow_web_search ? '允许联网搜索' : '禁止联网搜索'}</span></div>
-        <div style="font-size:12px;color:#6b7280">累计请求 ${esc(st.total ?? 0)} · 成功 ${esc(st.ok ?? 0)} · Token ${esc(st.total_tokens ?? 0)}</div>
-      </div>
-      <table>
-        <thead><tr><th>模型</th><th>已用</th><th>上限</th><th>剩余</th><th>状态</th></tr></thead>
-        <tbody>
-          ${rows.map(m => `<tr>
-            <td class="mono">${esc(m.model)}</td>
-            <td>${esc(m.used)}</td>
-            <td>${esc(m.limit)}</td>
-            <td><b>${esc(m.remaining)}</b></td>
-            <td>${m.cooldown_remaining > 0 ? `<span class="tag warn">冷却中 ${esc(m.cooldown_remaining)}s</span>` : (m.remaining > 0 ? '<span class="tag ok">可用</span>' : '<span class="tag err">已耗尽</span>')}</td>
-          </tr>`).join('') || '<tr><td colspan="5">暂无模型数据</td></tr>'}
-        </tbody>
-      </table>`;
-    $('res').classList.remove('hidden');
-  } catch (err) {
-    $('msg').textContent = err && err.message ? err.message : String(err);
-  } finally {
-    $('btn').disabled = false;
-  }
-});
-</script>
-</body>
-</html>"""
-
-
-def _rewrite_upstream_html(raw: bytes) -> bytes:
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        return raw
-    if "__AISTUDIO_BASE__" not in text:
-        inject = (
-            "<script>window.__AISTUDIO_BASE__='/upstream';"
-            "(function(){if(window.__EGG_CSRF_HOOK__)return;window.__EGG_CSRF_HOOK__=1;"
-            "var of=window.fetch;if(!of)return;"
-            "window.fetch=function(input,init){init=init||{};"
-            "var m=String((init.method)||(input&&input.method)||'GET').toUpperCase();"
-            "if(m!=='GET'&&m!=='HEAD'&&m!=='OPTIONS'){"
-            "var cm=document.cookie.match(/(?:^|; )gw_csrf=([^;]*)/);"
-            "if(cm){var h=new Headers(init.headers||(input&&input.headers)||undefined);"
-            "if(!h.has('X-CSRF-Token'))h.set('X-CSRF-Token',decodeURIComponent(cm[1]));"
-            "init=Object.assign({},init,{headers:h});}}"
-            "return of.call(this,input,init);};})();</script>"
-        )
-        if "<head>" in text:
-            text = text.replace("<head>", f"<head>\n    {inject}", 1)
-        else:
-            text = inject + text
-    for prefix in ("/assets/", "/static/"):
-        text = text.replace(f'"{prefix}', f'"/upstream{prefix}')
-        text = text.replace(f"'{prefix}", f"'/upstream{prefix}")
-    return text.encode("utf-8")
-
-
-async def _handle_upstream_console(request: Request, subpath: str) -> Response:
-    if not gw()._is_admin_entry(request):
-        return gw().JSONResponse({"error": "not found"}, status_code=404)
-    if not gw()._admin_cookie_ok(request):
-        accept = (request.headers.get("accept") or "").lower()
-        if request.method in ("GET", "HEAD") and "text/html" in accept:
-            return gw().RedirectResponse(url="/login", status_code=302)
-        return gw().JSONResponse({"success": False, "message": "未登录"}, status_code=401)
-    csrf_deny = gw()._check_admin_csrf(request)
-    if csrf_deny is not None:
-        return csrf_deny
-
-    assert gw()._client is not None
-    clean_sub = subpath.lstrip("/")
-    target = f"{gw().UPSTREAM}/{clean_sub}" if clean_sub else f"{gw().UPSTREAM}/"
-    if request.url.query:
-        target += "?" + request.url.query
-
-    fwd = gw()._fwd_headers(request)
-    fwd.pop("cookie", None)
-    fwd["X-Relay-Source"] = "sumo-gateway"
-    has_auth = any(k.lower() == "authorization" for k in fwd)
-    if not has_auth:
-        tok = gw()._upstream_admin_token()
-        if tok:
-            fwd["Authorization"] = f"Bearer {tok}"
-
-    body = await request.body()
-    try:
-        resp = await gw()._client.request(
-            request.method,
-            target,
-            headers=fwd,
-            content=body,
-            timeout=60.0,
-        )
-    except Exception as exc:
-        accept = (request.headers.get("accept") or "").lower()
-        if request.method in ("GET", "HEAD") and "text/html" in accept:
-            err_html = (
-                "<!doctype html><html lang='zh-CN'><meta charset='utf-8'>"
-                "<body style='font-family:sans-serif;padding:36px;background:#f5f7fa;color:#111827'>"
-                "<div style='max-width:560px;margin:40px auto;background:#fff;border:1px solid #e5e7eb;"
-                "border-radius:14px;padding:24px'>"
-                "<h2 style='margin:0 0 10px'>无法连接本地反代 (aistudio-api)</h2>"
-                f"<p style='color:#6b7280;font-size:14px;line-height:1.6'>当前上游地址：<code>{gw().html.escape(gw().UPSTREAM)}</code><br>"
-                f"错误信息：{gw().html.escape(str(exc)[:200])}</p>"
-                "<p style='font-size:13px;color:#4b5563'>请确认 aistudio-api 已启动，或检查 .env 中的 "
-                "<code>GATEWAY_UPSTREAM</code> 配置。</p>"
-                "<button onclick='location.reload()' style='padding:8px 16px;border:0;border-radius:8px;"
-                "background:#2563eb;color:#fff;cursor:pointer'>重试连接</button>"
-                "</div></body></html>"
-            )
-            return gw().HTMLResponse(err_html, status_code=502)
-        return gw().JSONResponse(
-            {"error": {"message": f"无法连接上游控制台 ({gw().UPSTREAM}): {str(exc)[:160]}"}},
-            status_code=502,
-        )
-
-    out_headers = gw()._back_headers(resp)
-    for k in list(out_headers.keys()):
-        if k.lower() in ("x-frame-options", "content-security-policy", "content-length"):
-            out_headers.pop(k, None)
-
-    loc = out_headers.get("location") or out_headers.get("Location")
-    if loc and loc.startswith("/") and not loc.startswith("//") and not loc.startswith("/upstream"):
-        out_headers.pop("location", None)
-        out_headers.pop("Location", None)
-        out_headers["Location"] = "/upstream" + loc
-
-    content = resp.content
-    ctype = (resp.headers.get("content-type") or "").lower()
-    if "text/html" in ctype:
-        content = gw()._rewrite_upstream_html(content)
-        out_headers["Cache-Control"] = "no-store"
-
-    return gw().Response(
-        content=content,
-        status_code=resp.status_code,
-        headers=out_headers,
-    )

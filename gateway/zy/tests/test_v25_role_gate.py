@@ -9,7 +9,7 @@ import pytest
 
 from gateway import gateway as gw
 from gateway.zy import discord_auth
-from gateway.zy.tests.test_v21_phase2_backend import ADMIN, BUCKET, admin, store
+from gateway.zy.tests.test_v21_phase2_backend import ADMIN, BUCKET, admin, portal, store
 
 PATH = ADMIN + "primary-roles"
 PREVIEW = PATH + "/preview-eviction"
@@ -90,6 +90,71 @@ def member(store, did, roles=(), token=True):
                                           access_token=did if token else "", token_expires_at=time.time()+3600)
 
 
+def test_gate_snapshot_survives_reload_and_rejects_stale_saves(store, admin):
+    original = [role(1, "whitelist"), role(2, "cosmetic"), role(3, "whitelist"), role(4, "blocked")]
+    before = admin.put(PATH, json={"roles": original}).json()
+    changes = dict(roles=[role(1, "ranked"), role(2, "ranked"), role(3, "whitelist"), role(4, "blocked")],
+                   min_ranked_priority=2, expected_version=before["version"])
+    saved = admin.put(PATH, json=changes).json()
+    assert saved["pre_ranked_access"] == {"1": "whitelist", "2": "cosmetic", "3": "whitelist"}
+    assert store.keys_overview(role_id="")["min_ranked_priority"] == 2
+    stale = admin.put(PATH, json=changes)
+    assert stale.status_code == 409 and stale.json()["detail"] == "版本冲突，请刷新后重试"
+    assert admin.put(PATH, json={**changes, "expected_version": True}).status_code == 400
+    roles = [role(1, "ranked"), role(2, "ranked"), role(3, "blocked"), role(4, "blocked"), role(5, "ranked")]
+    admin.put(PATH, json=dict(roles=roles, min_ranked_priority=5, expected_version=saved["version"]))
+    store._init_db()
+    current = admin.get(PATH).json()
+    assert current["pre_ranked_access"] == {**saved["pre_ranked_access"], "5": "cosmetic"}
+    assert "expected_version" not in current
+    result = admin.put(PATH, json=dict(roles=roles, min_ranked_priority=None, expected_version=current["version"]))
+    assert result.status_code == 200
+    assert result.json()["roles"] == [*original[:2], role(3, "blocked"), role(4, "blocked"), role(5, "cosmetic")]
+    assert admin.get(PATH).json()["pre_ranked_access"] == {}
+
+
+def test_disabling_ranked_requires_explicit_open_confirmation(store, admin):
+    gate = admin.put(PATH, json={"roles": [role(1, "ranked")], "min_ranked_priority": 1}).json()
+    changes = dict(roles=gate["roles"], min_ranked_priority=None)
+    denied = admin.put(PATH, json=changes)
+    assert denied.status_code == 400
+    assert denied.json()["detail"] == "关闭准入线将导致门禁完全开放，请勾选确认或保留至少一个白名单身份组"
+    assert admin.put(PATH, json={**changes, "allow_open_gate": 1}).status_code == 400
+    assert store.role_gate()["version"] == gate["version"]
+    assert admin.put(PATH, json={**changes, "allow_open_gate": True}).status_code == 200
+    assert store.role_gate()["roles"] == [role(1, "cosmetic")]
+    assert "allow_open_gate" not in store.role_gate()
+
+
+def test_portal_gate_settings_and_unauthenticated_me(store, admin, portal):
+    settings = ADMIN + "settings"
+    defaults = admin.get(settings).json()
+    assert defaults["gate_login_btn_text"] == "用 Discord 验证类脑身份进入"
+    assert defaults["gate_foot_hint"] == "通过 OAuth2 安全授权进入"
+    assert len(json.loads(defaults["gate_rules_json"])) == 3
+    rule = dict(icon="spark", text="{guild_name} · {cycle_days} 天", enabled=True)
+    for key, value in (("gate_subtitle", "a"*121), ("gate_login_btn_text", "b"*41),
+                       ("gate_foot_hint", "c"*81), ("gate_foot_hint", None)):
+        assert admin.post(settings, json={key: value}).status_code == 400
+    for value in ("bad", {}, [rule]*7, [dict(rule, text=" ")], [dict(rule, text="a"*81)],
+                  [dict(rule, enabled=1)], [dict(rule, icon="bad")], [dict(rule, extra=True)]):
+        assert admin.post(settings, json={"gate_rules_json": value}).status_code == 400
+    content = dict(gate_subtitle="类脑社区专属公益酒馆反代 · 验证成员身份后即可开饭",
+                   gate_login_btn_text="验证", gate_foot_hint="提示")
+    updates = dict(**content, discord_guild_name="测试社区",
+                   gate_rules_json=json.dumps([rule, dict(rule, enabled=False)]))
+    assert admin.post(settings, json=updates).status_code == 200
+    store._init_db()
+    gate = portal.get("/api/portal/gate").json()
+    me = portal.get("/api/portal/me")
+    assert me.status_code == 401
+    for data in (gate, me.json()["gate"]):
+        assert content.items() <= data.items()
+        assert data["gate_rules"] == [dict(rule, text="测试社区 · 7 天")]
+    assert admin.post(settings, json={"gate_rules_json": []}).status_code == 200
+    assert portal.get("/api/portal/gate").json()["gate_rules"] == []
+
+
 def test_preview_and_real_evictions(store, admin, monkeypatch):
     store.set_settings({"admin_discord_id": "90", "discord_allowed_guild_ids": "123"})
     for did in ("90", "91", "92"):
@@ -161,7 +226,7 @@ def test_stale_result_rejected_inside_delete(store, admin, monkeypatch, changed)
 
     def race(did, **kwargs):
         if changed == "version":
-            store.save_role_gate({"roles": [], "min_ranked_priority": None})
+            store.save_role_gate({"roles": [], "min_ranked_priority": None, "allow_open_gate": True})
         else:
             with closing(store._connect()) as conn, conn:
                 conn.execute(f"UPDATE discord_users SET {changed}={changed}+1")

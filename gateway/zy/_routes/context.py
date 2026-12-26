@@ -10,6 +10,8 @@ from fastapi import Request
 from fastapi.responses import JSONResponse, Response
 
 from .. import routes
+from .._db.schema import DEFAULT_GATE_FOOT_HINT, DEFAULT_GATE_LOGIN_BTN_TEXT
+from .._db.standing import PreBlacklistError
 
 
 @dataclass
@@ -76,15 +78,24 @@ class RouteContext:
     def build_gate_info(self, store: Any, *, preview: bool = True) -> dict[str, Any]:
         cid = store.get_setting("discord_client_id", "").strip()
         csec = store.get_setting("discord_client_secret", "").strip()
+        guild = store.get_setting("discord_guild_name", "类脑ΟΔΥΣΣΕΙΑ")
+        days = store.get_activation_cycle_days()
+        rules = [
+            {**rule, "text": rule["text"].replace("{cycle_days}", str(days)).replace("{guild_name}", guild)}
+            for rule in store.get_gate_rules() if rule["enabled"]
+        ]
         return {
             **routes.quota_clock(),
             **self.site_info(store, preview=preview),
             "gate_subtitle": store.get_setting("gate_subtitle", ""),
-            "discord_guild_name": store.get_setting("discord_guild_name", "类脑ΟΔΥΣΣΕΙΑ"),
+            "gate_rules": rules,
+            "gate_login_btn_text": store.get_setting("gate_login_btn_text", DEFAULT_GATE_LOGIN_BTN_TEXT),
+            "gate_foot_hint": store.get_setting("gate_foot_hint", DEFAULT_GATE_FOOT_HINT),
+            "discord_guild_name": guild,
             "discord_guild_invite_url": "",
             "discord_configured": bool(cid and csec),
             "login_url": "/auth/discord/login",
-            "activation_cycle_days": store.get_activation_cycle_days(),
+            "activation_cycle_days": days,
         }
 
     def gate_401(
@@ -106,8 +117,12 @@ class RouteContext:
             status_code=401,
         )
         if clear_cookie:
-            resp.delete_cookie(routes.discord_auth.PORTAL_COOKIE_NAME)
+            resp.delete_cookie(routes.discord_auth.PORTAL_COOKIE_NAME, path="/")
         return resp
+
+    def pre_blacklist_gate(self, store):
+        return self.gate_401(store, reason=PreBlacklistError.reason_code,
+                             message=PreBlacklistError.message, clear_cookie=True)
 
     async def require_portal_user(self, request: Request) -> tuple[dict[str, Any] | None, JSONResponse | None]:
         store = routes.get_store()
@@ -121,6 +136,9 @@ class RouteContext:
         if store.peer.enabled and (not user or (sv is not None and sv > int(user.get("session_ver", 1)))):
             await store.peer.pull(quick=True)
             user = store.get_discord_user(did)
+        if not store.is_admin_discord(did) and store.check_and_lock_pre_blacklist(
+                did, (user or {}).get("username", ""), authoritative_username=False):
+            return None, self.pre_blacklist_gate(store)
         if not user:
             return None, self.gate_401(store, reason=store.signout_reason(did), clear_cookie=True)
         if sv is not None and int(user.get("session_ver", 1)) != int(sv):

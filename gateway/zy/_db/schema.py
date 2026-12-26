@@ -4,10 +4,17 @@ import sqlite3
 from pathlib import Path
 
 from .. import db
-from ..token_estimator import CARBON, POOL_MIN_BM
+from ..token_estimator import CARBON
 
 
 DEFAULT_SITE_TITLE = "雲猫小锅饭"
+DEFAULT_GATE_LOGIN_BTN_TEXT = "用 Discord 验证类脑身份进入"
+DEFAULT_GATE_FOOT_HINT = "通过 OAuth2 安全授权进入"
+DEFAULT_GATE_RULES = [
+    {"icon": "shield", "text": "仅限 {guild_name} 社区成员进入", "enabled": True},
+    {"icon": "lock", "text": "请妥善保管个人密钥，不要分享给他人", "enabled": True},
+    {"icon": "clock", "text": "每 {cycle_days} 天需重新验证一次成员身份", "enabled": True},
+]
 DEFAULT_MAINTENANCE_MESSAGE = (
     f"{DEFAULT_SITE_TITLE}当前处于技术性闭站维护与号池调优中，期间暂停摇号与社区调用"
     "（已中签未用额度自动豁免违规审计），整备完成后重新开锅！"
@@ -15,6 +22,35 @@ DEFAULT_MAINTENANCE_MESSAGE = (
 
 
 class SchemaMixin:
+    @staticmethod
+    def _migrate_pre_blacklist_locked(conn):
+        old = conn.execute("""SELECT sql FROM sqlite_master
+            WHERE type='table' AND name='discord_pre_blacklist'""").fetchone()
+        rebuild = old and "check(discord_id!='')" not in "".join(old[0].lower().split())
+        conn.execute("DROP INDEX IF EXISTS idx_pre_bl_unlocked_uname")
+        if rebuild:
+            conn.execute("ALTER TABLE discord_pre_blacklist RENAME TO discord_pre_blacklist_legacy")
+        conn.execute("""CREATE TABLE IF NOT EXISTS discord_pre_blacklist (
+            entry_uid TEXT PRIMARY KEY,
+            username_norm TEXT NOT NULL DEFAULT '',
+            discord_id TEXT NOT NULL,
+            reason TEXT NOT NULL DEFAULT '',
+            hit_count INTEGER NOT NULL DEFAULT 0,
+            last_hit_at REAL NOT NULL DEFAULT 0,
+            locked_at REAL NOT NULL DEFAULT 0,
+            created_at REAL NOT NULL DEFAULT 0,
+            updated_at REAL NOT NULL DEFAULT 0,
+            CHECK (discord_id != '')
+        )""")
+        if rebuild:
+            # SQLite cannot replace a CHECK in place. Never infer an ID from an old handle.
+            columns = "entry_uid,username_norm,discord_id,reason,hit_count,last_hit_at,locked_at,created_at,updated_at"
+            conn.execute(f"""INSERT INTO discord_pre_blacklist ({columns})
+                SELECT {columns} FROM discord_pre_blacklist_legacy WHERE discord_id != ''""")
+            conn.execute("DROP TABLE discord_pre_blacklist_legacy")
+        conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS idx_pre_bl_did
+            ON discord_pre_blacklist(discord_id) WHERE discord_id != ''""")
+
     @staticmethod
     def _migrate_role_gate_locked(conn, now):
         settings = dict(conn.execute("""SELECT key,value FROM system_settings WHERE key IN
@@ -51,7 +87,8 @@ class SchemaMixin:
             role["access"] = "blocked" if rid in blocked else "whitelist" if rid in required else "cosmetic"
 
         # An entirely vetoed allowlist previously admitted nobody.
-        gate = dict(version=1, min_ranked_priority=None, require_gate=bool(required) and required <= blocked,
+        gate = dict(version=1, min_ranked_priority=None, pre_ranked_access={},
+                    require_gate=bool(required) and required <= blocked,
                     roles=sorted(roles.values(), key=lambda role: role["priority"]))
         conn.execute("""INSERT INTO system_settings(key,value,updated_at) VALUES('discord_role_gate_json',?,?)
             ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at""",
@@ -97,6 +134,15 @@ class SchemaMixin:
                     );
                     CREATE TABLE IF NOT EXISTS admin_auth_nonces (
                         nonce TEXT PRIMARY KEY, expires_at REAL NOT NULL, updated_at REAL NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS pre_blacklist_events (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        entry_uid TEXT NOT NULL,
+                        action TEXT NOT NULL,
+                        username_norm TEXT NOT NULL DEFAULT '',
+                        discord_id TEXT NOT NULL DEFAULT '',
+                        detail TEXT NOT NULL DEFAULT '',
+                        created_at REAL NOT NULL DEFAULT 0
                     );
                     CREATE TABLE IF NOT EXISTS peer_tombstones (
                         entity_type TEXT NOT NULL, entity_key TEXT NOT NULL,
@@ -355,6 +401,7 @@ class SchemaMixin:
 
                 # Keep ALTER TABLE and the one-time backfill in the same transaction.
                 conn.execute("BEGIN IMMEDIATE")
+                self._migrate_pre_blacklist_locked(conn)
                 self._ensure_columns(conn, "penalty_appeals", [
                     ("appeal_type", "TEXT DEFAULT 'penalty'"),
                     ("ban_reason_snapshot", "TEXT DEFAULT ''"),
@@ -635,6 +682,9 @@ class SchemaMixin:
                     "site_tagline": "",
                     "site_announcements_json": "[]",
                     "gate_subtitle": "",
+                    "gate_login_btn_text": DEFAULT_GATE_LOGIN_BTN_TEXT,
+                    "gate_foot_hint": DEFAULT_GATE_FOOT_HINT,
+                    "gate_rules_json": db._json_dumps(DEFAULT_GATE_RULES),
                     "site_announcement": "",
                     "site_maintenance_closed": db.os.getenv("SITE_MAINTENANCE_CLOSED", "0"),
                     "site_maintenance_message": DEFAULT_MAINTENANCE_MESSAGE,
@@ -681,6 +731,7 @@ class SchemaMixin:
                 }
                 # Upgrade shipped tier boundaries to the new defaults, retaining valid custom units.
                 existing = dict(conn.execute("SELECT key,value FROM system_settings"))
+                benchmarks = self.pool_min_benchmarks(conn)
                 for prefix, old_default in (("carbon", 60000), ("neon_pro", 100000)):
                     key = prefix + "_ticket_tokens"
                     if key in existing:
@@ -688,7 +739,7 @@ class SchemaMixin:
                     hard_key = prefix + "_hard_max"
                     hard = int(existing.get(hard_key, db.THRESHOLDS[hard_key]))
                     legacy = int(existing.get(prefix + "_tier1_max", old_default))
-                    if 10000 <= legacy <= POOL_MIN_BM[prefix] and legacy < hard:
+                    if 10000 <= legacy <= benchmarks[prefix] and legacy < hard:
                         if legacy != old_default or default_settings[key] >= hard:
                             default_settings[key] = legacy
                 for k, v in default_settings.items():
@@ -758,17 +809,13 @@ class SchemaMixin:
                     ")",
                     (now,),
                 )
-                # Backfill official Odysseia (类脑ΟΔΥΣΣΕΙΑ) guild ID & name when blank; strictly purge invite links & default gate subtitle
+                # Backfill official Odysseia guild ID and name when blank and purge invite links.
                 conn.execute(
                     "UPDATE system_settings SET value = ?, updated_at = ? WHERE key = 'discord_allowed_guild_ids' AND TRIM(value) = ''",
                     ("1134557553011998840", now),
                 )
                 conn.execute(
                     "UPDATE system_settings SET value = '', updated_at = ? WHERE key = 'discord_guild_invite_url' AND value != ''",
-                    (now,),
-                )
-                conn.execute(
-                    "UPDATE system_settings SET value = '', updated_at = ? WHERE key = 'gate_subtitle' AND value = '类脑社区专属公益酒馆反代 · 验证成员身份后即可开饭'",
                     (now,),
                 )
                 conn.execute(

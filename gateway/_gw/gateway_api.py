@@ -15,9 +15,8 @@ __all__ = (
     'gateway_liveness', 'health', '_collect_local_ips', 'gateway_access_info',
     'gateway_upstream_status', 'debug_host', 'cache_list', 'cache_one', 'cache_arm',
     'cache_disarm', 'cache_clear', 'api_token_list', 'api_token_create', 'api_token_toggle',
-    'api_token_toggle_search', 'api_token_delete', 'my_quota_page', 'my_quota_api',
-    'upstream_root_redirect', 'upstream_root_proxy', 'upstream_subpath_proxy',
-    'upstream_vite_assets_fallback', 'zy_admin_ssh_sso',
+    'api_token_toggle_search', 'api_token_delete', 'my_quota_api',
+    'zy_admin_ssh_sso',
 )
 
 
@@ -1183,19 +1182,6 @@ async def api_token_delete(request: Request, token_id: int) -> Any:
     return {"success": True}
 
 
-async def my_quota_page(request: Request) -> Response:
-    host = gw()._host_of(request)
-    slug = gw()._slug_of(host)
-    if slug and slug != gw().ADMIN_SLUG:
-        allowed = gw()._allowed_slug()
-        if allowed and slug != allowed:
-            return gw()._slug_reject("该地址已失效，请向管理员获取最新地址。")
-    reject = gw()._quick_guard(host, "GET", "my", request)
-    if reject is not None:
-        return reject
-    return gw().HTMLResponse(gw().MY_QUOTA_HTML, headers={"Cache-Control": "no-store"})
-
-
 async def my_quota_api(request: Request) -> Response:
     host = gw()._host_of(request)
     slug = gw()._slug_of(host)
@@ -1229,28 +1215,6 @@ async def my_quota_api(request: Request) -> Response:
             **summary,
         }
     )
-
-
-async def upstream_root_redirect(request: Request) -> Response:
-    if not gw()._is_admin_entry(request):
-        return gw().JSONResponse({"error": "not found"}, status_code=404)
-    if not gw()._admin_cookie_ok(request):
-        return gw().RedirectResponse(url="/login", status_code=302)
-    qs = f"?{request.url.query}" if request.url.query else ""
-    return gw().RedirectResponse(url=f"/upstream/{qs}", status_code=302)
-
-
-async def upstream_root_proxy(request: Request) -> Response:
-    return await gw()._handle_upstream_console(request, "")
-
-
-async def upstream_subpath_proxy(request: Request, subpath: str) -> Response:
-    return await gw()._handle_upstream_console(request, subpath)
-
-
-async def upstream_vite_assets_fallback(request: Request, subpath: str) -> Response:
-    """Fallback proxy for Vite dynamic chunk/CSS imports emitted with root `/assets/*` base."""
-    return await gw()._handle_upstream_console(request, f"assets/{subpath}")
 
 
 async def zy_admin_ssh_sso(request: Request, t: str = "") -> Response:

@@ -53,6 +53,8 @@ function admRef(u) {
 /* 头像仅允许站内代理路径（/__zy/admin/avatar/... 或 /api/portal/avatar/...），禁止直连 Discord CDN（URL 内含真实 ID） */
 function admSafeAvatar(url) {
   const u = String(url || '').trim();
+  /* 含原始 15~22 位数字 ID 的头像地址一律拒绝，避免 ID 泄漏到页面 */
+  if (/\d{15,22}/.test(u)) return '';
   if ((u.startsWith('/__zy/admin/avatar/') || u.startsWith('/api/portal/avatar/')) && !u.includes('..') && !u.includes('\\')) return u;
   return '';
 }
@@ -126,7 +128,9 @@ document.addEventListener('click', e => {
 /* 输入防抖 */
 function admDebounce(fn, ms) {
   let t = null;
-  return (...args) => { clearTimeout(t); t = setTimeout(() => fn(...args), ms || 300); };
+  const debounced = (...args) => { clearTimeout(t); t = setTimeout(() => fn(...args), ms || 300); };
+  debounced.cancel = () => { clearTimeout(t); t = null; };
+  return debounced;
 }
 
 /* ---------- 共享：原因输入弹窗（替代 prompt，液态玻璃） ---------- */
@@ -169,6 +173,7 @@ function admReasonSyncPills() {
 function admReasonDone(ok) {
   const inp = document.getElementById('admReasonInput');
   const v = inp ? String(inp.value || '').trim() : '';
+  if (inp) inp.value = '';
   if (ok && ADM_REASON.required && !v) { toast('请填写原因'); if (inp) inp.focus(); return; }
   const fn = ADM_REASON.resolve;
   ADM_REASON.resolve = null;
@@ -364,6 +369,119 @@ async function secPenaltyAct(action) {
   finally { SEC_PEN.busy = false; syncPenaltyActionBar(); }
 }
 
+/* ==================== 6.6. 用户审计 · 预设禁入名单（永久数字 ID 前置拒入） ==================== */
+/* 条目 id 只留在内存，DOM 仅写行序号；所有后端文本先脱敏再转义 */
+const PRE_BL = { items: [], q: '', loaded: false, busy: false, seq: 0 };
+function preBlText(v) { return admScrubText(admClean(v)); }
+function preBlView(it) {
+  const o = it && typeof it === 'object' ? it : {};
+  const handle = String(o.handle == null ? '' : o.handle).trim();
+  const uname = preBlText(String(o.username_norm == null ? '' : o.username_norm).trim().replace(/^@+/, ''))
+    || (handle.startsWith('@') ? preBlText(handle.replace(/^@+/, '')) : '');
+  const name = preBlText(o.display_name);
+  const ref = preBlText(o.member_ref);
+  /* 仅录入永久 ID、尚无用户名的条目以 member_ref 标识（handle 可能直接等于 member_ref），用户名待首次登录尝试时同步 */
+  const pending = (!uname && !handle) || (Boolean(ref) && (handle === ref || !uname));
+  const label = uname ? '@' + uname : ((pending && ref) || preBlText(handle) || name || ref || '未命名成员');
+  const note = pending ? '待首次登录同步用户名' : '';
+  return { label, name: name && name !== label && name !== uname ? name : '', ref, note, reason: preBlText(o.reason) };
+}
+async function loadPreBlacklist() {
+  const seq = ++PRE_BL.seq;
+  try {
+    const r = await api('/__zy/admin/pre-blacklist');
+    if (seq !== PRE_BL.seq) return;
+    PRE_BL.items = Array.isArray(r && r.items) ? r.items.filter(it => it && typeof it === 'object') : [];
+    PRE_BL.loaded = true;
+    renderPreBlacklistTable();
+  } catch (e) {
+    if (seq !== PRE_BL.seq) return;
+    if (!PRE_BL.loaded) renderPreBlacklistTable('加载失败，请刷新重试');
+    toast(e.message);
+  }
+}
+function onPreBlacklistSearch(val) {
+  PRE_BL.q = String(val || '').trim().toLowerCase();
+  if (PRE_BL.loaded) renderPreBlacklistTable();
+}
+function renderPreBlacklistTable(emptyMsg) {
+  const badge = document.getElementById('preBlacklistCountBadge');
+  if (badge) badge.textContent = `${PRE_BL.items.length} 条`;
+  const body = document.querySelector('#preBlacklistTable tbody');
+  if (!body) return;
+  const rows = PRE_BL.items.map((it, idx) => {
+    const v = preBlView(it);
+    if (PRE_BL.q && ![v.label, v.name, v.ref, v.reason].some(s => s.toLowerCase().includes(PRE_BL.q))) return '';
+    const lockHtml = `<span class="badge b-ok">已锁定永久 ID</span>${v.ref && v.ref !== v.label ? `<div class="muted mono pre-bl-sub">${escAttr(v.ref)}</div>` : ''}`;
+    const lockTitle = Number(it.locked_at) ? ` title="${escAttr('锁定于 ' + fmtBjtTs(it.locked_at))}"` : '';
+    const hits = Math.max(0, Math.floor(Number(it.hit_count) || 0));
+    const lastHit = Number(it.last_hit_at) ? fmtBjtTs(it.last_hit_at) : '尚未触发';
+    return `<tr>
+      <td class="pre-bl-target"><span class="mono">${escAttr(v.label)}</span>${v.name ? `<div class="muted pre-bl-sub">${escAttr(v.name)}</div>` : ''}${v.note ? `<div class="muted pre-bl-sub">${escAttr(v.note)}</div>` : ''}</td>
+      <td class="nowrap"${lockTitle}>${lockHtml}</td>
+      <td class="muted pre-bl-reason">${escAttr(v.reason || '--')}</td>
+      <td class="tnum nowrap">${hits} 次<div class="muted pre-bl-sub">${escAttr(lastHit)}</div></td>
+      <td class="muted tnum nowrap">${escAttr(fmtBjtTs(it.created_at))}</td>
+      <td class="nowrap"><button type="button" class="btn btn-red btn-sm" data-pre-bl-remove="${idx}" aria-label="${escAttr('移除 ' + v.label)}"${PRE_BL.busy ? ' disabled' : ''}>移除</button></td>
+    </tr>`;
+  }).join('');
+  body.innerHTML = rows || `<tr><td colspan="6" class="muted">${escAttr(emptyMsg || (PRE_BL.items.length ? '没有匹配的禁入条目' : '暂无预设禁入条目'))}</td></tr>`;
+}
+function preBlSetBusy(on) {
+  PRE_BL.busy = on;
+  document.querySelectorAll('#preBlacklistSubmitBtn, #preBlacklistTable [data-pre-bl-remove]').forEach(b => { b.disabled = on; });
+}
+async function submitPreBlacklist() {
+  if (PRE_BL.busy) return;
+  const targetsEl = document.getElementById('preBlacklistTargetsInput');
+  const reasonEl = document.getElementById('preBlacklistReasonInput');
+  if (!targetsEl) return;
+  /* 逗号 / 空格 / 换行统一归一为换行分隔 */
+  const tokens = targetsEl.value.split(/[\s,，]+/).filter(Boolean);
+  if (!tokens.length) { toast('请输入 Discord 永久数字用户 ID 或站内成员 @username'); targetsEl.focus(); return; }
+  /* 仅接受：数字 Discord ID / 站内成员 @username / 成员引用 m_xxxxxxxxxxxx */
+  const t = tokens.find(x => !/^\d{15,22}$/.test(x) && !/^@[a-zA-Z0-9._]{2,32}$/.test(x) && !/^m_[0-9a-f]{12}$/.test(x));
+  if (t !== undefined) {
+    toast(`「${admScrubText(t.length > 24 ? t.slice(0, 24) + '...' : t)}」须为 15~22 位纯数字 Discord ID 或 @username`);
+    targetsEl.focus();
+    return;
+  }
+  const targets = tokens.join('\n');
+  const reason = reasonEl ? reasonEl.value.trim() : '';
+  /* 请求发出前立即清空，避免原始数字 ID 在等待期间或请求被拒后滞留页面 */
+  targetsEl.value = '';
+  if (reasonEl) reasonEl.value = '';
+  preBlSetBusy(true);
+  try {
+    const r = await admPostJson('/__zy/admin/pre-blacklist', { targets, reason });
+    toast(admScrubText((r && typeof r.message === 'string' && r.message.trim()) || '已添加至预设禁入名单'));
+    await loadPreBlacklist();
+  } catch (e) { toast(admScrubText(e.message)); }
+  finally { preBlSetBusy(false); }
+}
+async function removePreBlacklist(entryId) {
+  const id = String(entryId == null ? '' : entryId);
+  if (!id || PRE_BL.busy) return;
+  const it = PRE_BL.items.find(x => String(x.id || x.entry_uid || '') === id);
+  if (!confirm(`确认将「${it ? preBlView(it).label : '该条目'}」移出预设禁入名单？`)) return;
+  preBlSetBusy(true);
+  try {
+    const r = await api(`/__zy/admin/pre-blacklist/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    toast(admScrubText((r && typeof r.message === 'string' && r.message.trim()) || '已移出预设禁入名单'));
+    await loadPreBlacklist();
+  } catch (e) { toast(admScrubText(e.message)); }
+  finally { preBlSetBusy(false); }
+}
+(function bindPreBlacklistTable() {
+  const tbl = document.getElementById('preBlacklistTable');
+  if (tbl) tbl.addEventListener('click', e => {
+    const b = e.target && e.target.closest ? e.target.closest('[data-pre-bl-remove]') : null;
+    if (!b || b.disabled) return;
+    const it = PRE_BL.items[Number(b.getAttribute('data-pre-bl-remove'))];
+    if (it) removePreBlacklist(it.id || it.entry_uid);
+  });
+})();
+
 /* ==================== 6. 调用日志：今日 + 近 7 天折叠历史 + 底部筛选栏 ==================== */
 const LOGS_STATE = { model: '', status: 'all', member: '', todayDate: '', openDays: new Set(), dayCache: new Map(), dayLoading: new Set(), memberTimer: null, seq: 0, groups: [] };
 const LOGS_DAY_LIMIT = 200;
@@ -417,7 +535,7 @@ function renderLogsTableHtml(items, emptyMsg) {
     return `<tr>
       <td class="tc muted nowrap tnum">${escAttr(fmtBjtTs(l.ts))}</td>
       <td class="tc">${logsMemberCell(l)}</td>
-      <td class="tc nowrap"><span class="mono">${escAttr(l.model || l.bucket_id || '--')}</span></td>
+      <td class="tc nowrap"><span class="mono">${escAttr(admScrubText(l.model || l.bucket_id || '--'))}</span></td>
       <td class="tc nowrap"><span class="badge ${ok ? 'b-ok' : 'b-err'}"${err}>${escAttr(l.status_code)}</span></td>
       <td class="tc nowrap">${costHtml}</td>
       <td class="tc nowrap tnum">${Math.round(Number(l.duration_ms) || 0)} ms</td>
@@ -435,7 +553,7 @@ function logsSyncFilterSummary() {
   if (LOGS_STATE.model) parts.push(LOGS_STATE.model);
   if (LOGS_STATE.status === 'ok') parts.push('仅成功');
   else if (LOGS_STATE.status === 'err') parts.push('仅异常');
-  if (LOGS_STATE.member) parts.push(`成员「${LOGS_STATE.member}」`);
+  if (LOGS_STATE.member) parts.push(`成员「${admScrubText(LOGS_STATE.member)}」`);
   el.textContent = parts.length ? `筛选：${parts.join(' · ')}` : '未筛选';
 }
 function logsHistoryGroups() {
@@ -583,53 +701,87 @@ const DEFAULT_MAINT_MSG = '雲猫小锅饭当前处于技术性闭站维护与�
 const SETTINGS_KEYS = [
   'site_title', 'public_base_url', 'discord_client_id', 'discord_allowed_guild_ids',
   'discord_guild_name', 'discord_redirect_uri',
-  'global_save_payload', 'gate_subtitle',
+  'global_save_payload', 'gate_subtitle', 'gate_login_btn_text', 'gate_foot_hint', 'gate_rules_json',
   'site_maintenance_closed', 'site_maintenance_message',
-  'carbon_ticket_tokens', 'carbon_hard_max', 'neon_pro_ticket_tokens', 'neon_pro_hard_max',
 ];
-/* 资源当量票：单票总 Token 当量须落在物理单次基准内，且小于单次输入硬上限 */
-const TICKET_UNIT_MIN = 10000;
-const TICKET_UNIT_RULES = [
-  { prefix: 'carbon', label: 'Carbon (4C)', unit: 80000, unitMax: 133333, hard: 120000 },
-  { prefix: 'neon_pro', label: 'Neon & Pro', unit: 100000, unitMax: 150000, hard: 200000 },
+const DEFAULT_GATE_RULES = [
+  { icon: 'shield', text: '仅限 {guild_name} 社区成员进入', enabled: true },
+  { icon: 'lock', text: '请妥善保管个人密钥，不要分享给他人', enabled: true },
+  { icon: 'clock', text: '每 {cycle_days} 天需重新验证一次成员身份', enabled: true },
 ];
-function ticketUnitInput(prefix, kind) {
-  return document.getElementById(`set_${prefix}_${kind}`);
+const GATE_RULE_ICONS = { shield: '盾牌', lock: '锁', clock: '时钟', spark: '闪光' };
+const GATE_RULE_MAX = 6;
+const gateRulesList = document.getElementById('gateRulesEditorList');
+const gateRuleAdd = document.getElementById('gateRuleAddBtn');
+function syncGateRuleCount() {
+  const count = gateRulesList.childElementCount;
+  document.getElementById('gateRuleCountLbl').textContent = `${count} / ${GATE_RULE_MAX} 条`;
+  gateRuleAdd.disabled = count >= GATE_RULE_MAX;
+  Array.from(gateRulesList.children).forEach((row, i) => {
+    row.querySelector('.ann-item-no').textContent = '#' + (i + 1);
+    row.setAttribute('aria-label', `第 ${i + 1} 条登录页规则`);
+  });
 }
-/* 空值取默认；非正整数返回 null */
-function readTicketUnitField(prefix, kind, def) {
-  const el = ticketUnitInput(prefix, kind);
-  const v = String((el && el.value) || '').trim();
-  if (!v) return def;
-  if (!/^[1-9]\d*$/.test(v)) return null;
-  const n = Number(v);
-  return Number.isSafeInteger(n) && n <= 2147483647 ? n : null;
-}
-function readTicketUnitRule(rule) {
-  const unit = readTicketUnitField(rule.prefix, 'ticket_tokens', rule.unit);
-  const hard = readTicketUnitField(rule.prefix, 'hard_max', rule.hard);
-  let error = '';
-  if (unit === null || unit < TICKET_UNIT_MIN || unit > rule.unitMax) {
-    error = `${rule.label} 单票当量须为 ${TICKET_UNIT_MIN.toLocaleString()} ~ ${rule.unitMax.toLocaleString()} 的整数`;
-  } else if (hard === null) {
-    error = `${rule.label} 输入硬上限须为正整数`;
-  } else if (unit >= hard) {
-    error = `${rule.label} 单票当量须小于输入硬上限`;
+function appendGateRule(rule) {
+  if (gateRulesList.childElementCount >= GATE_RULE_MAX) return;
+  const row = document.createElement('div');
+  row.className = 'ann-item';
+  row.setAttribute('role', 'group');
+  row.innerHTML = `<div class="ann-item-head">
+    <span class="ann-item-no tnum"></span>
+    <button type="button" role="switch" class="g-switch" aria-label="启用规则"></button>
+    <span class="muted ann-item-state"></span>
+    <select aria-label="规则图标" style="width:auto;flex:1;min-width:5em;">
+      ${Object.entries(GATE_RULE_ICONS).map(([key, name]) => `<option value="${key}">${name}</option>`).join('')}
+    </select>
+    <button type="button" class="btn btn-ghost btn-sm" data-gate-remove>删除</button>
+  </div>
+  <textarea class="ann-text" rows="2" maxlength="80" required placeholder="规则文案（1 至 80 字）" aria-label="规则文案"></textarea>`;
+  const toggle = row.querySelector('[role="switch"]');
+  const text = row.querySelector('textarea');
+  row.querySelector('select').value = rule.icon;
+  text.value = rule.text;
+  function setEnabled(enabled) {
+    toggle.setAttribute('aria-checked', String(enabled));
+    row.classList.toggle('is-off', !enabled);
+    row.querySelector('.ann-item-state').textContent = enabled ? '启用' : '停用';
   }
-  return { unit, hard, error };
+  setEnabled(rule.enabled);
+  toggle.onclick = () => setEnabled(toggle.getAttribute('aria-checked') !== 'true');
+  row.querySelector('[data-gate-remove]').onclick = () => {
+    row.remove();
+    syncGateRuleCount();
+  };
+  gateRulesList.appendChild(row);
+  syncGateRuleCount();
+  return text;
 }
-function syncTicketUnitUi() {
-  const box = document.getElementById('ticketUnitLadder');
-  if (!box) return;
-  box.innerHTML = TICKET_UNIT_RULES.map(rule => {
-    const r = readTicketUnitRule(rule);
-    const el = ticketUnitInput(rule.prefix, 'ticket_tokens');
-    if (el) el.setAttribute('aria-invalid', r.error ? 'true' : 'false');
-    if (r.error) return `<div style="color:var(--err);">${escAttr(r.error)}</div>`;
-    const step = n => (r.unit * n).toLocaleString();
-    return `<div>${escAttr(rule.label)} 核销：总量 &le; ${step(1)} 扣 1 票 · &le; ${step(2)} 扣 2 票 · &le; ${step(3)} 扣 3 票，依此类推</div>`;
-  }).join('');
+function renderGateRules(raw) {
+  const rules = typeof raw === 'string' ? JSON.parse(raw) : (raw ?? DEFAULT_GATE_RULES);
+  if (!Array.isArray(rules) || rules.length > GATE_RULE_MAX ||
+      rules.some(r => !r || typeof r.text !== 'string' || typeof r.enabled !== 'boolean' ||
+        !Object.hasOwn(GATE_RULE_ICONS, r.icon))) {
+    throw new Error('登录页规则格式无效');
+  }
+  gateRulesList.replaceChildren();
+  rules.forEach(appendGateRule);
+  syncGateRuleCount();
 }
+gateRuleAdd.onclick = () => appendGateRule({ icon: 'shield', text: '', enabled: true })?.focus();
+document.getElementById('gateRuleResetBtn').onclick = () => renderGateRules(DEFAULT_GATE_RULES);
+function readGateRules() {
+  return Array.from(gateRulesList.children, (row, i) => {
+    const text = row.querySelector('textarea');
+    const icon = row.querySelector('select').value;
+    if (!Object.hasOwn(GATE_RULE_ICONS, icon)) throw new Error(`请选择第 ${i + 1} 条规则的图标`);
+    if (!text.value.trim() || Array.from(text.value).length > 80) {
+      text.focus();
+      throw new Error(`第 ${i + 1} 条登录页规则须为 1 至 80 字`);
+    }
+    return { icon, text: text.value.trim(), enabled: row.querySelector('[role="switch"]').getAttribute('aria-checked') === 'true' };
+  });
+}
+
 const ANN_MAX_ITEMS = 12;
 const ANN_MAX_TEXT = 500;
 const ANN_MAX_TAGLINE = 120;
@@ -656,6 +808,7 @@ let ANN_ITEMS = [];
 let ANN_LEGACY_SEEDED = false;
 let ANN_PICK_IDX = -1;
 let SETTINGS_LOADED = false;
+let SETTINGS_LOAD_SEQ = 0;
 /* 自动持久化：单飞锁 + 合并重放；ANN_EDIT_VER 为本地编辑版本戳，用于判断请求在途期间是否有新改动 */
 const ANN_PERSIST = { busy: false, pending: null, waiters: [] };
 let ANN_EDIT_VER = 0;
@@ -977,23 +1130,22 @@ function toggleMaintClosedSwitch() {
   syncMaintSwitchUi();
 }
 async function loadSettingsTab() {
+  const seq = ++SETTINGS_LOAD_SEQ;
   SETTINGS_LOADED = false;
   try {
     const [s, a] = await Promise.all([
       api('/__zy/admin/settings'),
       api('/__zy/admin/announcements'),
     ]);
+    if (seq !== SETTINGS_LOAD_SEQ) return;
     for (const k of SETTINGS_KEYS) {
+      if (k === 'gate_rules_json') {
+        renderGateRules(s[k]);
+        continue;
+      }
       const el = document.getElementById('set_' + k);
       if (el && s[k] !== undefined) el.value = s[k];
     }
-    TICKET_UNIT_RULES.forEach(rule => {
-      [['ticket_tokens', rule.unit], ['hard_max', rule.hard]].forEach(([kind, def]) => {
-        const el = ticketUnitInput(rule.prefix, kind);
-        if (el && !String(el.value || '').trim()) el.value = String(def);
-      });
-    });
-    syncTicketUnitUi();
     const msgEl = document.getElementById('set_site_maintenance_message');
     if (msgEl && !String(msgEl.value || '').trim()) msgEl.value = DEFAULT_MAINT_MSG;
     const tag = document.getElementById('set_site_tagline');
@@ -1006,22 +1158,22 @@ async function loadSettingsTab() {
     renderAnnouncementsEditor();
     syncMaintSwitchUi();
     SETTINGS_LOADED = true;
-  } catch (e) { toast(e.message); }
+  } catch (e) { if (seq === SETTINGS_LOAD_SEQ) toast(e.message); }
 }
 async function saveSettings() {
   if (!SETTINGS_LOADED) { toast('站点设置尚未加载成功，请先刷新后再保存'); return; }
-  for (const rule of TICKET_UNIT_RULES) {
-    const r = readTicketUnitRule(rule);
-    if (r.error) { syncTicketUnitUi(); toast(r.error); return; }
-    [['ticket_tokens', r.unit], ['hard_max', r.hard]].forEach(([kind, val]) => {
-      const el = ticketUnitInput(rule.prefix, kind);
-      if (el) el.value = String(val);
-    });
-  }
-  syncTicketUnitUi();
   const payload = {};
   for (const k of SETTINGS_KEYS) {
+    if (k === 'gate_rules_json') {
+      try { payload[k] = JSON.stringify(readGateRules()); }
+      catch (e) { return toast(e.message); }
+      continue;
+    }
     const el = document.getElementById('set_' + k);
+    if (k.startsWith('gate_') && el && el.maxLength > 0 && Array.from(el.value).length > el.maxLength) {
+      el.focus();
+      return toast(`${el.labels[0].textContent}最多 ${el.maxLength} 字`);
+    }
     if (el) payload[k] = el.value;
   }
   /* 须在公告持久化之前读取：persistAnnouncementsNow 成功后会重置 ANN_LEGACY_SEEDED */

@@ -254,12 +254,21 @@ def _log_item(ts: float, model: str, status: int = 200, tokens: int = 0) -> dict
     }
 
 
+def _stamp_last_log(ts: float) -> None:
+    with log_store._database() as conn:
+        row = conn.execute("SELECT id, payload FROM access_logs ORDER BY id DESC LIMIT 1").fetchone()
+        if row:
+            payload = json.loads(row[1])
+            payload["ts"] = ts
+            conn.execute("UPDATE access_logs SET ts=?, payload=? WHERE id=?", (ts, json.dumps(payload), row[0]))
+
+
 class TestLogRetention(unittest.TestCase):
     def setUp(self):
-        log_store.reset_for_test()
+        log_store.clear()
 
     def tearDown(self):
-        log_store.reset_for_test()
+        log_store.clear()
 
     def test_retention_cutoff_uses_16_boundary(self):
         before = datetime(2026, 5, 10, 10, 0, 0).timestamp()
@@ -275,17 +284,14 @@ class TestLogRetention(unittest.TestCase):
 
     def test_keeps_seven_cycles_and_drops_older(self):
         cutoff = log_store.retention_cutoff_ts()
-        # deque 新→旧：cutoff+1 在保留期内，cutoff-1 属于第 8 个更早周期
-        log_store._LOGS.appendleft(_log_item(cutoff - 1, "drop"))
-        log_store._LOGS.appendleft(_log_item(cutoff + 1, "keep"))
+        log_store.append(_log_item(cutoff - 1, "drop"))
+        log_store.append(_log_item(cutoff + 1, "keep"))
         self.assertEqual([r["model"] for r in log_store.query()], ["keep"])
         self.assertEqual(log_store.stats()["total"], 1)
 
     def test_record_prunes_expired_on_write(self):
         cutoff = log_store.retention_cutoff_ts()
-        log_store.record(key_id="kid-1", key_name="A", model="stale",
-                         status=200, duration_ms=1.0)
-        log_store._LOGS[0]["ts"] = cutoff - 10
+        log_store.append(_log_item(cutoff - 10, "stale"))
         log_store.record(key_id="kid-1", key_name="A", model="fresh",
                          status=200, duration_ms=1.0)
         self.assertEqual([r["model"] for r in log_store.query()], ["fresh"])
@@ -295,14 +301,6 @@ class TestLogRetention(unittest.TestCase):
             key_id="kid-a", key_name="A", model="m1", status=200, duration_ms=1.0,
             usage={"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3},
         )
-        log_store.save(force=True)
-        self.assertTrue(log_store.LOG_FILE.is_file())
-        data = json.loads(log_store.LOG_FILE.read_text(encoding="utf-8"))
-        self.assertEqual(len(data["logs"]), 1)
-        self.assertEqual(data["logs"][0]["key_id"], "kid-a")
-
-        log_store.reset_for_test()
-        self.assertEqual(log_store.query(), [])
         self.assertEqual(log_store.load(), 1)
         row = log_store.query()[0]
         self.assertEqual(row["model"], "m1")
@@ -310,14 +308,8 @@ class TestLogRetention(unittest.TestCase):
 
     def test_load_drops_expired_entries(self):
         cutoff = log_store.retention_cutoff_ts()
-        log_store.LOG_FILE.write_text(
-            json.dumps({"logs": [
-                {"ts": cutoff + 5, "key_id": "k", "model": "keep"},
-                {"ts": cutoff - 5, "key_id": "k", "model": "drop"},
-            ]}),
-            encoding="utf-8",
-        )
-        log_store.reset_for_test()
+        log_store.append(_log_item(cutoff + 5, "keep"))
+        log_store.append(_log_item(cutoff - 5, "drop"))
         self.assertEqual(log_store.load(), 1)
         self.assertEqual(log_store.query()[0]["model"], "keep")
 
@@ -371,7 +363,7 @@ class TestLogStore(unittest.TestCase):
 
     def _stamp(self, ts: float) -> None:
         """把刚写入的那条日志的时间改掉，构造确定的周期边界。"""
-        log_store._LOGS[0]["ts"] = ts
+        _stamp_last_log(ts)
 
     def test_range_filter_applies_to_query_stats_and_models(self):
         now = time.time()
@@ -542,14 +534,15 @@ class TestGatewayApi(unittest.TestCase):
         self.key = _admin_key(self, "test-friend")
         self.consumed: list[str] = []
         store = gateway.zy_db.get_store()
-        commit = store.commit_quota_slot
+        self._orig_finish = store.peer.finish_request
+        orig_finish = self._orig_finish
 
-        def record_commit(reservation):
-            result = commit(reservation)
-            self.consumed.append(reservation.model)
-            return result
+        async def record_finish(res, commit, *args, **kwargs):
+            if commit and not kwargs.get("record_error", False) and res is not None:
+                self.consumed.append(res.model)
+            return await orig_finish(res, commit, *args, **kwargs)
 
-        store.commit_quota_slot = record_commit
+        store.peer.finish_request = record_finish
         gateway._ADMIN_SESSIONS["ut-session"] = time.time() + 3600
         # 直接塞一个会话 cookie，绕过密码登录
         self.client.cookies.set("gw_admin", "ut-session", domain="admin.example.com")
@@ -558,6 +551,8 @@ class TestGatewayApi(unittest.TestCase):
         gateway._client = self._orig_client
         gateway.GRACE = self._orig_grace
         gateway._token_index_cached = self._orig_index
+        store = gateway.zy_db.get_store()
+        store.peer.finish_request = self._orig_finish
         gateway._ADMIN_SESSIONS.pop("ut-session", None)
 
     def _post_chat(self, stream: bool, **extra):
@@ -569,12 +564,7 @@ class TestGatewayApi(unittest.TestCase):
 
     def test_logs_page_has_token_columns(self):
         r = self.client.get("/logs")
-        self.assertEqual(r.status_code, 200)
-        html = r.text
-        for needle in ("<th>输入</th>", "<th>输出</th>", "<th>总Token</th>", 'colspan="10"'):
-            self.assertIn(needle, html)
-        for needle in ("输入 Token", "输出 Token", "总 Token", "prompt_tokens", "toLocaleString"):
-            self.assertIn(needle, html)
+        self.assertEqual(r.status_code, 404)
 
     def test_logs_api_exposes_token_fields(self):
         log_store.record(
@@ -597,7 +587,7 @@ class TestGatewayApi(unittest.TestCase):
                 key_id="kid-1", key_name="朋友A", model=model, status=200, duration_ms=1.0,
                 usage={"prompt_tokens": tokens, "completion_tokens": 1, "total_tokens": tokens + 1},
             )
-            log_store._LOGS[0]["ts"] = ts
+            _stamp_last_log(ts)
 
         body = self.client.get(
             f"/__gateway/logs?start_ts={mid - 50}&end_ts={mid + 50}"
@@ -625,7 +615,7 @@ class TestGatewayApi(unittest.TestCase):
                 usage={"prompt_tokens": tokens, "completion_tokens": 0,
                        "total_tokens": tokens},
             )
-            log_store._LOGS[0]["ts"] = now - 100 + i
+            _stamp_last_log(now - 100 + i)
 
         body = self.client.get("/__gateway/logs?model=m1").json()
         self.assertEqual(body["stats"]["total"], 2)
@@ -677,13 +667,8 @@ class TestGatewayApi(unittest.TestCase):
                 os.environ["GATEWAY_NEWAPI_DB"] = old
 
     def test_logs_page_has_cycle_controls(self):
-        html = self.client.get("/logs").text
-        for needle in ("当前周期", "上一周期", "下一周期", "全部记录", "cycleLabel", "16:00"):
-            self.assertIn(needle, html)
-        self.assertIn("持久保留最近 7 个 16:00 周期", html)
-        self.assertNotIn("网关重启后清空", html)
-        self.assertIn("start_ts=", html)
-        self.assertIn("end_ts=", html)
+        r = self.client.get("/logs")
+        self.assertEqual(r.status_code, 404)
 
     def test_nonstream_request_records_usage(self):
         gateway._client = _FakeClient(
@@ -875,21 +860,13 @@ class TestGatewayApi(unittest.TestCase):
 
 
 class TestQuickTunnel(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.admin = TestClient(gateway.app, base_url=ADMIN_HOST)
-        cls.admin.__enter__()
-        cls.quick = TestClient(gateway.app, base_url="http://new-abc.trycloudflare.com")
-        cls.quick.__enter__()
-        cls.old = TestClient(gateway.app, base_url="http://old-xyz.trycloudflare.com")
-        cls.old.__enter__()
-
-    @classmethod
-    def tearDownClass(cls):
-        for client in (cls.admin, cls.quick, cls.old):
-            client.__exit__(None, None, None)
-
     def setUp(self):
+        # 三个域名共用同一应用，避免重复启动时争用 gateway.lock。
+        self.admin = TestClient(gateway.app, base_url=ADMIN_HOST)
+        self.quick = TestClient(gateway.app, base_url="http://new-abc.trycloudflare.com")
+        self.old = TestClient(gateway.app, base_url="http://old-xyz.trycloudflare.com")
+        for client in (self.admin, self.quick, self.old):
+            self.addCleanup(client.close)
         self._orig_url_file = gateway.QUICK_URL_FILE
         self._orig_client = gateway._client
         self._orig_index = gateway._token_index_cached
@@ -925,7 +902,7 @@ class TestQuickTunnel(unittest.TestCase):
         root = self.quick.get("/")
         self.assertEqual(root.status_code, 200)
         self.assertEqual(root.content, self.quick.get("/portal").content)
-        for path in ("/admin", "/admin-legacy", "/console", "/console/log", "/login", "/logs",
+        for path in ("/admin", "/admin/zy", "/admin-legacy", "/console", "/console/log", "/login", "/logs",
                      "/quota", "/slug", "/__gateway/logs"):
             r = self.quick.get(path)
             self.assertEqual(r.status_code, 404, path)
@@ -948,16 +925,15 @@ class TestQuickTunnel(unittest.TestCase):
         self.assertEqual(body["url"], "https://new-abc.trycloudflare.com")
         self.assertEqual(body["api_url"], "https://new-abc.trycloudflare.com/v1")
 
-    def test_slug_page_points_to_quick_url(self):
-        html = self.admin.get("/slug").text
-        self.assertIn("/__gateway/quick-url", html)
-        self.assertIn("/__gateway/quick-url/rotate", html)
-        self.assertIn("换一个临时域名", html)
-        self.assertIn("当前给朋友用的地址（临时域名·不含原域名）", html)
-        self.assertIn("https://admin.example.com", html)
-        # 朋友地址不再由固定域名拼出来
-        self.assertNotIn("'.' + domain", html)
-        self.assertNotIn("'https://' + s", html)
+    def test_admin_quick_url_excludes_private_portal(self):
+        info = self.admin.get("/__gateway/access-info").json()
+        self.assertTrue(info["success"])
+        self.assertTrue(info["admin_urls"])
+        self.assertEqual(info["quick_portal_url"], info["quick_url"] + info["portal_path"])
+        response = self.admin.get("/__gateway/quick-url")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["url"], info["quick_url"])
+        self.assertNotIn(info["portal_path"], response.text)
 
 
 # ------------------------------------------------------------------ /admin 原生控制台
@@ -982,7 +958,9 @@ class TestNativeAdminUi(unittest.TestCase):
             self.assertEqual(ok.status_code, 200)
             self.assertIn("/__zy/admin/accounts", ok.text)
             self.assertNotIn("/__zy/admin/upstreams", ok.text)
-            self.assertIn("Egg Relay", client.get(f"{ADMIN_HOST}/admin-legacy").text)
+            console = client.get(f"{ADMIN_HOST}/admin/zy")
+            self.assertEqual(console.status_code, 200)
+            self.assertIn("/__zy/admin/accounts", console.text)
         finally:
             gateway._ADMIN_SESSIONS.pop("adm-native", None)
 
@@ -1220,8 +1198,7 @@ class TestDeletedKeysFiltered(unittest.TestCase):
             self.assertEqual(gateway._client.request_count, 5)
 
             my_page = client.get("/my")
-            self.assertEqual(my_page.status_code, 200)
-            self.assertIn("我的 API 额度查询", my_page.text)
+            self.assertEqual(my_page.status_code, 404)
             my_bad = client.post("/__gateway/my-quota", json={"key": "sk-invalid"})
             self.assertEqual(my_bad.status_code, 401)
             # The standalone quota page still verifies legacy tokens.
@@ -1298,17 +1275,6 @@ class TestOpenSourceOutOfBox(unittest.TestCase):
             gateway.CLOUDFLARED_EXE = orig_exe
             gateway._ADMIN_SESSIONS.pop("ut-oss", None)
 
-    def test_admin_ui_has_quick_tunnel_controls_and_clean_text(self):
-        gateway._ADMIN_SESSIONS["ut-oss2"] = time.time() + 3600
-        try:
-            client = TestClient(gateway.app, base_url=ADMIN_HOST)
-            client.cookies.set("gw_admin", "ut-oss2", domain="admin.example.com")
-            html = client.get("/admin-legacy").text
-            self.assertIn("btn-quick-rotate", html)
-            self.assertNotIn("New API 会话已过期", html)
-        finally:
-            gateway._ADMIN_SESSIONS.pop("ut-oss2", None)
-
     def test_upstream_headers_override_client_auth_headers(self):
         orig = gateway.UPSTREAM_API_KEY
         gateway.UPSTREAM_API_KEY = "sk-internal-test"
@@ -1346,70 +1312,48 @@ class TestOpenSourceOutOfBox(unittest.TestCase):
             gateway.QUICK_ALLOW_ADMIN = orig_quick
             gateway.QUICK_URL_FILE = orig_url_file
 
-    def test_upstream_console_proxy_security_and_html_rewrite(self):
-        # 1. HTML rewrite adds __AISTUDIO_BASE__ and prefixes /assets/ & /static/
-        raw = b'<html><head><script src="/assets/app.js"></script><link href="/static/a.css"></head></html>'
-        rewritten = gateway._rewrite_upstream_html(raw).decode("utf-8")
-        self.assertIn("window.__AISTUDIO_BASE__='/upstream'", rewritten)
-        self.assertIn('src="/upstream/assets/app.js"', rewritten)
-        self.assertIn('href="/upstream/static/a.css"', rewritten)
+    def test_removed_console_paths_never_reach_engine(self):
+        from unittest import mock
 
-        # 2. Unauthenticated request even from 127.0.0.1 cannot access /upstream/
-        local_client = TestClient(gateway.app, base_url="http://127.0.0.1:3001")
-        r_unauth_html = local_client.get(
-            "/upstream/",
-            headers={"Accept": "text/html"},
-            follow_redirects=False,
-        )
-        self.assertEqual(r_unauth_html.status_code, 302)
-        r_unauth_api = local_client.get("/upstream/stats")
-        self.assertEqual(r_unauth_api.status_code, 401)
+        local = TestClient(gateway.app, base_url="http://127.0.0.1:3001")
+        friend = TestClient(gateway.app, base_url="https://friend.example.com")
+        admin = TestClient(gateway.app, base_url=ADMIN_HOST)
+        admin.cookies.set("gw_admin", "ut-up", domain="admin.example.com")
+        with (
+            mock.patch.dict(gateway._ADMIN_SESSIONS, {"ut-up": time.time() + 3600}),
+            mock.patch.object(gateway, "_client", new_callable=mock.AsyncMock) as engine,
+        ):
+            for client in (local, friend, admin):
+                for path in ("/upstream", "/upstream/", "/upstream/stats", "/assets/app.js"):
+                    with self.subTest(host=client.base_url.host, path=path):
+                        response = client.get(path, headers={"Accept": "text/html"}, follow_redirects=False)
+                        self.assertEqual(response.status_code, 404)
+                        self.assertTrue(response.headers["content-type"].startswith("application/json"))
+            self.assertEqual(admin.head("/upstream", follow_redirects=False).status_code, 404)
+            self.assertEqual(admin.post("/upstream/api/accounts", follow_redirects=False).status_code, 404)
+            self.assertEqual(engine.mock_calls, [])
 
-        # 3. Friend subdomain cannot access /upstream/
-        friend_client = TestClient(gateway.app, base_url="https://friend.example.com")
-        self.assertEqual(friend_client.get("/upstream/").status_code, 404)
+    def test_admin_upstream_status_still_probes_engine(self):
+        from unittest import mock
 
-        # 4. Authenticated admin gets rewritten HTML & unified admin UI elements
-        orig_client = gateway._client
-        gateway._ADMIN_SESSIONS["ut-up"] = time.time() + 3600
+        import httpx
 
-        class _HtmlClient:
-            async def request(self, method, url, headers=None, content=None, timeout=None):
-                class _Resp:
-                    status_code = 200
-                    headers = {"content-type": "text/html; charset=utf-8", "x-frame-options": "DENY"}
-                    content = b'<!doctype html><html><head><script src="/assets/idx.js"></script></head><body>ok</body></html>'
-                return _Resp()
+        admin = TestClient(gateway.app, base_url=ADMIN_HOST)
+        self.assertEqual(admin.get("/__gateway/upstream/status", follow_redirects=False).status_code, 401)
+        admin.cookies.set("gw_admin", "ut-status", domain="admin.example.com")
+        with (
+            mock.patch.dict(gateway._ADMIN_SESSIONS, {"ut-status": time.time() + 3600}),
+            mock.patch.object(gateway, "_client", new_callable=mock.AsyncMock) as engine,
+        ):
+            engine.get.return_value = httpx.Response(200, json={"status": "ok"})
+            response = admin.get("/__gateway/upstream/status")
+            self.assertEqual(response.status_code, 200)
+            self.assertTrue(response.json()["reachable"])
+            self.assertIn(f"{gateway.UPSTREAM}/health", [call.args[0] for call in engine.get.await_args_list])
 
-            async def get(self, url, headers=None, timeout=None):
-                return await self.request("GET", url, headers=headers, timeout=timeout)
-
-        gateway._client = _HtmlClient()
-        try:
-            adm = TestClient(gateway.app, base_url=ADMIN_HOST)
-            adm.cookies.set("gw_admin", "ut-up", domain="admin.example.com")
-            resp = adm.get("/upstream/", headers={"Accept": "text/html"})
-            self.assertEqual(resp.status_code, 200)
-            self.assertIn("window.__AISTUDIO_BASE__='/upstream'", resp.text)
-            self.assertIn("/upstream/assets/idx.js", resp.text)
-            self.assertNotIn("x-frame-options", {k.lower() for k in resp.headers.keys()})
-
-            ui_html = adm.get("/admin-legacy").text
-            self.assertIn('data-tab="upstream"', ui_html)
-            self.assertIn("admin-access-box", ui_html)
-            self.assertIn("ov-upstream-box", ui_html)
-
-            info = adm.get("/__gateway/access-info").json()
-            self.assertTrue(info["success"])
-            self.assertTrue(len(info["admin_urls"]) >= 1)
-        finally:
-            gateway._client = orig_client
-            gateway._ADMIN_SESSIONS.pop("ut-up", None)
-
-    def test_quick_tunnel_private_portal_access_and_upstream_cookie(self):
+    def test_quick_tunnel_private_portal_access_and_admin_cookie(self):
         orig_quick = gateway.QUICK_ALLOW_ADMIN
         orig_url_file = gateway.QUICK_URL_FILE
-        orig_client = gateway._client
         orig_suffix = gateway.DOMAIN_SUFFIX
         orig_portal_env = os.environ.get("GATEWAY_ADMIN_PORTAL_TOKEN")
         gateway.QUICK_ALLOW_ADMIN = False
@@ -1418,24 +1362,12 @@ class TestOpenSourceOutOfBox(unittest.TestCase):
         gateway.QUICK_URL_FILE.write_text("https://new-abc.trycloudflare.com\n", encoding="utf-8")
         os.environ["GATEWAY_ADMIN_PORTAL_TOKEN"] = "cafe0123deadbeef"
 
-        class _HtmlClient:
-            async def request(self, method, url, headers=None, content=None, timeout=None):
-                class _Resp:
-                    status_code = 200
-                    headers = {"content-type": "text/html; charset=utf-8"}
-                    content = b"<!doctype html><html><head></head><body>ok</body></html>"
-                return _Resp()
-
-            async def get(self, url, headers=None, timeout=None):
-                return await self.request("GET", url, headers=headers, timeout=timeout)
-
-        gateway._client = _HtmlClient()
         try:
             portal_token = gateway._admin_portal_token()
             self.assertEqual(portal_token, "cafe0123deadbeef")
 
             quick_client = TestClient(gateway.app, base_url="https://new-abc.trycloudflare.com")
-            # 1. 未认证朋友访问普通登录/后台/反代管理或错误私密口令一律 404
+            # 1. 未认证朋友访问普通登录/后台或错误私密口令一律 404
             self.assertEqual(quick_client.get("/login").status_code, 404)
             self.assertEqual(quick_client.get("/admin", follow_redirects=False).status_code, 404)
             self.assertEqual(quick_client.get("/upstream/", follow_redirects=False).status_code, 404)
@@ -1454,7 +1386,7 @@ class TestOpenSourceOutOfBox(unittest.TestCase):
             self.assertIn("/__gateway/login", r_portal.text)
             self.assertEqual(quick_client.get(f"/portal-{portal_token}/login").status_code, 200)
 
-            # 3. 通过私密入口提交密码登录后签发 gw_admin cookie，即可无缝访问 /admin 与 /upstream/
+            # 3. 通过私密入口提交密码登录后签发 gw_admin cookie，可访问 /admin，已移除的路径仍返回 404
             r_login = quick_client.post(
                 "/__gateway/login",
                 json={"password": gateway._admin_password(), "portal": portal_token},
@@ -1466,8 +1398,8 @@ class TestOpenSourceOutOfBox(unittest.TestCase):
 
             self.assertEqual(quick_client.get("/admin").status_code, 200)
             self.assertEqual(
-                quick_client.get("/upstream/", headers={"Accept": "text/html"}).status_code,
-                200,
+                quick_client.get("/upstream/", headers={"Accept": "text/html"}, follow_redirects=False).status_code,
+                404,
             )
             info = quick_client.get("/__gateway/access-info").json()
             self.assertEqual(info["portal_path"], f"/portal-{portal_token}")
@@ -1484,7 +1416,6 @@ class TestOpenSourceOutOfBox(unittest.TestCase):
         finally:
             gateway.QUICK_ALLOW_ADMIN = orig_quick
             gateway.QUICK_URL_FILE = orig_url_file
-            gateway._client = orig_client
             gateway.DOMAIN_SUFFIX = orig_suffix
             if orig_portal_env is None:
                 os.environ.pop("GATEWAY_ADMIN_PORTAL_TOKEN", None)
@@ -1555,7 +1486,6 @@ class TestOpenSourceOutOfBox(unittest.TestCase):
                 body["portal_url"],
                 "https://new-xyz.trycloudflare.com/portal-1122334455667788",
             )
-            self.assertIn("d.portal_url", gateway.admin_ui.ADMIN_HTML)
 
             # 2. _rotate_quick_tunnel(delay_stop=5.0) 先启动新进程、延后杀旧进程；失败时保留旧进程
             old_proc = mock.MagicMock(pid=101)
@@ -1618,23 +1548,10 @@ class TestOpenSourceOutOfBox(unittest.TestCase):
 
     def test_portal_login_and_cookie_work_on_preview_domain_even_with_custom_domain_suffix(self):
         orig_suffix = gateway.DOMAIN_SUFFIX
-        orig_client = gateway._client
         orig_portal_env = os.environ.get("GATEWAY_ADMIN_PORTAL_TOKEN")
         gateway.DOMAIN_SUFFIX = ".custom.dev"
         os.environ["GATEWAY_ADMIN_PORTAL_TOKEN"] = "feedface87654321"
 
-        class _HtmlClient:
-            async def request(self, method, url, headers=None, content=None, timeout=None):
-                class _Resp:
-                    status_code = 200
-                    headers = {"content-type": "text/html; charset=utf-8"}
-                    content = b"<!doctype html><html><head></head><body>ok</body></html>"
-                return _Resp()
-
-            async def get(self, url, headers=None, timeout=None):
-                return await self.request("GET", url, headers=headers, timeout=timeout)
-
-        gateway._client = _HtmlClient()
         try:
             # 1. 朋友子域名即使带私密口令或有效 cookie 仍一律 404
             friend = TestClient(gateway.app, base_url="https://friend.custom.dev")
@@ -1662,13 +1579,13 @@ class TestOpenSourceOutOfBox(unittest.TestCase):
             self.assertEqual(
                 preview.get(
                     "/upstream/",
+                    follow_redirects=False,
                     headers={"cf-connecting-ip": "1.2.3.4", "Accept": "text/html"},
                 ).status_code,
-                200,
+                404,
             )
         finally:
             gateway.DOMAIN_SUFFIX = orig_suffix
-            gateway._client = orig_client
             if orig_portal_env is None:
                 os.environ.pop("GATEWAY_ADMIN_PORTAL_TOKEN", None)
             else:

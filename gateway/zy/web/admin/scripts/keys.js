@@ -295,10 +295,20 @@ function setDuState(st) {
   loadKeysTab();
 }
 function onDuRoleChange(v) {
-  DU_STATE.role = String(v || '');
+  DU_STATE.role = String(v || '').trim();
+  duClearRoleResults('正在加载身份组成员…');
+  loadKeysTab();
+}
+function duClearRoleResults(message) {
   DU_STATE.page = 1;
   duSelectedIds.clear();
-  loadKeysTab();
+  DU_USERS.clear();
+  DU_LAST = null;
+  renderDuStateSeg({});
+  renderDuPagination(null, 0);
+  document.getElementById('dcUsersTable').innerHTML =
+    `<tbody><tr><td colspan="4" class="muted">${duEsc(message)}</td></tr></tbody>`;
+  syncDuSelectionUi();
 }
 const DU_FILTER_OPTS = {
   ticket_filter: ['all', 'active_ticket', 'won_today', 'no_ticket'],
@@ -358,16 +368,25 @@ function renderDuStateSeg(counts) {
     `<button type="button" role="tab" class="${DU_STATE.state === k ? 'active' : ''}" aria-selected="${DU_STATE.state === k}" data-du-state="${k}">${label} <span class="tnum du-seg-cnt">${duNum(c[k])}</span></button>`
   ).join('');
 }
-/* 默认「全部身份组」：role_id 为空即不过滤；原选中的身份组被删除时回退到全部 */
-function renderDuRoleSelect(roles) {
+function duAvailableRoles(roles) {
+  return (Array.isArray(roles) ? roles : []).filter(r => r && r.access !== 'blocked' && String(r.role_id || '').trim());
+}
+function duDefaultRole(list, minRanked) {
+  const match = Number.isInteger(minRanked) && list.find(r => r.priority === minRanked);
+  const role = match || list.find(r => r.access === 'whitelist' || r.access === 'ranked') || list[list.length - 1];
+  return role ? String(role.role_id) : '';
+}
+function renderDuRoleSelect(roles, minRanked) {
+  const list = duAvailableRoles(roles);
+  if (!list.some(r => String(r.role_id) === DU_STATE.role)) {
+    DU_STATE.role = duDefaultRole(list, minRanked);
+    DU_STATE.page = 1;
+    duSelectedIds.clear();
+  }
   const sel = document.getElementById('duRoleSel');
   if (!sel) return;
-  const list = (Array.isArray(roles) ? roles : []).filter(r => r && r.access !== 'blocked' && (r.role_id || r.id));
-  sel.innerHTML = '<option value="">全部身份组</option>' + list.map(r => {
-    const id = String(r.role_id || r.id);
-    return `<option value="${duEsc(id)}">${duEsc(r.name || id)}</option>`;
-  }).join('');
-  if (!list.some(r => String(r.role_id || r.id) === DU_STATE.role)) DU_STATE.role = '';
+  sel.disabled = !list.length;
+  sel.innerHTML = list.map(r => `<option value="${duEsc(r.role_id)}">${duEsc(r.name || '未命名身份组')}</option>`).join('');
   sel.value = DU_STATE.role;
 }
 (function bindDuStateSeg() {
@@ -381,38 +400,47 @@ function renderDuRoleSelect(roles) {
 
 async function loadKeysTab() {
   const seq = ++_duLoadSeq;
-  const url = `/__zy/admin/keys-overview?state=${encodeURIComponent(DU_STATE.state)}&role_id=${encodeURIComponent(DU_STATE.role)}` +
-    `&ticket_filter=${encodeURIComponent(DU_STATE.ticket_filter)}&debuff_filter=${encodeURIComponent(DU_STATE.debuff_filter)}` +
-    `&q=${encodeURIComponent(DU_STATE.q)}&page=${DU_STATE.page}&page_size=${DU_PAGE_SIZE}`;
   try {
+    /* 首次只读门禁配置，避免空 role_id 查询全表。最终默认值以 overview 为准。 */
+    let role = DU_STATE.role;
+    if (!role) {
+      const gate = await api('/__zy/admin/primary-roles');
+      if (seq !== _duLoadSeq) return;
+      role = duDefaultRole(duAvailableRoles(gate.roles), gate.min_ranked_priority);
+      if (!role) return renderKeysOverview({ primary_roles: [] });
+      DU_STATE.page = 1;
+    }
+    const url = `/__zy/admin/keys-overview?state=${encodeURIComponent(DU_STATE.state)}&role_id=${encodeURIComponent(role)}` +
+      `&ticket_filter=${encodeURIComponent(DU_STATE.ticket_filter)}&debuff_filter=${encodeURIComponent(DU_STATE.debuff_filter)}` +
+      `&q=${encodeURIComponent(DU_STATE.q)}&page=${DU_STATE.page}&page_size=${DU_PAGE_SIZE}`;
     const d = await api(url);
     if (seq !== _duLoadSeq) return;
-    DU_LAST = d;
-    renderKeysOverview(d);
-  } catch (e) { toast(e.message); }
+    return renderKeysOverview(d, role);
+  } catch (e) {
+    if (seq !== _duLoadSeq) return;
+    if (!DU_LAST) duClearRoleResults('身份组成员加载失败，请刷新重试。');
+    toast(e.message);
+  }
 }
-function renderKeysOverview(d) {
+function renderKeysOverview(d, queriedRole = DU_STATE.role) {
   try {
-    const users = Array.isArray(d.users) ? d.users : (Array.isArray(d.discord_users) ? d.discord_users : (Array.isArray(d.items) ? d.items : []));
+    renderDuRoleSelect(d.primary_roles, d.min_ranked_priority);
+    if (!DU_STATE.role) return duClearRoleResults('暂无可用身份组，请在「身份组门禁」中添加或解除禁入。');
+    if (DU_STATE.role !== queriedRole) {
+      duClearRoleResults('正在加载身份组成员…');
+      return loadKeysTab();
+    }
+    DU_LAST = d;
     /* 服务端已按 state / role / ticket / debuff / q 过滤并分页 */
-    const list = users;
+    const list = [d.users, d.discord_users, d.items].find(Array.isArray) || [];
     const counts = d.counts || {
-      normal: users.filter(u => duStateOf(u) === 'normal').length,
-      risk: users.filter(u => duStateOf(u) === 'risk').length,
-      banned: users.filter(u => duStateOf(u) === 'banned').length,
-      expired: users.filter(u => duStateOf(u) === 'expired').length,
-      all: users.length,
+      normal: list.filter(u => duStateOf(u) === 'normal').length,
+      risk: list.filter(u => duStateOf(u) === 'risk').length,
+      banned: list.filter(u => duStateOf(u) === 'banned').length,
+      expired: list.filter(u => duStateOf(u) === 'expired').length,
+      all: list.length,
     };
     renderDuStateSeg(counts);
-    const prevRole = DU_STATE.role;
-    renderDuRoleSelect(d.primary_roles);
-    /* 原选中的身份组已不存在时回退到全部并重新拉取，保证列表与下拉一致 */
-    if (DU_STATE.role !== prevRole) {
-      DU_STATE.page = 1;
-      duSelectedIds.clear();
-      loadKeysTab();
-      return;
-    }
     renderDuPagination(d.pagination, list.length);
     const tf = document.getElementById('duTicketFilter');
     if (tf) tf.value = DU_STATE.ticket_filter;
@@ -608,7 +636,10 @@ async function confirmBan() {
   if (!ids.length || DU_BUSY) return;
   const targets = duTargetsOf(ids);
   if (!targets.length) { toast('选中的成员缺少有效目标标识，无法提交封禁'); return; }
-  const reason = String((document.getElementById('banReasonInput') || {}).value || '').trim();
+  const reasonInput = document.getElementById('banReasonInput');
+  const reason = String((reasonInput || {}).value || '').trim();
+  if (reasonInput) reasonInput.value = '';
+  banSyncPills();
   const body = { discord_ids: targets, targets, action: 'ban' };
   if (reason) body.ban_reason = reason;
   const btn = document.getElementById('banConfirmBtn');
@@ -633,14 +664,26 @@ async function confirmBan() {
 
 /* ---------- 身份组门禁（四态准入 + 最低等级线 + 预览 / 实时复核移出） ---------- */
 let PR_ROLES = [];
-/* 最低准入等级线：null 表示不启用；数值越小等级越高，优先级 <= 该值的等级阶梯组放行 */
+/* 快照为 null 表示开关关闭。草稿按 ID 选组，接口只保存等级线的优先级。 */
+let PR_PRE_ACCESS = null;
+const PR_MANUAL_COSMETIC = new Set();
+let PR_RANKED_ID = '';
 let PR_MIN_RANKED = null;
+let PR_VERSION = null;
 let PR_REQUIRE_GATE = false;
 let PR_BUSY = false;
 const PR_ACCESS = [['ranked', '等级阶梯'], ['whitelist', '特许白名单'], ['cosmetic', '仅展示装饰'], ['blocked', '禁入黑名单']];
+/* 空值、小数与科学计数一律视为无效（NaN），绝不当作 0，否则会被静默提权为最高等级 */
+function prParsePrio(raw) {
+  const s = String(raw == null ? '' : raw).trim();
+  if (!/^-?\d+$/.test(s)) return NaN;
+  const n = Number(s);
+  return Number.isSafeInteger(n) ? n : NaN;
+}
 function prRowHtml(r, i, all) {
   const acc = PR_ACCESS.some(([k]) => k === r.access) ? r.access : 'cosmetic';
   const last = (all ? all.length : PR_ROLES.length) - 1;
+  const prio = r.priority_raw !== undefined ? r.priority_raw : (Number.isSafeInteger(r.priority) ? String(r.priority) : String(i + 1));
   /* 两行 × 4 列：[上移 名称 RoleID 删除] / [下移 准入 优先级 删除]，删除按钮跨两行 */
   return `<div class="pr-row" data-pr-index="${i}" data-access="${acc}">
     <button type="button" class="btn btn-ghost btn-sm pr-move pr-move-up" data-pr-move="up" data-pr-index="${i}" aria-label="上移"${i === 0 ? ' disabled' : ''}>↑</button>
@@ -649,14 +692,15 @@ function prRowHtml(r, i, all) {
     <button type="button" class="btn btn-ghost btn-sm pr-del" data-pr-remove="${i}" aria-label="删除" title="删除"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
     <button type="button" class="btn btn-ghost btn-sm pr-move pr-move-down" data-pr-move="down" data-pr-index="${i}" aria-label="下移"${i === last ? ' disabled' : ''}>↓</button>
     <select class="pr-access" aria-label="准入类型">${PR_ACCESS.map(([k, l]) => `<option value="${k}"${k === acc ? ' selected' : ''}>${l}</option>`).join('')}</select>
-    <input class="pr-prio tnum" type="number" step="1" placeholder="优先级" value="${duEsc(r.priority ?? i + 1)}" aria-label="优先级" />
+    <input class="pr-prio tnum" type="number" step="1" placeholder="优先级" value="${duEsc(prio)}" aria-label="优先级" />
   </div>`;
 }
 function prCollect() {
   return [...document.querySelectorAll('#prRolesList .pr-row')].map(row => ({
     role_id: String(row.querySelector('.pr-id').value || '').trim(),
     name: String(row.querySelector('.pr-name').value || '').trim(),
-    priority: Number(row.querySelector('.pr-prio').value || 0),
+    priority_raw: String(row.querySelector('.pr-prio').value ?? '').trim(),
+    priority: prParsePrio(row.querySelector('.pr-prio').value),
     access: row.querySelector('.pr-access').value || 'cosmetic',
   }));
 }
@@ -666,28 +710,96 @@ function renderPrimaryRolesEditor() {
   box.innerHTML = PR_ROLES.length ? PR_ROLES.map(prRowHtml).join('') : '<div class="muted pr-empty">暂无身份组，点击下方新增</div>';
   renderPrGate(PR_ROLES);
 }
-/* 等级线选项取自当前编辑中的等级阶梯组；线值与任何一组都不对应时保留原值，避免静默改规则 */
+function prSnapshot(roles, saved = {}) {
+  return new Map(duAvailableRoles(roles).map(r => [r.role_id, saved[r.role_id] ?? r.access]));
+}
+function prLinkRoles(roles) {
+  if (!PR_PRE_ACCESS || !PR_RANKED_ID) return;
+  const revert = r => {
+    if (r.access !== 'ranked' || PR_MANUAL_COSMETIC.has(r.role_id)) return;
+    r.access = PR_PRE_ACCESS.get(r.role_id) === 'whitelist' ? 'whitelist' : 'cosmetic';
+  };
+  const selected = roles.find(r => r.role_id === PR_RANKED_ID && r.access !== 'blocked');
+  if (!selected || !Number.isSafeInteger(selected.priority)) {
+    PR_RANKED_ID = '';
+    PR_MIN_RANKED = null;
+    duAvailableRoles(roles).forEach(revert);
+    return;
+  }
+  PR_MIN_RANKED = selected.priority;
+  for (const r of duAvailableRoles(roles)) {
+    if (PR_MANUAL_COSMETIC.has(r.role_id)) r.access = 'cosmetic';
+    else if (!Number.isSafeInteger(r.priority)) revert(r);
+    else if (r.priority <= PR_MIN_RANKED) r.access = 'ranked';
+    else if (PR_PRE_ACCESS.get(r.role_id) === 'whitelist') r.access = 'whitelist';
+    else if (r.access === 'ranked') r.access = 'cosmetic';
+  }
+}
+/* 原地同步联动结果，避免重建正在输入的行而丢失焦点。 */
+function prRefreshDraft(roles) {
+  document.querySelectorAll('#prRolesList .pr-row').forEach((row, i) => {
+    if (row.dataset.access === roles[i].access) return;
+    row.dataset.access = roles[i].access;
+    row.querySelector('.pr-access').value = roles[i].access;
+  });
+  renderPrGate(roles);
+  prMarkStale();
+}
+function onPrRankedToggle(enabled) {
+  if (!PR_LOADED || PR_BUSY || enabled === (PR_PRE_ACCESS !== null)) return;
+  const roles = prCollect();
+  if (enabled) {
+    PR_PRE_ACCESS = prSnapshot(roles);
+  } else {
+    for (const r of duAvailableRoles(roles)) {
+      r.access = PR_PRE_ACCESS.get(r.role_id) ?? r.access;
+    }
+    PR_PRE_ACCESS = null;
+  }
+  PR_RANKED_ID = '';
+  PR_MIN_RANKED = null;
+  prRefreshDraft(roles);
+}
+function onPrMinRankedChange(roleId) {
+  if (!PR_LOADED || PR_BUSY || !PR_PRE_ACCESS) return;
+  const roles = prCollect();
+  PR_RANKED_ID = roleId;
+  prLinkRoles(roles);
+  prRefreshDraft(roles);
+}
 function renderPrGate(roles) {
-  const ranked = roles.filter(r => r.access === 'ranked' && Number.isInteger(r.priority)).sort((a, b) => a.priority - b.priority);
+  const hasPrio = r => Number.isSafeInteger(r.priority);
+  /* 有效优先级升序在前，未填写或无效的排在最后 */
+  const available = duAvailableRoles(roles).sort((a, b) =>
+    hasPrio(a) && hasPrio(b) ? a.priority - b.priority : Number(hasPrio(b)) - Number(hasPrio(a)));
+  const ranked = available.filter(r => r.access === 'ranked');
   const nameOf = r => String(r.name || '未命名身份组');
+  const toggle = document.getElementById('prRankedEnabled');
+  if (toggle) toggle.checked = PR_PRE_ACCESS !== null;
   const sel = document.getElementById('prMinRanked');
   if (sel) {
-    const seen = new Set();
-    const opts = ranked.filter(r => !seen.has(r.priority) && seen.add(r.priority))
-      .map(r => [String(r.priority), `${nameOf(r)} 及以上（优先级 ≤ ${r.priority}）`]);
-    if (PR_MIN_RANKED !== null && !seen.has(PR_MIN_RANKED)) opts.push([String(PR_MIN_RANKED), `优先级 ≤ ${PR_MIN_RANKED}（自定义）`]);
-    sel.innerHTML = '<option value="">不启用等级线</option>' + opts.map(([v, t]) => `<option value="${duEsc(v)}">${duEsc(t)}</option>`).join('');
-    sel.value = PR_MIN_RANKED === null ? '' : String(PR_MIN_RANKED);
+    sel.innerHTML = '';
+    for (const r of available.filter(hasPrio)) {
+      const opt = document.createElement('option');
+      opt.value = r.role_id;
+      opt.textContent = `${nameOf(r)} 及以上（优先级 ≤ ${r.priority}）`;
+      sel.appendChild(opt);
+    }
+    sel.value = PR_RANKED_ID;
   }
+  prSyncButtons();
   const box = document.getElementById('prGateSummary');
   if (!box) return;
   const names = list => list.map(r => duEsc(nameOf(r))).join('、');
   const line = (label, text, cls) => `<div${cls ? ` class="${cls}"` : ''}><b>${label}</b>${text}</div>`;
-  const byRank = PR_MIN_RANKED === null ? [] : ranked.filter(r => r.priority <= PR_MIN_RANKED);
+  const byRank = PR_MIN_RANKED === null ? [] : ranked.filter(r => hasPrio(r) && r.priority <= PR_MIN_RANKED);
   const white = roles.filter(r => r.access === 'whitelist');
   const blocked = roles.filter(r => r.access === 'blocked');
   const rows = [];
-  if (PR_MIN_RANKED === null && !white.length && !PR_REQUIRE_GATE) {
+  if (!available.length) rows.push(line('提示', '请先添加非禁入身份组，再启用等级线', 'warn'));
+  if (PR_PRE_ACCESS && PR_MIN_RANKED === null) {
+    rows.push(line('等级线', '请选择最低准入身份组', 'warn'));
+  } else if (PR_MIN_RANKED === null && !white.length && !PR_REQUIRE_GATE) {
     rows.push(line('放行', '未设准入条件，除禁入组外全部放行', 'warn'));
   } else if (!byRank.length && !white.length) {
     rows.push(line('放行', '没有任何身份组可准入，保存后将全员拒入', 'err'));
@@ -695,14 +807,10 @@ function renderPrGate(roles) {
     if (byRank.length) rows.push(line('等级线内', names(byRank)));
     if (white.length) rows.push(line('白名单', names(white)));
   }
-  if (PR_MIN_RANKED === null && ranked.length) rows.push(line('提示', '等级线未启用，等级阶梯组暂不赋予准入权', 'warn'));
+  if (PR_MIN_RANKED !== null && !PR_RANKED_ID) rows.push(line('当前等级线', `优先级 ≤ ${PR_MIN_RANKED}，暂无对应身份组`, 'warn'));
+  if (!PR_PRE_ACCESS && ranked.length) rows.push(line('提示', '等级线未启用，等级阶梯组暂不赋予准入权', 'warn'));
   if (blocked.length) rows.push(line('一票否决', names(blocked)));
   box.innerHTML = rows.join('');
-}
-function onPrMinRankedChange(v) {
-  PR_MIN_RANKED = v === '' ? null : Number(v);
-  renderPrGate(prCollect());
-  prMarkStale();
 }
 /* 结果面板：统计格子仅接收数值，文案均为静态文本 */
 let PR_RESULT_KIND = '';
@@ -723,7 +831,12 @@ function prMarkStale() {
 let PR_LOADED = false;
 function prSyncButtons() {
   const on = PR_LOADED && !PR_BUSY;
-  ['prPreviewBtn', 'prSaveBtn', 'prEvictBtn', 'btnAddPrimaryRole', 'prMinRanked'].forEach(id => {
+  const sel = document.getElementById('prMinRanked');
+  const toggle = document.getElementById('prRankedEnabled');
+  const hasRoles = sel && sel.options.length > 0;
+  if (toggle) toggle.disabled = !on || (!hasRoles && !PR_PRE_ACCESS);
+  if (sel) sel.disabled = !on || !hasRoles || !PR_PRE_ACCESS;
+  ['prPreviewBtn', 'prSaveBtn', 'prEvictBtn', 'btnAddPrimaryRole'].forEach(id => {
     const el = document.getElementById(id);
     if (el) el.disabled = !on;
   });
@@ -734,6 +847,16 @@ function prApplyGate(gate) {
   const g = gate && typeof gate === 'object' ? gate : {};
   PR_ROLES = Array.isArray(g.roles) ? g.roles : [];
   PR_MIN_RANKED = Number.isInteger(g.min_ranked_priority) ? g.min_ranked_priority : null;
+  PR_VERSION = Number.isInteger(g.version) ? g.version : null;
+  PR_PRE_ACCESS = PR_MIN_RANKED === null ? null : prSnapshot(PR_ROLES, g.pre_ranked_access || {});
+  /* 已保存的装饰例外需还原，否则改动其他身份组的优先级会把它们误升为等级阶梯 */
+  PR_MANUAL_COSMETIC.clear();
+  for (const r of duAvailableRoles(PR_ROLES)) {
+    if (r.access === 'cosmetic' && PR_MIN_RANKED !== null && Number.isInteger(r.priority) && r.priority <= PR_MIN_RANKED) {
+      PR_MANUAL_COSMETIC.add(r.role_id);
+    }
+  }
+  PR_RANKED_ID = duAvailableRoles(PR_ROLES).find(r => r.priority === PR_MIN_RANKED)?.role_id || '';
   PR_REQUIRE_GATE = g.require_gate === true;
   renderPrimaryRolesEditor();
 }
@@ -773,9 +896,16 @@ function addPrimaryRoleRow() {
     if (!PR_LOADED || PR_BUSY || !e.target || !e.target.closest) return;
     const row = e.target.closest('.pr-row');
     if (!row) return;
-    row.dataset.access = row.querySelector('.pr-access').value;
-    renderPrGate(prCollect());
-    prMarkStale();
+    const roles = prCollect();
+    const role = roles[Number(row.dataset.prIndex)];
+    if (e.target.matches('.pr-access')) {
+      if (role.access === 'cosmetic') PR_MANUAL_COSMETIC.add(role.role_id);
+      else PR_MANUAL_COSMETIC.delete(role.role_id);
+      if (role.access === 'blocked' && role.role_id === PR_RANKED_ID) prLinkRoles(roles);
+    } else if (e.target.matches('.pr-prio, .pr-id') && e.type === 'change') {
+      prLinkRoles(roles);
+    }
+    prRefreshDraft(roles);
   };
   box.addEventListener('input', onEdit);
   box.addEventListener('change', onEdit);
@@ -788,11 +918,18 @@ function addPrimaryRoleRow() {
       const i = Number(mv.getAttribute('data-pr-index'));
       const j = mv.getAttribute('data-pr-move') === 'up' ? i - 1 : i + 1;
       if (!Number.isInteger(i) || j < 0 || j >= PR_ROLES.length) return;
+      if (!Number.isSafeInteger(PR_ROLES[i].priority) || !Number.isSafeInteger(PR_ROLES[j].priority)) {
+        toast('请先填写有效整数优先级后再调整顺序');
+        return;
+      }
       /* 只互换两条的优先级数值，保留 10 / 20 / 30… 等原始阶梯，不再整表重编号 */
-      const tmpPrio = PR_ROLES[i].priority;
+      const { priority: tmpPrio, priority_raw: tmpRaw } = PR_ROLES[i];
       PR_ROLES[i].priority = PR_ROLES[j].priority;
+      PR_ROLES[i].priority_raw = PR_ROLES[j].priority_raw;
       PR_ROLES[j].priority = tmpPrio;
+      PR_ROLES[j].priority_raw = tmpRaw;
       [PR_ROLES[i], PR_ROLES[j]] = [PR_ROLES[j], PR_ROLES[i]];
+      prLinkRoles(PR_ROLES);
       renderPrimaryRolesEditor();
       prMarkStale();
       const again = box.querySelector(`.pr-row[data-pr-index="${j}"] [data-pr-move="${mv.getAttribute('data-pr-move')}"]`);
@@ -802,7 +939,9 @@ function addPrimaryRoleRow() {
     const b = e.target.closest('[data-pr-remove]');
     if (!b) return;
     PR_ROLES = prCollect();
-    PR_ROLES.splice(Number(b.getAttribute('data-pr-remove')), 1);
+    const [removed] = PR_ROLES.splice(Number(b.getAttribute('data-pr-remove')), 1);
+    PR_MANUAL_COSMETIC.delete(removed.role_id);
+    if (removed.role_id === PR_RANKED_ID) prLinkRoles(PR_ROLES);
     renderPrimaryRolesEditor();
     prMarkStale();
   });
@@ -810,6 +949,8 @@ function addPrimaryRoleRow() {
 /* 收集并校验门禁规则；整行留空视为未填写，其余问题直接提示，绝不静默丢弃 */
 function prBuildGate() {
   if (!PR_LOADED) { toast('身份组尚未加载成功，无法提交'); return null; }
+  if (PR_VERSION === null) { toast('缺少门禁版本，请重新打开弹窗'); return null; }
+  if (PR_PRE_ACCESS && PR_MIN_RANKED === null) { toast('请选择最低准入身份组或关闭等级线'); return null; }
   const roles = prCollect().filter(r => r.role_id || r.name);
   const seen = new Set();
   for (const r of roles) {
@@ -822,7 +963,9 @@ function prBuildGate() {
     if (!r.name) { toast('有身份组未填写名称'); return null; }
     if (!Number.isSafeInteger(r.priority)) { toast(`「${r.name}」的优先级须为整数`); return null; }
   }
-  return { roles, min_ranked_priority: PR_MIN_RANKED, require_gate: PR_REQUIRE_GATE };
+  /* 后端严格校验字段，仅提交四个约定键，剔除 priority_raw */
+  const cleanRoles = roles.map(r => ({ role_id: r.role_id, name: r.name, priority: r.priority, access: r.access }));
+  return { roles: cleanRoles, min_ranked_priority: PR_MIN_RANKED, require_gate: PR_REQUIRE_GATE, expected_version: PR_VERSION };
 }
 function prShowPreview(r) {
   const missing = duNum(r && r.missing_oauth_token_count);
@@ -863,6 +1006,11 @@ async function savePrimaryRoles(evict) {
   if (PR_BUSY) return;
   const gate = prBuildGate();
   if (!gate) return;
+  if (gate.min_ranked_priority === null && !gate.roles.some(r => r.access === 'whitelist')) {
+    const impact = gate.require_gate ? '当前要求身份组准入，保存后将全员拒入。' : '保存后，除禁入组外的所有成员都可通行。';
+    if (!confirm(`等级线已关闭，且没有白名单身份组。\n${impact}\n确认保存？`)) return;
+    gate.allow_open_gate = true;
+  }
   PR_BUSY = true;
   prSyncButtons();
   try {

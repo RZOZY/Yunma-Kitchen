@@ -8,13 +8,9 @@ from fastapi.responses import JSONResponse, Response
 
 from .facade import gw
 
-# Keep postponed annotations resolvable by typing.get_type_hints.
-zy_db = gw().zy_db
-
 __all__ = (
-    "_has_output",
     '_cache_replay_response', '_cache_base_model', '_cache_model_name', '_cache_miss_error',
-    '_serve_cached_model', 'list_models', '_serve_quota_query_model', '_save_from_response',
+    '_serve_cached_model', 'list_models', '_serve_quota_query_model',
 )
 
 
@@ -341,67 +337,3 @@ async def _serve_quota_query_model(
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "X-Egg-Quota-Check": "1"},
     )
-
-
-def _has_output(payload: bytes) -> bool:
-    """Recognize generated parts only. Signatures, role, finish and usage are metadata."""
-    if not payload.strip() or gw().cache_store.extract_error(payload):
-        return False
-    def meaningful(part):
-        if not isinstance(part, dict):
-            return False
-        for key in ("text", "content", "reasoning_content", "reasoning", "thinking"):
-            value = part.get(key)
-            if isinstance(value, str) and value.strip():
-                return True
-            if isinstance(value, list) and any(meaningful(p) for p in value):
-                return True
-        return any(part.get(k) for k in (
-            "tool_calls", "function_call", "functionCall", "inlineData", "inline_data",
-            "executableCode", "executable_code", "codeExecutionResult", "code_execution_result",
-            "audio", "image_url", "images"))
-    lines = payload.splitlines() if payload.lstrip().startswith((b"data:", b":", b"event:")) else [payload]
-    for line in lines:
-        try:
-            obj = gw().json.loads(line.removeprefix(b"data:").strip())
-            for choice in obj.get("choices", []):
-                if meaningful(choice.get("delta") or choice.get("message") or choice):
-                    return True
-            for candidate in obj.get("candidates", []):
-                if any(meaningful(part) for part in candidate.get("content", {}).get("parts", [])):
-                    return True
-        except (ValueError, TypeError, AttributeError):
-            continue
-    return False
-
-
-def _save_from_response(
-    api_key: str, model: str, resp: httpx.Response, body: bytes, *,
-    is_stream: bool, content: bytes | None = None,
-    zy_res: zy_db.QuotaReservation | None = None,
-) -> dict[str, int] | None:
-    """成功打到上游时记一次用量并按隐私开关存缓存，返回规范化 usage（拿不到返回 None）。"""
-    payload = resp.content if content is None else content
-    if resp.status_code != 200 or not model or not gw()._has_output(payload):
-        return None
-    try:
-        text, finish, usage = gw().cache_store.extract_reply(payload)
-    except Exception:
-        return None
-    # 按 Key 隐私隔离：未开启 save_payload 的 ZyStore Key 绝不将用户对话内容落盘缓存
-    allow_cache = True if zy_res is None else bool(zy_res.save_payload)
-    if text and allow_cache:
-        try:
-            gw().cache_store.save(
-                api_key,
-                gw()._cache_model_name(model),
-                text,
-                finish_reason=finish,
-                usage=usage,
-                request_hash=gw().cache_store.request_hash(body),
-                is_stream=is_stream,
-            )
-            gw()._stats["cache_saved"] += 1
-        except Exception:
-            pass
-    return usage

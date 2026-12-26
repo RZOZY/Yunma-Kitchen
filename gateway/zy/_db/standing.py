@@ -1,11 +1,22 @@
 """Discord account lifecycle. All *_locked operations share the caller's transaction."""
 from __future__ import annotations
 
+import re
 from contextlib import closing
+from uuid import uuid4
 
 from .. import db
+from ..identity import resolve
 
 WEEK = 7 * 86400
+
+
+class PreBlacklistError(ValueError):
+    reason_code = "user_blacklisted"
+    message = "该账号已被列入站点禁入名单，拒绝进入站点"
+
+    def __init__(self):
+        super().__init__(self.message)
 
 
 class PermanentBanError(ValueError):
@@ -29,6 +40,157 @@ class StandingMixin:
     def is_admin_discord(self, discord_id):
         did = str(discord_id or "").strip()
         return bool(did and did == self.get_setting("admin_discord_id", "").strip())
+
+    @staticmethod
+    def _admin_id_locked(conn):
+        row = conn.execute("SELECT value FROM system_settings WHERE key='admin_discord_id'").fetchone()
+        return row[0].strip() if row else ""
+
+    def is_pre_blacklisted_locked(self, conn, did, username=""):
+        # Existing callers may supply a username, but only the permanent ID authorizes a match.
+        if not did or did == self._admin_id_locked(conn):
+            return False
+        return conn.execute("""SELECT 1 FROM discord_pre_blacklist
+            WHERE discord_id=? AND discord_id!=''""", (did,)).fetchone() is not None
+
+    @staticmethod
+    def _pre_blacklist_event(conn, uid, action, name, did, detail, ts):
+        conn.execute("""INSERT INTO pre_blacklist_events
+            (entry_uid,action,username_norm,discord_id,detail,created_at) VALUES (?,?,?,?,?,?)""",
+            (uid, action, name, did, detail, ts))
+
+    def _evict_for_pre_blacklist_locked(self, conn, did, ts, *, newly_blocked=False):
+        if not did or did == self._admin_id_locked(conn):
+            return False
+        keys = conn.execute("""SELECT key_id,enabled AND (expires_at IS NULL OR expires_at>?) AS active
+            FROM api_keys WHERE discord_id=?""", (ts, did)).fetchall()
+        apps = conn.execute("""UPDATE lottery_applications SET status='cancelled',updated_at=?
+            WHERE discord_id=? AND status='pending' RETURNING pt_date,window_idx""", (ts, did)).fetchall()
+        grants = conn.execute("SELECT * FROM quota_grants WHERE discord_id=? AND status='active'",
+                              (did,)).fetchall()
+        for kid, _ in keys:
+            self.peer.tombstone(conn, "api_key", kid, ts, persist=True)
+            self._remember_signout(conn, "key:" + kid, PreBlacklistError.reason_code, ts)
+        if keys:
+            conn.execute("DELETE FROM api_keys WHERE discord_id=?", (did,))
+        for day, idx in apps:
+            self.peer.tombstone(conn, "lottery_app", f"{day}:{idx}:{did}", ts, persist=True)
+        for grant in grants:
+            rem = max(0, self.eff_limit(grant) - grant["used_valid"])
+            conn.execute("""UPDATE quota_grants SET status='released',audit_status='exempt_returned',
+                returned_quota=returned_quota+?,returned_eligible=returned_eligible+?,updated_at=?
+                WHERE id=?""", (rem, rem, ts, grant["id"]))
+        if newly_blocked or any(k["active"] for k in keys) or apps or grants:
+            changed = conn.execute("""UPDATE discord_users SET session_ver=session_ver+1,updated_at=?
+                WHERE discord_id=?""", (ts, did)).rowcount
+            return bool(changed or keys or apps or grants)
+        return bool(keys)
+
+    def check_and_lock_pre_blacklist(self, did, username=None, *, now=None, authoritative_username: bool = False):
+        did = str(did or "").strip()
+        if not did:
+            return False
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if did == self._admin_id_locked(conn):
+                return False
+            ts = db.time.time() if now is None else now
+            name = (username or "").strip().lower()
+            # Only a fresh Discord profile can replace a previously observed handle.
+            row = conn.execute("""UPDATE discord_pre_blacklist SET hit_count=hit_count+1,
+                last_hit_at=?,updated_at=?,username_norm=CASE
+                    WHEN ? OR username_norm='' THEN COALESCE(NULLIF(?,''),username_norm)
+                    ELSE username_norm END
+                WHERE discord_id=? AND discord_id!='' RETURNING entry_uid,username_norm,reason""",
+                (ts, ts, authoritative_username, name, did)).fetchone()
+            if not row:
+                return False
+            self._evict_for_pre_blacklist_locked(conn, did, ts)
+            self._pre_blacklist_event(conn, row["entry_uid"], "hit", row["username_norm"], did, row["reason"], ts)
+        self.peer.schedule_notify()
+        return True
+
+    def _parse_pre_blacklist_target(self, conn, target):
+        if re.fullmatch(r"[0-9]{15,22}", target) or re.fullmatch(r"m_[0-9a-f]{12}", target):
+            did = resolve(self, target) if target.startswith("m_") else target
+            row = conn.execute("""SELECT username FROM discord_users WHERE discord_id=?
+                UNION ALL SELECT username FROM user_standing_ledger WHERE discord_id=? LIMIT 1""",
+                (did, did)).fetchone()
+            if target.startswith("m_") and not row:
+                raise ValueError("无法识别 member_ref")
+            name = (row[0] or "").strip().lower() if row else ""
+        else:
+            name = target.removeprefix("@").lower()
+            if not re.fullmatch(r"[a-z0-9._]{2,32}", name):
+                raise ValueError("请输入有效的 Discord 用户名、member_ref 或纯数字 Discord ID")
+            ids = conn.execute("""SELECT discord_id FROM discord_users WHERE lower(username)=?
+                UNION SELECT discord_id FROM user_standing_ledger WHERE lower(username)=?""",
+                (name, name)).fetchall()
+            if not ids:
+                raise ValueError("该 @用户名 尚未在本站建档；为防止改名绕过或重名误封，请在 Discord 开启「开发者模式」后右键复制其 17~20 位纯数字用户 ID 录入")
+            if len(ids) > 1:
+                raise ValueError("用户名匹配多个历史账号，请指定 member_ref 或纯数字 Discord ID")
+            did = ids[0][0]
+        if did == self._admin_id_locked(conn):
+            raise ValueError("不能将当前站点管理员账号加入预设禁入名单")
+        if not re.fullmatch(r"[0-9]{15,22}", did or ""):
+            raise ValueError("请输入有效的 Discord 数字 ID")
+        return did, name
+
+    def add_pre_blacklist_entries(self, raw_targets, reason=""):
+        parts = [raw_targets] if isinstance(raw_targets, str) else raw_targets
+        if not isinstance(parts, list) or not all(isinstance(p, str) for p in parts) or not isinstance(reason, str):
+            raise ValueError("请提供有效的禁入目标和原因")
+        targets = list(dict.fromkeys(t for p in parts for t in re.split(r"[\s,，]+", p) if t))
+        if not targets:
+            raise ValueError("请提供禁入目标")
+        added = merged = evicted = 0
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            ts = db.time.time()
+            for target in targets:
+                did, name = self._parse_pre_blacklist_target(conn, target)
+                uid = str(uuid4())
+                row = conn.execute("""INSERT INTO discord_pre_blacklist
+                    (entry_uid,username_norm,discord_id,reason,locked_at,created_at,updated_at)
+                    VALUES(?,?,?,?,?,?,?)
+                    ON CONFLICT(discord_id) WHERE discord_id!='' DO UPDATE SET
+                        username_norm=COALESCE(NULLIF(username_norm,''),excluded.username_norm),
+                        reason=COALESCE(NULLIF(excluded.reason,''),reason),updated_at=excluded.updated_at
+                    RETURNING entry_uid,username_norm,reason""",
+                    (uid, name, did, reason.strip(), ts, ts, ts)).fetchone()
+                created = row["entry_uid"] == uid
+                added += created
+                merged += not created
+                evicted += self._evict_for_pre_blacklist_locked(conn, did, ts, newly_blocked=created)
+                self._pre_blacklist_event(conn, row["entry_uid"], "add" if created else "merge",
+                                          row["username_norm"], did, row["reason"], ts)
+        self.peer.schedule_notify()
+        return dict(added=added, merged=merged, evicted=evicted)
+
+    def list_pre_blacklist(self):
+        with closing(self._connect()) as conn:
+            return [dict(row) for row in conn.execute("""SELECT b.*,
+                COALESCE(NULLIF(u.global_name,''),l.global_name,'') AS global_name
+                FROM discord_pre_blacklist b LEFT JOIN discord_users u ON u.discord_id=b.discord_id
+                LEFT JOIN user_standing_ledger l ON l.discord_id=b.discord_id
+                ORDER BY b.created_at DESC,b.entry_uid""")]
+
+    def _remove_pre_blacklist_locked(self, conn, row, ts, action="remove", detail=""):
+        uid = row["entry_uid"]
+        conn.execute("DELETE FROM discord_pre_blacklist WHERE entry_uid=?", (uid,))
+        self.peer.tombstone(conn, "pre_blacklist", uid, ts, persist=True)
+        self._pre_blacklist_event(conn, uid, action, row["username_norm"], row["discord_id"], detail, ts)
+
+    def remove_pre_blacklist_entry(self, entry_uid):
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM discord_pre_blacklist WHERE entry_uid=?", (entry_uid,)).fetchone()
+            if not row:
+                return False
+            self._remove_pre_blacklist_locked(conn, row, db.time.time())
+        self.peer.schedule_notify()
+        return True
 
     def get_standing(self, did):
         with self._lock, closing(self._connect()) as conn:
@@ -109,6 +271,8 @@ class StandingMixin:
 
     def invalid_key_error(self, api_key):
         reason = self.signout_reason("key:" + db.compute_key_id(api_key))
+        if reason == PreBlacklistError.reason_code:
+            return reason, PreBlacklistError.message
         if reason in ("lease_expired", "guild_revoked"):
             return reason, "社区资格或七天租约已失效，请重新登录 Discord。"
         return "authentication_error", "无效或已禁用的 API 密钥"
@@ -116,7 +280,7 @@ class StandingMixin:
     def signout_reason(self, did):
         with closing(self._connect()) as conn:
             row = conn.execute("""SELECT entity_type FROM peer_tombstones WHERE entity_key=?
-                AND entity_type IN ('lease_expired','guild_revoked') ORDER BY deleted_at DESC LIMIT 1""",
+                AND entity_type IN ('lease_expired','guild_revoked','user_blacklisted') ORDER BY deleted_at DESC LIMIT 1""",
                 (did,)).fetchone()
             return row[0] if row else "unauthenticated"
 

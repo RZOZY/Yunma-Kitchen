@@ -23,6 +23,7 @@ import os
 import secrets
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Protocol
@@ -31,7 +32,7 @@ from urllib.parse import urlencode
 import httpx
 
 from .db import ZyStore, get_store
-from ._db.standing import PermanentBanError
+from ._db.standing import PermanentBanError, PreBlacklistError
 from .identity import _AVATAR, _AVATAR_TTL, _fetch_avatar
 from .rate_limit import SlidingWindowRateLimiter
 from .token_crypto import get_portal_secret
@@ -442,6 +443,13 @@ def _verify_signed(token: str) -> dict[str, Any] | None:
 _OAUTH_NONCES: dict[str, tuple[float, str]] = {}
 _OAUTH_NONCE_LOCK = threading.Lock()
 _MAX_OAUTH_NONCES = 4096
+# Keep the latest login after its nonce is consumed: older requests may still be awaiting Discord.
+_OAUTH_CTX_SEQUENCES: OrderedDict[str, int] = OrderedDict()
+
+
+def latest_oauth_sequence(ctx_hash: str) -> int:
+    with _OAUTH_NONCE_LOCK:
+        return _OAUTH_CTX_SEQUENCES.get(ctx_hash, 0)
 
 
 def issue_portal_bridge_ticket(discord_id: str, ttl_seconds: float = 60.0) -> str:
@@ -479,10 +487,18 @@ def is_oauth_prefetch(headers) -> bool:
 def issue_oauth_state(return_to: str = "/portal", ttl_seconds: float = 600.0, *, ctx_hash: str = "") -> str:
     """Issue a signed, server-tracked single-use OAuth2 state token (anti-CSRF & anti-replay)."""
     nonce = secrets.token_urlsafe(18)
-    exp = time.time() + min(max(0.0, float(ttl_seconds)), 600.0)
     safe_ret = sanitize_return_to(return_to)
     with _OAUTH_NONCE_LOCK:
         now = time.time()
+        exp = now + min(max(0.0, float(ttl_seconds)), 600.0)
+        # Use a time-based floor across restarts and break ties under the same clock tick.
+        seq = int(now * 1_000_000)
+        if ctx_hash:
+            seq = max(seq, _OAUTH_CTX_SEQUENCES.get(ctx_hash, 0) + 1)
+            _OAUTH_CTX_SEQUENCES[ctx_hash] = seq
+            _OAUTH_CTX_SEQUENCES.move_to_end(ctx_hash)
+            if len(_OAUTH_CTX_SEQUENCES) > _MAX_OAUTH_NONCES:
+                _OAUTH_CTX_SEQUENCES.popitem(last=False)
         if len(_OAUTH_NONCES) >= _MAX_OAUTH_NONCES:
             expired_keys = [k for k, (e, _) in _OAUTH_NONCES.items() if e < now]
             for k in expired_keys:
@@ -491,7 +507,7 @@ def issue_oauth_state(return_to: str = "/portal", ttl_seconds: float = 600.0, *,
                 oldest = min(_OAUTH_NONCES.items(), key=lambda kv: kv[1][0])[0]
                 _OAUTH_NONCES.pop(oldest, None)
         _OAUTH_NONCES[nonce] = (exp, safe_ret)
-    payload: dict[str, Any] = {"n": nonce, "rt": safe_ret, "exp": exp}
+    payload: dict[str, Any] = {"n": nonce, "rt": safe_ret, "exp": exp, "iat": now, "seq": seq}
     if ctx_hash:
         payload["ctx"] = ctx_hash
     return _sign_payload(payload)
@@ -506,24 +522,30 @@ def peek_oauth_state_ctx(state: str) -> str:
     return val if isinstance(val, str) and val.isascii() else ""
 
 
-def consume_oauth_state(state: str, *, store: ZyStore | None = None) -> tuple[bool, str]:
+def consume_oauth_state_with_meta(state: str, *, store: ZyStore | None = None) -> tuple[bool, str, float, int]:
     """Validate and atomically burn an OAuth2 state nonce across single or shared-secret active-active nodes."""
+    invalid = (False, "/portal", 0.0, 0)
     data = _verify_signed(state)
     if not data or "typ" in data:
-        return False, "/portal"
+        return invalid
     nonce = str(data.get("n") or "").strip()
     if not nonce:
-        return False, "/portal"
+        return invalid
     exp = float(data.get("exp") or 0)
     now = time.time()
     if exp <= now:
-        return False, "/portal"
+        return invalid
     safe_ret = sanitize_return_to(str(data.get("rt") or "/portal"))
     if not (store or get_store()).consume_once_nonce(scope="portal_oauth", nonce=nonce, exp=exp):
-        return False, "/portal"
+        return invalid
     with _OAUTH_NONCE_LOCK:
         _OAUTH_NONCES.pop(nonce, None)
-    return True, safe_ret
+    return True, safe_ret, float(data.get("iat", 0)), int(data.get("seq", 0))
+
+
+def consume_oauth_state(state: str, *, store: ZyStore | None = None) -> tuple[bool, str]:
+    ok, return_to, _, _ = consume_oauth_state_with_meta(state, store=store)
+    return ok, return_to
 
 
 def verify_oauth_state(state: str) -> bool:
@@ -532,13 +554,23 @@ def verify_oauth_state(state: str) -> bool:
 
 
 def issue_portal_session(discord_id: str, *, session_ver: int = 1, ttl_seconds: int = 86400 * 7) -> str:
+    now = time.time()
     return _sign_payload(
         {
             "did": str(discord_id),
             "sv": int(session_ver),
-            "exp": time.time() + float(ttl_seconds),
+            "iat": now,
+            "exp": now + float(ttl_seconds),
         }
     )
+
+
+def parse_portal_session_iat(cookie_val: str | None) -> float:
+    data = _verify_signed(cookie_val or "")
+    if not data or "typ" in data or not str(data.get("did") or "").strip():
+        return 0.0
+    iat = data.get("iat")
+    return float(iat) if isinstance(iat, (int, float)) and math.isfinite(iat) and iat > 0 else 0.0
 
 
 def parse_portal_session_full(cookie_val: str | None) -> tuple[str | None, int | None]:
@@ -691,6 +723,10 @@ async def complete_discord_oauth_detailed(
             message="无法识别 Discord 用户 ID。",
         )
 
+    if not store.is_admin_discord(discord_id) and store.check_and_lock_pre_blacklist(
+            discord_id, username, authoritative_username=True):
+        return OAuthOutcome(False, PreBlacklistError.reason_code, PreBlacklistError.message)
+
     if avatar and _AVATAR.fullmatch(avatar):
         try:
             await cache_discord_avatar(client, discord_id, avatar)
@@ -745,6 +781,10 @@ async def complete_discord_oauth_detailed(
             token_expires_at=time.time() + max(60, expires_in),
             activate_lease=True,
         )
+    except PreBlacklistError as exc:
+        # The target may have been added while awaiting membership verification.
+        store.check_and_lock_pre_blacklist(discord_id, username, authoritative_username=True)
+        return OAuthOutcome(False, exc.reason_code, str(exc))
     except PermanentBanError as exc:
         return OAuthOutcome(False, exc.reason_code, str(exc))
     except ValueError as exc:

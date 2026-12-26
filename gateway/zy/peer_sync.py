@@ -42,6 +42,7 @@ _TABLES = {
     "quota_grant_leases": ("lease_id",),
     "penalty_events": ("uid",),
     "penalty_appeals": ("uid",),
+    "discord_pre_blacklist": ("entry_uid",),
 }
 _CLOCKS = {"user_standing_ledger": "updated_at", "lottery_windows": "MAX(created_at,settled_at)", "penalty_events": "created_at",
            "penalty_appeals": "MAX(created_at,resolved_at)",
@@ -474,8 +475,8 @@ class PeerSync(LeaseRPC):
             count_a=count_a+excluded.count_a,count_b=count_b+excluded.count_b,updated_at=excluded.updated_at""",
                      (self.config.node_id, kind, key, a, b, now))
 
-    def tombstone(self, conn, kind, key, ts):
-        if self.enabled or kind == "admin_passkey":
+    def tombstone(self, conn, kind, key, ts, *, persist=False):
+        if self.enabled or persist or kind == "admin_passkey":
             conn.execute("""INSERT INTO peer_tombstones VALUES(?,?,?,?)
                 ON CONFLICT(entity_type,entity_key) DO UPDATE SET deleted_at=excluded.deleted_at,
                 origin_node=excluded.origin_node WHERE excluded.deleted_at>deleted_at""",
@@ -529,6 +530,47 @@ class PeerSync(LeaseRPC):
         result["files"] = list(_manifest(self.root).values())
         return result
 
+    def _merge_pre_blacklist_locked(self, conn, row, current, gone):
+        uid, did = row["entry_uid"], row.get("discord_id")
+        if not re.fullmatch(r"[0-9]{15,22}", did or "") or ("pre_blacklist", uid) in gone:
+            return
+        if current and current["discord_id"] != did:
+            # Entry identities are immutable, including across rolling upgrades.
+            return
+        local = current or conn.execute("""SELECT * FROM discord_pre_blacklist
+            WHERE discord_id=? AND discord_id!=''""", (did,)).fetchone()
+        merged = row
+        if local:
+            winner, loser = sorted((local, row), key=lambda v: v["entry_uid"])
+            if winner["entry_uid"] != loser["entry_uid"]:
+                ts = time.time()
+                self.store._remove_pre_blacklist_locked(conn, loser, ts, "merge", winner["entry_uid"])
+                gone["pre_blacklist", loser["entry_uid"]] = ts
+            latest = max((local, row), key=lambda v: (v["updated_at"], v["last_hit_at"],
+                                                       v["username_norm"], v["reason"]))
+            merged = dict(latest, entry_uid=winner["entry_uid"])
+            for field in ("hit_count", "last_hit_at", "updated_at", "locked_at", "created_at"):
+                merged[field] = max(local[field], row[field])
+        conn.execute("""INSERT INTO discord_pre_blacklist
+            (entry_uid,username_norm,discord_id,reason,hit_count,last_hit_at,locked_at,created_at,updated_at)
+            VALUES(:entry_uid,:username_norm,:discord_id,:reason,:hit_count,:last_hit_at,:locked_at,:created_at,:updated_at)
+            ON CONFLICT(entry_uid) DO UPDATE SET username_norm=excluded.username_norm,
+            reason=excluded.reason,hit_count=excluded.hit_count,
+            last_hit_at=excluded.last_hit_at,locked_at=excluded.locked_at,
+            created_at=excluded.created_at,updated_at=excluded.updated_at""", merged)
+
+    def _enforce_pre_blacklist_locked(self, conn, snapshot, invalidated):
+        # Run after materializing usage so a newly imported grant returns only its unused balance.
+        if not conn.execute("SELECT 1 FROM discord_pre_blacklist LIMIT 1").fetchone():
+            return
+        affected = {r["discord_id"] for table in ("discord_pre_blacklist", "discord_users", "api_keys",
+                                                  "lottery_applications", "quota_grants")
+                    for r in snapshot.get(table, []) if r.get("discord_id")}
+        ts = time.time()
+        locked = conn.execute("SELECT discord_id FROM discord_pre_blacklist")
+        for did in affected.intersection(r[0] for r in locked):
+            self.store._evict_for_pre_blacklist_locked(conn, did, ts, newly_blocked=did not in invalidated)
+
     def merge(self, snapshot):
         source = snapshot.get("node_id")
         accept_accounts = not self.is_draw_primary() and source == self.designated_primary()
@@ -545,6 +587,10 @@ class PeerSync(LeaseRPC):
                     origin_node=excluded.origin_node WHERE deleted_at<excluded.deleted_at""",
                     (t["entity_type"], t["entity_key"], t["deleted_at"], t["origin_node"]))
             gone = {(t[0], t[1]): t[2] for t in conn.execute("SELECT * FROM peer_tombstones")}
+            invalidated = {r[0] for r in conn.execute(
+                "SELECT discord_id FROM discord_pre_blacklist WHERE discord_id!=''")}
+            conn.execute("""DELETE FROM discord_pre_blacklist WHERE entry_uid IN
+                         (SELECT entity_key FROM peer_tombstones WHERE entity_type='pre_blacklist')""")
             conn.execute("DELETE FROM admin_auth_nonces WHERE expires_at<=?", (time.time(),))
             conn.execute("""DELETE FROM admin_passkeys WHERE id IN
                          (SELECT entity_key FROM peer_tombstones WHERE entity_type='admin_passkey')""")
@@ -624,6 +670,9 @@ class PeerSync(LeaseRPC):
                         for field in ("used_valid", "calls_valid", "junk_strikes", "orphaned_locked_quota"):
                             row.pop(field, None)
                         dirty.add(("quota_grant", _key(row, keys)))
+                    elif table == "discord_pre_blacklist":
+                        self._merge_pre_blacklist_locked(conn, row, current, gone)
+                        continue
                     elif table == "admin_passkeys":
                         # A late assertion on the other node cannot resurrect a revoked key.
                         if ("admin_passkey", row["id"]) in gone:
@@ -675,6 +724,9 @@ class PeerSync(LeaseRPC):
                                     WHERE discord_id=?""", (row["ban_count"], row["permanent_banned"], values[0]))
                         if current and current["updated_at"] >= row["updated_at"]:
                             continue
+                        # A full snapshot can already carry the first session invalidation.
+                        if table == "discord_users" and (not current or row.get("session_ver") != current["session_ver"]):
+                            invalidated.add(row["discord_id"])
                         if table == "api_keys":
                             from .db import compute_key_id
                             if compute_key_id(row["key_value"]) != row["key_id"]:
@@ -724,6 +776,7 @@ class PeerSync(LeaseRPC):
                     dirty.add(("quota_grant", natural))
             for kind, natural in dirty:
                 _materialize(conn, kind, natural)
+            self._enforce_pre_blacklist_locked(conn, snapshot, invalidated)
         # Freeze in the store's own transaction, after the imported reservations are visible.
         boot_seq = snapshot.get("node_boot_seq")
         if (isinstance(source, str) and _NODE.fullmatch(source) and source != self.config.node_id

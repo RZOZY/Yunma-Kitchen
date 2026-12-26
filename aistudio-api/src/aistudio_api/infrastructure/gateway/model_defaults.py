@@ -6,6 +6,7 @@ import os
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
+from threading import RLock
 
 import yaml
 
@@ -568,6 +569,7 @@ def _default_config() -> dict[str, object]:
     }
 
 
+YAML_WRITE_LOCK = RLock()
 _CONFIG_CACHE: dict[str, tuple[float, dict[str, object]]] = {}
 _API_KEYS_CACHE: dict[str, tuple[float, frozenset[str], list[dict[str, str]]]] = {}
 
@@ -809,6 +811,95 @@ def get_configured_tier_quotas(
     return {}
 
 
+_EDITABLE_TIERS = {
+    "carbon": ("Ultra",),
+    "neon": ("Pro", "Ultra"),
+    "pro": ("Pro", "Ultra"),
+}
+_QUOTA_RANGES = {
+    "daily_limit": (1, 100_000, "daily_limit 必须是正整数"),
+    "daily_token_limit": (100_000, 1_000_000_000, "daily_token_limit 必须是正整数或 null"),
+}
+
+
+def _editable_quotas(quotas: object) -> dict[str, dict]:
+    if not isinstance(quotas, dict):
+        raise ValueError("tier_quotas 必须是字典结构")
+    validate_config_sections({"tier_quotas": quotas})
+    defaults = _default_config()["tier_quotas"]
+    assert isinstance(defaults, dict)
+    editable: dict[str, dict] = {}
+    for pool, tiers in _EDITABLE_TIERS.items():
+        key = f"{pool}_models"
+        editable[pool] = {}
+        for tier in tiers:
+            rule = quotas.get(tier, {}).get(key, {})
+            editable[pool][tier.lower()] = {
+                limit: rule.get(limit, defaults[tier][key][limit]) for limit in _QUOTA_RANGES
+            }
+    return editable
+
+
+def get_editable_tier_quotas(
+    config_path: str | os.PathLike[str] | None = None,
+) -> dict[str, dict]:
+    with YAML_WRITE_LOCK:
+        config = _load_yaml_config(_resolve_config_path(config_path))
+        return _editable_quotas(config["tier_quotas"])
+
+
+def update_editable_tier_quotas(
+    changes: dict[str, object],
+    config_path: str | os.PathLike[str] | None = None,
+) -> dict[str, dict]:
+    """Patch only the managed rules and remove exact overrides that would mask them."""
+    if not isinstance(changes, dict):
+        raise ValueError("tier_quotas 必须是字典结构")
+    if not changes or changes.keys() - _EDITABLE_TIERS.keys():
+        raise ValueError("无效的配额参数")
+    with YAML_WRITE_LOCK:
+        path = _resolve_config_path(config_path)
+        parsed = yaml.safe_load(path.read_text(encoding="utf-8")) if path.exists() else None
+        if parsed is None:
+            parsed = {}
+        if not isinstance(parsed, dict):
+            raise ValueError("tier_quotas 必须是字典结构")
+        defaults = _default_config()["tier_quotas"]
+        assert isinstance(defaults, dict)
+        quotas = parsed.setdefault("tier_quotas", defaults)
+        editable = _editable_quotas(quotas)
+        overrides = quotas.get("overrides") or {}
+        for pool, tiers in changes.items():
+            if not isinstance(tiers, dict) or not tiers:
+                raise ValueError("无效的配额参数")
+            key = f"{pool}_models"
+            for name, patch in tiers.items():
+                if not isinstance(name, str) or name.lower() not in editable[pool]:
+                    raise ValueError("无效的配额参数")
+                if not isinstance(patch, dict) or not patch or patch.keys() - _QUOTA_RANGES.keys():
+                    raise ValueError("无效的配额参数")
+                limits = editable[pool][name.lower()]
+                limits.update(patch)
+                for limit, (minimum, maximum, message) in _QUOTA_RANGES.items():
+                    value = limits[limit]
+                    if type(value) is not int or not minimum <= value <= maximum:
+                        raise ValueError(message)
+
+                targets = ("Ultra", "Ultra_20X") if name.lower() == "ultra" else ("Pro",)
+                for tier in targets:
+                    rules = dict(quotas.get(tier, defaults[tier]))
+                    rule = rules.get(key, {})
+                    rules[key] = {**defaults[tier][key], **rule, **limits}
+                    quotas[tier] = rules
+                    for model in list(overrides):
+                        if _matching_quota_rule(rules, normalize_model_name(str(model))) == key:
+                            del overrides[model]
+
+        atomic_write_text(path, yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False), mode=0o600)
+        invalidate_config_cache()
+        return editable
+
+
 def _parse_positive_int(raw: object, fallback: int) -> int:
     if isinstance(raw, bool):
         return fallback
@@ -829,6 +920,21 @@ def _parse_optional_positive_int(
         return val if val > 0 else fallback
     except (ValueError, TypeError):
         return fallback
+
+
+def _matching_quota_rule(rules: dict, model: str) -> str | None:
+    """The first matching rule wins, including when checking for conflicting overrides."""
+    for key, rule in rules.items():
+        match = rule.get("match") if isinstance(rule, dict) else None
+        if not isinstance(match, dict):
+            continue
+        if (
+            any(model == normalize_model_name(v) for v in match.get("exact") or [] if isinstance(v, str))
+            or any(model.startswith(v.lower()) for v in match.get("prefixes") or [] if isinstance(v, str))
+            or any(v.lower() in model for v in match.get("contains") or [] if isinstance(v, str))
+        ):
+            return key
+    return None
 
 
 def resolve_tier_quota_limits(
@@ -866,50 +972,15 @@ def resolve_tier_quota_limits(
             daily_limit=default_limit,
             daily_token_limit=default_token_limit,
         )
-        if normalized_model:
-            for rule_key, rule_data in tier_rules.items():
-                if rule_key in (
-                    "default_limit",
-                    "default_token_limit",
-                ) or not isinstance(rule_data, dict):
-                    continue
-                raw_match = rule_data.get("match")
-                if isinstance(raw_match, dict):
-                    contains = [
-                        str(c).lower()
-                        for c in (raw_match.get("contains") or [])
-                        if isinstance(c, str)
-                    ]
-                    prefixes = [
-                        str(p).lower()
-                        for p in (raw_match.get("prefixes") or [])
-                        if isinstance(p, str)
-                    ]
-                    exact = [
-                        _normalize_model_name(str(e))
-                        for e in (raw_match.get("exact") or [])
-                        if isinstance(e, str)
-                    ]
-                    if (
-                        (exact and normalized_model in exact)
-                        or any(normalized_model.startswith(p) for p in prefixes)
-                        or any(c in normalized_model for c in contains)
-                    ):
-                        rule_daily = _parse_positive_int(
-                            rule_data.get("daily_limit"), default_limit
-                        )
-                        rule_token = (
-                            _parse_optional_positive_int(
-                                rule_data.get("daily_token_limit")
-                            )
-                            if "daily_token_limit" in rule_data
-                            else default_token_limit
-                        )
-                        base_limits = TierQuotaLimits(
-                            daily_limit=rule_daily,
-                            daily_token_limit=rule_token,
-                        )
-                        break
+        rule_key = _matching_quota_rule(tier_rules, normalized_model) if normalized_model else None
+        if rule_key is not None:
+            rule_data = tier_rules[rule_key]
+            base_limits = TierQuotaLimits(
+                daily_limit=_parse_positive_int(rule_data.get("daily_limit"), default_limit),
+                daily_token_limit=_parse_optional_positive_int(
+                    rule_data.get("daily_token_limit", default_token_limit)
+                ),
+            )
 
     # 2. 精确模型覆盖 overrides (优先级最高，支持单数字或 {daily_limit, daily_token_limit})
     raw_overrides = quotas.get("overrides")
@@ -1129,6 +1200,14 @@ def get_pool_capacity_settings(
 def update_pool_capacity_settings(
     changes: dict[str, object],
     config_path: str | os.PathLike[str] | None = None,
+) -> dict[str, object]:
+    with YAML_WRITE_LOCK:
+        return _update_pool_capacity_settings(changes, config_path)
+
+
+def _update_pool_capacity_settings(
+    changes: dict[str, object],
+    config_path: str | os.PathLike[str] | None,
 ) -> dict[str, object]:
     if not isinstance(changes, dict) or changes.keys() - POOL_DEFAULTS.keys():
         raise ValueError("无效的容量参数")

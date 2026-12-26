@@ -3,7 +3,16 @@
     <div class="page-head du-page-head">
       <div class="seg-ctrl" id="duStateSeg" role="tablist" aria-label="成员状态"></div>
       <button type="button" class="btn btn-tonal du-roles-btn" onclick="openPrimaryRolesModal()">身份组</button>
+      <button type="button" class="btn btn-tonal" onclick="openPreBlacklistView()">预设禁入名单</button>
     </div>
+    <style>
+      #tab-keys .du-page-head > .btn { flex: 0 0 auto; align-self: stretch; white-space: nowrap; justify-content: center; }
+      @media (max-width: 768px) {
+        #tab-keys .du-page-head { flex-wrap: wrap !important; }
+        #tab-keys .du-page-head #duStateSeg { flex: 1 1 100% !important; }
+        #tab-keys .du-page-head > .btn { flex: 1 1 0; min-width: 0; height: 36px; min-height: 36px; align-self: center; }
+      }
+    </style>
 
     <div class="card du-card">
       <div class="du-table-wrap"><table id="dcUsersTable"></table></div>

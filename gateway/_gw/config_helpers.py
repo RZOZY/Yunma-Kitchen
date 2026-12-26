@@ -16,7 +16,7 @@ __all__ = (
     '_parse_upstream_error', '_oa_error', '_slug_reject', '_error_fields', '_stream_outcome',
     '_opt_ts', '_fetch_known_models', '_known_models', '_load_token_index', '_token_index',
     '_token_display_index', '_all_token_names', '_ensure_admin_unlimited_quota',
-    '_token_index_cached', '_key_label', '_dedup_models', '_strip_search_tools_from_body',
+    '_token_index_cached', '_dedup_models', '_strip_search_tools_from_body',
 )
 
 
@@ -561,13 +561,6 @@ def _token_index_cached() -> dict[str, dict[str, str]]:
         gw()._TOKEN_IDX_CACHE["data"] = gw()._token_index()
         gw()._TOKEN_IDX_CACHE["at"] = now
     return gw()._TOKEN_IDX_CACHE["data"]
-
-
-def _key_label(api_key: str) -> tuple[str, str]:
-    """返回 (key_id, 显示名)。"""
-    kid = gw().quota_store.key_id(api_key)
-    info = gw()._token_index_cached().get(kid) or {}
-    return kid, (info.get("name") or gw().quota_store.key_preview(api_key))
 
 
 def _dedup_models(known: list[str]) -> list[str]:
