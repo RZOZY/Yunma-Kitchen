@@ -12,6 +12,18 @@ const REC_LOT_STATUS = {
   expired_reclaimed: ['周期到点自动收回', 'b-dim'],
 };
 let _recSearchTimer = null;
+/* 筛选条件已变更、等待新列表落地后回到顶部；加载更多与静默刷新不置位，保持阅读位置 */
+let _recScrollReset = false;
+
+function recListScroller() { return document.querySelector('[data-panel-id="rec-call-list"] > .zy-panel-body'); }
+/* 切换筛选或检索：先把列表面板滚回顶部，再从第一页重新加载 */
+function reloadRecordsFromTop() {
+  REC.limit = REC_PAGE_SIZE;
+  _recScrollReset = true;
+  const scroller = recListScroller();
+  if (scroller) scroller.scrollTop = 0;
+  loadRecords();
+}
 
 function recNum(v) { const n = Number(v); return Number.isFinite(n) ? n : 0; }
 function recTrim0(str) { return str.endsWith('.0') ? str.slice(0, -2) : str; }
@@ -117,8 +129,8 @@ async function loadRecords() {
   } catch (e) {
     note = '网络异常，调用记录加载失败，请稍后重试。';
   }
-  /* 先释放加载标记再判断是否过期，否则视图短暂切走后将无法再次加载 */
-  if (seq === REC.seq) REC.loading = false;
+  /* 先释放加载标记再判断是否过期，否则视图短暂切走后将无法再次加载；换了会话的旧响应不得改动新会话的标记 */
+  if (seq === REC.seq && STATE.sessionSeq === session) REC.loading = false;
   if (btn) btn.disabled = REC.loading;
   if (seq !== REC.seq || STATE.sessionSeq !== session || STATE.view !== 'portal') return;
   if (isAuth401) {
@@ -132,7 +144,11 @@ async function loadRecords() {
   REC.note = note;
   const nEl = document.getElementById('recNotice');
   if (nEl) { nEl.textContent = note; nEl.classList.toggle('hidden', !note); }
+  const scroller = recListScroller();
+  const keepTop = scroller && !_recScrollReset ? scroller.scrollTop : 0;
+  _recScrollReset = false;
   renderRecords();
+  if (scroller) scroller.scrollTop = keepTop;
 }
 
 /* 刷新调用记录 / 摇号流水与信誉保底；刷新按钮存在时旋转至少 450ms */
@@ -161,8 +177,7 @@ function onRecSearchInput(v) {
   clearTimeout(_recSearchTimer);
   _recSearchTimer = setTimeout(() => {
     REC.q = String(v || '').trim();
-    REC.limit = REC_PAGE_SIZE;
-    loadRecords();
+    reloadRecordsFromTop();
   }, 250);
 }
 function clearRecSearch() {
@@ -172,14 +187,12 @@ function clearRecSearch() {
   if (clr) clr.classList.add('hidden');
   clearTimeout(_recSearchTimer);
   REC.q = '';
-  REC.limit = REC_PAGE_SIZE;
-  loadRecords();
+  reloadRecordsFromTop();
 }
 function setRecFilter(key, val) {
   if (!['range', 'status', 'protocol', 'model'].includes(key)) return;
   REC[key] = (key === 'model' && REC.model === val) ? '' : val;
-  REC.limit = REC_PAGE_SIZE;
-  loadRecords();
+  reloadRecordsFromTop();
 }
 function setRecModelIdx(i) {
   const m = (REC.data && REC.data.models[i]) || null;
@@ -191,8 +204,7 @@ function clearRecChip(key) {
   else if (key === 'status') REC.status = 'all';
   else if (key === 'protocol') REC.protocol = '';
   else if (key === 'model') REC.model = '';
-  REC.limit = REC_PAGE_SIZE;
-  loadRecords();
+  reloadRecordsFromTop();
 }
 function clearAllRecFilters() {
   REC.range = 'current_cycle'; REC.status = 'all'; REC.protocol = ''; REC.model = '';
@@ -202,8 +214,7 @@ function clearAllRecFilters() {
   if (clr) clr.classList.add('hidden');
   clearTimeout(_recSearchTimer);
   REC.q = '';
-  REC.limit = REC_PAGE_SIZE;
-  loadRecords();
+  reloadRecordsFromTop();
 }
 function loadMoreRecords() {
   REC.limit += REC_PAGE_SIZE;

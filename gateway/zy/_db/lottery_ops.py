@@ -1,7 +1,31 @@
 """Lottery window administration, applications, grants and appeals."""
 from __future__ import annotations
 
+from datetime import date
 from typing import Any
+
+
+class WindowChangedError(ValueError):
+    pass
+
+
+def _expected_window(pt_date: str | None, window_idx: int | None) -> tuple[str, int] | None:
+    if pt_date is None and window_idx is None:
+        return None
+    if isinstance(pt_date, str) and type(window_idx) is int:
+        try:
+            if date.fromisoformat(pt_date).isoformat() == pt_date:
+                return pt_date, window_idx
+        except ValueError:
+            pass
+    raise ValueError("无效的预期摇号锅次参数")
+
+
+def _check_expected_window(w_row: Any, expected: tuple[str, int] | None) -> None:
+    if expected is not None and (
+        w_row is None or (str(w_row["pt_date"]), int(w_row["window_idx"])) != expected
+    ):
+        raise WindowChangedError("当前摇号锅次已切换或已关窗，请确认新锅次后重新操作。")
 
 
 class LotteryOpsMixin:
@@ -216,11 +240,17 @@ class LotteryOpsMixin:
         requested_quota: int,
         *,
         now: float | None = None,
+        expected_pt_date: str | None = None,
+        expected_window_idx: int | None = None,
     ) -> dict[str, Any]:
         from . import lottery as _lottery
 
+        expected = _expected_window(expected_pt_date, expected_window_idx)
         ts = _lottery.db.time.time() if now is None else float(now)
-        self.tick_lottery_and_audits(now=ts)
+        # A guarded write targets an existing window. A separate tick could
+        # commit settlements even if the transaction below rejects the request.
+        if expected is None:
+            self.tick_lottery_and_audits(now=ts)
         if not self.is_lottery_mode_enabled():
             raise ValueError("当前站点未开启分时抽签模式。")
         if self.is_maintenance_closed() and not self.is_admin_discord(discord_id):
@@ -244,6 +274,10 @@ class LotteryOpsMixin:
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                if now is None:
+                    ts = _lottery.db.time.time()
+                w_row = self._open_window_locked(conn, ts)
+                _check_expected_window(w_row, expected)
                 if self.is_pre_blacklisted_locked(conn, did):
                     raise _lottery.PreBlacklistError()
                 urow = conn.execute("SELECT * FROM discord_users WHERE discord_id=?", (did,)).fetchone()
@@ -258,7 +292,6 @@ class LotteryOpsMixin:
                     reason = user["freeze_reason"] or f"累计违规惩罚已达 {user['penalty_stacks']} 层"
                     raise ValueError(f"你的申请窗口权限已被冻结（{reason}），请通过门户下方申诉渠道提交申诉。")
 
-                w_row = self._open_window_locked(conn, ts)
                 if w_row is None:
                     raise ValueError("当前不在申请开放窗口期内，请留意门户下一锅开窗倒计时。")
                 pt_today = w_row["pt_date"]
@@ -326,17 +359,29 @@ class LotteryOpsMixin:
             "weight_preview": round(w_preview, 4),
         }
 
-    def cancel_lottery_application(self, discord_id: str, *, now: float | None = None) -> dict[str, Any]:
+    def cancel_lottery_application(
+        self,
+        discord_id: str,
+        *,
+        now: float | None = None,
+        expected_pt_date: str | None = None,
+        expected_window_idx: int | None = None,
+    ) -> dict[str, Any]:
         from . import lottery as _lottery
 
+        expected = _expected_window(expected_pt_date, expected_window_idx)
         ts = _lottery.db.time.time() if now is None else float(now)
-        self.tick_lottery_and_audits(now=ts)
+        if expected is None:
+            self.tick_lottery_and_audits(now=ts)
         did = str(discord_id).strip()
         with self._lock:
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                if now is None:
+                    ts = _lottery.db.time.time()
                 w_row = self._open_window_locked(conn, ts)
+                _check_expected_window(w_row, expected)
                 if w_row is None:
                     raise ValueError("当前申请窗口已关闭，无法撤回。")
                 pt_today = w_row["pt_date"]

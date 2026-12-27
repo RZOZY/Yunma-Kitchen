@@ -18,6 +18,16 @@ const STATE = {
   lottery: null,
   selectedBucketId: '',
   selectedQuota: 10,
+  /* 摇号写操作代数：任何写操作开始与快照写回时递增，早于它发出的 GET 一律丢弃 */
+  lotStateEpoch: 0,
+  lotGetSeq: 0,
+  lotAppliedGetSeq: 0,
+  lotApplyBusy: false,
+  /* 报名草稿所属锅次；reconfirm 取 '' / 'window' / 'pool' / 'acked'（已提示，仅保留文案） */
+  draftWindowKey: '',
+  lotDraftReconfirm: '',
+  lotDraftClamped: false,
+  lotRangeDrag: false,
   lotPollTimer: null,
   lotWindowRemSec: 0,
   lotNextOpenSec: 0,
@@ -297,6 +307,51 @@ function renderGateRules(rules) {
   list.parentElement.classList.toggle('hidden', !list.childElementCount);
 }
 
+/* 清空上一账号的摇号草稿、博弈缓存、调用筛选与残留业务节点；序号类字段只增不减 */
+function clearPortalSessionData() {
+  STATE.lotStateEpoch++;
+  STATE.lottery = null;
+  STATE.selectedBucketId = '';
+  STATE.selectedQuota = 10;
+  STATE.draftWindowKey = '';
+  STATE.lotDraftReconfirm = '';
+  STATE.lotDraftClamped = false;
+  STATE.lotRangeDrag = false;
+  STATE.lotApplyBusy = false;
+  STATE.profileTitle = '';
+  if (typeof window.resetArenaState === 'function') window.resetArenaState();
+  if (typeof REC !== 'undefined') {
+    REC.seq++;
+    /* 被作废的请求不会再复位加载标记，此处一并清除，保证重新进入时能再次加载 */
+    REC.loading = false;
+    REC.loaded = false;
+    REC.data = null;
+    REC.note = '';
+    REC.range = 'current_cycle';
+    REC.status = 'all';
+    REC.protocol = '';
+    REC.model = '';
+    REC.q = '';
+    REC.limit = REC_PAGE_SIZE;
+    clearTimeout(_recSearchTimer);
+    _recSearchTimer = null;
+  }
+  const search = document.getElementById('recSearch');
+  if (search) search.value = '';
+  ['recSearchClear', 'recModelRow', 'recMoreWrap', 'recNotice'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.classList.add('hidden');
+  });
+  [
+    'lotApplyBox', 'recList', 'recLotList', 'recStats', 'recActiveChips', 'recNotice',
+    'recStatusSeg', 'recRangePills', 'recModelPills',
+    'arenaConsoleBody', 'arenaPeersBody', 'arenaHeadMeta', 'arenaPeersMeta',
+  ].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.replaceChildren();
+  });
+}
+
 /* 会话切换统一收尾：作废在途响应、停止轮询、复位树菜单、关闭弹窗并释放滚动锁 */
 function resetPortalSession() {
   STATE.sessionSeq++;
@@ -307,12 +362,8 @@ function resetPortalSession() {
   if (typeof resetPortalTreeMenu === 'function') resetPortalTreeMenu();
   document.querySelectorAll('.p-modal-bg.open').forEach(m => m.classList.remove('open'));
   document.documentElement.classList.remove('modal-open');
-  if (typeof REC !== 'undefined') {
-    REC.seq++;
-    /* 被作废的请求不会再复位加载标记，此处一并清除，保证重新进入时能再次加载 */
-    REC.loading = false;
-    REC.loaded = false;
-  }
+  clearPortalSessionData();
+  clearPortalAppealDrafts();
 }
 
 function showGateView(gate, reason, message) {
@@ -332,7 +383,6 @@ function showGateView(gate, reason, message) {
   if (keyEl) keyEl.textContent = '••••••••••••••••••••••••••••••••';
   const keyBox = document.getElementById('apiKeyBox');
   if (keyBox) keyBox.classList.add('hidden');
-  clearPortalAppealDrafts();
 
   const title = g.site_title || '雲猫小锅饭';
   document.getElementById('gateTitle').textContent = title;
@@ -418,9 +468,11 @@ async function refreshTicketPage(isLive) {
   /* 刷新期间 Key 被重新生成或销毁时，不用旧快照覆盖新 Key */
   if (!KEY_OP_BUSY && STATE.rawKey === keyBefore) renderConnectInfo(me);
   else if (window.ZyLayoutPrefs && me.layout_prefs) window.ZyLayoutPrefs.applySnapshot('portal', me.layout_prefs);
+  const lotTok = window.beginLotGet();
   const results = await Promise.allSettled([
     portalRefreshFetch('/api/portal/lottery', isLive).then(lot => {
-      if (!lot || !isLive()) return;
+      /* 刷新期间发生过写操作、或更晚的读取已先落地时，不得用这份快照覆盖 */
+      if (!lot || !isLive() || !window.commitLotGet(lotTok)) return;
       renderMyTicketSection(lot);
       syncNavBadges();
     }),
@@ -457,8 +509,9 @@ async function portalGlobalRefresh() {
     } else if (page === 'records') {
       await loadRecords();
     } else if (page === 'lottery' || page === 'profile') {
+      const lotTok = window.beginLotGet();
       const data = await portalRefreshFetch('/api/portal/lottery', isLive);
-      if (!data || STATE.activePage !== page) return;
+      if (!data || STATE.activePage !== page || !window.commitLotGet(lotTok)) return;
       if (page === 'lottery') {
         renderLotteryHall(data);
       } else {

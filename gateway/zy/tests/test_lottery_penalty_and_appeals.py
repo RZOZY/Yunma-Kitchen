@@ -8,6 +8,7 @@ import json
 import secrets
 import sys
 import time
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,7 @@ if str(_REPO_ROOT) not in sys.path:
 from gateway.zy.tests.matrix_samples import sample_capacity
 from gateway import gateway as gw  # noqa: E402
 from gateway.zy import db as zy_db, discord_auth, lottery_engine  # noqa: E402
+from gateway.zy._db.lottery_ops import WindowChangedError  # noqa: E402
 
 
 class _MockUpstream:
@@ -169,6 +171,173 @@ def test_four_window_schedule_rollover_and_single_model_lock(tmp_path: Path) -> 
     dec_4n_ok = store.acquire_quota_slot(k_alice["key_value"], "pg-gemini-4-neon-xhigh", now=w2_close_ts + 5)
     assert dec_4n_ok.allowed is True
     store.commit_quota_slot(dec_4n_ok.reservation)
+
+
+_OPEN_TS = datetime(2026, 12, 19, 8, 5, tzinfo=timezone.utc).timestamp()  # 16:05 BJT
+_DAY = "2026-12-19"
+_EXPECTED = {"expected_pt_date": _DAY, "expected_window_idx": 3}
+_APPLICATION = {"bucket_id": "pg-gemini-4-carbon", "requested_quota": 12}
+_CHANGED = "当前摇号锅次已切换或已关窗，请确认新锅次后重新操作。"
+_INVALID_EXPECTATIONS = [
+    {"expected_pt_date": _DAY},
+    {"expected_window_idx": 0},
+    *[dict(_EXPECTED, expected_pt_date=day) for day in ("", "2026-02-30", "20261219", 20261219)],
+    *[dict(_EXPECTED, expected_window_idx=idx) for idx in (False, True, "3", 3.0, None)],
+]
+
+
+@pytest.fixture
+def lottery_store(tmp_path, monkeypatch):
+    monkeypatch.setenv("EGG_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(time, "time", lambda: _OPEN_TS)
+    store = zy_db.reset_store_for_test(tmp_path / "data" / "gateway" / "egg_relay.db")
+    store.issue_or_get_discord_key(discord_id="u_alice", username="alice", guild_id="1134557553011998840")
+    sample_capacity(store, _OPEN_TS)
+    store.tick_lottery_and_audits(now=_OPEN_TS)
+    return store
+
+
+@pytest.fixture
+def lottery_client(lottery_store, monkeypatch):
+    user = lottery_store.get_discord_user("u_alice")
+    session = discord_auth.issue_portal_session("u_alice", session_ver=user["session_ver"])
+    # The fixture controls time and settlement, so don't start the background ticker.
+    with closing(TestClient(gw.app)) as client:
+        monkeypatch.setattr(gw, "_client", _MockUpstream())
+        client.cookies.set(discord_auth.PORTAL_COOKIE_NAME, session)
+        yield client
+
+
+def _application_rows(store):
+    with closing(store._connect()) as conn:
+        return [dict(row) for row in conn.execute("SELECT * FROM lottery_applications ORDER BY id")]
+
+
+def test_expected_window_store_validation_and_explicit_now(lottery_store, monkeypatch):
+    store = lottery_store
+    monkeypatch.setattr(time, "time", lambda: _OPEN_TS + 1800)
+    for params in _INVALID_EXPECTATIONS:
+        with pytest.raises(ValueError, match="无效的预期摇号锅次参数"):
+            store.submit_or_update_lottery_application("u_alice", **_APPLICATION, now=_OPEN_TS, **params)
+        with pytest.raises(ValueError, match="无效的预期摇号锅次参数"):
+            store.cancel_lottery_application("u_alice", now=_OPEN_TS, **params)
+    assert not _application_rows(store)
+    assert store.submit_or_update_lottery_application("u_alice", **_APPLICATION, now=_OPEN_TS, **_EXPECTED)["ok"]
+    assert store.cancel_lottery_application("u_alice", now=_OPEN_TS, **_EXPECTED)["ok"]
+    assert _application_rows(store)[0]["status"] == "cancelled"
+
+
+@pytest.mark.parametrize("action", ["apply", "cancel"])
+@pytest.mark.parametrize("offset", [1800, 4 * 3600], ids=["closed", "next-window"])
+def test_expected_window_rechecks_time_after_begin(lottery_store, monkeypatch, action, offset):
+    store = lottery_store
+    store.submit_or_update_lottery_application("u_alice", **_APPLICATION, **_EXPECTED)
+    connect = store._connect
+    clock = _OPEN_TS
+
+    def advance_on_begin(sql):
+        nonlocal clock
+        if sql == "BEGIN IMMEDIATE":
+            clock = _OPEN_TS + offset
+
+    def connect_with_trace():
+        conn = connect()
+        conn.set_trace_callback(advance_on_begin)
+        return conn
+
+    monkeypatch.setattr(time, "time", lambda: clock)
+    monkeypatch.setattr(store, "_connect", connect_with_trace)
+    with closing(connect()) as observer:
+        # Observe commits on any table, including peer tombstones and settlements.
+        before = observer.execute("PRAGMA data_version").fetchone()[0]
+        with pytest.raises(WindowChangedError, match=_CHANGED):
+            if action == "apply":
+                store.submit_or_update_lottery_application("u_alice", _APPLICATION["bucket_id"], 15, **_EXPECTED)
+            else:
+                store.cancel_lottery_application("u_alice", **_EXPECTED)
+        assert observer.execute("PRAGMA data_version").fetchone()[0] == before
+
+
+@pytest.mark.parametrize("expected", [_EXPECTED, {"expected_bjt_date": _DAY, "expected_window_idx": 3}, {}])
+def test_portal_lottery_same_window_and_legacy(lottery_store, lottery_client, expected):
+    applied = lottery_client.post("/api/portal/lottery/apply", json={**_APPLICATION, **expected})
+    assert applied.status_code == 200 and applied.json()["window_idx"] == 3
+    assert _application_rows(lottery_store)[0]["status"] == "pending"
+    # Legacy clients send no body at all on cancellation.
+    cancelled = lottery_client.post("/api/portal/lottery/cancel", json=expected or None)
+    assert cancelled.status_code == 200 and cancelled.json()["ok"]
+    assert _application_rows(lottery_store)[0]["status"] == "cancelled"
+
+
+@pytest.mark.parametrize("action", ["apply", "cancel"])
+def test_portal_lottery_invalid_expectations(lottery_store, lottery_client, action):
+    for params in _INVALID_EXPECTATIONS:
+        body = {**_APPLICATION, **params} if action == "apply" else params
+        response = lottery_client.post(f"/api/portal/lottery/{action}", json=body)
+        assert response.status_code == 400, params
+        assert response.json() == {"ok": False, "message": "无效的预期摇号锅次参数"}
+    assert not _application_rows(lottery_store)
+
+
+@pytest.mark.parametrize("action", ["apply", "cancel"])
+@pytest.mark.parametrize("offset,day,idx,open_idx", [
+    (0, "2026-12-18", 3, 3),  # Same index on another day
+    (0, _DAY, 0, 3),          # A stale bonus window must not disable validation
+    (4 * 3600, _DAY, 3, 4),
+    (1800, _DAY, 3, None),
+])
+def test_portal_lottery_window_changed(lottery_store, lottery_client, monkeypatch, action, offset, day, idx, open_idx):
+    store = lottery_store
+    now = _OPEN_TS + offset
+    monkeypatch.setattr(time, "time", lambda: now)
+    sample_capacity(store, now)
+    if open_idx is not None:
+        store.submit_or_update_lottery_application("u_alice", **_APPLICATION)
+    else:
+        store.tick_lottery_and_audits(now=now)
+    before = _application_rows(store)
+    read_state = store.get_portal_lottery_state
+    snapshots = []
+
+    def capture_snapshot(did):
+        assert did == "u_alice"
+        # A second writer can start only after the rejected transaction is released.
+        with closing(store._connect()) as conn:
+            conn.execute("PRAGMA busy_timeout=0")
+            conn.execute("BEGIN IMMEDIATE")
+            conn.rollback()
+        snapshots.append(read_state(did))
+        return snapshots[-1]
+
+    monkeypatch.setattr(store, "get_portal_lottery_state", capture_snapshot)
+    body = {"expected_pt_date": day, "expected_window_idx": idx}
+    if action == "apply":
+        body.update(bucket_id=_APPLICATION["bucket_id"], requested_quota=15)
+    response = lottery_client.post(f"/api/portal/lottery/{action}", json=body)
+    assert response.status_code == 409
+    (snapshot,) = snapshots
+    assert (snapshot["current_open_window"] or {}).get("window_idx") == open_idx
+    assert response.json() == {"ok": False, "code": "window_changed", "message": _CHANGED, "lottery": snapshot}
+    assert _application_rows(store) == before
+
+
+def test_portal_lottery_zero_index_bonus_window(lottery_store, lottery_client, monkeypatch):
+    store = lottery_store
+    now = _OPEN_TS + 1800
+    monkeypatch.setattr(time, "time", lambda: now)
+    sample_capacity(store, now)
+    bonus = store.admin_open_bonus_window(now=now)
+    # The admin allocator currently starts at 9. Exercise a zero-index bonus row.
+    with closing(store._connect()) as conn:
+        conn.execute("UPDATE lottery_windows SET window_idx=0 WHERE pt_date=? AND window_idx=? AND is_bonus=1",
+                     (bonus["pt_date"], bonus["window_idx"]))
+        conn.commit()
+    expected = {"expected_pt_date": bonus["pt_date"], "expected_window_idx": 0}
+    applied = lottery_client.post("/api/portal/lottery/apply", json={**_APPLICATION, **expected})
+    assert applied.status_code == 200 and applied.json()["window_idx"] == 0
+    cancelled = lottery_client.post("/api/portal/lottery/cancel", json=expected)
+    assert cancelled.status_code == 200 and cancelled.json()["ok"]
+    assert _application_rows(store)[0]["status"] == "cancelled"
 
 
 def test_inverse_quota_probability_and_skip_to_fill_smaller_applicant() -> None:

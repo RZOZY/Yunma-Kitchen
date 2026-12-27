@@ -22,9 +22,25 @@ function startLotteryPoll() {
   }, 6000);
 }
 
+window.bumpLotStateEpoch = function () {
+  STATE.lotStateEpoch = Number(STATE.lotStateEpoch || 0) + 1;
+  return STATE.lotStateEpoch;
+};
+/* 所有 /api/portal/lottery 读取共用一套序号：发出前登记，渲染前核验。
+   发出后有写操作、或更晚发出的读取已先落地时返回 false，该快照必须丢弃 */
+window.beginLotGet = function () {
+  return { epoch: STATE.lotStateEpoch, seq: ++STATE.lotGetSeq };
+};
+window.commitLotGet = function (tok) {
+  if (tok.epoch !== STATE.lotStateEpoch || tok.seq < STATE.lotAppliedGetSeq) return false;
+  STATE.lotAppliedGetSeq = tok.seq;
+  return true;
+};
+
 async function refreshLotterySilent() {
   if (STATE.view !== 'portal') return;
   const session = STATE.sessionSeq;
+  const tok = window.beginLotGet();
   const isStale = () => STATE.sessionSeq !== session || STATE.view !== 'portal';
   try {
     const r = await fetch('/api/portal/lottery', { cache: 'no-store' });
@@ -37,7 +53,7 @@ async function refreshLotterySilent() {
     }
     if (r.ok) {
       const lot = await r.json().catch(() => null);
-      if (lot && !isStale()) {
+      if (lot && !isStale() && window.commitLotGet(tok)) {
         renderLotterySnapshot(lot);
         /* 同步刷新信誉横幅：优先使用最新 standing_notice，否则合并最新 my_status */
         const my = lot.my_status || {};
@@ -64,6 +80,129 @@ function calcWeightPreview(pool, q, lot) {
   const ratio = minC / Math.max(minC, Number(q || minC));
   return Math.pow(ratio, alpha) * mult;
 }
+
+/* ---------- 局部更新、锅次标识与报名草稿保护（博弈台共用前两项） ---------- */
+/* 用 next 的内容更新 live，但保留 keep 节点本身：拖动、焦点与输入法组合均不中断 */
+function patchAroundNode(live, next, keep, nextKeep) {
+  const olds = Array.from(live.childNodes);
+  const news = Array.from(next.childNodes);
+  const at = olds.findIndex(n => n.contains(keep));
+  const to = news.findIndex(n => n.contains(nextKeep));
+  if (at < 0 || to < 0) return false;
+  const swap = (from, into, anchor) => {
+    if (from.length === into.length) {
+      from.forEach((n, i) => { if (!n.isEqualNode(into[i])) n.replaceWith(into[i]); });
+      return;
+    }
+    from.forEach(n => n.remove());
+    into.forEach(n => live.insertBefore(n, anchor));
+  };
+  swap(olds.slice(0, at), news.slice(0, to), olds[at]);
+  swap(olds.slice(at + 1), news.slice(to + 1), null);
+  if (olds[at] === keep) return true;
+  Array.from(news[to].attributes).forEach(a => {
+    if (olds[at].getAttribute(a.name) !== a.value) olds[at].setAttribute(a.name, a.value);
+  });
+  return patchAroundNode(olds[at], news[to], keep, nextKeep);
+}
+function htmlToFragment(html) {
+  const tpl = document.createElement('template');
+  tpl.innerHTML = html;
+  return tpl.content;
+}
+/* 保留原滑块节点，仅同步取值范围与当前值 */
+function syncRangeNode(live, next, value) {
+  ['min', 'max'].forEach(k => { if (live[k] !== next.getAttribute(k)) live[k] = next.getAttribute(k); });
+  const val = String(value);
+  if (live.value !== val) live.value = val;
+}
+function lotWindowKey(win) {
+  return win ? `${win.pt_date || win.bjt_date || ''}:${win.window_idx}` : '';
+}
+/* 加开锅的 window_idx 为 0，只按是否缺失判断 */
+function lotExpectedWindow(win) {
+  if (!win || win.window_idx == null) return {};
+  return { expected_pt_date: String(win.pt_date || win.bjt_date || ''), expected_window_idx: Number(win.window_idx) };
+}
+const LOT_WINDOW_CHANGED_TEXT = '当前摇号锅次已切换或已关窗，请确认新锅次后重新操作。';
+const LOT_POOL_LOST_TEXT = '原选模型池已下线，请重新选择模型池后再提交';
+const LOT_CLAMP_TEXT = '本锅可用余量已变化，已为你调整至当前上限，请确认后提交';
+function lotApplyModalOpen() {
+  const m = document.getElementById('lotApplyModal');
+  return Boolean(m && m.classList.contains('open'));
+}
+/* 用最新快照核对草稿：换锅、关窗或原池消失时标记需重新确认；同锅同池仅在上限缩水时下调。返回本次是否发生下调 */
+function syncLotDraft(lot) {
+  if (!lot || !lot.lottery_mode_enabled) return false;
+  const openW = lot.current_open_window || null;
+  const key = lotWindowKey(openW);
+  const hasDraft = Boolean(STATE.selectedBucketId);
+  if (STATE.draftWindowKey !== key) {
+    if (hasDraft && (STATE.draftWindowKey || STATE.lotDraftReconfirm) && STATE.lotDraftReconfirm !== 'pool') STATE.lotDraftReconfirm = 'window';
+    STATE.draftWindowKey = key;
+    STATE.lotDraftClamped = false;
+  }
+  if (!hasDraft) return false;
+  const pool = (lot.pools || []).find(p => p.id === STATE.selectedBucketId);
+  if (!pool) { STATE.lotDraftReconfirm = 'pool'; return false; }
+  const minQ = Number(pool.min_claim || 1);
+  const effMax = Number(pool.effective_max_claim ?? 0);
+  if (Number(pool.window_pool_available || 0) < minQ || effMax < minQ) return false;
+  if (Number(STATE.selectedQuota) > effMax) {
+    STATE.selectedQuota = effMax;
+    STATE.lotDraftClamped = true;
+    return true;
+  }
+  return false;
+}
+/* 用户主动选池或报名成功后，草稿重新绑定当前锅次 */
+function rebindLotDraft() {
+  STATE.draftWindowKey = lotWindowKey(STATE.lottery && STATE.lottery.current_open_window);
+  STATE.lotDraftReconfirm = '';
+  STATE.lotDraftClamped = false;
+}
+/* 后端判定锅次已变：写回最新快照并提示，由用户确认后再次操作，绝不自动重投 */
+async function handleLotWindowChanged(j) {
+  window.bumpLotStateEpoch();
+  if (j.lottery) renderLotterySnapshot(j.lottery);
+  else await refreshLotterySilent();
+  if (STATE.lotDraftReconfirm === 'window') STATE.lotDraftReconfirm = 'acked';
+  showToast(j.message || LOT_WINDOW_CHANGED_TEXT);
+}
+/* 滑块按住或持有键盘焦点期间只做局部更新，松手且失焦后补一次完整同步 */
+let lotApplyDeferred = false;
+let lotPointerDown = false;
+let appealComposingEl = null;
+/* 等浏览器派发完本次指针与点击事件再重建节点，避免吞掉紧接着的按钮点击 */
+function flushLotApplyBox() {
+  if (!lotApplyDeferred) return;
+  setTimeout(() => {
+    if (lotApplyDeferred && !lotPointerDown && !STATE.lotRangeDrag) renderLotteryApplyBox(true);
+  }, 0);
+}
+document.addEventListener('pointerdown', e => {
+  lotPointerDown = true;
+  if (!e.target || e.target.id !== 'lotQuotaRange') return;
+  STATE.lotRangeDrag = true;
+  STATE.lotDraftClamped = false;
+}, true);
+['pointerup', 'pointercancel'].forEach(type => window.addEventListener(type, () => {
+  lotPointerDown = false;
+  STATE.lotRangeDrag = false;
+  flushLotApplyBox();
+}, true));
+document.addEventListener('focusout', e => {
+  if (e.target && e.target.id === 'lotQuotaRange') flushLotApplyBox();
+});
+document.addEventListener('compositionstart', e => {
+  if (e.target && e.target.id === 'appealReasonInput') appealComposingEl = e.target;
+});
+document.addEventListener('compositionend', e => {
+  if (e.target === appealComposingEl) appealComposingEl = null;
+});
+document.addEventListener('click', e => {
+  if (e.target && e.target.closest && e.target.closest('#lotApplyBox [data-lot-action="close"]')) closeApplyModal();
+});
 
 /* ---------- 单票当量 / 到点收回 / 提前报名 公共判定（博弈台共用） ---------- */
 function lotFmtTokens(n) {
@@ -297,7 +436,9 @@ function renderLotteryHall(lot) {
   });
   document.querySelectorAll('[data-rule-waste]').forEach(el => { el.textContent = String(wastePct); });
 
-  if (!STATE.selectedBucketId || !pools.some(p => p.id === STATE.selectedBucketId)) {
+  /* 原选池消失时先标记草稿需重选；申报台打开期间不改选，避免静默换池投递 */
+  syncLotDraft(lot);
+  if (!STATE.selectedBucketId || (!pools.some(p => p.id === STATE.selectedBucketId) && !lotApplyModalOpen())) {
     const firstAvail = pools.find(p => p.can_apply !== false && Number(p.window_pool_available || 0) >= Number(p.min_claim || 1) && Number(p.effective_max_claim ?? 0) >= Number(p.min_claim || 1));
     STATE.selectedBucketId = (curApp && curApp.bucket_id) || (firstAvail && firstAvail.id) || (pools[0] && pools[0].id) || '';
     const initPool = pools.find(p => p.id === STATE.selectedBucketId);
@@ -595,7 +736,8 @@ function renderReputationSection(lot) {
   const liveDraft = draftInput ? draftInput.value : STATE.appealDraft;
   const curDraft = hasPending || /\d{15,22}/.test(liveDraft) ? '' : liveDraft;
   appealEl.style.borderColor = (stacks > 0 || my.application_frozen) ? 'rgba(214, 54, 56, 0.28)' : 'var(--border)';
-  appealEl.innerHTML = `
+  const canAppeal = stacks > 0 || Boolean(my.application_frozen);
+  const appealCardHtml = `
     <div class="kv-row" style="margin-bottom:10px;">
       <div style="font-weight:700;font-size:0.93rem;color:${(stacks > 0 || my.application_frozen) ? 'var(--err)' : 'var(--text)'};">
         ${my.application_frozen ? '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m5.6 5.6 12.8 12.8"/></svg>申请窗口已关闭（满 ' + Number(cfg.freeze_stacks || 3) + ' 层惩罚）' : (stacks > 0 ? '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/></svg>惩罚记录与在线申诉' : '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></svg>惩罚记录与在线申诉')}
@@ -614,6 +756,13 @@ function renderReputationSection(lot) {
     ` : `<div class="notice notice-ok" style="margin-bottom:10px;"><span>当前信誉满分，无需申诉。继续保持良性使用即可！</span></div>`}
     ${appHtml ? `<div><div class="muted" style="font-size:0.77rem;margin-bottom:5px;">历史申诉进度</div>${appHtml}</div>` : ''}
   `;
+  /* 正在输入（含输入法组合）且仍可申诉时，只更新输入框以外的内容 */
+  if (draftInput && canAppeal && appealEl.contains(draftInput)
+    && (document.activeElement === draftInput || appealComposingEl === draftInput)) {
+    const next = htmlToFragment(appealCardHtml);
+    if (patchAroundNode(appealEl, next, draftInput, next.querySelector('#appealReasonInput'))) return;
+  }
+  appealEl.innerHTML = appealCardHtml;
 }
 
 function selectLotteryPool(bid, openModalFlag = false) {
@@ -634,6 +783,7 @@ function selectLotteryPool(bid, openModalFlag = false) {
   } else {
     STATE.selectedQuota = ruleMin;
   }
+  rebindLotDraft();
   document.querySelectorAll('.lot-pool-card').forEach(el => {
     el.classList.toggle('selected', el.dataset.bid === bid);
   });
@@ -652,21 +802,59 @@ function updateSelectedQuota(val) {
   if (avail < ruleMin || effMax < ruleMin) return;
   const q = Math.min(effMax, Math.max(ruleMin, Math.round(Number(val) || ruleMin)));
   STATE.selectedQuota = q;
+  /* 按住期间发生的下调提示保留到松手，其余主动调整视为已确认 */
+  if (!STATE.lotRangeDrag) STATE.lotDraftClamped = false;
   const r = document.getElementById('lotQuotaRange');
   const qLbl = document.getElementById('lotQuotaVal');
   const wLbl = document.getElementById('lotWeightVal');
-  if (r) r.value = String(q);
+  if (r && r.value !== String(q)) r.value = String(q);
   if (qLbl) qLbl.textContent = `${q} 次`;
   if (wLbl) wLbl.textContent = calcWeightPreview(pool, q, lot).toFixed(4);
 }
 
-function renderLotteryApplyBox() {
+/* 滑块正被按住或持有焦点：只补提示文案，整体重建推迟到松手且失焦后 */
+function deferLotApplyBox(range, note) {
+  lotApplyDeferred = true;
+  if (!note) return;
+  let el = document.getElementById('lotDraftNote');
+  if (!el) {
+    el = htmlToFragment('<div class="notice notice-warn" id="lotDraftNote" style="margin:0 0 12px;" role="status"><span></span></div>').firstChild;
+    (range.closest('.lot-slider-row') || range).after(el);
+  }
+  if (el.textContent !== note) el.firstElementChild.textContent = note;
+}
+function renderLotteryApplyBox(force = false) {
   const lot = STATE.lottery;
   const box = document.getElementById('lotApplyBox');
   if (!box) return;
-  if (!lot || !lot.lottery_mode_enabled) { box.innerHTML = ''; return; }
+  const range = box.querySelector('#lotQuotaRange');
+  /* 按住或聚焦期间无论池况如何变化都不得重写 box，否则滑块节点被替换、拖动或键盘操作中断。
+     用户已主动改选其他池时，原池滑块的残留焦点不再受保护 */
+  const dragging = Boolean(range) && STATE.lotRangeDrag;
+  const held = dragging || (Boolean(range) && document.activeElement === range
+    && range.dataset.bid === String(STATE.selectedBucketId));
+  if (!lot || !lot.lottery_mode_enabled) {
+    if (held) return deferLotApplyBox(range);
+    box.innerHTML = '';
+    return;
+  }
+  syncLotDraft(lot);
+  if (STATE.lotDraftReconfirm === 'pool') {
+    if (held) return deferLotApplyBox(range, LOT_POOL_LOST_TEXT);
+    lotApplyDeferred = false;
+    box.innerHTML = `
+    <div class="lot-apply-head">
+      <div class="notice notice-warn" style="margin:0;flex:1;min-width:0;" role="status"><span>${LOT_POOL_LOST_TEXT}</span></div>
+      <button class="btn btn-ghost btn-sm" type="button" data-lot-action="close" title="关闭" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+    </div>`;
+    return;
+  }
   const pool = (lot.pools || []).find(p => p.id === STATE.selectedBucketId);
-  if (!pool) { box.innerHTML = ''; return; }
+  if (!pool) {
+    if (held) return deferLotApplyBox(range);
+    box.innerHTML = '';
+    return;
+  }
 
   const my = lot.my_status || {};
   const openW = lot.current_open_window || null;
@@ -687,7 +875,8 @@ function renderLotteryApplyBox() {
   const sliderMin = ruleMin;
   const sliderMax = insufficient ? ruleMax : effMax;
   const q = insufficient ? ruleMin : Math.min(effMax, Math.max(ruleMin, Number(STATE.selectedQuota || ruleMin)));
-  STATE.selectedQuota = q;
+  /* 余量暂时不足时只改显示，不丢弃已选份数 */
+  if (!insufficient) STATE.selectedQuota = q;
   const weight = calcWeightPreview(pool, q, lot);
   const wCfg = lot.config || {};
   const wStreak = Number(my.daily_loss_streak || 0);
@@ -746,7 +935,13 @@ function renderLotteryApplyBox() {
   const newExp = openW && Number(openW.expires_at) > 0 ? fmtBjtDateTime(openW.expires_at) : '';
   const tierRuleText = `每票 ${lotFmtTokens(unitRule.unit)} 总 Token（输入 + 输出 + 思考），多退少补 · 单次输入上限 ${lotFmtTokens(unitRule.hard)}${newExp ? ` · 中签后可用至 ${escHtml(newExp)}` : ''}`;
 
-  box.innerHTML = `
+  const draftNotes = [];
+  if (STATE.lotDraftReconfirm) draftNotes.push(LOT_WINDOW_CHANGED_TEXT);
+  if (STATE.lotDraftClamped && !insufficient) draftNotes.push(LOT_CLAMP_TEXT);
+  const draftNoteHtml = draftNotes.length
+    ? `<div class="notice notice-warn" id="lotDraftNote" style="margin:0 0 12px;" role="status"><span>${draftNotes.join('<br>')}</span></div>` : '';
+
+  const boxHtml = `
     <div class="lot-apply-head">
       <div style="min-width:0;flex:1;">
         <div class="mono" style="font-weight:700;font-size:0.94rem;word-break:break-all;"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1"/></svg>${escHtml(shortBucketTitle(pool.display_name, pool.id))}</div>
@@ -766,9 +961,10 @@ function renderLotteryApplyBox() {
     </div>
     <div class="lot-slider-row">
       <button class="btn btn-ghost btn-sm" type="button" onclick="updateSelectedQuota(STATE.selectedQuota - 1)" ${sliderDisabled ? 'disabled' : ''}>−</button>
-      <input id="lotQuotaRange" class="lot-range" type="range" min="${sliderMin}" max="${sliderMax}" step="1" value="${q}" oninput="updateSelectedQuota(this.value)" ${sliderDisabled ? 'disabled' : ''} />
+      <input id="lotQuotaRange" data-bid="${escHtml(pool.id)}" class="lot-range" type="range" min="${sliderMin}" max="${sliderMax}" step="1" value="${q}" oninput="updateSelectedQuota(this.value)" ${sliderDisabled ? 'disabled' : ''} />
       <button class="btn btn-ghost btn-sm" type="button" onclick="updateSelectedQuota(STATE.selectedQuota + 1)" ${sliderDisabled ? 'disabled' : ''}>+</button>
     </div>
+    ${draftNoteHtml}
     <div class="lot-calc-strip">
       <div class="lot-calc-tile">
         <span class="lot-calc-lbl">本次申请份数</span>
@@ -787,24 +983,62 @@ function renderLotteryApplyBox() {
       保底倍率 ×${pityPart.toFixed(2)}${wStreak > 0 ? `（连黑 ${wStreak} 锅）` : ''} × 信誉折减系数 ×${penPart.toFixed(2)}${wStacks > 0 ? `（DEBUFF ${wStacks} 层）` : ''} = 实际综合权重 ×${effMult.toFixed(2)}
     </div>
     <div style="display:flex;align-items:center;justify-content:center;gap:10px;flex-wrap:wrap;">
-      <button class="btn btn-primary" type="button" onclick="submitLotteryApply()" ${disabledReason ? 'disabled' : ''}>${escHtml(btnText)}</button>
+      <button class="btn btn-primary" type="button" onclick="submitLotteryApply()" ${disabledReason || STATE.lotApplyBusy ? 'disabled' : ''}>${escHtml(btnText)}</button>
       ${isEditing && openW ? '<button class="btn btn-danger btn-sm" type="button" onclick="cancelLotteryApply()">撤回本锅申请</button>' : ''}
     </div>
   `;
+  if (range && (held || force) && range.dataset.bid === String(pool.id)) {
+    const next = htmlToFragment(boxHtml);
+    const nextRange = next.querySelector('#lotQuotaRange');
+    if (patchAroundNode(box, next, range, nextRange)) {
+      /* 滑块转为不可用时保留手中的滑块，松手且失焦后再换成禁用态 */
+      if (!held) range.replaceWith(nextRange);
+      else if (!sliderDisabled) syncRangeNode(range, nextRange, q);
+      lotApplyDeferred = held && (dragging || sliderDisabled);
+      return;
+    }
+  }
+  if (held) return deferLotApplyBox(range);
+  lotApplyDeferred = false;
+  box.innerHTML = boxHtml;
 }
 
 async function submitLotteryApply() {
   const maintBlocked = STATE.maintenanceClosed && !(STATE.lastUser && STATE.lastUser.is_admin);
   if (maintBlocked) return showToast('技术性闭站维护中，暂不可报名');
-  if (!STATE.selectedBucketId) return;
+  if (STATE.lotApplyBusy || !STATE.selectedBucketId) return;
+  const clamped = syncLotDraft(STATE.lottery);
+  if (STATE.lotDraftReconfirm === 'pool') {
+    renderLotteryApplyBox();
+    return showToast(LOT_POOL_LOST_TEXT);
+  }
+  const openW = (STATE.lottery && STATE.lottery.current_open_window) || null;
+  if (!openW) {
+    renderLotteryApplyBox();
+    return showToast('当前不在开窗期，请等待下一锅开放');
+  }
+  /* 换锅后的首次点击只提示确认；文案保留在申报台，再次点击才真正提交 */
+  if (STATE.lotDraftReconfirm === 'window') {
+    STATE.lotDraftReconfirm = 'acked';
+    renderLotteryApplyBox();
+    return showToast(LOT_WINDOW_CHANGED_TEXT);
+  }
+  if (clamped) {
+    renderLotteryApplyBox();
+    return showToast(LOT_CLAMP_TEXT);
+  }
   const applySession = STATE.sessionSeq;
   const applyPage = STATE.activePage;
   const isStale = () => STATE.sessionSeq !== applySession || STATE.view !== 'portal';
+  const payload = { bucket_id: STATE.selectedBucketId, requested_quota: STATE.selectedQuota, ...lotExpectedWindow(openW) };
+  STATE.lotApplyBusy = true;
+  window.bumpLotStateEpoch();
+  renderLotteryApplyBox();
   try {
     const r = await fetch('/api/portal/lottery/apply', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ bucket_id: STATE.selectedBucketId, requested_quota: STATE.selectedQuota }),
+      body: JSON.stringify(payload),
     });
     const j = await r.json().catch(() => ({}));
     if (isStale()) return;
@@ -812,11 +1046,15 @@ async function submitLotteryApply() {
       showGateView(STATE.lastGate, j.reason || 'unauthenticated', j.message || '登录态已失效，请重新登录。');
       return;
     }
+    if (r.status === 409 && j.code === 'window_changed') { await handleLotWindowChanged(j); return; }
     if (!r.ok || j.ok === false) return showToast(j.message || j.detail || '报名失败');
     showToast(`${j.message || '志愿已提交，关窗时统一公平摇号'} · 正在进入凭证页`);
     closeApplyModal();
+    window.bumpLotStateEpoch();
     if (j.lottery) renderLotterySnapshot(j.lottery);
     else await refreshLotterySilent();
+    if (isStale()) return;
+    rebindLotDraft();
     setTimeout(() => {
       /* 延迟期间会话已变更或用户已自行切页时，取消自动跳转 */
       if (STATE.sessionSeq !== applySession || STATE.activePage !== applyPage || STATE.view !== 'portal') return;
@@ -826,23 +1064,37 @@ async function submitLotteryApply() {
     }, 450);
   } catch {
     if (!isStale()) showToast('网络错误，请重试');
+  } finally {
+    /* 会话已切换时，新会话的提交标记由新会话自行管理 */
+    if (STATE.sessionSeq === applySession) {
+      STATE.lotApplyBusy = false;
+      renderLotteryApplyBox();
+    }
   }
 }
 
 async function cancelLotteryApply() {
+  const openW = (STATE.lottery && STATE.lottery.current_open_window) || null;
   if (!confirm('确认撤回本锅摇号申请？')) return;
   const session = STATE.sessionSeq;
+  window.bumpLotStateEpoch();
   try {
-    const r = await fetch('/api/portal/lottery/cancel', { method: 'POST' });
+    const r = await fetch('/api/portal/lottery/cancel', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(lotExpectedWindow(openW)),
+    });
     const j = await r.json().catch(() => ({}));
     if (STATE.sessionSeq !== session || STATE.view !== 'portal') return;
+    if (r.status === 409 && j.code === 'window_changed') { await handleLotWindowChanged(j); return; }
     if (!r.ok || j.ok === false) return showToast(j.message || j.detail || '撤回失败');
     showToast(j.message || '已撤回本锅申请');
     closeApplyModal();
+    window.bumpLotStateEpoch();
     if (j.lottery) renderLotterySnapshot(j.lottery);
     else await refreshLotterySilent();
   } catch {
-    showToast('网络错误，请重试');
+    if (STATE.sessionSeq === session && STATE.view === 'portal') showToast('网络错误，请重试');
   }
 }
 
@@ -862,18 +1114,20 @@ async function releaseLotteryGrant() {
     : '今日窗口已全部结束，此时退回不免计浪费度。仍确认退回剩余额度吗？';
   if (!confirm(msg)) return;
   const session = STATE.sessionSeq;
+  window.bumpLotStateEpoch();
   try {
     const r = await fetch('/api/portal/lottery/release', { method: 'POST' });
     const j = await r.json().catch(() => ({}));
     if (STATE.sessionSeq !== session || STATE.view !== 'portal') return;
     if (!r.ok || j.ok === false) return showToast(j.message || j.detail || '退回失败');
     showToast(j.message || '已退回剩余额度');
+    window.bumpLotStateEpoch();
     if (j.lottery) renderLotterySnapshot(j.lottery);
     else await refreshLotterySilent();
     /* 退票在凭证页操作，同步更新下方摇号流水 */
     if (STATE.view === 'portal' && STATE.activePage === 'ticket') loadRecords();
   } catch {
-    showToast('网络错误，请重试');
+    if (STATE.sessionSeq === session && STATE.view === 'portal') showToast('网络错误，请重试');
   }
 }
 
@@ -885,6 +1139,7 @@ async function submitAppeal() {
   STATE.appealDraft = '';
   if (!reason) return showToast('请先填写申诉理由');
   const session = STATE.sessionSeq;
+  window.bumpLotStateEpoch();
   try {
     const r = await fetch('/api/portal/appeals', {
       method: 'POST',
@@ -899,8 +1154,10 @@ async function submitAppeal() {
     }
     if (!r.ok || j.ok === false) return showToast(j.message || j.detail || '提交申诉失败');
     showToast(j.message || '申诉已提交，请等待管理员审核');
-    await refreshLotterySilent();
+    window.bumpLotStateEpoch();
+    if (j.lottery) renderLotterySnapshot(j.lottery);
+    else await refreshLotterySilent();
   } catch {
-    showToast('网络错误，请重试');
+    if (STATE.sessionSeq === session && STATE.view === 'portal') showToast('网络错误，请重试');
   }
 }

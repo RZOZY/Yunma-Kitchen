@@ -18,7 +18,7 @@
   .arena-live-dot::before { content: ""; width: 6px; height: 6px; border-radius: 999px; background: var(--primary); }
   .arena-live-dot.closed { color: var(--muted); background: color-mix(in srgb, var(--surface-low) 65%, transparent); border-color: var(--glass-border); }
   .arena-live-dot.closed::before { background: var(--muted); }
-  .arena-hero { display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, 1.25fr); gap: 14px; align-items: stretch; }
+  .arena-hero { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; align-items: stretch; }
   .arena-prob-box { display: flex; flex-direction: column; justify-content: space-between; gap: 10px; min-width: 0; padding: 12px 14px; border-radius: 16px; background: color-mix(in srgb, var(--surface-low) 54%, transparent); border: 1px solid var(--glass-border); }
   .arena-prob-row { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
   .arena-prob-big { font-size: clamp(2rem, 5.2vw, 2.85rem); font-weight: 800; line-height: 1.05; letter-spacing: -0.03em; color: var(--primary-ink); font-variant-numeric: tabular-nums; display: inline-block; transition: color .2s ease; }
@@ -40,8 +40,9 @@
   .arena-sim-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 0.82rem; font-variant-numeric: tabular-nums; }
   .arena-sim-range { width: 100%; accent-color: var(--primary); cursor: pointer; margin: 0; }
   .arena-sim-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
-  .arena-sim-btns { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-  .arena-pools { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px; margin-bottom: 12px; }
+  .arena-sim-btns { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; align-items: center; width: 100%; }
+  .arena-sim-btns .btn { width: 100%; justify-content: center; }
+  .arena-pools { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-bottom: 12px; }
   .arena-pool-btn {
     text-align: left; cursor: pointer; border-radius: 14px; padding: 10px 12px;
     background: color-mix(in srgb, var(--surface-low) 54%, transparent);
@@ -81,7 +82,7 @@
   .arena-peer-note.strong { color: var(--text); }
   .arena-peer-note b { color: var(--primary-ink); font-variant-numeric: tabular-nums; }
   .arena-peer-grid { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; }
-  .arena-peer { width: 108px; display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 10px 8px; border-radius: 14px; background: color-mix(in srgb, var(--surface-low) 46%, transparent); border: 1px solid var(--glass-border); min-width: 0; box-sizing: border-box; }
+  .arena-peer { width: calc(33.333% - 7px); display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 10px 8px; border-radius: 14px; background: color-mix(in srgb, var(--surface-low) 46%, transparent); border: 1px solid var(--glass-border); min-width: 0; box-sizing: border-box; }
   .arena-peer .arena-ava { width: 40px; height: 40px; font-size: 0.9rem; }
   .arena-peer-name { max-width: 100%; font-size: 0.8rem; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .arena-peer-sub { font-size: 0.7rem; color: var(--muted); font-variant-numeric: tabular-nums; }
@@ -89,12 +90,7 @@
   .arena-join-grid { display: flex; flex-direction: column; gap: 10px; }
   @media (max-width: 768px) {
     .arena-card { padding: 13px; border-radius: 18px; }
-    .arena-hero { grid-template-columns: minmax(0, 1fr); }
-    .arena-pools { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
-    .arena-sim-btns { width: 100%; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .arena-sim-btns .btn { width: 100%; justify-content: center; }
     .arena-name { max-width: 120px; }
-    .arena-peer { width: calc(33.333% - 7px); }
   }
   @media (prefers-reduced-motion: reduce) {
     .arena-prob-big.pulse-up, .arena-prob-big.pulse-down { animation: none; }
@@ -105,3 +101,30 @@
   .arena-prob-box .arena-meta { justify-content: center; text-align: center; width: 100%; }
   .arena-prob-box .arena-prob-row { justify-content: center; text-align: center; width: 100%; }
   .arena-prob-box .arena-kv { width: 100%; justify-content: space-evenly; align-items: center; text-align: center; }
+
+  /* ==================== 博弈两面板：默认窄态单列，面板展开后按自身宽度舒展 ==================== */
+  #p-page-arena .zy-panel-head .sec-title { font-size: 0.95rem; font-weight: 700; color: var(--text); }
+  /* 窄态角标与倒计时另起一行，标题与收纳控件保持同行 */
+  #p-page-arena .zy-panel-head { flex-wrap: wrap; row-gap: 4px; }
+  #arenaHeadMeta, #arenaPeersMeta { order: 1; flex: 1 1 100%; min-width: 0; }
+  #arenaHeadMeta:not(:has(> :not(.hidden):not(:empty))), #arenaHeadMeta > :empty, #arenaPeersMeta:empty { display: none; }
+  /* 中间承载层撑满面板体，短内容仍可上下均匀分布 */
+  #arenaConsoleBody, #arenaPeersBody { min-height: 100%; display: grid; grid-template-columns: minmax(0, 1fr); }
+  #p-page-arena .zy-panel-flow > * { min-width: 0; margin-top: 0; margin-bottom: 0; }
+  /* 面板本身已是液态玻璃，内层不再叠加卡片框 */
+  .zy-panel .arena-card {
+    padding: 0; border: 0; border-radius: 0; background: none; box-shadow: none;
+    -webkit-backdrop-filter: none; backdrop-filter: none;
+  }
+  @container zy-panel (min-width: 720px) {
+    #arenaHeadMeta, #arenaPeersMeta { order: 0; flex: 0 0 auto; }
+    .arena-hero { grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr); }
+    .arena-ecg-svg { height: 148px; }
+    .arena-pools { grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px; }
+    .arena-sim-box { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: center; gap: 10px 20px; }
+    .arena-sim-head { grid-column: 1 / -1; }
+    .arena-sim-btns { display: flex; flex-wrap: wrap; width: auto; }
+    .arena-sim-btns .btn { width: auto; }
+    .arena-peer-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(112px, 148px)); }
+    .arena-peer { width: auto; }
+  }

@@ -1,23 +1,47 @@
       <!-- ==================== 页面 4：调用 (#records) ==================== -->
-      <section id="p-page-records" class="p-page" aria-label="调用记录">
+      <section id="p-page-records" class="p-page" data-deck-page="1" aria-label="调用记录">
         <div id="recNotice" class="notice notice-info hidden"></div>
 
-        <div id="recCallsPane">
-          <div class="card rec-filter-card">
-            <div class="rec-search">
-              <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-              <input id="recSearch" type="text" placeholder="搜索模型、模型池、协议、状态码或报错信息" autocomplete="off" oninput="onRecSearchInput(this.value)" />
-              <button type="button" class="rec-search-clear hidden" id="recSearchClear" onclick="clearRecSearch()" aria-label="清除搜索">&times;</button>
+        <div id="recCallsPane" class="zy-deck-host">
+          <div class="zy-deck" data-surface="portal" data-page-id="records">
+            <!-- ① 筛选与检索 -->
+            <div class="card zy-panel" data-panel-id="rec-filters" data-panel-code="portal.records.01" data-default-pin="0">
+              <div class="zy-panel-head"><h3 class="sec-title">筛选与检索</h3></div>
+              <div class="zy-panel-body">
+                <div class="zy-panel-flow">
+                  <div class="rec-search">
+                    <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+                    <input id="recSearch" type="text" placeholder="搜索模型、模型池、协议、状态码或报错信息" autocomplete="off" oninput="onRecSearchInput(this.value)" />
+                    <button type="button" class="rec-search-clear hidden" id="recSearchClear" onclick="clearRecSearch()" aria-label="清除搜索">&times;</button>
+                  </div>
+                  <div class="rec-seg rec-seg-full" id="recStatusSeg" role="tablist" aria-label="状态筛选"></div>
+                  <div class="rec-filter-row"><span class="rec-filter-lbl">时间</span><div class="rec-pills" id="recRangePills"></div></div>
+                  <div class="rec-filter-row hidden" id="recModelRow"><span class="rec-filter-lbl">模型</span><div class="rec-pills" id="recModelPills"></div></div>
+                  <div class="rec-active" id="recActiveChips"></div>
+                </div>
+              </div>
             </div>
-            <div class="rec-seg rec-seg-full" id="recStatusSeg" role="tablist" aria-label="状态筛选"></div>
-            <div class="rec-filter-row"><span class="rec-filter-lbl">时间</span><div class="rec-pills" id="recRangePills"></div></div>
-            <div class="rec-filter-row hidden" id="recModelRow"><span class="rec-filter-lbl">模型</span><div class="rec-pills" id="recModelPills"></div></div>
-            <div class="rec-active" id="recActiveChips"></div>
-          </div>
-          <div class="rec-stats" id="recStats"></div>
-          <div id="recList"><div class="rec-loading">正在加载调用记录...</div></div>
-          <div class="rec-more hidden" id="recMoreWrap">
-            <button class="btn btn-ghost btn-sm" type="button" onclick="loadMoreRecords()">加载更多</button>
+
+            <!-- ② 周期调用统计 -->
+            <div class="card zy-panel" data-panel-id="rec-overview" data-panel-code="portal.records.02" data-default-pin="0">
+              <div class="zy-panel-head"><h3 class="sec-title">周期调用统计</h3></div>
+              <div class="zy-panel-body">
+                <div class="zy-panel-flow">
+                  <div class="rec-stats" id="recStats"></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- ③ 调用明细流水：默认固定横排 -->
+            <div class="card zy-panel" data-panel-id="rec-call-list" data-panel-code="portal.records.03" data-default-pin="1">
+              <div class="zy-panel-head"><h3 class="sec-title">调用明细流水</h3></div>
+              <div class="zy-panel-body">
+                <div id="recList"><div class="rec-loading">正在加载调用记录...</div></div>
+                <div class="rec-more hidden" id="recMoreWrap">
+                  <button class="btn btn-ghost btn-sm" type="button" onclick="loadMoreRecords()">加载更多</button>
+                </div>
+              </div>
+            </div>
           </div>
         </div>
       </section>
