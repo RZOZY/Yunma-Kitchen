@@ -8,7 +8,9 @@ import json
 import re
 import sys
 import tarfile
+from html.parser import HTMLParser
 from pathlib import Path
+from xml.etree.ElementTree import Element, SubElement
 
 import httpx
 import pytest
@@ -154,6 +156,51 @@ def test_csrf_same_origin_and_tls_terminated_proxy_policy(tmp_path: Path, monkey
             headers={"Origin": "http://yunma.example.com"},
         )
         assert r_downgrade.status_code == 403
+
+
+def test_portal_me_prefs_subject_is_private_and_stable_per_member(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("EGG_DATA_DIR", str(tmp_path / "data"))
+    store = zy_db.reset_store_for_test(tmp_path / "prefs.db")
+    sample_capacity(store)
+    first, second = "700111222333444555", "700111222333444556"
+    members = {first: "private_handle_one", second: "private_handle_two"}
+    for did, username in members.items():
+        store.issue_or_get_discord_key(
+            discord_id=did, username=username, global_name="Same Name", guild_id="guild-leinai"
+        )
+
+    def read_subject(client: TestClient, did: str, *, banned: bool = False) -> str:
+        user = store.get_discord_user(did)
+        cookie = discord_auth.issue_portal_session(did, session_ver=int(user["session_ver"]))
+        client.cookies.set(discord_auth.PORTAL_COOKIE_NAME, cookie)
+        response = client.get("/api/portal/me")
+        assert response.status_code == 200
+        for private in ('"discord_id"', '"username"', *members, *members.values()):
+            assert private not in response.text
+        data = response.json()
+        assert data["logged_in"] is True
+        assert (data["user_state"] == "banned") is banned
+        subject = data["user"]["prefs_subject"]
+        assert re.fullmatch(r"u_[0-9a-f]{16}", subject)
+        return subject
+
+    with TestClient(gw.app) as client:
+        original = read_subject(client, first)
+        old_key = store.get_discord_key(first)["key_value"]
+        rotated = client.post("/api/portal/rotate-key", headers={"Origin": "http://testserver"})
+        assert rotated.status_code == 200
+        assert rotated.json()["key"]["key_value"] != old_key
+        assert read_subject(client, first) == original
+        store.issue_or_get_discord_key(
+            discord_id=first, username=members[first], global_name="New Name", guild_id="guild-leinai"
+        )
+        assert store.get_discord_user(first)["global_name"] == "New Name"
+        assert read_subject(client, first) == original
+
+        other = read_subject(client, second)
+        assert other != original
+        store.update_discord_user(second, {"is_banned": True})
+        assert read_subject(client, second, banned=True) == other
 
 
 def test_mihomo_subscription_ssrf_traversal_and_rule_injection_guards(
@@ -413,6 +460,109 @@ def test_shared_tree_menu_isolated_from_login() -> None:
         assert css in html
     for marker in ("createZyTreeMenu", "resolveZyCenterOwner", "zy-tree-menu"):
         assert marker not in ui_theme.LOGIN_ZY_HTML
+
+
+def test_shared_panel_deck_injection_and_login_isolation() -> None:
+    css, js = ui_theme.PANEL_DECK_SHARED_CSS, ui_theme.PANEL_DECK_SHARED_JS
+    actions = ("zy-act-hub", "zy-act-pin", "zy-act-temp")
+    classes = ("zy-deck-host", "zy-deck", "zy-panel", *actions)
+    for name in classes:
+        assert re.search(rf"\.{name}(?![\w-])", css), f"Missing .{name} selector"
+    assert re.search(r"\.zy-panel\s*\{[^}]*\sheight:\s*clamp\(440px,\s*54dvh,\s*560px\)", css)
+    assert re.search(r"(?<![\w-])order\s*:\s*0\s*!\s*important\b", css)
+    for name in actions:
+        assert f".{name}" in js
+    exports = ("ZyLayoutPrefs", "initZyPanelDeck")
+    for name in exports:
+        assert re.search(rf"window\.{name}\s*=", js), f"Missing window.{name} export"
+
+    for asset in (css, js):
+        assert "--zy-order" in asset
+        assert asset in portal_ui.PORTAL_HTML
+        assert asset in admin_zy_ui.ADMIN_ZY_HTML
+        assert asset not in ui_theme.LOGIN_ZY_HTML
+    for marker in (
+        *classes, *exports, "--zy-order", "data-panel-code", "PANEL_DECK_SHARED_CSS", "PANEL_DECK_SHARED_JS",
+    ):
+        assert marker not in ui_theme.LOGIN_ZY_HTML
+
+
+class _PilotPageParser(HTMLParser):
+    """Keep the target section's hierarchy, including nested sections and HTML void tags."""
+
+    _VOID_TAGS = {
+        "area", "base", "br", "col", "embed", "hr", "img", "input", "link",
+        "meta", "param", "source", "track", "wbr",
+    }
+
+    def __init__(self, section_id: str) -> None:
+        super().__init__()
+        self.section_id = section_id
+        self.root = Element("root")
+        self.stack = [self.root]
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attributes = {key: value or "" for key, value in attrs}
+        if len(self.stack) == 1 and attributes.get("id") != self.section_id:
+            return
+        node = SubElement(self.stack[-1], tag, attributes)
+        if tag not in self._VOID_TAGS:
+            self.stack.append(node)
+
+    def handle_endtag(self, tag: str) -> None:
+        if len(self.stack) > 1 and self.stack[-1].tag == tag:
+            self.stack.pop()
+
+
+@pytest.mark.parametrize(
+    "html,section_id,surface,page_id,expected",
+    [
+        pytest.param(
+            portal_ui.PORTAL_HTML, "p-page-profile", "portal", "profile",
+            {
+                "prof-identity": ("portal.profile.01", "0", None),
+                "prof-appearance": ("portal.profile.02", "0", "portalAppearSessionCard"),
+                "prof-standing-appeal": ("portal.profile.03", "0", "lotAppealCard"),
+            },
+            id="portal",
+        ),
+        pytest.param(
+            admin_zy_ui.ADMIN_ZY_HTML, "tab-admin-security", "admin", "admin-security",
+            {
+                "adm-appear-session": ("admin.admin-security.01", "0", "adminAppearSessionCard"),
+                "adm-discord-bind": ("admin.admin-security.02", "0", "adminDiscordBindCard"),
+                "adm-2fa-security": ("admin.admin-security.03", "1", "adminAuthSecurityCard"),
+            },
+            id="admin",
+        ),
+    ],
+)
+def test_personal_panel_deck(
+    html: str, section_id: str, surface: str, page_id: str, expected: dict[str, tuple[str, str, str | None]]
+) -> None:
+    parser = _PilotPageParser(section_id)
+    parser.feed(html)
+    parser.close()
+    (section,) = parser.root
+    assert section.tag == "section"
+    (host,) = [el for el in section.iter() if "zy-deck-host" in el.get("class", "").split()]
+    (deck,) = [el for el in host if "zy-deck" in el.get("class", "").split()]
+    assert deck.get("data-surface") == surface
+    assert deck.get("data-page-id") == page_id
+
+    panels = [el for el in deck if "zy-panel" in el.get("class", "").split()]
+    assert section.findall(".//*[@data-panel-id]") == panels
+    assert section.findall(".//*[@data-panel-code]") == panels
+    # Single-column layouts reset CSS order and follow the template sequence.
+    assert [panel.get("data-panel-id") for panel in panels] == list(expected)
+    for panel in panels:
+        panel_id = panel.attrib["data-panel-id"]
+        code, pin, card_id = expected[panel_id]
+        assert panel.get("data-panel-code") == code, panel_id
+        assert panel.get("data-default-pin") == pin, panel_id
+        if card_id:
+            (card,) = section.findall(f".//*[@id='{card_id}']")
+            assert card in panel.iter(), f"Expected #{card_id} in {panel_id}"
 
 
 def _mobile_tree_schema(html: str, prefix: str, schema_name: str) -> str:

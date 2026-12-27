@@ -1122,6 +1122,400 @@ TREE_MENU_SHARED_JS = """
 })();
 """
 
+# Shared equal-height panel deck.  Kept out of THEME_SHARED_CSS / THEME_WIDGET_JS for the same
+# reason as the tree menu: /login must not carry any panel code.  Markup contract:
+#   .zy-deck-host > .zy-deck[data-surface][data-page-id]
+#     > .card.zy-panel[data-panel-id][data-panel-code][data-default-pin] > .zy-panel-head + .zy-panel-body > .zy-panel-flow
+# data-panel-id keys the stored preference; data-panel-code ("{surface}.{page_id}.{01..K}") only fixes the position.
+PANEL_DECK_SHARED_CSS = """
+  /* ==================== Shared panel deck (Liquid Glass) ==================== */
+  /* 高度变化由脚本按面板头位置补偿，关闭浏览器自带滚动锚定以免重复修正 */
+  .zy-deck-host { container-type: inline-size; container-name: zy-deck-host; width: 100%; overflow-anchor: none; }
+  .zy-deck { display: flex; flex-wrap: wrap; justify-content: center; align-items: flex-start; gap: 16px; width: 100%; }
+  /* 基础态即单列自然高度，多列等高只在容器足够宽时启用 */
+  .zy-panel { flex: 1 1 100%; width: 100%; min-width: 0; box-sizing: border-box; }
+  .zy-deck > .zy-panel { margin: 0; padding: 0; }
+  .zy-panel-head {
+    flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    min-height: 54px; padding: 10px 12px 8px 16px; box-sizing: border-box;
+  }
+  .zy-panel .zy-panel-head h3 { flex: 1; min-width: 0; margin: 0; }
+  .zy-panel-body { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 16px 16px; box-sizing: border-box; }
+  .zy-panel-foot { flex-shrink: 0; padding: 10px 16px 14px; }
+  .zy-panel-flow { min-height: 100%; display: flex; flex-direction: column; justify-content: space-evenly; gap: 12px; }
+  .zy-panel-flow > * { flex-shrink: 0; }
+
+  /* 图1 收纳激活器：纯图标，收起时一枚，展开时原位换成两枚 */
+  .zy-panel-acts { flex: none; display: inline-flex; align-items: center; gap: 6px; }
+  .zy-act-btn {
+    appearance: none; position: relative; box-sizing: border-box; flex: none; width: 32px; height: 32px; margin: 0; padding: 0;
+    display: inline-flex; align-items: center; justify-content: center; border-radius: 50%; cursor: pointer; color: var(--muted);
+    background: var(--liquid-sheen), var(--liquid-bg-soft, var(--surface-low)); border: 1px solid var(--glass-border);
+    box-shadow: inset 0 1px 0.5px var(--glass-rim), inset 0 -1px 0 var(--liquid-edge-bottom);
+    -webkit-tap-highlight-color: transparent; touch-action: manipulation;
+    transition: background .2s ease, color .2s ease, border-color .2s ease, transform .14s var(--ease-press, ease);
+  }
+  .zy-act-btn:hover:not(:disabled) { color: var(--primary-ink); border-color: var(--primary-border); background: var(--liquid-sheen), var(--liquid-bg-strong, var(--surface)); }
+  .zy-act-btn:active:not(:disabled) { transform: scale(0.94); }
+  .zy-act-btn:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+  .zy-act-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+  .zy-act-glyph { position: relative; display: block; width: 20px; height: 20px; pointer-events: none; }
+  .zy-act-glyph svg {
+    display: block; width: 20px; height: 20px; margin: 0; stroke: currentColor; fill: none;
+    stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round;
+  }
+  /* 右下角缺口用渐变遮罩挖出，不依赖带 id 的 SVG 遮罩，多面板同页不会重复 id */
+  .zy-act-hub .zy-act-glyph svg {
+    -webkit-mask-image: radial-gradient(circle at 16px 16px, transparent 4.2px, #000 4.7px);
+    mask-image: radial-gradient(circle at 16px 16px, transparent 4.2px, #000 4.7px);
+  }
+  .zy-act-dot { position: absolute; left: 13.5px; top: 13.5px; width: 5px; height: 5px; border-radius: 50%; background: var(--muted); opacity: 0.6; }
+  .zy-act-hub, .zy-panel-acts.is-act-open .zy-act-pin, .zy-panel-acts.is-act-open .zy-act-temp { display: inline-flex; }
+  .zy-act-pin, .zy-act-temp, .zy-panel-acts.is-act-open .zy-act-hub { display: none; }
+  .zy-panel.is-temp-open .zy-act-hub, .zy-panel.is-pinned .zy-act-hub,
+  .zy-panel.is-pinned .zy-act-pin, .zy-panel.is-temp-open .zy-act-temp { color: var(--primary); border-color: var(--primary-border); }
+  .zy-panel.is-temp-open .zy-act-dot { background: var(--primary); opacity: 1; }
+  .zy-panel.is-pinned .zy-act-dot { background: var(--text); opacity: 1; }
+  .zy-panel.is-pinned .zy-act-hub .zy-act-fill, .zy-panel.is-pinned .zy-act-pin .zy-act-fill { fill: currentColor; }
+  .zy-act-temp .zy-act-in, .zy-panel.is-temp-open .zy-act-temp .zy-act-out { display: none; }
+  .zy-panel.is-temp-open .zy-act-temp .zy-act-in { display: inline; }
+
+  /* 真多列：窄态与横向展开态共用同一高度；--zy-order 由脚本写入，未展开在上、展开在下 */
+  @container zy-deck-host (min-width: 728px) {
+    .zy-panel {
+      flex: 0 1 clamp(356px, calc((100% - 32px) / 3), 380px); width: clamp(356px, calc((100% - 32px) / 3), 380px); max-width: 380px;
+      height: clamp(440px, 54dvh, 560px); display: flex; flex-direction: column; order: var(--zy-order, 0);
+      container-type: inline-size; container-name: zy-panel;
+    }
+    .zy-panel.is-temp-open, .zy-panel.is-pinned {
+      flex: 1 1 100%; width: 100%; max-width: 100%; height: clamp(440px, 54dvh, 560px);
+    }
+  }
+
+  /* 单列回退：必须位于多列规则之后。只改呈现，已存的固定偏好保持不变 */
+  @container zy-deck-host (max-width: 727px) {
+    .zy-panel, .zy-panel.is-temp-open, .zy-panel.is-pinned { flex: 1 1 100%; width: 100%; max-width: none; height: auto !important; order: 0 !important; }
+    .zy-panel-body { overflow-y: visible; }
+    .zy-panel-acts { display: none !important; }
+  }
+  @media (max-width: 820px) {
+    [data-surface="admin"] .zy-panel, [data-surface="admin"] .zy-panel.is-temp-open, [data-surface="admin"] .zy-panel.is-pinned {
+      flex: 1 1 100%; width: 100%; max-width: none; height: auto !important; order: 0 !important;
+    }
+    [data-surface="admin"] .zy-panel-body { overflow-y: visible; }
+    [data-surface="admin"] .zy-panel-acts { display: none !important; }
+  }
+  @media (max-width: 859px) {
+    [data-surface="portal"] .zy-panel, [data-surface="portal"] .zy-panel.is-temp-open, [data-surface="portal"] .zy-panel.is-pinned {
+      flex: 1 1 100%; width: 100%; max-width: none; height: auto !important; order: 0 !important;
+    }
+    [data-surface="portal"] .zy-panel-body { overflow-y: visible; }
+    [data-surface="portal"] .zy-panel-acts { display: none !important; }
+  }
+  @media (prefers-reduced-motion: reduce) { .zy-act-btn { transition: none; } }
+"""
+
+PANEL_DECK_SHARED_JS = """
+(function initZyPanelDeckEngine() {
+  /* ---------- 固定偏好：-1 跟随出厂默认，0 明确不固定，1 明确固定 ---------- */
+  const PREF_PREFIX = 'zy_layout_pref';
+  const memory = new Map();
+  /* 孤立代理项会让 encodeURIComponent 抛 URIError，逐字符编码并以 U+FFFD 代替 */
+  const encPart = v => {
+    const text = String(v == null ? '' : v);
+    try { return encodeURIComponent(text); } catch (e) {}
+    return Array.from(text, ch => {
+      try { return encodeURIComponent(ch); } catch (e) { return '%EF%BF%BD'; }
+    }).join('');
+  };
+  const joinKey = parts => parts.map(encPart).join('|');
+  const prefKey = (surface, subjectKey, pageId, panelId) => joinKey([PREF_PREFIX, surface, subjectKey, pageId, panelId]);
+  /* 仅后台全局主体与后端签发的门户主体可落盘；匿名或无效主体只留在本次会话内存 */
+  const canPersist = (surface, subjectKey) =>
+    (surface === 'admin' && subjectKey === 'admin:global')
+    || (surface === 'portal' && /^user:u_[0-9a-f]{16}$/.test(String(subjectKey || '')));
+  const cleanMode = v => (v === 1 || v === '1' ? 1 : (v === 0 || v === '0' ? 0 : -1));
+  window.ZyLayoutPrefs = {
+    subjectKey(surface) {
+      if (surface === 'admin') return 'admin:global';
+      try {
+        /* 门户以顶层 const 声明 STATE，不会挂到 window；声明前访问会抛错，按未登录处理 */
+        const user = (window.STATE || STATE).lastUser;
+        /* 只认后端下发的不可逆主体标识 prefs_subject，绝不回退到其他账号字段 */
+        const raw = user && user.prefs_subject;
+        const uid = typeof raw === 'string' ? raw.trim() : '';
+        if (/^u_[0-9a-f]{16}$/.test(uid)) return 'user:' + uid;
+      } catch (e) {}
+      return 'user:anon';
+    },
+    get(surface, subjectKey, pageId, panelId) {
+      const key = prefKey(surface, subjectKey, pageId, panelId);
+      if (memory.has(key)) return memory.get(key);
+      if (!canPersist(surface, subjectKey)) return -1;
+      try { return cleanMode(localStorage.getItem(key)); } catch (e) { return -1; }
+    },
+    set(surface, subjectKey, pageId, panelId, mode) {
+      const key = prefKey(surface, subjectKey, pageId, panelId);
+      const clean = cleanMode(mode);
+      if (!canPersist(surface, subjectKey)) {
+        memory.set(key, clean);
+        return clean;
+      }
+      try {
+        if (clean === -1) localStorage.removeItem(key);
+        else localStorage.setItem(key, String(clean));
+        memory.delete(key);
+      } catch (e) {
+        memory.set(key, clean);
+      }
+      return clean;
+    },
+  };
+
+  /* ---------- 图标与控件 ---------- */
+  const glyph = (inner, extra) => '<span class="zy-act-glyph" aria-hidden="true"><svg viewBox="0 0 24 24">' + inner + '</svg>' + (extra || '') + '</span>';
+  const PIN_PATHS = '<g transform="rotate(45 12 12)"><path d="M12 17v5"/><path class="zy-act-fill" d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></g>';
+  const TEMP_PATHS = '<path class="zy-act-out" d="M13.5 10.5 20 4M14.5 4H20v5.5M10.5 13.5 4 20M9.5 20H4v-5.5"/>'
+    + '<path class="zy-act-in" d="M20.5 3.5 14 10M14 4.5V10h5.5M3.5 20.5 10 14M10 19.5V14H4.5"/>';
+  const ACTS_HTML = '<div class="zy-panel-acts">'
+    + '<button type="button" class="zy-act-btn zy-act-hub" data-tip="展开方式" aria-label="展开方式" aria-expanded="false">' + glyph(PIN_PATHS, '<i class="zy-act-dot"></i>') + '</button>'
+    + '<button type="button" class="zy-act-btn zy-act-pin" data-tip="固定展开" aria-label="固定展开">' + glyph(PIN_PATHS) + '</button>'
+    + '<button type="button" class="zy-act-btn zy-act-temp" data-tip="临时展开" aria-label="临时展开">' + glyph(TEMP_PATHS) + '</button>'
+    + '</div>';
+
+  /* ---------- 状态与渲染 ---------- */
+  const temporaryPanelIds = new Map();   /* (surface, subjectKey, pageId) -> 该主体该页唯一的 temporaryPanelId */
+  let openActs = null;                   /* 当前展开的收纳抽屉，全页至多一个 */
+  const headOf = panel => panel.querySelector(':scope > .zy-panel-head');
+  const actsOf = panel => panel.querySelector(':scope > .zy-panel-head > .zy-panel-acts');
+  function pageKeyOf(deck) {
+    const surface = deck.dataset.surface || '';
+    return joinKey([surface, window.ZyLayoutPrefs.subjectKey(surface), deck.dataset.pageId || '']);
+  }
+  function clearTempForDeck(deck) {
+    const surface = encPart(deck.dataset.surface || '');
+    const pageId = encPart(deck.dataset.pageId || '');
+    for (const k of Array.from(temporaryPanelIds.keys())) {
+      if (k.startsWith(surface + '|') && k.endsWith('|' + pageId)) temporaryPanelIds.delete(k);
+    }
+    /* 匿名偏好不落盘，随退出或会话重置一并清除，避免带给下一位访客 */
+    const anonPrefix = joinKey([PREF_PREFIX, deck.dataset.surface || '', 'user:anon', deck.dataset.pageId || '']) + '|';
+    for (const k of Array.from(memory.keys())) {
+      if (k.startsWith(anonPrefix)) memory.delete(k);
+    }
+  }
+  function prefArgs(panel, deck) {
+    const surface = deck.dataset.surface || '';
+    return [surface, window.ZyLayoutPrefs.subjectKey(surface), deck.dataset.pageId || '', panel.dataset.panelId || ''];
+  }
+  function isPinned(panel, deck) {
+    const mode = window.ZyLayoutPrefs.get(...prefArgs(panel, deck));
+    return mode === 1 || (mode === -1 && panel.dataset.defaultPin === '1');
+  }
+  function setTip(btn, text) {
+    btn.dataset.tip = text;
+    btn.setAttribute('aria-label', text);
+  }
+  /* 隐藏编码只在首次见到面板时绑定一次序号，之后重绘一律沿用，绝不按视觉坐标重编号 */
+  /* 合法序号仅限 1..max（max 为本舞台面板数），越界一律视为无效并走兜底补位 */
+  const seqFrom = (text, max) => {
+    const n = /^[0-9]+$/.test(text || '') ? Number(text) : 0;
+    return n >= 1 && n <= max ? n : 0;
+  };
+  function bindPanelSeqs(deck, panels) {
+    const prefix = (deck.dataset.surface || '') + '.' + (deck.dataset.pageId || '') + '.';
+    const max = panels.length;
+    const used = new Set();
+    const seqs = new Map();
+    const claim = (panel, seq) => {
+      if (!seq || used.has(seq)) return;
+      used.add(seq);
+      seqs.set(panel, seq);
+    };
+    panels.forEach(panel => claim(panel, seqFrom(panel.dataset.panelSeq, max)));
+    panels.forEach(panel => {
+      const code = panel.dataset.panelCode || '';
+      if (!seqs.has(panel) && code.startsWith(prefix)) claim(panel, seqFrom(code.slice(prefix.length), max));
+    });
+    /* 缺失、非法、越界、前缀不符或重复的编码：按初始 DOM 顺序补最小空位 */
+    let next = 1;
+    panels.forEach(panel => {
+      if (!seqs.has(panel)) {
+        while (used.has(next)) next += 1;
+        claim(panel, next);
+      }
+      const seq = String(seqs.get(panel));
+      const code = prefix + seq.padStart(2, '0');
+      if (panel.dataset.panelSeq !== seq) panel.dataset.panelSeq = seq;
+      if (panel.dataset.panelCode !== code) panel.dataset.panelCode = code;
+    });
+    return seqs;
+  }
+  function renderDeck(deck) {
+    const pageKey = pageKeyOf(deck);
+    let tempId = temporaryPanelIds.get(pageKey);
+    const panels = Array.from(deck.querySelectorAll(':scope > .zy-panel'));
+    const seqs = bindPanelSeqs(deck, panels);
+    const maxSeq = Math.max(0, ...seqs.values());
+    panels.forEach(panel => {
+      const pinned = isPinned(panel, deck);
+      if (pinned && tempId !== undefined && tempId === panel.dataset.panelId) {
+        temporaryPanelIds.delete(pageKey);
+        tempId = undefined;
+      }
+      const temp = !pinned && tempId !== undefined && tempId === panel.dataset.panelId;
+      panel.classList.toggle('is-pinned', pinned);
+      panel.classList.toggle('is-temp-open', temp);
+      /* 双区排序：未展开区按序号在上，展开区整体下沉且同样按序号升序 */
+      const seq = seqs.get(panel);
+      panel.style.setProperty('--zy-order', String(pinned || temp ? maxSeq + seq : seq));
+      const acts = actsOf(panel);
+      if (!acts) return;
+      setTip(acts.querySelector('.zy-act-pin'), pinned ? '取消固定' : '固定展开');
+      const tempBtn = acts.querySelector('.zy-act-temp');
+      setTip(tempBtn, temp ? '收起面板' : '临时展开');
+      tempBtn.disabled = pinned;
+    });
+  }
+  function closeDrawer() {
+    if (!openActs) return;
+    const acts = openActs;
+    const hub = acts.querySelector('.zy-act-hub');
+    const hadFocus = acts.contains(document.activeElement);
+    openActs = null;
+    acts.classList.remove('is-act-open');
+    hub.setAttribute('aria-expanded', 'false');
+    hideTip();
+    if (hadFocus) hub.focus({ preventScroll: true });
+  }
+  function openDrawer(acts) {
+    closeDrawer();
+    openActs = acts;
+    acts.classList.add('is-act-open');
+    acts.querySelector('.zy-act-hub').setAttribute('aria-expanded', 'true');
+    hideTip();
+    acts.querySelector('.zy-act-pin').focus({ preventScroll: true });
+  }
+  /* 布局切换前后，让被操作面板的标题停在视口同一高度；仅限手动点击，初始化与偏好同步不得调用 */
+  function keepHeadInPlace(panel, change) {
+    const head = headOf(panel);
+    const before = head.getBoundingClientRect().top;
+    change();
+    const diff = head.getBoundingClientRect().top - before;
+    if (Math.abs(diff) >= 1) window.scrollBy({ top: diff, left: 0, behavior: 'instant' });
+    /* 滚动到页面尽头仍补偿不足时，至少保证标题完整可见 */
+    const rect = head.getBoundingClientRect();
+    if (rect.top < 0 || rect.bottom > window.innerHeight) head.scrollIntoView({ block: 'nearest', behavior: 'instant' });
+  }
+  function runAct(btn) {
+    const acts = btn.closest('.zy-panel-acts');
+    if (btn.matches('.zy-act-hub')) { openDrawer(acts); return; }
+    const panel = btn.closest('.zy-panel');
+    const deck = panel.closest('.zy-deck');
+    const pageKey = pageKeyOf(deck);
+    keepHeadInPlace(panel, () => {
+      if (btn.matches('.zy-act-pin')) {
+        const pinned = isPinned(panel, deck);
+        window.ZyLayoutPrefs.set(...prefArgs(panel, deck), pinned ? 0 : 1);
+        if (temporaryPanelIds.get(pageKey) === panel.dataset.panelId) temporaryPanelIds.delete(pageKey);
+      } else if (temporaryPanelIds.get(pageKey) === panel.dataset.panelId) {
+        temporaryPanelIds.delete(pageKey);
+      } else {
+        temporaryPanelIds.set(pageKey, panel.dataset.panelId);
+      }
+      closeDrawer();
+      renderDeck(deck);
+    });
+  }
+
+  /*
+   * 按当前主体的偏好重绘面板。opts 均可省略：
+   *   closeMenus / clearTemp   收起收纳抽屉 / 释放临时展开名额并清除匿名偏好
+   *   surface / pageId         只处理匹配的面板舞台，缺省处理全部
+   */
+  window.syncZyPanelDeck = function(opts) {
+    const o = opts || {};
+    document.querySelectorAll('.zy-deck').forEach(deck => {
+      if (o.surface && deck.dataset.surface !== o.surface) return;
+      if (o.pageId && deck.dataset.pageId !== o.pageId) return;
+      if (o.closeMenus && openActs && deck.contains(openActs)) closeDrawer();
+      if (o.clearTemp) clearTempForDeck(deck);
+      renderDeck(deck);
+    });
+  };
+  /* 可重复调用：只为尚无控件的面板头补上收纳激活器 */
+  window.initZyPanelDeck = function() {
+    document.querySelectorAll('.zy-deck > .zy-panel > .zy-panel-head').forEach(head => {
+      if (!head.querySelector(':scope > .zy-panel-acts')) head.insertAdjacentHTML('beforeend', ACTS_HTML);
+    });
+    window.syncZyPanelDeck();
+  };
+
+  /* ---------- 悬浮提示：复用 #zyTipBox，.tip 仍由主题脚本负责 ---------- */
+  const TIP_TARGET = '.zy-act-btn[data-tip], .zy-tip[data-tip]:not(.tip)';
+  const tipFrom = e => (e.target && e.target.closest ? e.target.closest(TIP_TARGET) : null);
+  let activeTip = null;
+  function showTip(el) {
+    const box = document.getElementById('zyTipBox');
+    const text = el.dataset.tip;
+    if (!box || !text) return;
+    activeTip = el;
+    box.textContent = text;
+    box.style.left = '0px';
+    box.style.top = '0px';
+    box.classList.add('show');
+    const r = el.getBoundingClientRect();
+    const pad = 10, w = box.offsetWidth, h = box.offsetHeight;
+    const top = r.top < h + 20 ? r.bottom + 8 : r.top - h - 8;
+    const left = r.left + r.width / 2 - w / 2;
+    box.style.left = Math.round(Math.max(pad, Math.min(left, window.innerWidth - w - pad))) + 'px';
+    box.style.top = Math.round(Math.max(pad, Math.min(top, window.innerHeight - h - pad))) + 'px';
+  }
+  function hideTip() {
+    if (!activeTip) return;
+    activeTip = null;
+    const box = document.getElementById('zyTipBox');
+    if (!box) return;
+    box.classList.remove('show');
+    box.style.left = '-9999px';
+    box.style.top = '-9999px';
+  }
+  document.addEventListener('mouseover', e => {
+    const el = tipFrom(e);
+    if (el && el !== activeTip) showTip(el);
+  });
+  document.addEventListener('mouseout', e => {
+    if (activeTip && !activeTip.contains(e.relatedTarget)) hideTip();
+  });
+  document.addEventListener('focusin', e => {
+    const el = tipFrom(e);
+    if (el && el.matches(':focus-visible')) showTip(el);
+  });
+  document.addEventListener('focusout', hideTip);
+  window.addEventListener('scroll', hideTip, true);
+
+  /* ---------- 委托交互 ---------- */
+  document.addEventListener('click', e => {
+    const btn = e.target && e.target.closest ? e.target.closest('.zy-panel-acts > .zy-act-btn') : null;
+    if (btn && !btn.disabled) runAct(btn);
+  });
+  const dismissOutside = e => { if (openActs && !e.composedPath().includes(openActs)) closeDrawer(); };
+  document.addEventListener('pointerdown', dismissOutside, true);
+  document.addEventListener('click', dismissOutside, true);
+  /* 早于树菜单注册的捕获监听：弹窗优先，其次收起抽屉并截断事件，最后才轮到树菜单 */
+  window.addEventListener('keydown', e => {
+    if (e.key !== 'Escape' || !openActs) return;
+    if (document.querySelector('.modal-bg.open, .p-modal-bg.open')) return;
+    const visible = openActs.getClientRects().length > 0;
+    closeDrawer();
+    if (visible) e.stopImmediatePropagation();
+  }, true);
+
+  window.initZyPanelDeck();
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => window.initZyPanelDeck());
+})();
+"""
+
 LOGIN_ZY_HTML = (
     r"""<!DOCTYPE html>
 <html lang="zh-CN">

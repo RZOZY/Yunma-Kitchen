@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hmac
 from typing import Any
 
 from fastapi import APIRouter, Request
@@ -7,6 +8,7 @@ from fastapi.responses import HTMLResponse, Response
 
 from .. import routes
 from .._db.standing import PreBlacklistError
+from ..token_crypto import get_portal_secret
 from .context import RouteContext
 
 
@@ -87,6 +89,9 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         did = user["discord_id"]
         identity = {k: user[k] for k in ("discord_id", "username", "global_name", "avatar", "is_admin",
                                           "user_state", "is_banned", "penalty_stacks")}
+        identity["prefs_subject"] = "u_" + hmac.digest(
+            get_portal_secret(), f"prefs_subject:v2.8:{did}".encode("utf-8"), "sha256"
+        ).hex()[:16]
         lottery = None
         if not user["is_banned"]:
             if not store.has_complete_upstream_caps():

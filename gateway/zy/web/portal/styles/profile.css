@@ -1,8 +1,4 @@
   /* ==================== 个人中心 ==================== */
-  .prof-card {
-    display: flex; align-items: center; justify-content: center; gap: 14px; flex-wrap: wrap;
-    background: var(--liquid-caustic), var(--liquid-sheen), var(--liquid-bg, var(--surface));
-  }
   .prof-main { display: flex; align-items: center; justify-content: center; gap: 12px; min-width: 0; flex: 0 1 auto; max-width: 100%; }
   .prof-avatar {
     position: relative; overflow: hidden;
@@ -36,18 +32,33 @@
   .prof-refresh-btn svg { margin: 0 !important; display: block; width: 17px; height: 17px; }
   @keyframes profSpin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
   .prof-refresh-btn.is-spinning svg { animation: profSpin 0.55s cubic-bezier(0.4, 0, 0.2, 1) infinite; }
-  @media (min-width: 769px) {
-    .prof-card { display: grid; grid-template-columns: 36px minmax(0, 1fr) 36px; align-items: center; gap: 12px; }
-    .prof-card .prof-main { grid-column: 2; justify-self: center; }
-    .prof-card .prof-refresh-btn { grid-column: 3; justify-self: end; }
-  }
   @media (max-width: 768px) {
-    .prof-card { display: flex; align-items: center; justify-content: space-between; flex-wrap: nowrap; gap: 10px; padding: 12px 14px; }
-    .prof-card .prof-main { flex: 1 1 auto; min-width: 0; justify-content: flex-start; }
-    .prof-card .prof-refresh-btn { flex: 0 0 36px; }
     .prof-avatar { width: 44px; height: 44px; font-size: 1.12rem; }
   }
   @media (prefers-reduced-motion: reduce) {
     .prof-refresh-btn.is-spinning svg { animation-duration: 1.6s; }
   }
 
+  /* ---------- 三面板布局：默认窄态单列，面板展开后按自身宽度舒展 ---------- */
+  #p-page-profile .zy-panel-head .sec-title { font-size: 0.95rem; font-weight: 700; color: var(--text); }
+  #p-page-profile .zy-panel-flow > * { min-width: 0; }
+  #p-page-profile .rep-kpi-grid, #p-page-profile .rep-rules-grid { grid-template-columns: minmax(0, 1fr); margin: 0; }
+  /* 面板本身已是液态玻璃，内层改用半透明底，避免叠加模糊 */
+  #p-page-profile .rep-kpi, #p-page-profile .appeal-card {
+    background: color-mix(in srgb, var(--surface-low) 55%, transparent);
+    -webkit-backdrop-filter: none; backdrop-filter: none; box-shadow: none;
+  }
+  #p-page-profile .rep-kpi { padding: 11px 14px; gap: 3px; }
+  #p-page-profile .appeal-card { margin: 0; padding: 14px; overflow-wrap: anywhere; }
+  #p-page-profile .rep-kpi-grid:empty, #p-page-profile .appeal-card:empty { display: none; }
+  .prof-group { display: flex; align-items: center; justify-content: center; gap: 12px 20px; flex-wrap: wrap; }
+  @container zy-panel (min-width: 560px) {
+    #p-page-profile .rep-kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  }
+  @container zy-panel (min-width: 720px) {
+    #p-page-reputation .zy-panel-flow {
+      display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-content: space-evenly; align-items: start; gap: 16px;
+    }
+    /* 申诉区为空时规则独占整行 */
+    #p-page-reputation .prof-rules:has(+ .appeal-card:empty) { grid-column: 1 / -1; }
+  }

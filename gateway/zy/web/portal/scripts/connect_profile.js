@@ -17,6 +17,7 @@ function switchPortalPage(page, updateHash = true) {
   STATE.activePage = target;
   document.querySelectorAll('.p-page').forEach(el => el.classList.toggle('active', el.id === 'p-page-' + target));
   document.querySelectorAll('.p-nav-btn[data-ppage]').forEach(btn => btn.classList.toggle('active', btn.dataset.ppage === target));
+  if (typeof window.syncZyPanelDeck === 'function') window.syncZyPanelDeck({ surface: 'portal', closeMenus: true, clearTemp: Boolean(prev && prev !== target) });
   if (updateHash && window.location.hash !== '#' + target) {
     try { window.history.replaceState({}, '', '#' + target); } catch {}
   }
@@ -58,6 +59,8 @@ function renderProfileCard(uname, tierName, avatarUrl) {
     av.innerHTML = `<span class="prof-avatar-ini">${iniChar}</span>` + (avatarUrl ? `<img src="${escHtml(avatarUrl)}" alt="" referrerpolicy="no-referrer" onerror="this.remove()" />` : '');
   }
   renderProfileRep();
+  /* 登录或刷新身份后，按当前成员重读面板固定偏好 */
+  if (typeof window.syncZyPanelDeck === 'function') window.syncZyPanelDeck({ surface: 'portal', closeMenus: true });
 }
 function renderProfileRep() {
   const lot = STATE.lottery || {};
@@ -180,7 +183,13 @@ window.PORTAL_TREE_CTRL = window.createZyTreeMenu({
     return '';
   },
 });
-window.resetPortalTreeMenu = function () { window.PORTAL_TREE_CTRL.reset(); };
+window.resetPortalTreeMenu = function () {
+  window.PORTAL_TREE_CTRL.reset();
+  /* 先清空身份再同步面板，避免上一位成员的展开状态与固定偏好带入下个会话 */
+  STATE.lastUser = null;
+  if (typeof window.syncZyPanelDeck === 'function') window.syncZyPanelDeck({ surface: 'portal', closeMenus: true, clearTemp: true });
+};
+if (typeof window.initZyPanelDeck === 'function') window.initZyPanelDeck();
 
 function shortBucketTitle(name, fallbackId) {
   const raw = String(name || fallbackId || '').trim();
