@@ -94,8 +94,12 @@
 
   <!-- ==================== 10. 中心 ▸ 个人（管理员后台） ==================== -->
   <section id="tab-admin-security" class="panel">
-    <div class="card peer-card" id="adminAppearSessionCard">
+    <div class="zy-deck-host"><div class="zy-deck" data-surface="admin" data-page-id="admin-security">
+    <div class="card peer-card zy-panel" id="adminAppearSessionCard" data-panel-id="adm-appear-session" data-panel-code="admin.admin-security.01" data-default-pin="0">
+      <div class="zy-panel-head">
       <h3><span class="h-title"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18c1.1 0 1.8-.8 1.8-1.7 0-.5-.2-.9-.5-1.2-.3-.3-.5-.7-.5-1.2 0-.9.8-1.7 1.7-1.7H16a5 5 0 0 0 5-5c0-4-4-7.2-9-7.2z"/><circle cx="7.5" cy="11.5" r="1.1"/><circle cx="10" cy="7.5" r="1.1"/><circle cx="14.5" cy="7.5" r="1.1"/></svg>外观与当前会话</span></h3>
+      </div>
+      <div class="zy-panel-body"><div class="zy-panel-flow">
       <div class="aas-grid">
         <div class="aas-sec">
           <h4>外观主题</h4>
@@ -112,27 +116,39 @@
           </div>
         </div>
       </div>
+      </div></div>
     </div>
 
-    <div class="card peer-card" id="adminDiscordBindCard">
+    <div class="card peer-card zy-panel" id="adminDiscordBindCard" data-panel-id="adm-discord-bind" data-panel-code="admin.admin-security.02" data-default-pin="0">
+      <div class="zy-panel-head">
       <h3><span class="h-title"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M8.5 7.6a13 13 0 0 1 7 0M8.5 16.6c2.3.7 4.7.7 7 0"/><path d="M7.4 7.8 5 8.6C3.5 11.3 2.8 14 3 17c1.4 1.1 2.9 1.8 4.5 2.2l1-1.8M16.6 7.8l2.4.8c1.5 2.7 2.2 5.4 2 8.4-1.4 1.1-2.9 1.8-4.5 2.2l-1-1.8"/><circle cx="9.5" cy="13" r="1"/><circle cx="14.5" cy="13" r="1"/></svg>Discord 身份绑定 <span class="tip" tabindex="0" data-tip="绑定管理员本人 Discord，作为登录双通道主凭证。">?</span></span></h3>
-      <div class="aas-sec">
-        <div class="aas-note" id="aasDiscordStatus">未绑定</div>
-        <div class="aas-row"><button class="btn btn-tonal btn-sm" type="button" onclick="startAdminDiscordBind()">OAuth 一键绑定</button></div>
-        <div class="aas-row">
-          <input id="aasDiscordId" class="mono" placeholder="Discord ID" />
-          <button class="btn btn-ghost btn-sm" type="button" onclick="saveAdminDiscord()">保存绑定</button>
-          <button class="btn btn-red btn-sm" type="button" id="aasDiscordUnbindBtn" onclick="unbindAdminDiscord()">解绑</button>
+      </div>
+      <div class="zy-panel-body"><div class="zy-panel-flow">
+      <div class="aas-grid">
+        <div class="aas-sec">
+          <div class="aas-note" id="aasDiscordStatus">未绑定</div>
+          <div class="aas-row"><button class="btn btn-tonal btn-sm" type="button" onclick="startAdminDiscordBind()">OAuth 一键绑定</button></div>
+        </div>
+        <div class="aas-sec">
+          <div class="aas-row">
+            <input id="aasDiscordId" class="mono" placeholder="Discord ID" />
+            <button class="btn btn-ghost btn-sm" type="button" onclick="saveAdminDiscord()">保存绑定</button>
+            <button class="btn btn-red btn-sm" type="button" id="aasDiscordUnbindBtn" onclick="unbindAdminDiscord()">解绑</button>
+          </div>
         </div>
       </div>
+      </div></div>
     </div>
 
-    <div class="card peer-card" id="adminAuthSecurityCard">
+    <div class="card peer-card zy-panel" id="adminAuthSecurityCard" data-panel-id="adm-2fa-security" data-panel-code="admin.admin-security.03" data-default-pin="1">
+      <div class="zy-panel-head">
       <h3>
         <span class="h-title"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>2FA 与设备安全</span>
-        <span class="aas-head-badges" id="aasBadges"><span class="badge b-dim">读取中...</span></span>
       </h3>
-      <div class="aas-note hidden" id="aasFallbackNote" style="margin-bottom:10px;">认证配置接口暂未就绪，以下为默认状态；后端上线后刷新本页即可读取真实配置。</div>
+      </div>
+      <div class="zy-panel-body"><div class="zy-panel-flow">
+      <span class="aas-head-badges" id="aasBadges"><span class="badge b-dim">读取中...</span></span>
+      <div class="aas-note hidden" id="aasFallbackNote">认证配置接口暂未就绪，以下为默认状态；后端上线后刷新本页即可读取真实配置。</div>
       <div class="aas-grid">
         <div class="aas-sec">
           <h4><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>修改密码</h4>
@@ -180,7 +196,9 @@
           <div class="aas-row"><button class="btn btn-red btn-sm" type="button" onclick="revokeAdminSessions()">注销全部信任设备</button></div>
         </div>
       </div>
+      </div></div>
     </div>
+    </div></div>
   </section>
 </main>
 

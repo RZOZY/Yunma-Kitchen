@@ -101,8 +101,11 @@
     flex: 1; min-width: 0; padding: 24px 28px 64px;
     display: flex; flex-direction: column; align-items: center;
   }
-  .p-stage { width: 100%; max-width: 1040px; }
+  .p-stage { width: 100%; max-width: 1360px; }
   .p-page { display: none; animation: pFadeIn .16s ease; }
+  /* 未迁移到面板舞台的页面与页顶横幅维持原宽度并居中 */
+  .p-page:not([data-deck-page]) { max-width: 1040px; margin-left: auto; margin-right: auto; }
+  .p-stage > .p-standing-banner, .p-stage > .notice { max-width: 1040px; margin-left: auto; margin-right: auto; }
   .p-page.active { display: block; }
   @keyframes pFadeIn {
     from { opacity: 0; transform: translateY(4px); }

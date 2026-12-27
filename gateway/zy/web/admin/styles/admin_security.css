@@ -1,6 +1,13 @@
   /* ==================== Admin 2FA & device security ==================== */
   .aas-head-badges { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-  .aas-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 12px; }
+  .aas-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  /* 三面板共用：分组撑满面板主体并上下均匀分布；带 id 前缀以压过后加载的外观卡专属规则 */
+  #tab-admin-security .zy-panel { padding: 0; }
+  #tab-admin-security .zy-panel h3 { margin: 0; }
+  #tab-admin-security .zy-panel .aas-grid { flex: 1 0 auto; grid-template-columns: minmax(0, 1fr); align-content: space-evenly; gap: 12px; }
+  @container zy-panel (min-width: 720px) {
+    #tab-admin-security .zy-panel .aas-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
   .aas-sec {
     background: var(--surface-low); border: 1px solid var(--outline-variant, var(--border)); border-radius: 16px;
     padding: 14px; display: flex; flex-direction: column; gap: 10px; min-width: 0;
@@ -10,6 +17,7 @@
   .aas-sec .badge { font-size: 0.7rem; }
   .aas-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
   .aas-row input { flex: 1; min-width: 150px; }
+  #tab-admin-security #aasDiscordId { flex: 1 1 100%; }
   .aas-note { font-size: 0.75rem; color: var(--muted); line-height: 1.5; }
   .aas-setup { display: flex; gap: 12px; flex-wrap: wrap; align-items: flex-start; padding-top: 4px; }
   .aas-qr {

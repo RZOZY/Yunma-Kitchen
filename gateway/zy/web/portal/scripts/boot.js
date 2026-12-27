@@ -190,6 +190,7 @@ function showBannedSession(meRes) {
   resetPortalSession();
   clearPortalAppealDrafts();
   STATE.lastUser = meRes.user;
+  if (typeof window.syncZyPanelDeck === 'function') window.syncZyPanelDeck({ surface: 'portal', closeMenus: true, clearTemp: true });
   STATE.rawKey = '';
   STATE.maskedKey = '';
   STATE.showKey = false;

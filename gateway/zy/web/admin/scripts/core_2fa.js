@@ -336,6 +336,7 @@ function showTab(name, btn) {
   document.getElementById('tab-' + name).classList.add('active');
   const navBtn = btn || document.getElementById('nav-' + name);
   if (navBtn) navBtn.classList.add('active');
+  if (typeof window.syncZyPanelDeck === 'function') window.syncZyPanelDeck({ surface: 'admin', closeMenus: true, clearTemp: Boolean(isTabSwitch) });
   // 首次进入才回填表单，切回时保留非敏感草稿。手动刷新仍走全局路由。
   if (!ADM_TAB_LOADED.has(name)) {
     ADM_TAB_LOADED.set(name, true);
@@ -491,6 +492,7 @@ const ADM_TREE_CTRL = window.createZyTreeMenu({
   getIcon: n => n.tab ? admNavIcon(n.tab) : '',
   getTitle: n => (n.tab && ADM_TAB_TITLES[n.tab]) || n.label,
 });
+if (typeof window.initZyPanelDeck === 'function') window.initZyPanelDeck();
 admSyncGlobalActions('accounts');
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => admSyncGlobalActions());
 
@@ -1033,4 +1035,3 @@ async function logoutAdmin() {
   await api('/__gateway/logout', { method: 'POST' });
   window.location.href = '/login';
 }
-
