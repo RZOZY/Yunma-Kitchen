@@ -261,6 +261,28 @@ def test_moon_upstream_private_opt_in_allows_cli_proxy_but_blocks_metadata_and_s
             moon_upstream._validate_upstream_url(blocked)
 
 
+_PORTAL_PAGES = [
+    ("休栖", "lottery"), ("博弈", "arena"), ("凭证", "ticket"),
+    ("调用", "records"), ("个人", "profile"),
+]
+
+
+def test_portal_desktop_sidebar() -> None:
+    html = portal_ui.PORTAL_HTML
+    sidebar = html.split('<nav class="p-side"', 1)[1].split("</nav>", 1)[0]
+    buttons = re.compile(
+        r'<button\b([^>]*class="[^"]*\bp-nav-btn\b[^"]*"[^>]*)>(.*?)</button>', re.DOTALL
+    )
+    nav_btns = buttons.findall(sidebar)
+    assert len(nav_btns) == 5
+    assert buttons.findall(html) == nav_btns
+    assert 'data-ppage="connect"' not in html
+    for (attrs, inner), (label, page) in zip(nav_btns, _PORTAL_PAGES, strict=True):
+        assert re.findall(r'data-ppage="([^"]+)"', attrs) == [page]
+        assert re.findall(r'<span class="p-nav-label">([^<]+)</span>', inner) == [label]
+        assert "<svg" not in inner.lower(), f"Unexpected icon in portal nav item: {label}"
+
+
 def test_prism_ui_design_tokens_zero_emoji_and_admin_no_header_overlap() -> None:
     # 1. prism_ui 5-level surface hierarchy & LiquidGlass tokens in ui_theme.py
     css = ui_theme.THEME_SHARED_CSS
@@ -283,15 +305,10 @@ def test_prism_ui_design_tokens_zero_emoji_and_admin_no_header_overlap() -> None
     assert emoji_re.search(portal_ui.PORTAL_HTML) is None
     assert emoji_re.search(admin_zy_ui.ADMIN_ZY_HTML) is None
 
-    # 3. Portal Figure 1 fix: NO leading icon/marker (<svg or emoji) inside .p-nav-btn items
-    nav_btns = re.findall(
-        r'<button[^>]*class="[^"]*\bp-nav-btn\b[^"]*"[^>]*>(.*?)</button>',
-        portal_ui.PORTAL_HTML,
-        flags=re.DOTALL,
-    )
-    assert len(nav_btns) >= 8  # 4 desktop sidebar + 4 mobile dock buttons
-    for btn_inner in nav_btns:
-        assert "<svg" not in btn_inner, f"Portal nav item should have no leading icon marker: {btn_inner}"
+    # 3. Retired mobile appearance buttons and portal navigation bars
+    for removed in ("admAppearBtn", "appearBtn", "p-mob-top", "p-mob-nav"):
+        assert removed not in admin_zy_ui.ADMIN_ZY_HTML
+        assert removed not in portal_ui.PORTAL_HTML
 
     # 4. Admin 9-item sidebar order, user management, and removal of legacy UI elements
     assert "addAccountSection" in admin_zy_ui.ADMIN_ZY_HTML
@@ -348,8 +365,6 @@ def test_prism_ui_design_tokens_zero_emoji_and_admin_no_header_overlap() -> None
     assert "/__zy/admin/cluster/primary" in admin_zy_ui.ADMIN_ZY_HTML
     assert "startMonitorPoll" in admin_zy_ui.ADMIN_ZY_HTML
     assert "群友" not in portal_ui.PORTAL_HTML and "群友" not in admin_zy_ui.ADMIN_ZY_HTML
-    for ppage in ("lottery", "arena", "ticket", "connect", "profile"):
-        assert f'data-ppage="{ppage}"' in portal_ui.PORTAL_HTML
     assert "/api/portal/lottery/arena" in portal_ui.PORTAL_HTML
     assert "p-page-arena" in portal_ui.PORTAL_HTML and "p-page-profile" in portal_ui.PORTAL_HTML
     for tip in re.findall(r'data-tip="([^"]*)"', portal_ui.PORTAL_HTML + admin_zy_ui.ADMIN_ZY_HTML):
@@ -369,26 +384,91 @@ def test_prism_ui_design_tokens_zero_emoji_and_admin_no_header_overlap() -> None
     assert max(len(line) for line in bat.splitlines()) <= 200
 
 
+@pytest.mark.parametrize(
+    "html,panel_id,logout",
+    [
+        pytest.param(admin_zy_ui.ADMIN_ZY_HTML, "tab-admin-security", "logoutAdmin", id="admin"),
+        pytest.param(portal_ui.PORTAL_HTML, "p-page-profile", "logoutPortal", id="portal"),
+    ],
+)
+def test_center_personal_panel_controls(html: str, panel_id: str, logout: str) -> None:
+    # The desktop sidebar also contains these controls. Check the personal panel itself.
+    panel = re.search(rf'<section\b[^>]*id="{panel_id}"[^>]*>(.*?)</section>', html, re.DOTALL)
+    assert panel, f"Missing #{panel_id}"
+    assert ui_theme.THEME_SWITCHER_HTML in panel[1]
+    assert re.findall(r'data-theme-set="([^"]+)"', panel[1]) == ["light", "dark"]
+    assert ui_theme.ACCENT_PICKER_HTML in panel[1]
+    accents = re.findall(r'data-accent-set="([^"]+)"', panel[1])
+    assert len(accents) == len(set(accents)) == 6
+    assert re.search(rf'<button\b[^>]*onclick="{logout}\(\)"[^>]*>\s*退出登录\s*</button>', panel[1])
+
+
+def test_shared_tree_menu_isolated_from_login() -> None:
+    js, css = ui_theme.TREE_MENU_SHARED_JS, ui_theme.TREE_MENU_SHARED_CSS
+    assert "window.createZyTreeMenu" in js
+    assert "window.resolveZyCenterOwner" in js
+    assert ".zy-tree-menu" in css
+    for html in (admin_zy_ui.ADMIN_ZY_HTML, portal_ui.PORTAL_HTML):
+        assert js in html
+        assert css in html
+    for marker in ("createZyTreeMenu", "resolveZyCenterOwner", "zy-tree-menu"):
+        assert marker not in ui_theme.LOGIN_ZY_HTML
+
+
+def _mobile_tree_schema(html: str, prefix: str, schema_name: str) -> str:
+    for suffix in ("TreeMenu", "TreeBaseBtn", "TreeStack"):
+        assert html.count(f'id="{prefix}{suffix}"') == 1
+    mount = re.search(r"window\.createZyTreeMenu\(\{(.*?)\}\);", html, re.DOTALL)
+    assert mount, f"Missing {prefix} tree initialization"
+    assert f"menu: '{prefix}TreeMenu'" in mount[1]
+    assert f"base: '{prefix}TreeBaseBtn'" in mount[1]
+    assert f"stack: '{prefix}TreeStack'" in mount[1]
+    assert f"nodes: {schema_name}" in mount[1]
+    schema = re.search(rf"\b{schema_name}\s*=\s*\[(.*?)\]\s*;", html, re.DOTALL)
+    assert schema, f"Missing {schema_name}"
+    return schema[1]
+
+
+def _tree_groups(schema: str) -> list[tuple[str, list[tuple[str, str]]]]:
+    # Match each group's children separately so moving a leaf across groups fails.
+    groups = re.findall(
+        r"id:\s*'grp-[^']+'[^{}]*?label:\s*'([^']+)'[^{}]*?children:\s*\[([^\]]*)\]", schema
+    )
+    leaf = re.compile(r"id:\s*'leaf-[^']+'[^{}]*?label:\s*'([^']+)'[^{}]*?tab:\s*'([^']+)'")
+    return [(label, leaf.findall(children)) for label, children in groups]
+
+
+def test_portal_mobile_tree_menu() -> None:
+    schema = _mobile_tree_schema(portal_ui.PORTAL_HTML, "portal", "PORTAL_TREE_SCHEMA")
+    assert "resolveZyCenterOwner(['user']) === 'user'" in schema
+    assert _tree_groups(schema) == [
+        ("大厅", _PORTAL_PAGES[:2]),
+        ("中心", _PORTAL_PAGES[2:]),
+    ]
+
+
 def test_admin_mobile_tree_menu() -> None:
     html = admin_zy_ui.ADMIN_ZY_HTML
-    for element_id in ("admTreeMenu", "admTreeBaseBtn", "admTreeStack"):
-        assert html.count(f'id="{element_id}"') == 1
+    schema = _mobile_tree_schema(html, "adm", "ADM_TREE_SCHEMA")
     assert "scaleX(-1)" in html
     assert "is-peeking" in html
-    # The desktop toggle also uses this path. Check the mobile actions icon specifically.
-    assert 'd="M4 6h16M4 12h16M4 18h16"' in html.split("const ADM_TREE_ICONS", 1)[1].split("};", 1)[0]
+    # The desktop toggle also uses this path. Check the shared mobile actions icon.
+    assert 'd="M4 6h16M4 12h16M4 18h16"' in ui_theme.TREE_MENU_SHARED_JS
+    base = re.search(r'<button\b[^>]*id="admTreeBaseBtn"[^>]*>(.*?)</button>', html, re.DOTALL)
+    assert base and 'id="admMobPeerDot"' in base[1]
+    assert html.count('id="admMobPeerDot"') == 1
 
-    schema = re.search(r"\bADM_TREE_SCHEMA\s*=\s*\[(.*?)\]\s*;", html, re.DOTALL)
-    assert schema, "Missing ADM_TREE_SCHEMA"
     # Labels such as 用户 appear at multiple levels, so check each node type separately.
-    nodes = re.findall(r"id:\s*'(term|grp|leaf)-[^']+'[^{}]*?label:\s*'([^']+)'", schema[1])
-    for kind, expected in (
-        ("term", ("用户", "贡献", "管理")),
-        ("grp", ("核心", "网络", "记录", "站点", "个人")),
-        ("leaf", ("号池", "配额", "FLC", "VPS", "日志", "审计")),
-    ):
-        labels = {label for prefix, label in nodes if prefix == kind}
-        assert set(expected) <= labels, f"Missing {kind} labels: {set(expected) - labels}"
+    terminals = re.findall(r"id:\s*'term-[^']+'[^{}]*?label:\s*'([^']+)'", schema)
+    assert terminals == ["用户", "贡献", "管理"]
+    assert "resolveZyCenterOwner(['user', 'admin']) === 'admin'" in schema
+    assert _tree_groups(schema) == [
+        ("核心", [("号池", "accounts"), ("用户", "keys"), ("配额", "quotas")]),
+        ("网络", [("FLC", "mihomo"), ("VPS", "monitor")]),
+        ("记录", [("日志", "logs"), ("审计", "audit")]),
+        ("站点", [("站点", "settings")]),
+        ("中心", [("个人", "admin-security")]),
+    ]
 
 
 def test_admin_vps_kpis_only_show_hardware() -> None:

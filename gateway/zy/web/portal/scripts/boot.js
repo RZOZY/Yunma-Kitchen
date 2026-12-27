@@ -1,5 +1,5 @@
 async function logoutPortal() {
-  stopLotteryPoll();
+  resetPortalSession();
   try {
     await fetch('/auth/discord/logout', { method: 'POST', headers: { 'Accept': 'application/json' } });
   } catch {}
@@ -68,8 +68,11 @@ function fmtStandingCountdown(sec) {
 
 function openStandingAppeal() {
   switchPortalPage('profile');
-  if (typeof setProfSubTab === 'function') setProfSubTab('reputation');
-  else if (typeof setProfileView === 'function') setProfileView('reputation');
+  /* 等页面切换完成布局后再定位申诉卡片 */
+  requestAnimationFrame(() => {
+    const card = document.getElementById('lotAppealCard');
+    if (card) card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  });
 }
 
 function toggleStandingBanner() {
@@ -184,7 +187,7 @@ async function refreshSessionGate(reason, message) {
 }
 
 function showBannedSession(meRes) {
-  stopLotteryPoll();
+  resetPortalSession();
   clearPortalAppealDrafts();
   STATE.lastUser = meRes.user;
   STATE.rawKey = '';
@@ -235,7 +238,8 @@ function renderConnectInfo(meRes) {
 }
 
 async function loadPortal(preferredPage) {
-  const wantPage = (typeof preferredPage === 'string' && VALID_PORTAL_PAGES.includes(preferredPage)) ? preferredPage : '';
+  const wantPage = typeof preferredPage === 'string' ? resolvePortalPage(preferredPage) : '';
+  const session = STATE.sessionSeq;
   switchView('boot');
   const urlParams = new URLSearchParams(window.location.search);
   const urlReason = urlParams.get('reason') || '';
@@ -250,9 +254,13 @@ async function loadPortal(preferredPage) {
     meStatus = r.status;
     meRes = await r.json().catch(() => ({}));
   } catch {
+    if (STATE.sessionSeq !== session) return;
     showGateView(STATE.lastGate, 'discord_api_error', '无法连接门户服务，请稍后刷新重试。');
     return;
   }
+
+  // 等待期间会话已被重置（退出或失效）时，丢弃这次迟到的身份响应。
+  if (STATE.sessionSeq !== session) return;
 
   // 2) HTTP 401 or not logged_in -> render full-screen Gate View in-place (never call /api/portal/status).
   const meReason = typeof meRes.reason === 'string' ? meRes.reason : '';
@@ -279,9 +287,11 @@ async function loadPortal(preferredPage) {
     return;
   }
 
-  // 3) Clean OAuth query params once inside authenticated portal.
+  // 3) Clean OAuth query params once inside authenticated portal, preserving any deep-link hash.
+  const initPage = wantPage || resolvePortalPage(window.location.hash);
   if (loginOk || urlReason || urlError) {
-    window.history.replaceState({}, '', window.location.pathname);
+    const nextHash = initPage ? '#' + initPage : (window.location.hash || '');
+    window.history.replaceState({}, '', window.location.pathname + nextHash);
     if (loginOk) showToast('欢迎回来！饭票已为你刷新');
   }
 
@@ -290,24 +300,27 @@ async function loadPortal(preferredPage) {
   renderStandingNotice(meRes.standing_notice || (meRes.lottery && meRes.lottery.my_status && meRes.lottery.my_status.standing_notice) || null);
   renderLotterySnapshot(meRes.lottery || null);
   switchView('portal');
-  const initHash = (window.location.hash || '').replace(/^#/, '');
-  if (wantPage) switchPortalPage(wantPage, true);
-  else switchPortalPage(VALID_PORTAL_PAGES.includes(initHash) ? initHash : 'lottery', false);
+  switchPortalPage(initPage || 'lottery', Boolean(initPage));
   startLotteryPoll();
 
   // 4) Fetch gated /api/portal/status after authentication succeeds.
+  const isStale = () => STATE.sessionSeq !== session || STATE.view !== 'portal';
   try {
     const sr = await fetch('/api/portal/status', { cache: 'no-store' });
+    if (isStale()) return;
     if (sr.status === 401) {
       const sj = await sr.json().catch(() => ({}));
+      if (isStale()) return;
       showGateView(STATE.lastGate, sj.reason || 'unauthenticated', sj.message || '登录态已失效，请重新登录。');
       return;
     }
     if (sr.ok) {
       const stRes = await sr.json().catch(() => ({}));
+      if (isStale()) return;
       renderStatus(stRes);
     }
   } catch {
+    if (isStale()) return;
     document.getElementById('portalAlert').innerHTML = '<span>暂时无法获取模型池状态，请稍后刷新。</span>';
     document.getElementById('portalAlert').classList.remove('hidden');
   }

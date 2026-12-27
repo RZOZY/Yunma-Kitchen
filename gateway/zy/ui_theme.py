@@ -715,6 +715,413 @@ THEME_WIDGET_JS = """
 })();
 """
 
+# Single-point tree menu shared by the admin console and the portal.  Kept out of
+# THEME_SHARED_CSS / THEME_WIDGET_JS on purpose: /login must not carry any menu code.
+# Hidden by default; each page opts in by container id at its own breakpoint (820px / 859px).
+TREE_MENU_SHARED_CSS = """
+  /* ==================== Shared bottom-left tree menu (Liquid Glass) ==================== */
+  /* 栈绝对定位，容器宽度恒等于底座，半隐位移因此始终是底座的一半 */
+  .zy-tree-menu {
+    --tree-cell: 54px; --tree-gap: 8px;
+    display: none; position: fixed; z-index: 70; width: var(--tree-cell); height: var(--tree-cell);
+    left: max(10px, env(safe-area-inset-left)); bottom: calc(12px + env(safe-area-inset-bottom));
+    transition: left .32s var(--ease-press, ease), transform .32s var(--ease-press, ease), opacity .32s ease;
+  }
+  @media (max-width: 820px) { #admTreeMenu { display: block; } }
+  @media (max-width: 859px) { #portalTreeMenu { display: block; } }
+  .zy-tree-menu.is-peeking { left: 0; transform: translateX(-50%); opacity: 0.45; }
+  /* 有异常角标时半隐态保持更高可见度 */
+  .zy-tree-menu.is-peeking:has(.adm-peer-dot:not(.hidden)) { opacity: 0.8; }
+  .zy-tree-menu.is-peeking:has(:focus-visible) { left: max(10px, env(safe-area-inset-left)); transform: none; opacity: 1; }
+  /* 半隐时向右扩大触控热区 */
+  .zy-tree-menu.is-peeking .zy-tree-base::before { content: ""; position: absolute; inset: -8px -18px -8px 0; }
+  .zy-tree-stack {
+    position: absolute; left: 0; bottom: calc(100% + var(--tree-gap)); width: 100%;
+    display: flex; flex-direction: column; gap: var(--tree-gap);
+  }
+  .zy-tree-base, .zy-tree-item {
+    appearance: none; position: relative; box-sizing: border-box; flex: 0 0 auto; cursor: pointer;
+    width: var(--tree-cell); height: var(--tree-cell); margin: 0; padding: 0; border-radius: 999px;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
+    color: var(--text); font-family: inherit; font-size: 0.7rem; font-weight: 700; line-height: 1.1; white-space: nowrap;
+    background: var(--liquid-sheen), var(--liquid-bg-strong, var(--glass-bg));
+    -webkit-backdrop-filter: blur(var(--liquid-blur, 28px)) saturate(205%) contrast(104%); backdrop-filter: blur(var(--liquid-blur, 28px)) saturate(205%) contrast(104%);
+    border: 1px solid var(--glass-border);
+    box-shadow: inset 0 1.5px 0.5px var(--glass-rim), inset 1px 0 0 var(--liquid-edge-top), inset 0 -1px 0 var(--liquid-edge-bottom), var(--shadow-glass);
+    -webkit-tap-highlight-color: transparent; touch-action: manipulation;
+    transition: background .2s ease, color .2s ease, border-color .2s ease, transform .14s var(--ease-press, ease);
+  }
+  .zy-tree-base { z-index: 1; }
+  .zy-tree-base, .zy-tree-item.active, .zy-tree-item.picked {
+    background: var(--liquid-sheen), linear-gradient(var(--primary-soft), var(--primary-soft)), var(--liquid-bg-strong, var(--glass-bg));
+  }
+  .zy-tree-item.active, .zy-tree-item.picked, .zy-tree-menu.is-open .zy-tree-base { color: var(--primary-ink); border-color: var(--primary-border); }
+  .zy-tree-base:active, .zy-tree-item:active { transform: scale(0.94); }
+  .zy-tree-base:focus-visible, .zy-tree-item:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+  .zy-tree-menu svg { width: 19px; height: 19px; flex: none; margin: 0; pointer-events: none; stroke: currentColor; fill: none; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+  .zy-tree-item.icon-only svg, .zy-tree-face > svg:only-child { width: 22px; height: 22px; }
+  .zy-tree-item:disabled { cursor: not-allowed; color: var(--muted); }
+  .zy-tree-item:disabled svg { opacity: 0.42; }
+  .zy-tree-item.is-busy { cursor: progress; }
+  .zy-tree-item.is-busy svg { opacity: 0.5; }
+  .zy-tree-base-glyph { display: flex; align-items: center; justify-content: center; pointer-events: none; transition: opacity .16s ease; }
+  .zy-tree-menu.is-dropping .zy-tree-base-glyph { opacity: 0; }
+  .zy-tree-face { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; animation: zyTreeFace .2s ease; }
+  .zy-tree-cat { width: 42px; height: 37px; }
+  .cat-mirror { transform: scaleX(-1); }
+  /* 角标：底座右上缘的集群异常点，与菜单项右上缘的业务角标 */
+  .zy-tree-base .peer-dot, .zy-tree-base .adm-peer-dot {
+    position: absolute; top: -1px; right: -1px; left: auto; z-index: 3; width: 11px; height: 11px; border-radius: 50%; pointer-events: none;
+  }
+  .zy-tree-badge { position: absolute; top: -2px; right: -2px; z-index: 1; display: flex; pointer-events: none; }
+  .zy-tree-stack.entering .zy-tree-item { animation: zyTreeIn .34s cubic-bezier(0.22, 1.25, 0.36, 1) backwards; animation-delay: calc(var(--i, 0) * 38ms); }
+  .zy-tree-stack .zy-tree-item.leaving { pointer-events: none; animation: zyTreeOut .15s ease forwards; }
+  .zy-tree-stack .zy-tree-item.picked { z-index: 2; pointer-events: none; animation: zyTreeDrop .24s cubic-bezier(0.3, 0.7, 0.2, 1) forwards; }
+  @keyframes zyTreeFace { from { opacity: 0; } to { opacity: 1; } }
+  @keyframes zyTreeIn { from { opacity: 0; transform: translateY(22px) scale(0.72); } to { opacity: 1; transform: none; } }
+  @keyframes zyTreeOut { to { opacity: 0; transform: scale(0.86); } }
+  @keyframes zyTreeDrop { to { transform: translateY(var(--drop, 0)); } }
+  /* 矮视口（横屏手机）收紧格高，保证整列仍可完整展开 */
+  @media (max-height: 460px) {
+    .zy-tree-menu { --tree-cell: 44px; --tree-gap: 5px; }
+    .zy-tree-base, .zy-tree-item { font-size: 0.62rem; gap: 1px; }
+    .zy-tree-menu svg { width: 16px; height: 16px; }
+    .zy-tree-cat { width: 34px; height: 30px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .zy-tree-menu, .zy-tree-base, .zy-tree-base-glyph, .zy-tree-item { transition: none; }
+    .zy-tree-face, .zy-tree-stack .zy-tree-item, .zy-tree-stack.entering .zy-tree-item,
+    .zy-tree-stack .zy-tree-item.leaving, .zy-tree-stack .zy-tree-item.picked { animation: none; }
+  }
+"""
+
+TREE_MENU_SHARED_JS = """
+(function initZyTreeMenuFactory() {
+  const CENTER_PRIORITY = ['admin', 'contrib', 'user'];
+  /* 『中心』全局唯一：归属已解锁终端中权限最高者 */
+  window.resolveZyCenterOwner = function(terminals) {
+    const list = typeof terminals === 'string' ? [terminals] : Array.from(terminals || []);
+    const ids = list.map(id => String(id).replace(/^term-/, ''));
+    return CENTER_PRIORITY.find(id => ids.includes(id)) || null;
+  };
+
+  const ICONS = {
+    ops: '<path d="M4 6h16M4 12h16M4 18h16"/>',
+    refresh: '<path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/>',
+    save: '<path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/>',
+    back: '<path d="M20 12H4M10 6l-6 6 6 6"/>',
+  };
+  const CAT_FACE = '<span class="cat-img zy-tree-cat cat-mirror" aria-hidden="true"></span>';
+  const MODAL_OPEN = '.modal-bg.open, .p-modal-bg.open';
+  const svg = inner => '<svg viewBox="0 0 24 24" aria-hidden="true">' + inner + '</svg>';
+  const esc = v => String(v == null ? '' : v).replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
+  const hasOpenModal = () => Boolean(document.querySelector(MODAL_OPEN));
+  const reducedMotion = () => Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  const resolveEl = ref => (typeof ref === 'string' ? document.getElementById(ref) : ref) || null;
+
+  /*
+   * 单点 N 级树菜单工厂（每个容器只创建一次）。
+   * 节点：{ id, label, icon?, enabled?, children? | tab? | action? }，icon 为 SVG 内部标记，enabled: false 不渲染。
+   * opts：
+   *   menu / stack / base      元素或其 id
+   *   nodes                    顶层节点数组，或返回该数组的函数
+   *   getActiveTab()           当前业务页的 tab
+   *   onSelect(node)           点击页面叶节点，菜单已先行收起
+   *   onAction(node, btn)      点击动作节点，可返回 Promise；完成前显示忙碌，完成后收起
+   *   onRefresh() / onSave()   底部操作，菜单已先行收起
+   *   canSave() / isBusy()     动态可用性；saveDisabled: true 或未提供 canSave 时，保存常驻置灰
+   *   opIds                    { refresh, save, back } 操作按钮的可选 id
+   *   getIcon(node) / getTitle(node) / getItemBadgeHtml(node)   可选；角标返回可信 HTML 或空值
+   *   idleMs                   闲置半隐时长，默认 4500
+   */
+  window.createZyTreeMenu = function(opts) {
+    const menu = resolveEl(opts.menu);
+    const stack = resolveEl(opts.stack);
+    const base = resolveEl(opts.base);
+    if (!menu || !stack || !base) {
+      const noop = () => {};
+      return { open: noop, collapse: noop, reset: noop, resetIdle: noop, syncOps: noop, render: noop, isOpen: () => false };
+    }
+    const idleMs = opts.idleMs || 4500;
+    const opIds = opts.opIds || {};
+    /* menuPath 只描述菜单浏览位置，与当前业务页互不影响；gen 递增后，旧动画定时器全部作废 */
+    const state = { open: false, ops: false, animating: false, pending: false, menuPath: [], gen: 0, idleTimer: 0 };
+    let glyphHtml = null;
+
+    /* ---------- 树与路径 ---------- */
+    const roots = () => (typeof opts.nodes === 'function' ? opts.nodes() : opts.nodes) || [];
+    const kidsOf = node => ((node ? node.children : roots()) || []).filter(n => n.enabled !== false);
+    /* 只有一个可用终端时锁定在该终端内，不开放第 0 层 */
+    function minDepth() {
+      const topEnabled = kidsOf(null);
+      return topEnabled.length <= 1 ? 1 : 0;
+    }
+    const nodeAt = path => path.reduce((node, id) => kidsOf(node).find(n => n.id === id) || node, null);
+    function pathToTab(tab, node, trail) {
+      for (const n of kidsOf(node)) {
+        if (n.tab && n.tab === tab) return trail;
+        const hit = n.children ? pathToTab(tab, n, trail.concat(n.id)) : null;
+        if (hit) return hit;
+      }
+      return null;
+    }
+    const activeTab = () => (typeof opts.getActiveTab === 'function' ? opts.getActiveTab() : null);
+    const activePath = () => pathToTab(activeTab(), null, []);
+    const homePath = () => activePath() || kidsOf(null).slice(0, minDepth()).map(n => n.id);
+    /* 节点可能在运行期被停用：路径中断时退回仍有效的上层 */
+    function trimPath() {
+      const valid = [];
+      let node = null;
+      for (const id of state.menuPath) {
+        node = kidsOf(node).find(n => n.id === id);
+        if (!node) break;
+        valid.push(id);
+      }
+      state.menuPath = valid.length < minDepth() ? homePath() : valid;
+    }
+
+    /* ---------- 渲染 ---------- */
+    const isBusy = () => Boolean(typeof opts.isBusy === 'function' && opts.isBusy());
+    const canSave = () => opts.saveDisabled !== true && typeof opts.canSave === 'function' && Boolean(opts.canSave());
+    function opDisabled(op) {
+      if (op === 'back') return state.menuPath.length <= minDepth();
+      if (op === 'save') return isBusy() || !canSave();
+      return op === 'refresh' && isBusy();
+    }
+    function opHtml(op, i, label) {
+      const off = opDisabled(op);
+      return '<button type="button" role="menuitem" class="zy-tree-item icon-only" style="--i:' + i + '"'
+        + (opIds[op] ? ' id="' + esc(opIds[op]) + '"' : '')
+        + ' data-tree-op="' + op + '" aria-label="' + label + '" title="' + label + '" aria-disabled="' + off + '"' + (off ? ' disabled' : '')
+        + '>' + svg(ICONS[op]) + '</button>';
+    }
+    function nodeFace(node) {
+      const icon = node.icon || (typeof opts.getIcon === 'function' ? opts.getIcon(node) : '');
+      return (icon ? svg(icon) : '') + '<span>' + esc(node.label) + '</span>';
+    }
+    function nodeHtml(node, i, trail) {
+      const active = node.tab ? node.tab === activeTab() : trail.includes(node.id);
+      const title = (typeof opts.getTitle === 'function' && opts.getTitle(node)) || node.label;
+      const badge = typeof opts.getItemBadgeHtml === 'function' ? opts.getItemBadgeHtml(node) : '';
+      return '<button type="button" role="menuitem" class="zy-tree-item' + (active ? ' active' : '') + '" style="--i:' + i + '"'
+        + ' data-tree-node="' + esc(node.id) + '" title="' + esc(title) + '"'
+        + (node.tab ? ' data-mtab="' + esc(node.tab) + '"' + (active ? ' aria-current="page"' : '') : (node.children ? ' aria-haspopup="menu"' : ''))
+        + '>' + nodeFace(node) + (badge ? '<span class="zy-tree-badge">' + badge + '</span>' : '') + '</button>';
+    }
+    /* DOM 自上而下排列；--i 从底部起算，保证自下而上错峰展开 */
+    function stackHtml() {
+      if (state.ops) return opHtml('back', 2, '返回上一级') + opHtml('save', 1, '保存当前页') + opHtml('refresh', 0, '刷新当前页');
+      const kids = kidsOf(nodeAt(state.menuPath));
+      const trail = activePath() || [];
+      return kids.map((n, i) => nodeHtml(n, kids.length - i, trail)).join('') + opHtml('ops', 0, '页面操作与返回');
+    }
+    /* 只更新内层图标元素：底座内的异常角标是它的兄弟节点，绝不能被整体重写 */
+    function drawGlyph() {
+      let glyph = base.querySelector('.zy-tree-base-glyph');
+      if (!glyph) {
+        glyph = document.createElement('span');
+        glyph.className = 'zy-tree-base-glyph';
+        glyph.setAttribute('aria-hidden', 'true');
+        base.prepend(glyph);
+        glyphHtml = null;
+      }
+      const node = state.open && !state.ops ? nodeAt(state.menuPath) : null;
+      const face = state.open && state.ops ? svg(ICONS.ops) : (node ? nodeFace(node) : CAT_FACE);
+      if (face === glyphHtml) return;
+      glyphHtml = face;
+      glyph.innerHTML = '<span class="zy-tree-face">' + face + '</span>';
+    }
+    function syncAria() {
+      // 栈内容即将被替换或隐藏，先把键盘焦点交还底座
+      if (stack.contains(document.activeElement)) base.focus({ preventScroll: true });
+      base.setAttribute('aria-expanded', String(state.open));
+      base.setAttribute('aria-label', !state.open ? '打开导航菜单' : (state.ops ? '返回当前菜单' : '收起导航菜单'));
+      stack.setAttribute('aria-hidden', String(!state.open));
+    }
+    function syncOps() {
+      const busy = isBusy();
+      stack.querySelectorAll('[data-tree-op]').forEach(btn => {
+        const op = btn.dataset.treeOp;
+        if (op === 'ops') return;
+        const off = opDisabled(op);
+        btn.disabled = off;
+        btn.setAttribute('aria-disabled', String(off));
+        if (op === 'back') return;
+        btn.setAttribute('aria-busy', String(busy));
+        btn.classList.toggle('is-busy', busy);
+        if (op === 'save') btn.title = canSave() ? '保存当前页' : '当前页无需保存';
+      });
+    }
+    function draw() {
+      trimPath();
+      drawGlyph();
+      stack.innerHTML = stackHtml();
+      syncOps();
+    }
+    /* 切换层级：旧节点淡出，picked 下滑落入底座，随后子项自下而上展开 */
+    function transition(picked) {
+      const gen = ++state.gen;
+      const wasOpen = menu.classList.contains('is-open');
+      menu.classList.add('is-open');
+      syncAria();
+      const commit = () => {
+        if (gen !== state.gen) return;
+        state.animating = false;
+        menu.classList.remove('is-dropping');
+        stack.classList.add('entering');
+        draw();
+      };
+      if (!wasOpen || !stack.children.length || reducedMotion()) { commit(); return; }
+      state.animating = true;
+      stack.classList.remove('entering');
+      for (const el of stack.children) if (el !== picked) el.classList.add('leaving');
+      if (picked) {
+        // offset 系列不受进行中的 transform 影响，连点时落点仍准确
+        const from = stack.offsetTop + picked.offsetTop + picked.offsetHeight / 2;
+        picked.style.setProperty('--drop', (base.offsetTop + base.offsetHeight / 2 - from) + 'px');
+        picked.classList.add('picked');
+        menu.classList.add('is-dropping');
+      }
+      setTimeout(commit, picked ? 240 : 150);
+    }
+    /* 数据变化后的就地重绘：不播放动画，并保留键盘焦点；切层动画进行中由其收尾统一绘制 */
+    function render() {
+      if (!state.open) { drawGlyph(); return; }
+      if (state.animating) return;
+      const focused = stack.contains(document.activeElement) ? document.activeElement.dataset : null;
+      const key = focused && (focused.treeNode || focused.treeOp);
+      stack.classList.remove('entering');
+      draw();
+      if (!key) return;
+      const next = Array.from(stack.children).find(el => !el.disabled && (el.dataset.treeNode || el.dataset.treeOp) === key);
+      (next || base).focus({ preventScroll: true });
+    }
+
+    /* ---------- 展开、收起与闲置半隐 ---------- */
+    function open() {
+      if (state.open) return;
+      state.open = true;
+      state.ops = false;
+      state.menuPath = homePath();
+      resetIdle();
+      transition(null);
+    }
+    function close(instant) {
+      const gen = ++state.gen;
+      state.open = false;
+      state.ops = false;
+      state.animating = false;
+      syncAria();
+      menu.classList.remove('is-open', 'is-dropping');
+      stack.classList.remove('entering');
+      drawGlyph();
+      if (instant || reducedMotion()) {
+        stack.innerHTML = '';
+      } else {
+        for (const el of stack.children) el.classList.add('leaving');
+        setTimeout(() => { if (gen === state.gen) stack.innerHTML = ''; }, 170);
+      }
+      resetIdle();
+    }
+    function collapse() { if (state.open) close(false); }
+    /* 会话切换时使用：立即收起并清空浏览路径 */
+    function reset() {
+      close(true);
+      state.menuPath = [];
+    }
+    /* 收起后闲置贴边半隐；任一弹窗打开期间暂停，弹窗关闭后重新计时 */
+    function resetIdle() {
+      clearTimeout(state.idleTimer);
+      menu.classList.remove('is-peeking');
+      if (state.open) return;
+      state.idleTimer = setTimeout(() => {
+        if (hasOpenModal()) resetIdle();
+        else menu.classList.add('is-peeking');
+      }, idleMs);
+    }
+
+    /* ---------- 交互 ---------- */
+    function runOp(op, btn) {
+      if (op === 'ops') {
+        state.ops = true;
+        transition(btn);
+      } else if (op === 'back') {
+        if (opDisabled('back')) return;
+        state.menuPath = state.menuPath.slice(0, -1);
+        state.ops = false;
+        transition(null);
+      } else {
+        const fn = op === 'save' ? opts.onSave : opts.onRefresh;
+        if (opDisabled(op)) { syncOps(); return; }
+        collapse();
+        if (typeof fn === 'function') fn();
+      }
+    }
+    async function runAction(node, btn) {
+      if (state.pending || typeof opts.onAction !== 'function') return;
+      const gen = state.gen;
+      state.pending = true;
+      btn.classList.add('is-busy');
+      btn.setAttribute('aria-busy', 'true');
+      try {
+        await opts.onAction(node, btn);
+      } catch (e) {
+        console.error(e);
+      } finally {
+        state.pending = false;
+        btn.classList.remove('is-busy');
+        btn.removeAttribute('aria-busy');
+        // 等待期间用户已自行操作菜单时，不再强制收起
+        if (gen === state.gen) collapse();
+      }
+    }
+    stack.addEventListener('click', e => {
+      const btn = e.target.closest('.zy-tree-item');
+      if (!btn || btn.disabled || !state.open || btn.matches('.leaving, .picked')) return;
+      if (btn.dataset.treeOp) { runOp(btn.dataset.treeOp, btn); return; }
+      const node = kidsOf(nodeAt(state.menuPath)).find(n => n.id === btn.dataset.treeNode);
+      if (!node) return;
+      if (node.action) {
+        runAction(node, btn);
+      } else if (node.children) {
+        // 父级节点只展开下一层，绝不切换业务页
+        state.menuPath = state.menuPath.concat(node.id);
+        transition(btn);
+      } else if (node.tab) {
+        collapse();
+        if (typeof opts.onSelect === 'function') opts.onSelect(node);
+      }
+    });
+    base.addEventListener('click', () => {
+      if (!state.open) { open(); return; }
+      if (!state.ops) { collapse(); return; }
+      state.ops = false;
+      transition(null);
+    });
+    menu.addEventListener('keydown', e => {
+      if (!state.open || (e.key !== 'ArrowUp' && e.key !== 'ArrowDown')) return;
+      const stops = Array.from(stack.querySelectorAll('.zy-tree-item:not(:disabled):not(.leaving):not(.picked)')).concat(base);
+      const at = stops.indexOf(document.activeElement);
+      e.preventDefault();
+      stops[(at + (e.key === 'ArrowUp' ? -1 : 1) + stops.length) % stops.length].focus({ preventScroll: true });
+    });
+    /* 捕获阶段先于页面自身的 Escape 处理判断弹窗，避免同一次按键既关弹窗又收菜单 */
+    window.addEventListener('keydown', e => {
+      if (e.key === 'Escape' && !hasOpenModal()) collapse();
+    }, true);
+    /* 点击重绘会让 e.target 脱离文档，统一用 composedPath 判断是否点在组件外 */
+    const dismissOutside = e => { if (!e.composedPath().includes(menu)) collapse(); };
+    document.addEventListener('pointerdown', dismissOutside);
+    document.addEventListener('click', dismissOutside);
+
+    syncAria();
+    drawGlyph();
+    resetIdle();
+    return { open, collapse, reset, resetIdle, syncOps, render, isOpen: () => state.open };
+  };
+})();
+"""
+
 LOGIN_ZY_HTML = (
     r"""<!DOCTYPE html>
 <html lang="zh-CN">

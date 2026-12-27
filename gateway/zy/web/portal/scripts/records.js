@@ -1,7 +1,7 @@
-// ==================== Page 5: 调用记录 (GGGateway Records.kt) ====================
+// ==================== 调用记录 (#p-page-records) 与摇号流水 (#p-page-ticket)，共用 /api/portal/records ====================
 const REC = {
-  tab: 'calls', range: 'current_cycle', status: 'all', protocol: '', model: '', q: '',
-  limit: 80, loaded: false, loading: false, seq: 0, data: null,
+  range: 'current_cycle', status: 'all', protocol: '', model: '', q: '',
+  limit: 80, loaded: false, loading: false, seq: 0, data: null, note: '',
 };
 const REC_PAGE_SIZE = 80;
 const REC_RANGES = [['current_cycle', '本周期'], ['previous_cycle', '上周期'], ['last_24h', '近 24 小时'], ['all', '全部']];
@@ -92,7 +92,9 @@ function recNormalize(d) {
 }
 
 async function loadRecords() {
+  if (STATE.view !== 'portal') return;
   const seq = ++REC.seq;
+  const session = STATE.sessionSeq;
   REC.loading = true;
   const btn = document.getElementById('recRefreshBtn');
   if (btn) btn.disabled = true;
@@ -102,26 +104,38 @@ async function loadRecords() {
   });
   let data = null;
   let note = '';
+  let isAuth401 = false;
+  let auth401 = null;
   try {
     const r = await fetch('/api/portal/records?' + qs.toString(), { cache: 'no-store' });
-    if (r.status === 401) note = '登录态已失效，请刷新页面重新登录后查看调用记录。';
-    else if (r.status === 404) note = '调用记录服务即将上线，暂时没有可展示的数据。';
+    if (r.status === 401) {
+      isAuth401 = true;
+      auth401 = await r.json().catch(() => null);
+    } else if (r.status === 404) note = '调用记录服务即将上线，暂时没有可展示的数据。';
     else if (!r.ok) note = `调用记录加载失败（HTTP ${r.status}），请稍后点击刷新重试。`;
     else data = await r.json().catch(() => null);
   } catch (e) {
     note = '网络异常，调用记录加载失败，请稍后重试。';
   }
-  if (seq !== REC.seq) return;
-  REC.loading = false;
+  /* 先释放加载标记再判断是否过期，否则视图短暂切走后将无法再次加载 */
+  if (seq === REC.seq) REC.loading = false;
+  if (btn) btn.disabled = REC.loading;
+  if (seq !== REC.seq || STATE.sessionSeq !== session || STATE.view !== 'portal') return;
+  if (isAuth401) {
+    const payload = auth401 && typeof auth401 === 'object' ? auth401 : null;
+    const reason = (payload && payload.reason) || 'unauthenticated';
+    showGateView((payload && payload.gate) || STATE.lastGate, reason, (payload && payload.message) || getReasonMessage(reason) || '登录态已失效，请重新登录。');
+    return;
+  }
   REC.loaded = true;
-  if (btn) btn.disabled = false;
   REC.data = recNormalize(data);
+  REC.note = note;
   const nEl = document.getElementById('recNotice');
   if (nEl) { nEl.textContent = note; nEl.classList.toggle('hidden', !note); }
   renderRecords();
 }
 
-/* 个人中心右上角刷新：旋转至少 450ms，同时刷新调用记录 / 摇号流水与信誉保底 */
+/* 刷新调用记录 / 摇号流水与信誉保底；刷新按钮存在时旋转至少 450ms */
 window.refreshProfileData = async function () {
   const btn = document.getElementById('recRefreshBtn');
   if (btn && btn.classList.contains('is-spinning')) return;
@@ -137,16 +151,9 @@ window.refreshProfileData = async function () {
   }
 };
 
+/* 兼容旧入口：两个列表已分属独立页面，仅转为切页 */
 function switchRecTab(tab) {
-  REC.tab = tab === 'lottery' ? 'lottery' : 'calls';
-  document.querySelectorAll('#recTabSeg [data-rtab]').forEach(b => {
-    const on = b.dataset.rtab === REC.tab;
-    b.classList.toggle('active', on);
-    b.setAttribute('aria-selected', on ? 'true' : 'false');
-  });
-  document.getElementById('recCallsPane').classList.toggle('hidden', REC.tab !== 'calls');
-  document.getElementById('recLotteryPane').classList.toggle('hidden', REC.tab !== 'lottery');
-  if (!REC.loaded && !REC.loading) loadRecords();
+  switchPortalPage(tab === 'lottery' ? 'ticket' : 'records');
 }
 function onRecSearchInput(v) {
   const clr = document.getElementById('recSearchClear');
@@ -320,6 +327,11 @@ function renderRecLottery() {
   const el = document.getElementById('recLotList');
   if (!el) return;
   const items = (REC.data || recNormalize(null)).lottery_history;
+  /* #recNotice 位于调用页，加载失败时在此处单独提示，避免误显示为空流水 */
+  if (REC.note) {
+    el.innerHTML = `<div class="notice notice-info">${escHtml(REC.note)}</div>`;
+    return;
+  }
   if (!items.length) {
     el.innerHTML = `<div class="card"><div class="empty-state"><div class="empty-cat-pad">__SLEEPY_CAT_SVG__</div><div class="empty-title">暂无摇号流水</div><div class="empty-sub">参与摇号或获得饭票后会显示在这里。</div></div></div>`;
     return;
@@ -356,4 +368,3 @@ function renderRecords() {
   renderRecList();
   renderRecLottery();
 }
-

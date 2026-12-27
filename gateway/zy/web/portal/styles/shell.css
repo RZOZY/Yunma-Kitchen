@@ -15,11 +15,6 @@
   .p-side-brand-row { display: flex; align-items: center; justify-content: center; gap: 6px; flex-wrap: wrap; }
   .p-side-brand .brand-cat { width: 40px; height: 40px; border-radius: 13px; }
   .p-side-brand h1 { margin: 0; font-size: 1.05rem; font-weight: 700; letter-spacing: -0.01em; line-height: 1.25; }
-  .p-side-tagline {
-    font-size: 0.74rem; line-height: 1.4; text-align: center; word-break: break-word; margin-top: 2px;
-    color: var(--muted); max-width: 100%;
-  }
-  .p-side-tagline.hidden { display: none; }
   .p-nav-list { display: flex; flex-direction: column; gap: 4px; margin: auto 0; width: 100%; }
   .p-nav-btn {
     appearance: none; width: 100%; text-align: center; position: relative;
@@ -43,11 +38,11 @@
   }
   .p-nav-btn.active::before { opacity: 1; transform: scaleY(1); }
   .p-nav-btn:focus-visible { box-shadow: 0 0 0 2px var(--primary-border); }
-  #navBadgeTicket, #navBadgeRep {
+  #navBadgeTicket, #navBadgeProfile {
     position: absolute; right: 12px; top: 50%; transform: translateY(-50%);
     display: inline-flex; align-items: center; line-height: 0;
   }
-  #navBadgeTicket:empty, #navBadgeRep:empty { display: none; }
+  #navBadgeTicket:empty, #navBadgeProfile:empty { display: none; }
 
   /* Monochrome inline glyphs (replaces colour emoji) */
   .ico {
@@ -62,6 +57,15 @@
   }
   .p-nav-dot.ok { background: var(--ok); }
   .p-nav-dot.err { background: var(--err); }
+  /* Tree menu badge dots (#portalTreeMenu: 凭证 / 个人) */
+  .p-tree-dot {
+    display: block; box-sizing: border-box; width: 12px; height: 12px; border-radius: 50%; flex-shrink: 0;
+    border: 2px solid var(--surface); background: var(--muted);
+  }
+  .p-tree-dot.ok { background: var(--ok); }
+  .p-tree-dot.warn { background: var(--warn); }
+  .p-tree-dot.err { background: var(--err); }
+  .p-tree-dot.info { background: var(--info); }
   .p-side-foot {
     padding-top: 12px; border-top: 1px solid var(--border);
     display: flex; flex-direction: column; align-items: center; gap: 6px;
@@ -85,7 +89,6 @@
   .p-logout { color: var(--err); background: color-mix(in srgb, var(--err) 10%, transparent); }
   .p-logout:hover { background: color-mix(in srgb, var(--err) 18%, transparent); }
   .p-logout svg { width: 20px; height: 20px; stroke-width: 2.4; }
-  .p-mob-top .p-refresh, .p-mob-top .p-logout { width: 34px; height: 34px; }
   .p-side-legal {
     display: flex; align-items: center; justify-content: center; gap: 6px; height: 40px;
     font-size: 0.7rem; color: var(--muted); opacity: 0.85;
@@ -113,34 +116,21 @@
     display: flex; align-items: center; justify-content: center; text-align: center; gap: 8px;
     flex-wrap: wrap; min-width: 0;
   }
-  .p-page-head h2 { margin: 0; font-size: 1.2rem; font-weight: 700; letter-spacing: -0.01em; }
+  .p-page-head h2, .p-page-title { margin: 0; font-size: 1.2rem; font-weight: 700; letter-spacing: -0.01em; }
 
-  /* Mobile Header & Bottom/Top Pill Nav */
-  .p-mob-top { display: none; }
-  .p-mob-nav { display: none; }
+  /* Appearance & session card (#p-page-profile) */
+  #portalAppearSessionCard .theme-seg button { min-height: 32px; padding: 0 14px; }
+  #portalAppearSessionCard .accent-dots {
+    gap: 12px; padding: 6px 10px; background: transparent; border-color: transparent; box-shadow: none;
+    -webkit-backdrop-filter: none; backdrop-filter: none;
+  }
+  #portalAppearSessionCard .accent-dot { width: 22px; height: 22px; }
+  #portalAppearSessionCard .p-side-legal { font-size: 0.78rem; opacity: 1; }
+  #portalAppearSessionCard .btn-red { min-height: 36px; }
+
+  /* Mobile: sidebar gives way to the bottom-left tree menu (#portalTreeMenu) */
   @media (max-width: 859px) {
     .portal-shell { flex-direction: column; }
     nav.p-side { display: none; }
-    .p-mob-top {
-      display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
-      padding: 10px 14px; background: var(--glass-bg);
-      -webkit-backdrop-filter: blur(var(--liquid-blur, 28px)) saturate(205%) contrast(104%); backdrop-filter: blur(var(--liquid-blur, 28px)) saturate(205%) contrast(104%);
-      border: 0; border-bottom: 1px solid var(--glass-border); box-shadow: inset 0 1px 0 var(--glass-rim);
-      position: sticky; top: 0; z-index: 40;
-    }
-    .p-mob-top .brand-cat { width: 34px; height: 34px; border-radius: 10px; }
-    .p-mob-nav {
-      display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 4px;
-      padding: 8px 8px; background: var(--glass-bg);
-      -webkit-backdrop-filter: blur(var(--liquid-blur, 28px)) saturate(205%) contrast(104%); backdrop-filter: blur(var(--liquid-blur, 28px)) saturate(205%) contrast(104%);
-      border: 0; border-bottom: 1px solid var(--glass-border); box-shadow: inset 0 1px 0 var(--glass-rim);
-      position: sticky; top: 55px; z-index: 39;
-    }
-    .p-mob-nav .p-nav-btn {
-      justify-content: center; gap: 4px; min-width: 0;
-      height: 34px; padding: 0 4px; border-radius: 999px; font-size: 0.72rem; text-align: center; white-space: nowrap;
-    }
-    .p-mob-nav .p-nav-btn::before { display: none; }
-    .p-main { padding: 16px 12px 56px; }
+    .p-main { padding: calc(14px + env(safe-area-inset-top)) 12px calc(88px + env(safe-area-inset-bottom)); }
   }
-
