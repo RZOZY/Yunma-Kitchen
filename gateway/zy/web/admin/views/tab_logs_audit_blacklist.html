@@ -1,17 +1,35 @@
   <!-- ==================== 6. 调用日志 ==================== -->
   <section id="tab-logs" class="panel">
-    <div class="logs-workspace">
-      <div class="card logs-today-card">
-        <h3><span class="h-title">今日调用日志</span><div class="row-flex"><span class="badge b-dim tnum" id="logsTodayMeta">--</span><button type="button" class="btn btn-ghost btn-sm" id="logsClearTodayBtn" onclick="deleteLogsByDate(LOGS_STATE.todayDate)">清空今日</button></div></h3>
-        <div class="logs-today-scroll"><table id="logsTable"></table></div>
+    <div class="zy-deck-host"><div class="zy-deck" data-surface="admin" data-page-id="logs">
+    <!-- 01 今日调用日志 -->
+    <div class="card logs-today-card zy-panel" data-panel-id="log-today" data-panel-code="admin.logs.01" data-default-pin="1">
+      <div class="zy-panel-head">
+        <h3><span class="h-title">今日调用日志</span></h3>
+        <div class="zy-panel-head-tools is-row">
+          <span class="badge b-dim tnum" id="logsTodayMeta">--</span>
+          <button type="button" class="btn btn-ghost btn-sm" id="logsClearTodayBtn" onclick="deleteLogsByDate(LOGS_STATE.todayDate)">清空今日</button>
+        </div>
       </div>
-
-      <div class="card logs-history-card">
-        <h3><span class="h-title">历史调用日志（近 7 天）</span><span class="muted tnum" id="logsHistoryMeta" style="font-size:0.78rem;">默认折叠 · 点击日期按需加载</span></h3>
-        <div id="logsHistoryAccordion" class="logs-acc-list"></div>
+      <div class="zy-panel-body">
+        <div class="logs-today-scroll"><table id="logsTable"></table></div>
       </div>
     </div>
 
+    <!-- 02 历史调用日志 -->
+    <div class="card logs-history-card zy-panel" data-panel-id="log-history" data-panel-code="admin.logs.02" data-default-pin="1">
+      <div class="zy-panel-head">
+        <h3><span class="h-title">历史调用日志（近 7 天）</span></h3>
+        <div class="zy-panel-head-tools is-row">
+          <span class="muted tnum" id="logsHistoryMeta" style="font-size:0.78rem;">默认折叠 · 点击日期按需加载</span>
+        </div>
+      </div>
+      <div class="zy-panel-body">
+        <div id="logsHistoryAccordion" class="logs-acc-list"></div>
+      </div>
+    </div>
+    </div></div>
+
+    <!-- 今日与历史共用的页面级底部控制栏 -->
     <div class="du-action-bar logs-control-bar" id="logsControlBar" role="toolbar" aria-label="日志筛选与操作">
       <div class="du-left">
         <select id="logsFilterModel" aria-label="模型筛选" onchange="onLogsFilterChange()">
@@ -36,91 +54,101 @@
 
   <!-- ==================== 8. 用户审计 ==================== -->
   <section id="tab-audit" class="panel">
-    <div class="page-head">
-      <div class="seg-ctrl" role="tablist" aria-label="用户审计视图">
-        <button type="button" class="active" id="auditSegAppeals" role="tab" aria-selected="true" onclick="setAuditView('appeals')">申诉工单</button>
-        <button type="button" id="auditSegPenalty" role="tab" aria-selected="false" onclick="setAuditView('penalty')">违规调控</button>
-        <button type="button" id="auditSegPreBlacklist" role="tab" aria-selected="false" onclick="setAuditView('pre_blacklist')">预设禁入</button>
+    <div class="zy-deck-host"><div class="zy-deck" data-surface="admin" data-page-id="audit">
+    <div class="card zy-panel" data-panel-id="aud-workspace" data-panel-code="admin.audit.01" data-default-pin="1">
+      <div class="zy-panel-head">
+        <h3><span class="h-title">用户审计</span></h3>
+        <div class="zy-panel-head-tools is-row">
+          <div class="seg-ctrl" role="tablist" aria-label="用户审计视图">
+            <button type="button" class="active" id="auditSegAppeals" role="tab" aria-selected="true" onclick="setAuditView('appeals')">申诉工单</button>
+            <button type="button" id="auditSegPenalty" role="tab" aria-selected="false" onclick="setAuditView('penalty')">违规调控</button>
+            <button type="button" id="auditSegPreBlacklist" role="tab" aria-selected="false" onclick="setAuditView('pre_blacklist')">预设禁入</button>
+          </div>
+        </div>
       </div>
-    </div>
+      <div class="zy-panel-body">
+        <div class="audit-view" id="auditAppealsView">
+          <h3>
+            <span class="h-title"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.5 5h13l3.5 7v6a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-6z"/></svg>申诉工单 <span class="tip" tabindex="0" data-tip="审批封禁与 DEBUFF 申诉">?</span></span>
+            <span class="badge b-warn tnum" id="secPendingAppealsBadge">0 待审</span>
+          </h3>
+          <div class="du-left audit-filter-bar" role="toolbar" aria-label="申诉筛选">
+            <input type="checkbox" id="appealSelectAll" class="du-cb" aria-label="全选待审工单" />
+            <select id="appealFilterSel" aria-label="申诉状态" onchange="onAppealFilterChange()">
+              <option value="pending">仅待审核</option>
+              <option value="all">全部历史申诉</option>
+            </select>
+            <select id="appealTypeSel" aria-label="申诉类型" onchange="onAppealFilterChange()">
+              <option value="">全部类型</option>
+              <option value="ban">封禁申诉</option>
+              <option value="penalty">DEBUFF 申诉</option>
+            </select>
+            <input id="appealSearchInput" type="search" aria-label="搜索申诉" placeholder="搜成员 / 理由" oninput="onAppealSearchInput(this.value)" />
+          </div>
+          <div id="secAppealsBox" class="appeal-list"></div>
+          <div class="du-pagination" id="appealPager" role="navigation" aria-label="申诉分页"></div>
+        </div>
 
-    <div class="card" id="auditAppealsView">
-      <h3>
-        <span class="h-title"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.5 5h13l3.5 7v6a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-6z"/></svg>申诉工单 <span class="tip" tabindex="0" data-tip="审批封禁与 DEBUFF 申诉">?</span></span>
-        <span class="badge b-warn tnum" id="secPendingAppealsBadge">0 待审</span>
-      </h3>
-      <div class="du-left audit-filter-bar" role="toolbar" aria-label="申诉筛选">
-        <input type="checkbox" id="appealSelectAll" class="du-cb" aria-label="全选待审工单" />
-        <select id="appealFilterSel" aria-label="申诉状态" onchange="onAppealFilterChange()">
-          <option value="pending">仅待审核</option>
-          <option value="all">全部历史申诉</option>
-        </select>
-        <select id="appealTypeSel" aria-label="申诉类型" onchange="onAppealFilterChange()">
-          <option value="">全部类型</option>
-          <option value="ban">封禁申诉</option>
-          <option value="penalty">DEBUFF 申诉</option>
-        </select>
-        <input id="appealSearchInput" type="search" aria-label="搜索申诉" placeholder="搜成员 / 理由" oninput="onAppealSearchInput(this.value)" />
-      </div>
-      <div id="secAppealsBox" class="appeal-list"></div>
-      <div class="du-pagination" id="appealPager" role="navigation" aria-label="申诉分页"></div>
-      <div class="audit-action-bar" id="auditAppealActionBar" role="toolbar" aria-label="申诉工单操作">
-        <div class="aab-left">
-          <span id="appealSelText" class="aab-sel hidden"></span><button type="button" id="appealClearBtn" class="du-clear hidden" onclick="appealClearSelection()">清空</button><input id="appealReplyInput" class="hidden" placeholder="审核备注（选填，展示给该成员）" maxlength="200" />
+        <div class="audit-view hidden" id="auditPenaltyView">
+          <h3>
+            <span class="h-title"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/></svg>违规调控 <span class="tip" tabindex="0" data-tip="带 DEBUFF、防码告警、被冻结或封禁的成员">?</span></span>
+          </h3>
+          <div class="du-left audit-filter-bar" role="toolbar" aria-label="违规筛选">
+            <div class="seg-ctrl" id="penFilterSeg" role="tablist" aria-label="违规状态"></div>
+            <input id="penSearchInput" type="search" aria-label="搜索违规成员" placeholder="搜成员 / @username / 原因" oninput="onPenSearchInput(this.value)" />
+          </div>
+          <div style="overflow-x:auto;"><table id="secPenalizedTable"></table></div>
+          <div class="du-pagination" id="penPager" role="navigation" aria-label="违规调控分页"></div>
         </div>
-        <div class="aab-actions">
-          <button type="button" class="btn btn-green btn-sm" data-appeal-act="approve" disabled onclick="batchResolveAppeals('approve')">批量通过</button>
-          <button type="button" class="btn btn-tonal btn-sm" data-appeal-act="reduce" disabled onclick="resolveAppeal('reduce')">减免 1 层</button>
-          <button type="button" class="btn btn-red btn-sm" data-appeal-act="reject" disabled onclick="batchResolveAppeals('reject')">批量驳回</button>
-        </div>
-      </div>
-    </div>
 
-    <div class="card hidden" id="auditPenaltyView">
-      <h3>
-        <span class="h-title"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/></svg>违规调控 <span class="tip" tabindex="0" data-tip="带 DEBUFF、防码告警、被冻结或封禁的成员">?</span></span>
-      </h3>
-      <div class="du-left audit-filter-bar" role="toolbar" aria-label="违规筛选">
-        <div class="seg-ctrl" id="penFilterSeg" role="tablist" aria-label="违规状态"></div>
-        <input id="penSearchInput" type="search" aria-label="搜索违规成员" placeholder="搜成员 / @username / 原因" oninput="onPenSearchInput(this.value)" />
-      </div>
-      <div style="overflow-x:auto;"><table id="secPenalizedTable"></table></div>
-      <div class="du-pagination" id="penPager" role="navigation" aria-label="违规调控分页"></div>
-      <div class="audit-action-bar" id="auditPenaltyActionBar" role="toolbar" aria-label="违规调控操作">
-        <div class="aab-left">
-          <span id="penaltySelText" class="aab-sel hidden"></span><button type="button" id="penClearBtn" class="du-clear hidden" onclick="SEC_PEN.sel.clear(); syncPenaltyActionBar();">清空</button>
+        <div class="audit-view hidden" id="auditPreBlacklistView">
+          <h3><span class="h-title"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg>预设禁入名单 <span class="tip" tabindex="0" data-tip="支持预先录入 Discord 永久数字用户 ID 或站内成员 @username，首次尝试登录即前置一票否决并自动焊死，改名无法绕过">?</span></span><span class="badge b-dim tnum" id="preBlacklistCountBadge">0 条</span></h3>
+          <div class="pre-bl-form" role="group" aria-label="添加预设禁入">
+            <textarea id="preBlacklistTargetsInput" rows="3" aria-label="禁入目标" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="输入 Discord 永久数字用户 ID（开启 DC 开发者模式 → 右键复制用户 ID，支持逗号/空格/换行批量；站内已有成员亦支持填 @username 自动转数字 ID）"></textarea>
+            <div class="pre-bl-form-row">
+              <input id="preBlacklistReasonInput" type="text" aria-label="禁入原因" autocomplete="off" placeholder="禁入原因（选填，如：黄牛号 / 恶意滥用）" maxlength="160" />
+              <button type="button" class="btn btn-primary" id="preBlacklistSubmitBtn" onclick="submitPreBlacklist()">添加禁入</button>
+            </div>
+          </div>
+          <div class="du-left audit-filter-bar" role="toolbar" aria-label="预设禁入筛选">
+            <input id="preBlacklistSearchInput" type="search" aria-label="搜索预设禁入" autocomplete="off" placeholder="搜 @用户名 / 标识 / 原因" oninput="onPreBlacklistSearch(this.value)" />
+          </div>
+          <div style="overflow-x:auto;">
+            <table id="preBlacklistTable">
+              <thead><tr><th>目标标识</th><th>ID 锁定状态</th><th>禁入原因</th><th>拦截统计</th><th>录入时间</th><th>操作</th></tr></thead>
+              <tbody><tr><td colspan="6" class="muted">加载中…</td></tr></tbody>
+            </table>
+          </div>
         </div>
-        <div class="aab-actions">
-          <button type="button" class="btn btn-green btn-sm" data-pen-act="sub_debuff" disabled onclick="secPenaltyAct('sub_debuff')">-1 层</button>
-          <button type="button" class="btn btn-green btn-sm" data-pen-act="clear_debuff" disabled onclick="secPenaltyAct('clear_debuff')">清 DEBUFF</button>
-          <button type="button" class="btn btn-ghost btn-sm" data-pen-act="add_debuff" disabled onclick="secPenaltyAct('add_debuff')">+1 层</button>
-          <button type="button" class="btn btn-tonal btn-sm" data-pen-act="clear_code_strikes" disabled onclick="secPenaltyAct('clear_code_strikes')">清防码 Strike</button>
-          <button type="button" class="btn btn-tonal btn-sm" data-pen-act="unfreeze" disabled onclick="secPenaltyAct('unfreeze')">解冻</button>
-          <button type="button" class="btn btn-ghost btn-sm" data-pen-act="unban" disabled onclick="secPenaltyAct('unban')">解封</button>
-          <button type="button" class="btn btn-red btn-sm" data-pen-act="ban" data-pen-single disabled onclick="secPenaltyAct('ban')">封禁</button>
+      </div>
+      <div class="zy-panel-foot">
+        <div class="audit-action-bar" id="auditAppealActionBar" role="toolbar" aria-label="申诉工单操作">
+          <div class="aab-left">
+            <span id="appealSelText" class="aab-sel hidden"></span><button type="button" id="appealClearBtn" class="du-clear hidden" onclick="appealClearSelection()">清空</button><input id="appealReplyInput" class="hidden" placeholder="审核备注（选填，展示给该成员）" maxlength="200" />
+          </div>
+          <div class="aab-actions">
+            <button type="button" class="btn btn-green btn-sm" data-appeal-act="approve" disabled onclick="batchResolveAppeals('approve')">批量通过</button>
+            <button type="button" class="btn btn-tonal btn-sm" data-appeal-act="reduce" disabled onclick="resolveAppeal('reduce')">减免 1 层</button>
+            <button type="button" class="btn btn-red btn-sm" data-appeal-act="reject" disabled onclick="batchResolveAppeals('reject')">批量驳回</button>
+          </div>
+        </div>
+        <div class="audit-action-bar hidden" id="auditPenaltyActionBar" role="toolbar" aria-label="违规调控操作">
+          <div class="aab-left">
+            <span id="penaltySelText" class="aab-sel hidden"></span><button type="button" id="penClearBtn" class="du-clear hidden" onclick="SEC_PEN.sel.clear(); syncPenaltyActionBar();">清空</button>
+          </div>
+          <div class="aab-actions">
+            <button type="button" class="btn btn-green btn-sm" data-pen-act="sub_debuff" disabled onclick="secPenaltyAct('sub_debuff')">-1 层</button>
+            <button type="button" class="btn btn-green btn-sm" data-pen-act="clear_debuff" disabled onclick="secPenaltyAct('clear_debuff')">清 DEBUFF</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-pen-act="add_debuff" disabled onclick="secPenaltyAct('add_debuff')">+1 层</button>
+            <button type="button" class="btn btn-tonal btn-sm" data-pen-act="clear_code_strikes" disabled onclick="secPenaltyAct('clear_code_strikes')">清防码 Strike</button>
+            <button type="button" class="btn btn-tonal btn-sm" data-pen-act="unfreeze" disabled onclick="secPenaltyAct('unfreeze')">解冻</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-pen-act="unban" disabled onclick="secPenaltyAct('unban')">解封</button>
+            <button type="button" class="btn btn-red btn-sm" data-pen-act="ban" data-pen-single disabled onclick="secPenaltyAct('ban')">封禁</button>
+          </div>
         </div>
       </div>
     </div>
-
-    <div class="card hidden" id="auditPreBlacklistView">
-      <h3><span class="h-title"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg>预设禁入名单 <span class="tip" tabindex="0" data-tip="支持预先录入 Discord 永久数字用户 ID 或站内成员 @username，首次尝试登录即前置一票否决并自动焊死，改名无法绕过">?</span></span><span class="badge b-dim tnum" id="preBlacklistCountBadge">0 条</span></h3>
-      <div class="pre-bl-form" role="group" aria-label="添加预设禁入">
-        <textarea id="preBlacklistTargetsInput" rows="3" aria-label="禁入目标" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="输入 Discord 永久数字用户 ID（开启 DC 开发者模式 → 右键复制用户 ID，支持逗号/空格/换行批量；站内已有成员亦支持填 @username 自动转数字 ID）"></textarea>
-        <div class="pre-bl-form-row">
-          <input id="preBlacklistReasonInput" type="text" aria-label="禁入原因" autocomplete="off" placeholder="禁入原因（选填，如：黄牛号 / 恶意滥用）" maxlength="160" />
-          <button type="button" class="btn btn-primary" id="preBlacklistSubmitBtn" onclick="submitPreBlacklist()">添加禁入</button>
-        </div>
-      </div>
-      <div class="du-left audit-filter-bar" role="toolbar" aria-label="预设禁入筛选">
-        <input id="preBlacklistSearchInput" type="search" aria-label="搜索预设禁入" autocomplete="off" placeholder="搜 @用户名 / 标识 / 原因" oninput="onPreBlacklistSearch(this.value)" />
-      </div>
-      <div style="overflow-x:auto;">
-        <table id="preBlacklistTable">
-          <thead><tr><th>目标标识</th><th>ID 锁定状态</th><th>禁入原因</th><th>拦截统计</th><th>录入时间</th><th>操作</th></tr></thead>
-          <tbody><tr><td colspan="6" class="muted">加载中…</td></tr></tbody>
-        </table>
-      </div>
-    </div>
+    </div></div>
     <style>
       #tab-audit .pre-bl-form {
         display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px; padding: 12px; border-radius: 16px;

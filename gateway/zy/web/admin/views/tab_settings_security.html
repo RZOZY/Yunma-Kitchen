@@ -1,95 +1,113 @@
   <!-- ==================== 4. 站点设置 ==================== -->
   <section id="tab-settings" class="panel">
-    <div class="card maint-card settings-center-card" id="announcementSettingCard">
-      <h3><span class="h-title">公告</span><span class="badge b-ok" id="maintStatusBadge">正常营业</span></h3>
-      <div class="maint-head">
-        <div class="maint-head-left">
-          <span class="h-title">技术性闭站 <span class="tip" tabindex="0" data-tip="闭站暂停社区调用，免未用饭票审计">?</span></span>
-        </div>
-        <div class="maint-head-right">
-          <input type="hidden" id="set_site_maintenance_closed" value="0" />
-          <button type="button" role="switch" class="g-switch" id="set_site_maintenance_closed_sw" aria-checked="false" aria-label="切换技术性闭站" onclick="toggleMaintClosedSwitch()"></button>
-        </div>
+    <div class="zy-deck-host"><div class="zy-deck" data-surface="admin" data-page-id="settings">
+    <!-- 01 公告与技术性闭站 -->
+    <div class="card maint-card settings-center-card zy-panel" id="announcementSettingCard" data-panel-id="set-maint-ann" data-panel-code="admin.settings.01" data-default-pin="0">
+      <div class="zy-panel-head">
+        <h3><span class="h-title">公告</span><span class="badge b-ok" id="maintStatusBadge">正常营业</span></h3>
       </div>
-      <div>
-        <label class="fld" for="set_site_maintenance_message">闭站维护文案</label>
-        <textarea id="set_site_maintenance_message" rows="2" placeholder="雲猫小锅饭当前处于技术性闭站维护与号池调优中，期间暂停摇号与社区调用（已中签未用额度自动豁免违规审计），整备完成后重新开锅！"></textarea>
-      </div>
-      <div class="maint-sub">开启后暂停社区 Discord 登录、摇号与社区 Key 调用；管理员后台与绑定管理员的 Discord Key 不受影响，闭站期间未用中签额度自动豁免违规审计。</div>
-      <div class="ann-editor">
-        <div class="ann-editor-head"><span class="muted" id="annCountLbl">0 / 12 条（启用项随机推送）</span><button type="button" class="btn btn-tonal btn-sm" id="annAddBtn" onclick="addAnnouncementItem()">+ 新增公告</button></div>
-        <div id="annEditorList" class="ann-editor-list"></div>
-      </div>
-    </div>
-
-    <div class="card settings-center-card" id="gateSettingCard">
-      <h3><span class="h-title">用户站点登录页面展示内容</span></h3>
-      <div>
-        <label class="fld" for="set_gate_subtitle">登录页副标题</label>
-        <input id="set_gate_subtitle" maxlength="120" placeholder="类脑社区专属公益酒馆反代 · 验证成员身份后即可开饭" />
-      </div>
-      <div class="grid-2" style="margin-top:14px;">
-        <div>
-          <label class="fld" for="set_gate_login_btn_text">登录按钮文案</label>
-          <input id="set_gate_login_btn_text" maxlength="40" placeholder="用 Discord 验证类脑身份进入" />
-        </div>
-        <div>
-          <label class="fld" for="set_gate_foot_hint">底部提示文案</label>
-          <input id="set_gate_foot_hint" maxlength="80" placeholder="通过 OAuth2 安全授权进入" />
-        </div>
-      </div>
-      <div class="ann-editor">
-        <div class="ann-editor-head">
-          <span>登录页规则 <span class="muted tnum" id="gateRuleCountLbl" aria-live="polite">0 / 6 条</span></span>
-          <div class="row-flex">
-            <button type="button" class="btn btn-tonal btn-sm" id="gateRuleAddBtn" aria-controls="gateRulesEditorList">+ 新增规则</button>
-            <button type="button" class="btn btn-ghost btn-sm" id="gateRuleResetBtn" aria-controls="gateRulesEditorList">恢复默认规则</button>
+      <div class="zy-panel-body"><div class="zy-panel-flow">
+        <div class="maint-head">
+          <div class="maint-head-left">
+            <span class="h-title">技术性闭站 <span class="tip" tabindex="0" data-tip="闭站暂停社区调用，免未用饭票审计">?</span></span>
+          </div>
+          <div class="maint-head-right">
+            <input type="hidden" id="set_site_maintenance_closed" value="0" />
+            <button type="button" role="switch" class="g-switch" id="set_site_maintenance_closed_sw" aria-checked="false" aria-label="切换技术性闭站" onclick="toggleMaintClosedSwitch()"></button>
           </div>
         </div>
-        <div class="muted" style="font-size:0.76rem;">每条最多 80 字。可用 {guild_name} 显示服务器名称，用 {cycle_days} 显示周期天数。仅展示已启用的规则。</div>
-        <div id="gateRulesEditorList" class="ann-editor-list"></div>
-      </div>
+        <div>
+          <label class="fld" for="set_site_maintenance_message">闭站维护文案</label>
+          <textarea id="set_site_maintenance_message" rows="2" placeholder="雲猫小锅饭当前处于技术性闭站维护与号池调优中，期间暂停摇号与社区调用（已中签未用额度自动豁免违规审计），整备完成后重新开锅！"></textarea>
+        </div>
+        <div class="maint-sub">开启后暂停社区 Discord 登录、摇号与社区 Key 调用；管理员后台与绑定管理员的 Discord Key 不受影响，闭站期间未用中签额度自动豁免违规审计。</div>
+        <div class="ann-editor">
+          <div class="ann-editor-head"><span class="muted" id="annCountLbl">0 / 12 条（启用项随机推送）</span><button type="button" class="btn btn-tonal btn-sm" id="annAddBtn" onclick="addAnnouncementItem()">+ 新增公告</button></div>
+          <div id="annEditorList" class="ann-editor-list"></div>
+        </div>
+      </div></div>
     </div>
 
-    <div class="card">
-      <div class="grid-2">
-        <div>
-          <label class="fld">站点名称</label>
-          <input id="set_site_title" />
-        </div>
-        <div>
-          <label class="fld">公网域名 Base URL <span class="tip" tabindex="0" data-tip="填固定域名，留空沿用当前地址">?</span></label>
-          <input id="set_public_base_url" placeholder="https://yunma.yourdomain.me" />
-        </div>
-        <div>
-          <label class="fld">Discord Client ID <span class="tip" tabindex="0" data-tip="Discord OAuth2 应用 ID">?</span></label>
-          <input id="set_discord_client_id" />
-        </div>
-        <div>
-          <label class="fld">Discord Client Secret <span class="tip" tabindex="0" data-tip="不回显明文，留空保持原 Secret">?</span></label>
-          <input id="set_discord_client_secret" type="password" placeholder="留空不修改" />
-        </div>
-        <div>
-          <label class="fld">目标服务器 Guild ID <span class="tip" tabindex="0" data-tip="多个服务器 ID 用英文逗号分隔">?</span></label>
-          <input id="set_discord_allowed_guild_ids" />
-        </div>
-        <div>
-          <label class="fld">目标服务器展示名称</label>
-          <input id="set_discord_guild_name" />
-        </div>
-        <div>
-          <label class="fld">Discord Redirect URI <span class="tip" tabindex="0" data-tip="留空自动拼当前域名回调地址">?</span></label>
-          <input id="set_discord_redirect_uri" />
-        </div>
-        <div>
-          <label class="fld">全局隐私正文开关 <span class="tip" tabindex="0" data-tip="建议保持 0，仅排障时临时开启">?</span></label>
-          <select id="set_global_save_payload">
-            <option value="0">0 — 严格隐私隔离（推荐）</option>
-            <option value="1">1 — 允许按 Key 单独留存</option>
-          </select>
-        </div>
+    <!-- 02 登录页展示内容 -->
+    <div class="card settings-center-card zy-panel" id="gateSettingCard" data-panel-id="set-gate-ui" data-panel-code="admin.settings.02" data-default-pin="0">
+      <div class="zy-panel-head">
+        <h3><span class="h-title">用户站点登录页面展示内容</span></h3>
       </div>
+      <div class="zy-panel-body"><div class="zy-panel-flow">
+        <div>
+          <label class="fld" for="set_gate_subtitle">登录页副标题</label>
+          <input id="set_gate_subtitle" maxlength="120" placeholder="类脑社区专属公益酒馆反代 · 验证成员身份后即可开饭" />
+        </div>
+        <div class="grid-2">
+          <div>
+            <label class="fld" for="set_gate_login_btn_text">登录按钮文案</label>
+            <input id="set_gate_login_btn_text" maxlength="40" placeholder="用 Discord 验证类脑身份进入" />
+          </div>
+          <div>
+            <label class="fld" for="set_gate_foot_hint">底部提示文案</label>
+            <input id="set_gate_foot_hint" maxlength="80" placeholder="通过 OAuth2 安全授权进入" />
+          </div>
+        </div>
+        <div class="ann-editor">
+          <div class="ann-editor-head">
+            <span>登录页规则 <span class="muted tnum" id="gateRuleCountLbl" aria-live="polite">0 / 6 条</span></span>
+            <div class="row-flex">
+              <button type="button" class="btn btn-tonal btn-sm" id="gateRuleAddBtn" aria-controls="gateRulesEditorList">+ 新增规则</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="gateRuleResetBtn" aria-controls="gateRulesEditorList">恢复默认规则</button>
+            </div>
+          </div>
+          <div class="muted" style="font-size:0.76rem;">每条最多 80 字。可用 {guild_name} 显示服务器名称，用 {cycle_days} 显示周期天数。仅展示已启用的规则。</div>
+          <div id="gateRulesEditorList" class="ann-editor-list"></div>
+        </div>
+      </div></div>
     </div>
+
+    <!-- 03 基础域名与 OAuth2 -->
+    <div class="card zy-panel" id="coreOauthSettingCard" data-panel-id="set-core-oauth" data-panel-code="admin.settings.03" data-default-pin="0">
+      <div class="zy-panel-head">
+        <h3><span class="h-title">基础域名与 Discord OAuth2</span></h3>
+      </div>
+      <div class="zy-panel-body"><div class="zy-panel-flow">
+        <div class="grid-2">
+          <div>
+            <label class="fld">站点名称</label>
+            <input id="set_site_title" />
+          </div>
+          <div>
+            <label class="fld">公网域名 Base URL <span class="tip" tabindex="0" data-tip="填固定域名，留空沿用当前地址">?</span></label>
+            <input id="set_public_base_url" placeholder="https://yunma.yourdomain.me" />
+          </div>
+          <div>
+            <label class="fld">Discord Client ID <span class="tip" tabindex="0" data-tip="Discord OAuth2 应用 ID">?</span></label>
+            <input id="set_discord_client_id" />
+          </div>
+          <div>
+            <label class="fld">Discord Client Secret <span class="tip" tabindex="0" data-tip="不回显明文，留空保持原 Secret">?</span></label>
+            <input id="set_discord_client_secret" type="password" placeholder="留空不修改" />
+          </div>
+          <div>
+            <label class="fld">目标服务器 Guild ID <span class="tip" tabindex="0" data-tip="多个服务器 ID 用英文逗号分隔">?</span></label>
+            <input id="set_discord_allowed_guild_ids" />
+          </div>
+          <div>
+            <label class="fld">目标服务器展示名称</label>
+            <input id="set_discord_guild_name" />
+          </div>
+          <div>
+            <label class="fld">Discord Redirect URI <span class="tip" tabindex="0" data-tip="留空自动拼当前域名回调地址">?</span></label>
+            <input id="set_discord_redirect_uri" />
+          </div>
+          <div>
+            <label class="fld">全局隐私正文开关 <span class="tip" tabindex="0" data-tip="建议保持 0，仅排障时临时开启">?</span></label>
+            <select id="set_global_save_payload">
+              <option value="0">0 — 严格隐私隔离（推荐）</option>
+              <option value="1">1 — 允许按 Key 单独留存</option>
+            </select>
+          </div>
+        </div>
+      </div></div>
+    </div>
+    </div></div>
   </section>
 
   <!-- ==================== 10. 中心 ▸ 个人（管理员后台） ==================== -->

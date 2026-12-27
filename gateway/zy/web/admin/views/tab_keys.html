@@ -1,61 +1,61 @@
   <!-- ==================== 2. 用户管理 ==================== -->
   <section id="tab-keys" class="panel">
-    <div class="page-head du-page-head">
-      <div class="seg-ctrl" id="duStateSeg" role="tablist" aria-label="成员状态"></div>
-      <button type="button" class="btn btn-tonal du-roles-btn" onclick="openPrimaryRolesModal()">身份组</button>
-      <button type="button" class="btn btn-tonal" onclick="openPreBlacklistView()">预设禁入名单</button>
-    </div>
-    <style>
-      #tab-keys .du-page-head > .btn { flex: 0 0 auto; align-self: stretch; white-space: nowrap; justify-content: center; }
-      @media (max-width: 768px) {
-        #tab-keys .du-page-head { flex-wrap: wrap !important; }
-        #tab-keys .du-page-head #duStateSeg { flex: 1 1 100% !important; }
-        #tab-keys .du-page-head > .btn { flex: 1 1 0; min-width: 0; height: 36px; min-height: 36px; align-self: center; }
-      }
-    </style>
-
-    <div class="card du-card">
-      <div class="du-table-wrap"><table id="dcUsersTable"></table></div>
-      <div class="du-pagination" id="duPagination" role="navigation" aria-label="成员分页"></div>
-      <div class="du-action-bar" id="duActionBar" role="toolbar" aria-label="成员操作">
-        <div class="du-left">
-          <select id="duRoleSel" aria-label="主身份组" onchange="onDuRoleChange(this.value)"></select>
-          <select id="duTicketFilter" aria-label="持票筛选" onchange="onDuFilterChange('ticket_filter', this.value)">
-            <option value="all">全部持票</option>
-            <option value="active_ticket">有生效票</option>
-            <option value="won_today">今日中签</option>
-            <option value="no_ticket">无当锅票</option>
-          </select>
-          <select id="duDebuffFilter" aria-label="信誉筛选" onchange="onDuFilterChange('debuff_filter', this.value)">
-            <option value="all">全部信誉</option>
-            <option value="0">无DEBUFF</option>
-            <option value="1_2">1~2层</option>
-            <option value="3_plus">3层以上</option>
-          </select>
-          <input id="duSearchInput" type="search" aria-label="搜索成员" placeholder="搜昵称 / @username / Key" oninput="onDuSearchInput(this.value)" />
-          <span id="duSelText" class="du-sel-text hidden"></span>
-          <button type="button" id="duClearBtn" class="du-clear hidden" onclick="duClearSelection()">清空</button>
+    <div class="zy-deck-host"><div class="zy-deck" data-surface="admin" data-page-id="keys">
+    <div class="card du-card zy-panel" data-panel-id="usr-directory" data-panel-code="admin.keys.01" data-default-pin="1">
+      <div class="zy-panel-head">
+        <h3><span class="h-title">用户管理</span></h3>
+        <div class="zy-panel-head-tools is-row">
+          <button type="button" class="btn btn-tonal btn-sm du-roles-btn" onclick="openPrimaryRolesModal()">身份组</button>
+          <button type="button" class="btn btn-tonal btn-sm" onclick="openPreBlacklistView()">预设禁入名单</button>
         </div>
-        <div class="du-actions">
-          <button type="button" class="btn btn-tonal btn-sm" data-du-act data-du-key="reverify" onclick="duBatch('reverify')" title="向 Discord 立即复核在群状态">复核</button>
-          <button type="button" class="btn btn-ghost btn-sm" data-du-act data-du-key="clear_risk" onclick="duBatch('clear_risk')">清风险</button>
-          <button type="button" class="btn btn-ghost btn-sm" data-du-act data-du-key="clear_penalties" onclick="duBatch('clear_penalties')">清DEBUFF</button>
-          <button type="button" class="btn btn-tonal btn-sm" data-du-act data-du-single data-du-key="grant" onclick="duGrantDirect()" title="仅选中 1 人时可用">直发饭票</button>
-          <button type="button" class="btn btn-tonal btn-sm" data-du-act data-du-key="grant_batch" onclick="duBatchGrantDirect()" title="为选中成员批量直发饭票">批量直发</button>
-          <button type="button" class="btn btn-ghost btn-sm" data-du-act data-du-key="unban" onclick="duBatch('unban')">解封</button>
-          <div class="du-manage-wrap" id="duManageWrap">
-            <button type="button" class="btn btn-red btn-sm" id="duManageBtn" data-du-act aria-haspopup="menu" aria-expanded="false" aria-controls="duManageMenu" onclick="toggleDuManageMenu(event)">管控 ▾</button>
-            <div class="du-manage-menu hidden" id="duManageMenu" role="menu" aria-label="管控操作">
-              <button type="button" role="menuitem" class="du-manage-item danger" data-du-act data-du-key="ban" onclick="duManagePick('ban')">封禁</button>
-              <button type="button" role="menuitem" class="du-manage-item" data-du-act data-du-key="add_debuff" onclick="duManagePick('add_debuff')">加 1 层 DEBUFF</button>
-              <button type="button" role="menuitem" class="du-manage-item" data-du-act data-du-key="reset_key" onclick="duManagePick('reset_key')">重置Key</button>
-              <button type="button" role="menuitem" class="du-manage-item danger" data-du-act data-du-key="kick_delete" onclick="duManagePick('kick_delete')">踢出重登</button>
-              <button type="button" role="menuitem" class="du-manage-item danger" data-du-act data-du-key="purge_member">彻底删除档案与布局</button>
+      </div>
+      <div class="zy-panel-body">
+        <div class="seg-ctrl" id="duStateSeg" role="tablist" aria-label="成员状态"></div>
+        <div class="du-table-wrap"><table id="dcUsersTable"></table></div>
+        <div class="du-pagination" id="duPagination" role="navigation" aria-label="成员分页"></div>
+      </div>
+      <div class="zy-panel-foot">
+        <div class="du-action-bar" id="duActionBar" role="toolbar" aria-label="成员操作">
+          <div class="du-left" role="group" aria-label="成员筛选">
+            <select id="duRoleSel" aria-label="主身份组" onchange="onDuRoleChange(this.value)"></select>
+            <select id="duTicketFilter" aria-label="持票筛选" onchange="onDuFilterChange('ticket_filter', this.value)">
+              <option value="all">全部持票</option>
+              <option value="active_ticket">有生效票</option>
+              <option value="won_today">今日中签</option>
+              <option value="no_ticket">无当锅票</option>
+            </select>
+            <select id="duDebuffFilter" aria-label="信誉筛选" onchange="onDuFilterChange('debuff_filter', this.value)">
+              <option value="all">全部信誉</option>
+              <option value="0">无DEBUFF</option>
+              <option value="1_2">1~2层</option>
+              <option value="3_plus">3层以上</option>
+            </select>
+            <input id="duSearchInput" type="search" aria-label="搜索成员" placeholder="搜昵称 / @username / Key" oninput="onDuSearchInput(this.value)" />
+            <span id="duSelText" class="du-sel-text hidden"></span>
+            <button type="button" id="duClearBtn" class="du-clear hidden" onclick="duClearSelection()">清空</button>
+          </div>
+          <div class="du-actions">
+            <button type="button" class="btn btn-tonal btn-sm" data-du-act data-du-key="reverify" onclick="duBatch('reverify')" title="向 Discord 立即复核在群状态">复核</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-du-act data-du-key="clear_risk" onclick="duBatch('clear_risk')">清风险</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-du-act data-du-key="clear_penalties" onclick="duBatch('clear_penalties')">清DEBUFF</button>
+            <button type="button" class="btn btn-tonal btn-sm" data-du-act data-du-single data-du-key="grant" onclick="duGrantDirect()" title="仅选中 1 人时可用">直发饭票</button>
+            <button type="button" class="btn btn-tonal btn-sm" data-du-act data-du-key="grant_batch" onclick="duBatchGrantDirect()" title="为选中成员批量直发饭票">批量直发</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-du-act data-du-key="unban" onclick="duBatch('unban')">解封</button>
+            <div class="du-manage-wrap" id="duManageWrap">
+              <button type="button" class="btn btn-red btn-sm" id="duManageBtn" data-du-act aria-haspopup="menu" aria-expanded="false" aria-controls="duManageMenu" onclick="toggleDuManageMenu(event)">管控 ▾</button>
+              <div class="du-manage-menu hidden" id="duManageMenu" role="menu" aria-label="管控操作">
+                <button type="button" role="menuitem" class="du-manage-item danger" data-du-act data-du-key="ban" onclick="duManagePick('ban')">封禁</button>
+                <button type="button" role="menuitem" class="du-manage-item" data-du-act data-du-key="add_debuff" onclick="duManagePick('add_debuff')">加 1 层 DEBUFF</button>
+                <button type="button" role="menuitem" class="du-manage-item" data-du-act data-du-key="reset_key" onclick="duManagePick('reset_key')">重置Key</button>
+                <button type="button" role="menuitem" class="du-manage-item danger" data-du-act data-du-key="kick_delete" onclick="duManagePick('kick_delete')">踢出重登</button>
+                <button type="button" role="menuitem" class="du-manage-item danger" data-du-act data-du-key="purge_member">彻底删除档案与布局</button>
+              </div>
             </div>
           </div>
         </div>
       </div>
     </div>
+    </div></div>
     <style>
       .du-pagination { display: flex; align-items: center; justify-content: center; gap: 10px; margin-top: 10px; }
       .du-pagination:empty { display: none; }

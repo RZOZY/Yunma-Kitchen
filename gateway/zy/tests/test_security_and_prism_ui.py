@@ -570,6 +570,79 @@ class _PilotPageParser(HTMLParser):
             },
             id="admin",
         ),
+        pytest.param(
+            admin_zy_ui.ADMIN_ZY_HTML, "tab-accounts", "admin", "accounts",
+            {
+                "acc-pool-health": ("admin.accounts.01", "0", "accPoolBar"),
+                "acc-capacity": ("admin.accounts.02", "0", "poolCapBody"),
+                "acc-onboard": ("admin.accounts.03", "0", "addAccountSection"),
+                "acc-ticket-unit": ("admin.accounts.04", "0", "ticketUnitCard"),
+                "acc-tier-ref": ("admin.accounts.05", "0", "tierRefTable"),
+                "acc-matrix-roster": ("admin.accounts.06", "1", "matrixTable"),
+            },
+            id="admin-accounts",
+        ),
+        pytest.param(
+            admin_zy_ui.ADMIN_ZY_HTML, "tab-keys", "admin", "keys",
+            {
+                "usr-directory": ("admin.keys.01", "1", "dcUsersTable"),
+            },
+            id="admin-keys",
+        ),
+        pytest.param(
+            admin_zy_ui.ADMIN_ZY_HTML, "tab-quotas", "admin", "quotas",
+            {
+                "quo-lottery-ctl": ("admin.quotas.01", "0", "lotCtlCard"),
+                "quo-buckets": ("admin.quotas.02", "0", "bucketsGrid"),
+                "quo-today-items": ("admin.quotas.03", "1", "lotItemsCard"),
+            },
+            id="admin-quotas",
+        ),
+        pytest.param(
+            admin_zy_ui.ADMIN_ZY_HTML, "tab-settings", "admin", "settings",
+            {
+                "set-maint-ann": ("admin.settings.01", "0", "announcementSettingCard"),
+                "set-gate-ui": ("admin.settings.02", "0", "gateSettingCard"),
+                "set-core-oauth": ("admin.settings.03", "0", "coreOauthSettingCard"),
+            },
+            id="admin-settings",
+        ),
+        pytest.param(
+            admin_zy_ui.ADMIN_ZY_HTML, "tab-mihomo", "admin", "mihomo",
+            {
+                "flc-kernel": ("admin.mihomo.01", "0", "fcDashReachDot"),
+                "flc-sticky-failover": ("admin.mihomo.02", "0", "fcStickyNode"),
+                "flc-profiles": ("admin.mihomo.03", "0", "fcProfilesGrid"),
+                "flc-speed-wave": ("admin.mihomo.04", "1", "fcSpeedWaveBox"),
+                "flc-service-probe": ("admin.mihomo.05", "1", "fcSvcDash"),
+            },
+            id="admin-mihomo",
+        ),
+        pytest.param(
+            admin_zy_ui.ADMIN_ZY_HTML, "tab-monitor", "admin", "monitor",
+            {
+                "mon-cluster": ("admin.monitor.01", "0", "peerClusterCard"),
+                "mon-kpis": ("admin.monitor.02", "0", "vpsKpis"),
+                "mon-dual-nodes": ("admin.monitor.03", "1", "dualNodesGrid"),
+                "mon-history": ("admin.monitor.04", "1", "vpsHistoryCard"),
+            },
+            id="admin-monitor",
+        ),
+        pytest.param(
+            admin_zy_ui.ADMIN_ZY_HTML, "tab-logs", "admin", "logs",
+            {
+                "log-today": ("admin.logs.01", "1", "logsTable"),
+                "log-history": ("admin.logs.02", "1", "logsHistoryAccordion"),
+            },
+            id="admin-logs",
+        ),
+        pytest.param(
+            admin_zy_ui.ADMIN_ZY_HTML, "tab-audit", "admin", "audit",
+            {
+                "aud-workspace": ("admin.audit.01", "1", "auditAppealsView"),
+            },
+            id="admin-audit",
+        ),
     ],
 )
 def test_personal_panel_deck(

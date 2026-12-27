@@ -154,18 +154,28 @@ window._FL_STATE = {
   pollTimer: null,
 };
 
-function stopFlPoll() {
+function clearFlPollTimer() {
   if (window._FL_STATE.pollTimer) {
     clearInterval(window._FL_STATE.pollTimer);
     window._FL_STATE.pollTimer = null;
   }
 }
+/* 离开页面时停表并作废在途请求；启动轮询只重置定时器，否则会误丢刚发出的首屏请求 */
+function stopFlPoll() {
+  clearFlPollTimer();
+  if (typeof bumpFlPollSeq === 'function') bumpFlPollSeq();
+}
 let MON_POLL = null;
-function stopMonitorPoll() {
+function clearMonitorPollTimer() {
   if (MON_POLL) { clearInterval(MON_POLL); MON_POLL = null; }
 }
+function stopMonitorPoll() {
+  clearMonitorPollTimer();
+  /* 从未发起过监控请求时无可作废；保持序号为 0，避免普通切页误关启动预取 */
+  if (typeof bumpMonitorPollSeq === 'function' && !(typeof getMonitorPollSeq === 'function' && getMonitorPollSeq() === 0)) bumpMonitorPollSeq();
+}
 function startMonitorPoll() {
-  stopMonitorPoll();
+  clearMonitorPollTimer();
   MON_POLL = setInterval(() => {
     const p = document.getElementById('tab-monitor');
     if (!p || !p.classList.contains('active')) { stopMonitorPoll(); return; }
@@ -180,7 +190,7 @@ document.addEventListener('visibilitychange', () => {
   if (!MON_POLL) startMonitorPoll();
 });
 function startFlPoll() {
-  stopFlPoll();
+  clearFlPollTimer();
   window._FL_STATE.pollTimer = setInterval(() => {
     const p = document.getElementById('tab-mihomo');
     if (!p || !p.classList.contains('active')) { stopFlPoll(); return; }
@@ -198,7 +208,7 @@ function loadAuditActiveView() {
   return loadAppealsList();
 }
 const ADM_GLOBAL_ACTIONS = {
-  accounts: { refresh: () => loadAccountsTab(), save: () => savePoolCapacity() },
+  accounts: { refresh: () => loadAccountsTab(), save: () => (typeof saveAccountsTab === 'function' ? saveAccountsTab() : undefined) },
   keys: { refresh: () => loadKeysTab(), save: null },
   quotas: { refresh: () => loadModelsTab(true), save: () => saveLotteryConfig() },
   settings: { refresh: () => loadSettingsTab(), save: () => saveSettings() },
@@ -394,6 +404,7 @@ function setAuditView(view) {
     if (seg) { seg.classList.toggle('active', on); seg.setAttribute('aria-selected', on ? 'true' : 'false'); }
     if (panel) panel.classList.toggle('hidden', !on);
   });
+  if (typeof syncAuditActionBars === 'function') syncAuditActionBars();
   loadAuditActiveView();
 }
 function openPreBlacklistView() {
@@ -594,15 +605,22 @@ function renderPeerCluster(ps, remote) {
     ${!ps.enabled ? '<div class="peer-line">当前为单机模式，配置姊妹节点地址后即可开启双活冗余与双向互拉。</div>' : ''}
   `;
 }
+/* 启动预取仅用于点亮集群角标：监控页已发起过请求则让位，回包期间序号变化也丢弃 */
 setTimeout(() => {
+  if (typeof getMonitorPollSeq === 'function' && getMonitorPollSeq() > 0) return;
+  const seq = typeof getMonitorPollSeq === 'function' ? getMonitorPollSeq() : 0;
   api('/__zy/admin/overview')
-    .then(d => renderPeerCluster(d && d.peer_sync, d && d.peer_remote_status))
+    .then(d => {
+      if ((typeof getMonitorPollSeq === 'function' ? getMonitorPollSeq() : 0) !== seq) return;
+      renderPeerCluster(d && d.peer_sync, d && d.peer_remote_status);
+    })
     .catch(() => {});
 }, 1500);
 
 /* ==================== Admin 2FA, Passkey & Step-up ==================== */
 let STEPUP_UNTIL = 0;
 let ADMIN_AUTH = null;
+/* 每次打开弹窗生成唯一等待对象；异步回调须核对仍属本轮，才能改动弹窗或结束等待 */
 let _stepUpPending = null;
 
 function zyB64uToBuf(str) {
@@ -678,15 +696,18 @@ function ensureStepUp(methods, force) {
   document.getElementById('stepUpPkBtn').classList.toggle('hidden', !hasPk);
   document.getElementById('stepUpOr').classList.toggle('hidden', !(hasTotp && hasPk));
   document.getElementById('stepUpCode').value = '';
+  ['stepUpTotpBtn', 'stepUpPkBtn'].forEach(id => { const b = document.getElementById(id); if (b) b.disabled = false; });
   setStepUpMsg(hasTotp || hasPk ? '' : '当前浏览器不支持可用的验证方式', hasTotp || hasPk ? '' : 'err');
   let resolveFn;
   const promise = new Promise(res => { resolveFn = res; });
-  _stepUpPending = { promise, resolve: resolveFn };
+  const pending = { token: {}, promise, resolve: resolveFn };
+  _stepUpPending = pending;
   openModal('modalStepUp');
   if (hasTotp) setTimeout(() => { const c = document.getElementById('stepUpCode'); if (c) c.focus(); }, 80);
   return promise;
 }
-function finishStepUp(ok, validUntil) {
+function finishStepUp(ok, validUntil, expectedPending) {
+  if (expectedPending && _stepUpPending !== expectedPending) return;
   if (ok) noteStepUpUntil(validUntil || (Date.now() / 1000 + 300));
   closeModal('modalStepUp');
   const p = _stepUpPending;
@@ -695,45 +716,59 @@ function finishStepUp(ok, validUntil) {
   if (ok && ADMIN_AUTH) renderAdminAuth(ADMIN_AUTH);
 }
 function cancelStepUp() { finishStepUp(false); }
-let _stepUpTotpBusy = false;
+let _stepUpTotpOwner = null;
+let _stepUpPkOwner = null;
 async function submitStepUpTotp() {
+  const pending = _stepUpPending;
+  if (!pending) return;
   const code = String(document.getElementById('stepUpCode').value || '').replace(/[^0-9]/g, '');
   if (code.length !== 6) { setStepUpMsg('请输入 6 位验证码', 'err'); return; }
-  if (_stepUpTotpBusy) return;
-  _stepUpTotpBusy = true;
+  if (_stepUpTotpOwner === pending) return;
+  _stepUpTotpOwner = pending;
   const btn = document.getElementById('stepUpTotpBtn');
   btn.disabled = true;
   setStepUpMsg('验证中...');
   try {
     const j = await zyRawPost('/__zy/admin/auth/stepup/totp', { code });
+    if (_stepUpPending !== pending) return;
     setStepUpMsg('验证通过', 'ok');
-    finishStepUp(true, j.stepup_valid_until || j.valid_until);
+    finishStepUp(true, j.stepup_valid_until || j.valid_until, pending);
   } catch (e) {
+    if (_stepUpPending !== pending) return;
     setStepUpMsg(e.message || '验证码错误或已过期', 'err');
     document.getElementById('stepUpCode').value = '';
   } finally {
-    _stepUpTotpBusy = false;
-    btn.disabled = false;
+    if (_stepUpTotpOwner === pending) _stepUpTotpOwner = null;
+    if (_stepUpPending === pending) btn.disabled = false;
   }
 }
 async function stepUpPasskey() {
+  const pending = _stepUpPending;
+  if (!pending) return;
   if (!window.PublicKeyCredential || !navigator.credentials) { setStepUpMsg('当前浏览器不支持 Passkey', 'err'); return; }
+  if (_stepUpPkOwner === pending) return;
+  _stepUpPkOwner = pending;
   const btn = document.getElementById('stepUpPkBtn');
   btn.disabled = true;
   setStepUpMsg('请在设备上完成刷脸 / 指纹验证...');
   try {
     const o = zyPkOptions(await zyRawPost('/__zy/admin/auth/stepup/passkey/options', {}));
+    if (_stepUpPending !== pending) return;
     const publicKey = Object.assign({}, o, { challenge: zyB64uToBuf(o.challenge) });
     if (Array.isArray(o.allowCredentials)) publicKey.allowCredentials = o.allowCredentials.map(c => Object.assign({}, c, { id: zyB64uToBuf(c.id) }));
     const cred = await navigator.credentials.get({ publicKey });
+    if (_stepUpPending !== pending) return;
     if (!cred) throw new Error('未获取到 Passkey 凭据');
     const j = await zyRawPost('/__zy/admin/auth/stepup/passkey/verify', { credential: zyAssertionJson(cred) });
+    if (_stepUpPending !== pending) return;
     setStepUpMsg('验证通过', 'ok');
-    finishStepUp(true, j.stepup_valid_until || j.valid_until);
+    finishStepUp(true, j.stepup_valid_until || j.valid_until, pending);
   } catch (e) {
+    if (_stepUpPending !== pending) return;
     setStepUpMsg(e && e.name === 'NotAllowedError' ? '已取消 Passkey 验证或操作超时' : (e.message || 'Passkey 验证失败'), 'err');
   } finally {
-    btn.disabled = false;
+    if (_stepUpPkOwner === pending) _stepUpPkOwner = null;
+    if (_stepUpPending === pending) btn.disabled = false;
   }
 }
 document.addEventListener('input', e => {

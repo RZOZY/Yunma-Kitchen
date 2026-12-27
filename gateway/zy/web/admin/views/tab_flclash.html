@@ -1,30 +1,15 @@
   <!-- ==================== 4. 出口代理管家（单页） ==================== -->
   <section id="tab-mihomo" class="panel">
-    <div class="fc-bento">
-      <!-- 实时网速波形卡 -->
-      <div class="fc-bento-card fc-col-8">
-        <div class="fc-card-head">
-          <span class="fc-card-title">实时网速波形</span>
-          <div class="row-flex tnum" style="font-size:0.84rem;font-weight:700;">
-            <span style="color:var(--primary-ink);" id="fcDashDown">↓ 0 B/s</span>
-            <span style="color:var(--info);" id="fcDashUp">↑ 0 B/s</span>
-          </div>
-        </div>
-        <div class="fc-wave-wrap" id="fcSpeedWaveBox">
-          <svg class="fc-wave-svg" viewBox="0 0 600 112" preserveAspectRatio="none"></svg>
-        </div>
-        <div class="muted tnum fc-wave-foot">
-          <span id="fcDashTotals">累计 ↓ 0 B / ↑ 0 B</span>
-          <span>每 2.5 秒自动静默采样</span>
-        </div>
-      </div>
-
-      <!-- 内核状态 -->
-      <div class="fc-bento-card fc-col-4">
-        <div class="fc-card-head">
-          <span class="fc-card-title">内核状态</span>
+    <div class="zy-deck-host"><div class="zy-deck" data-surface="admin" data-page-id="mihomo">
+    <!-- 01 内核状态 -->
+    <div class="card zy-panel" data-panel-id="flc-kernel" data-panel-code="admin.mihomo.01" data-default-pin="0">
+      <div class="zy-panel-head">
+        <h3><span class="h-title">内核状态</span></h3>
+        <div class="zy-panel-head-tools">
           <span class="dot-st dot-err" id="fcDashReachDot">未启动</span>
         </div>
+      </div>
+      <div class="zy-panel-body"><div class="zy-panel-flow">
         <div class="fc-kv-list">
           <div class="fc-kv"><span class="muted">内核版本</span><b class="mono" id="fcDashVersion">--</b></div>
           <div class="fc-kv"><span class="muted">本机端口</span><span class="mono" id="fcDashPort">--</span></div>
@@ -33,14 +18,18 @@
           <div class="fc-kv"><span class="muted">活跃连接</span><span class="tnum" id="fcDashConnCnt">0 条活跃连接</span></div>
         </div>
         <button class="btn btn-red btn-sm fc-kv-btn" type="button" onclick="closeAllFcConnections()" data-tip="断开全部长连接以重置出口">断开重置长连接</button>
-      </div>
+      </div></div>
+    </div>
 
-      <!-- 粘性出口与自动低延迟容灾 -->
-      <div class="fc-bento-card fc-col-12 fc-sticky-card">
-        <div class="fc-card-head">
-          <span class="fc-card-title">粘性出口与自动低延迟容灾</span>
+    <!-- 02 粘性出口与自动低延迟容灾 -->
+    <div class="card zy-panel" data-panel-id="flc-sticky-failover" data-panel-code="admin.mihomo.02" data-default-pin="0">
+      <div class="zy-panel-head">
+        <h3><span class="h-title">粘性出口与自动低延迟容灾</span></h3>
+        <div class="zy-panel-head-tools is-row">
           <span class="badge b-dim" id="fcStickyAutoBadge">--</span>
         </div>
+      </div>
+      <div class="zy-panel-body"><div class="zy-panel-flow">
         <div class="fc-sticky-stats">
           <div class="fc-sticky-stat">
             <span class="muted">当前锁定节点</span>
@@ -79,27 +68,55 @@
             <button class="btn btn-tonal btn-sm" type="button" id="fcStickyFailBtn" onclick="saveFcStickyPolicy(true)" data-tip="测速白名单节点并切换最优">立即测速择优</button>
           </div>
         </div>
-      </div>
-
-      <!-- 五项 AI 服务探测 -->
-      <div class="fc-bento-card fc-col-12">
-        <div id="fcSvcDash" class="fc-svc-host"></div>
-      </div>
+      </div></div>
     </div>
 
-    <!-- 订阅配置管理 -->
-    <div class="card fc-prof-wrap">
-      <div class="fc-card-head fc-prof-head">
-        <span class="fc-card-title">订阅配置管理</span>
-        <div class="row-flex fc-prof-actions">
+    <!-- 03 订阅配置管理：面板头独立于 #fcProfilesGrid 重绘区之外 -->
+    <div class="card zy-panel" data-panel-id="flc-profiles" data-panel-code="admin.mihomo.03" data-default-pin="0">
+      <div class="zy-panel-head">
+        <h3><span class="h-title">订阅配置管理</span></h3>
+        <div class="row-flex fc-prof-actions zy-panel-head-tools is-row">
           <button class="btn btn-primary btn-sm" type="button" onclick="openFcUrlProfileModal()">新增订阅</button>
           <button class="btn btn-tonal btn-sm" type="button" onclick="openFcYamlProfileModal()">导入 YAML</button>
           <button class="btn btn-ghost btn-sm" type="button" onclick="refreshAllFcProfiles()">更新全部</button>
           <button class="btn btn-ghost btn-sm" type="button" onclick="openFcOverrideModal()">分流覆写</button>
         </div>
       </div>
-      <div class="fc-prof-grid" id="fcProfilesGrid">
-        <div class="muted tc">加载配置仓库中...</div>
+      <div class="zy-panel-body">
+        <div class="fc-prof-grid" id="fcProfilesGrid">
+          <div class="muted tc">加载配置仓库中...</div>
+        </div>
       </div>
     </div>
+
+    <!-- 04 实时网速波形：面板头独立于 #fcSpeedWaveBox 重绘区之外 -->
+    <div class="card zy-panel" data-panel-id="flc-speed-wave" data-panel-code="admin.mihomo.04" data-default-pin="1">
+      <div class="zy-panel-head">
+        <h3><span class="h-title">实时网速波形</span></h3>
+        <div class="row-flex tnum zy-panel-head-tools is-row" style="font-size:0.84rem;font-weight:700;">
+          <span style="color:var(--primary-ink);" id="fcDashDown">↓ 0 B/s</span>
+          <span style="color:var(--info);" id="fcDashUp">↑ 0 B/s</span>
+        </div>
+      </div>
+      <div class="zy-panel-body">
+        <div class="fc-wave-wrap" id="fcSpeedWaveBox">
+          <svg class="fc-wave-svg" viewBox="0 0 600 112" preserveAspectRatio="none"></svg>
+        </div>
+        <div class="muted tnum fc-wave-foot">
+          <span id="fcDashTotals">累计 ↓ 0 B / ↑ 0 B</span>
+          <span>每 2.5 秒自动静默采样</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- 05 五项核心链路探测：面板头独立于 #fcSvcDash 重绘区之外 -->
+    <div class="card zy-panel" data-panel-id="flc-service-probe" data-panel-code="admin.mihomo.05" data-default-pin="1">
+      <div class="zy-panel-head">
+        <h3><span class="h-title">五项核心链路探测</span></h3>
+      </div>
+      <div class="zy-panel-body">
+        <div id="fcSvcDash" class="fc-svc-host"></div>
+      </div>
+    </div>
+    </div></div>
   </section>

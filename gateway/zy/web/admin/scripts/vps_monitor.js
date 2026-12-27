@@ -37,6 +37,8 @@ function nodeBar(label, percent, text, sub) {
     ${sub ? `<div class="nd-sub">${sub}</div>` : ''}
   </div>`;
 }
+/* 主站切换进行中：轮询重绘节点卡片时保持切主按钮禁用 */
+let SWITCH_PRIMARY_BUSY = false;
 function renderDualNodes(d) {
   const grid = document.getElementById('dualNodesGrid');
   if (!grid) return;
@@ -62,7 +64,7 @@ function renderDualNodes(d) {
     const tunnelState = n.tunnel_state || ps.tunnel_state || '';
     const roleCtl = isPrimary
       ? '<span class="badge b-primary">当前主站</span>'
-      : `${tunnelState === 'failover' ? '<span class="badge b-warn">应急接管中</span>' : ''}<button type="button" class="btn btn-tonal btn-sm nd-promote" data-node="${escAttr(id)}" onclick="setClusterPrimary(this.dataset.node, this)">设为主站</button>`;
+      : `${tunnelState === 'failover' ? '<span class="badge b-warn">应急接管中</span>' : ''}<button type="button" class="btn btn-tonal btn-sm nd-promote" data-node="${escAttr(id)}" onclick="setClusterPrimary(this.dataset.node, this)"${SWITCH_PRIMARY_BUSY ? ' disabled' : ''}>设为主站</button>`;
     const st = online
       ? '<span class="dot-st dot-ok">在线</span>'
       : `<span class="dot-st nd-off">离线 · ${escAttr(peerAgo(n.last_seen_at))}</span>`;
@@ -103,24 +105,39 @@ function renderDualNodes(d) {
   }).join('');
 }
 
-const VPS_HIST = { range: '24h', metric: 'cpu', data: null, error: '', seq: 0, loadedAt: 0 };
+/* pending 为在途历史请求的序号，0 表示空闲 */
+const VPS_HIST = { range: '24h', metric: 'cpu', data: null, error: '', seq: 0, loadedAt: 0, pending: 0 };
+function setPromoteBtnsDisabled(off) {
+  document.querySelectorAll('#dualNodesGrid .nd-promote').forEach(b => { b.disabled = off; });
+}
 async function setClusterPrimary(nodeId, btn) {
-  if (!nodeId) return;
+  if (!nodeId || SWITCH_PRIMARY_BUSY) return;
   if (!confirm(`确认将 ${nodeId} 设为主站？公网流量将切换到该节点。`)) return;
+  SWITCH_PRIMARY_BUSY = true;
+  setPromoteBtnsDisabled(true);
   if (btn) btn.disabled = true;
+  bumpMonitorPollSeq(); /* 切换前发出的概览/历史回包带有旧主站，作废以免恢复旧控件 */
   try {
     const r = await api('/__zy/admin/cluster/primary', {
       method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ node_id: nodeId })
     });
     toast((r && r.message) || `正在切换主站至 ${nodeId}…`);
-    loadMonitorTab(true);
-    setTimeout(() => loadMonitorTab(true), 2500);
+    bumpMonitorPollSeq(); /* 切换期间的轮询可能仍读到旧主站，一并作废 */
+    loadMonitorTab(true, true);
+    setTimeout(() => {
+      if (document.getElementById('tab-monitor')?.classList.contains('active')) loadMonitorTab(true, true);
+    }, 2500);
   } catch (e) { toast(e.message); }
-  finally { if (btn) btn.disabled = false; }
+  finally {
+    SWITCH_PRIMARY_BUSY = false;
+    setPromoteBtnsDisabled(false);
+    if (btn) btn.disabled = false;
+  }
 }
 const VH_COLORS = ['var(--primary)', '#38bdf8', '#a78bfa', '#f59e0b'];
 function setVpsHistRange(r) {
   VPS_HIST.range = ['1h', '24h', '7d'].includes(r) ? r : '24h';
+  VPS_HIST.loadedAt = 0; /* 旧数据不属于新范围；若本次请求被作废，下次轮询须重取 */
   document.querySelectorAll('#vhRangeSeg [data-vh-range]').forEach(b => b.classList.toggle('active', b.dataset.vhRange === VPS_HIST.range));
   loadVpsHistory();
 }
@@ -131,16 +148,19 @@ function setVpsHistMetric(m) {
 }
 async function loadVpsHistory() {
   const seq = ++VPS_HIST.seq;
+  VPS_HIST.pending = seq;
   try {
     const r = await api(`/__zy/admin/vps/history?range=${encodeURIComponent(VPS_HIST.range)}`);
-    VPS_HIST.loadedAt = Date.now();
     if (seq !== VPS_HIST.seq) return;
+    VPS_HIST.loadedAt = Date.now();
     VPS_HIST.data = (r && typeof r === 'object') ? r : null;
     VPS_HIST.error = '';
   } catch (e) {
     if (seq !== VPS_HIST.seq) return;
     VPS_HIST.data = null;
     VPS_HIST.error = (e && e.message) || '历史接口暂不可用';
+  } finally {
+    if (VPS_HIST.pending === seq) VPS_HIST.pending = 0;
   }
   renderVpsHistory();
 }
@@ -191,7 +211,6 @@ function renderVpsHistory() {
     if (summary) summary.innerHTML = '';
     return;
   }
-  const W = 720, H = 240, L = 52, Rp = 12, T = 12, B = 28;
   let tMin = Infinity, tMax = -Infinity, vMax = 0;
   lines.forEach(ln => ln.pts.forEach(p => { tMin = Math.min(tMin, p.t); tMax = Math.max(tMax, p.t); vMax = Math.max(vMax, p.v); }));
   if (tMax <= tMin) tMax = tMin + 1;
@@ -205,6 +224,11 @@ function renderVpsHistory() {
   const yMax = metric === 'cpu'
     ? Math.max(100, maxQuota, Math.ceil(vMax / 25) * 25)
     : (metric === 'mem' ? 100 : vhNiceMax(vMax * 1.1));
+  /* 左侧留白按最长纵轴标签动态预留，保证标签左缘始终落在 viewBox 内 */
+  const yLabels = [0, 1, 2, 3, 4].map(g => vhFmtVal(yMax * g / 4, metric));
+  const maxTickChars = Math.max(...yLabels.map(s => s.length));
+  const L = Math.min(200, Math.max(68, Math.ceil(maxTickChars * 13) + 18));
+  const W = 720, H = 240, Rp = 12, T = 16, B = 30;
   const x = t => L + (t - tMin) / (tMax - tMin) * (W - L - Rp);
   const y = v => T + (1 - Math.min(v, yMax) / yMax) * (H - T - B);
   let svg = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="负载趋势"><defs>`;
@@ -213,9 +237,9 @@ function renderVpsHistory() {
   });
   svg += '</defs>';
   for (let g = 0; g <= 4; g++) {
-    const gv = yMax * g / 4, gy = y(gv);
+    const gy = y(yMax * g / 4);
     svg += `<line class="vh-grid" x1="${L}" x2="${W - Rp}" y1="${gy.toFixed(1)}" y2="${gy.toFixed(1)}"/>`;
-    svg += `<text class="vh-axis" x="${L - 6}" y="${(gy + 3).toFixed(1)}" text-anchor="end">${escAttr(vhFmtVal(gv, metric))}</text>`;
+    svg += `<text class="vh-axis" x="${L - 6}" y="${(gy + 3).toFixed(1)}" text-anchor="end">${escAttr(yLabels[g])}</text>`;
   }
   for (let k = 0; k <= 4; k++) {
     const tt = tMin + (tMax - tMin) * k / 4;
@@ -264,13 +288,26 @@ function renderVpsHistory() {
 }
 
 /* ==================== 5. PURE MONITOR DASHBOARD ==================== */
-async function loadMonitorTab(silent = false) {
+/* MON_ACTIVE_SEQ 为在途请求的序号，0 表示空闲；仅当它仍等于最新序号时才算有效单飞。
+   已作废的在途请求不阻塞后续静默轮询，过期回包一律丢弃；force 用于强制顶替在途请求 */
+let MON_POLL_SEQ = 0;
+let MON_ACTIVE_SEQ = 0;
+function getMonitorPollSeq() { return MON_POLL_SEQ; }
+function bumpMonitorPollSeq() { MON_POLL_SEQ++; VPS_HIST.seq++; }
+async function loadMonitorTab(silent = false, force = false) {
+  if (silent && !force && MON_ACTIVE_SEQ > 0 && MON_ACTIVE_SEQ === MON_POLL_SEQ) return;
+  const seq = ++MON_POLL_SEQ;
+  MON_ACTIVE_SEQ = seq;
   try {
     const d = await api('/__zy/admin/overview');
+    if (seq !== MON_POLL_SEQ) return;
+    if (silent && !document.getElementById('tab-monitor')?.classList.contains('active')) return;
     renderPeerCluster(d.peer_sync, d.peer_remote_status);
     try { renderDualNodes(d); } catch (e) { console.warn('dual nodes render failed', e); }
-    if (!silent || !VPS_HIST.loadedAt || Date.now() - VPS_HIST.loadedAt > 60000) loadVpsHistory();
-    else renderVpsHistory();
+    /* 静默轮询不顶替仍有效的在途历史请求，否则慢接口会被反复作废而永远画不出曲线 */
+    const histPending = VPS_HIST.pending > 0 && VPS_HIST.pending === VPS_HIST.seq;
+    if (!silent || (!histPending && (!VPS_HIST.loadedAt || Date.now() - VPS_HIST.loadedAt > 60000))) loadVpsHistory();
+    else if (!histPending) renderVpsHistory();
     const v = d.vps || {};
     const kpis = document.getElementById('vpsKpis');
     if (kpis) kpis.innerHTML = `
@@ -279,7 +316,8 @@ async function loadMonitorTab(silent = false) {
       <div class="kpi surface"><div class="lbl">磁盘占用</div><div class="val">${vmNum(v.disk_used_gb)} GB</div><div class="kpi-sub">总计 ${vmNum(v.disk_total_gb)} GB</div></div>
       <div class="kpi surface"><div class="lbl">实时网速 (↓ / ↑)</div><div class="val">${vmNum(v.net_rx_kbps)} / ${vmNum(v.net_tx_kbps)}</div><div class="kpi-sub">KB/s</div></div>
     `;
-  } catch (e) { if (!silent) toast(e.message); }
+  } catch (e) { if (!silent && seq === MON_POLL_SEQ) toast(e.message); }
+  finally { if (MON_ACTIVE_SEQ === seq) MON_ACTIVE_SEQ = 0; }
 }
 async function saveStrategy() {
   const sel = document.getElementById('rotatorStrategySel');
@@ -371,6 +409,7 @@ function syncAppealActionBar() {
   }
   const bar = document.getElementById('auditAppealActionBar');
   if (bar) bar.classList.toggle('active', n > 0);
+  if (typeof syncAuditActionBars === 'function') syncAuditActionBars();
   const inp = document.getElementById('appealReplyInput');
   if (inp) inp.classList.toggle('hidden', !n);
   const txt = document.getElementById('appealSelText');

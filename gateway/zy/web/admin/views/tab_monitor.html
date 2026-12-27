@@ -1,20 +1,45 @@
   <!-- ==================== 5. 概览与监控 ==================== -->
   <section id="tab-monitor" class="panel">
-    <div class="card peer-card" id="peerClusterCard">
-      <h3>
-        <span class="h-title"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="8" height="16" rx="2"/><rect x="14" y="4" width="8" height="16" rx="2"/><path d="M10 9h4M14 15h-4"/><path d="m12.5 7.5 1.5 1.5-1.5 1.5M11.5 13.5 10 15l1.5 1.5"/></svg>VPS <span class="tip" tabindex="0" data-tip="主备节点状态与双向同步">?</span></span>
-        <span class="badge b-dim" id="peerHealthBadge">读取中...</span>
-      </h3>
-      <div id="peerClusterBody"><div class="muted" style="font-size:0.8rem;">正在读取集群状态...</div></div>
+    <div class="zy-deck-host"><div class="zy-deck" data-surface="admin" data-page-id="monitor">
+    <!-- 01 主备集群与同步 -->
+    <div class="card peer-card zy-panel" id="peerClusterCard" data-panel-id="mon-cluster" data-panel-code="admin.monitor.01" data-default-pin="0">
+      <div class="zy-panel-head">
+        <h3><span class="h-title"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="8" height="16" rx="2"/><rect x="14" y="4" width="8" height="16" rx="2"/><path d="M10 9h4M14 15h-4"/><path d="m12.5 7.5 1.5 1.5-1.5 1.5M11.5 13.5 10 15l1.5 1.5"/></svg>VPS <span class="tip" tabindex="0" data-tip="主备节点状态与双向同步">?</span></span></h3>
+        <div class="zy-panel-head-tools">
+          <span class="badge b-dim" id="peerHealthBadge">读取中...</span>
+        </div>
+      </div>
+      <div class="zy-panel-body">
+        <div class="zy-panel-flow" id="peerClusterBody"><div class="muted" style="font-size:0.8rem;">正在读取集群状态...</div></div>
+      </div>
     </div>
 
-    <!-- 双机实时资源与组件状态 -->
-    <div class="dual-nodes-grid" id="dualNodesGrid"><div class="card"><div class="muted" style="font-size:0.8rem;">正在读取双机节点状态...</div></div></div>
+    <!-- 02 本机实时硬件指标 -->
+    <div class="card zy-panel" data-panel-id="mon-kpis" data-panel-code="admin.monitor.02" data-default-pin="0">
+      <div class="zy-panel-head">
+        <h3><span class="h-title">本机实时硬件指标</span></h3>
+      </div>
+      <div class="zy-panel-body">
+        <div class="grid-4 vps-kpis-grid" id="vpsKpis"></div>
+      </div>
+    </div>
 
-    <!-- 7 天历史压力曲线 -->
-    <div class="card" id="vpsHistoryCard">
-      <h3>
-        <span class="h-title"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 15c2-4 3.5-6 5-6s2.5 3 4 3 2.5-3 4-5"/></svg>负载趋势 <span class="tip" tabindex="0" data-tip="双机资源与请求趋势历史，后端最多保留 7 天采样。">?</span></span>
+    <!-- 03 双机实时资源与组件状态：面板头独立于 #dualNodesGrid 重绘区之外 -->
+    <div class="card zy-panel" data-panel-id="mon-dual-nodes" data-panel-code="admin.monitor.03" data-default-pin="1">
+      <div class="zy-panel-head">
+        <h3><span class="h-title">双机实时资源与组件状态</span></h3>
+      </div>
+      <div class="zy-panel-body">
+        <div class="dual-nodes-grid" id="dualNodesGrid"><div class="card"><div class="muted" style="font-size:0.8rem;">正在读取双机节点状态...</div></div></div>
+      </div>
+    </div>
+
+    <!-- 04 7 天历史压力曲线 -->
+    <div class="card zy-panel" id="vpsHistoryCard" data-panel-id="mon-history" data-panel-code="admin.monitor.04" data-default-pin="1">
+      <div class="zy-panel-head">
+        <h3><span class="h-title"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 15c2-4 3.5-6 5-6s2.5 3 4 3 2.5-3 4-5"/></svg>负载趋势 <span class="tip" tabindex="0" data-tip="双机资源与请求趋势历史，后端最多保留 7 天采样。">?</span></span></h3>
+      </div>
+      <div class="zy-panel-body">
         <div class="vh-ctrls">
           <div class="seg-ctrl" role="tablist" aria-label="时间跨度" id="vhRangeSeg">
             <button type="button" data-vh-range="1h" onclick="setVpsHistRange('1h')">1 小时</button>
@@ -28,12 +53,11 @@
             <button type="button" data-vh-metric="req" onclick="setVpsHistMetric('req')">请求趋势</button>
           </div>
         </div>
-      </h3>
-      <div class="vh-legend" id="vhLegend"></div>
-      <div class="vh-chart" id="vhChart"><div class="vh-empty">正在读取历史数据...</div></div>
-      <div class="vh-summary" id="vhSummary"></div>
+        <div class="vh-legend" id="vhLegend"></div>
+        <div class="vh-chart" id="vhChart"><div class="vh-empty">正在读取历史数据...</div></div>
+        <div class="vh-summary" id="vhSummary"></div>
+      </div>
     </div>
-
-    <div class="grid-4 vps-kpis-grid" id="vpsKpis"></div>
+    </div></div>
   </section>
 
