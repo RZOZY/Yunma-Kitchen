@@ -146,3 +146,25 @@
     .acc-mcd-row { flex-wrap: wrap; }
     .acc-mcd-meta { flex: 1 1 auto; }
   }
+
+  /* ==================== 账号蓄池面板化：六面板内部排版 ==================== */
+  /* 面板内纵向间距统一由 .zy-panel-flow 的 gap 负责 */
+  #tab-accounts .zy-panel-flow > * { margin-top: 0; margin-bottom: 0; min-width: 0; }
+  /* 账号接入独立成面板后常驻展开，不受脚本自动收起影响 */
+  #tab-accounts #addAccountSection { grid-template-rows: 1fr; opacity: 1; }
+  #tab-accounts #addAccountSection > .collapsible-inner { overflow: visible; }
+  #tab-accounts .hero-actions { margin-bottom: 0; }
+  #tab-accounts .hero-tile.recommended { background: linear-gradient(180deg, var(--primary-soft), var(--surface) 78%); }
+  #tab-accounts .zy-panel-head .acc-view-seg { max-width: 100%; margin: 0; }
+  #accountsViewList > .sec-head { margin-top: 0; }
+
+  @container zy-panel (max-width: 719px) {
+    #tab-accounts :is(.hero-actions, .cap-grid, .tq-edit-grid, .grid-2) { grid-template-columns: minmax(0, 1fr); }
+    #tab-accounts .tq-tier-grid { gap: 4px; }
+    #tab-accounts .tq-tier-box { padding: 5px 6px; font-size: 0.69rem; }
+  }
+  @container zy-panel (min-width: 720px) {
+    #tab-accounts :is(.hero-actions, .tq-edit-grid, .grid-2) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    #tab-accounts .cap-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    #tab-accounts .zy-panel-head .acc-view-seg { width: 220px; }
+  }

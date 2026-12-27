@@ -196,7 +196,16 @@ const SEC_PEN_LABELS = {
   unfreeze: '解冻', unban: '解封', freeze_apply: '冻结申请', ban: '封禁',
 };
 const SEC_PEN_CAP = 4;
+/* 面板底栏随审计子视图显隐：预设禁入视图下两条操作栏均隐藏 */
+function syncAuditActionBars() {
+  const view = typeof AUDIT_ACTIVE_VIEW === 'string' ? AUDIT_ACTIVE_VIEW : 'appeals';
+  [['auditAppealActionBar', 'appeals'], ['auditPenaltyActionBar', 'penalty']].forEach(([id, key]) => {
+    const bar = document.getElementById(id);
+    if (bar) bar.classList.toggle('hidden', view !== key);
+  });
+}
 async function loadSecurityTab() {
+  syncAuditActionBars();
   const penaltyView = document.getElementById('auditPenaltyView');
   const showPenalty = penaltyView && !penaltyView.classList.contains('hidden');
   await Promise.all([loadAppealsList(), showPenalty ? loadPenaltiesList() : Promise.resolve()]);
@@ -277,6 +286,7 @@ function syncPenaltyActionBar() {
   }
   const bar = document.getElementById('auditPenaltyActionBar');
   if (bar) bar.classList.toggle('active', n > 0);
+  syncAuditActionBars();
   const txt = document.getElementById('penaltySelText');
   if (txt) {
     txt.classList.toggle('hidden', !n);

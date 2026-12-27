@@ -1,80 +1,85 @@
   /* Built-in FlClash 出口代理管家 (single page, Material Design 3) */
   html[data-theme-mode="dark"] .fc-view-seg button.active { background: var(--surface-highest, var(--surface)); }
 
-  .fc-bento { display: grid; grid-template-columns: repeat(12, 1fr); gap: 12px; margin-bottom: 14px; }
-  .fc-bento-card {
-    background: var(--surface); border: 1px solid var(--outline-variant, var(--border)); border-radius: 18px;
-    padding: 16px 18px; box-shadow: var(--shadow-card); min-width: 0;
-    display: flex; flex-direction: column; justify-content: space-between; gap: 10px;
-  }
-  .fc-col-8 { grid-column: span 8; }
-  .fc-col-6 { grid-column: span 6; }
-  .fc-col-4 { grid-column: span 4; }
-  .fc-col-12 { grid-column: span 12; }
-  @media (max-width: 1024px) {
-    .fc-col-8, .fc-col-6, .fc-col-4 { grid-column: span 12; }
-  }
-  .fc-card-head {
-    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
-  }
-  .fc-card-title { font-size: 0.84rem; font-weight: 700; color: var(--muted); display: inline-flex; align-items: center; gap: 6px; }
-  .fc-wave-wrap {
-    width: 100%; height: 112px; border-radius: 12px; background: var(--surface-low);
-    border: 1px solid var(--border); overflow: hidden; position: relative;
-  }
-  .fc-wave-svg { width: 100%; height: 100%; display: block; }
-  .fc-wave-foot { font-size: 0.75rem; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 6px; }
+  /* ==================== 五面板内部排版：基础态即窄态单列，宽态由 zy-panel 容器断点驱动 ==================== */
+  /* 面板内纵向间距统一由 .zy-panel-flow 的 gap 负责 */
+  #tab-mihomo .zy-panel-flow > * { margin-top: 0; margin-bottom: 0; min-width: 0; }
+
+  /* 01 内核状态 */
   .fc-kv-list { display: flex; flex-direction: column; gap: 6px; font-size: 0.8rem; }
-  .fc-kv { display: flex; justify-content: space-between; align-items: center; gap: 8px; min-width: 0; }
-  .fc-kv-ellip { max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #tab-mihomo .zy-panel-flow > .fc-kv-list { flex: 1 0 auto; justify-content: space-evenly; }
+  .fc-kv { display: flex; justify-content: space-between; align-items: center; gap: 12px; min-width: 0; }
+  .fc-kv > .muted:first-child { flex: none; }
+  .fc-kv > :last-child { min-width: 0; text-align: right; overflow-wrap: anywhere; }
+  .fc-kv > .fc-kv-ellip { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .fc-kv-btn { align-self: stretch; justify-content: center; }
 
-  /* Sticky egress & auto low-latency failover */
-  .fc-sticky-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+  /* 02 粘性出口与自动低延迟容灾 */
+  .fc-sticky-stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
   .fc-sticky-stat {
     background: var(--surface-low); border: 1px solid var(--border); border-radius: 13px;
-    padding: 10px 12px; display: flex; flex-direction: column; gap: 4px; min-width: 0; font-size: 0.78rem;
+    padding: 9px 11px; display: flex; flex-direction: column; gap: 4px; min-width: 0; font-size: 0.78rem;
   }
-  .fc-sticky-stat b { font-size: 0.98rem; color: var(--text); }
+  /* 窄态：节点名与切换原因文字较长，各占整行 */
+  .fc-sticky-stat:first-child, .fc-sticky-stat:last-child { grid-column: 1 / -1; }
+  .fc-sticky-stat b { font-size: 0.88rem; color: var(--text); }
   .fc-sticky-node-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
   .fc-sticky-node { flex: 1; min-width: 0; color: var(--primary-ink) !important; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .fc-sticky-reason { font-size: 0.82rem; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .fc-sticky-form {
-    display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1.4fr) auto auto; gap: 12px; align-items: end;
+    display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; align-items: end;
     padding-top: 12px; border-top: 1px solid var(--border);
   }
   .fc-sticky-field { display: flex; flex-direction: column; min-width: 0; }
-  .fc-sticky-field input, .fc-sticky-field select { width: 100%; }
-  .fc-sticky-switch { align-items: flex-start; }
-  .fc-sticky-switch .g-switch { margin: 6px 0; }
-  .fc-sticky-btns { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
-  @media (max-width: 1024px) {
-    .fc-sticky-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .fc-sticky-form { grid-template-columns: 1fr 1fr; }
-    .fc-sticky-btns { grid-column: 1 / -1; justify-content: stretch; }
-    .fc-sticky-btns .btn { flex: 1; justify-content: center; }
-  }
-  @media (max-width: 560px) {
-    .fc-sticky-stats, .fc-sticky-form { grid-template-columns: 1fr; }
-  }
+  .fc-sticky-field input, .fc-sticky-field select { width: 100%; min-width: 0; }
+  .fc-sticky-switch { flex-direction: row; align-items: center; justify-content: space-between; gap: 8px; }
+  .fc-sticky-switch > label.fld { margin-bottom: 0; }
+  .fc-sticky-btns { display: flex; gap: 8px; flex-wrap: wrap; }
+  .fc-sticky-btns .btn { flex: 1; justify-content: center; }
 
-  /* Profiles Repository Grid */
-  .fc-prof-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
+  /* 03 订阅配置管理 */
+  .fc-prof-actions { gap: 6px; justify-content: center; }
+  .fc-prof-actions .btn { flex: 1 1 auto; justify-content: center; padding-left: 8px; padding-right: 8px; white-space: nowrap; }
+  .fc-prof-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
   .fc-prof-card {
     background: var(--surface); border: 1px solid var(--outline-variant, var(--border)); border-radius: 16px;
     padding: 15px 16px; box-shadow: var(--shadow-card); display: flex; flex-direction: column; gap: 10px;
-    transition: border-color .16s ease;
+    min-width: 0; transition: border-color .16s ease;
   }
   .fc-prof-card.active { border-color: var(--primary-border); background: linear-gradient(160deg, var(--primary-soft), var(--surface-lowest, var(--surface)) 60%); }
-
-  .fc-prof-wrap { margin-top: 2px; }
-  .fc-prof-head { margin-bottom: 12px; }
-  .fc-prof-actions { justify-content: center; }
   .fc-prof-empty { grid-column: 1 / -1; padding: 24px; text-align: center; }
-  @media (max-width: 560px) {
-    .fc-prof-head { flex-direction: column; align-items: stretch; text-align: center; }
-    .fc-prof-actions .btn { flex: 1; justify-content: center; }
-    .fc-prof-grid { grid-template-columns: 1fr; }
+
+  /* 04 实时网速波形：等高面板内波形区吃满剩余高度，自然流式时保持 112px */
+  [data-panel-id="flc-speed-wave"] > .zy-panel-body { display: flex; flex-direction: column; gap: 10px; }
+  .fc-wave-wrap {
+    flex: 1 0 auto; width: 100%; min-height: 112px; border-radius: 12px; background: var(--surface-low);
+    border: 1px solid var(--border); overflow: hidden; position: relative;
+  }
+  .fc-wave-svg { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  .fc-wave-svg path { vector-effect: non-scaling-stroke; }
+  .fc-wave-foot { flex: none; font-size: 0.75rem; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 6px; }
+
+  /* 05 五项核心链路探测 */
+  .fc-svc-host { min-width: 0; }
+
+  @container zy-panel (max-width: 719px) {
+    .fc-sticky-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .fc-sticky-form, .fc-prof-grid { grid-template-columns: minmax(0, 1fr); }
+  }
+  @container zy-panel (min-width: 720px) {
+    .fc-sticky-stats { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+    .fc-sticky-stat { padding: 10px 12px; }
+    .fc-sticky-stat:first-child, .fc-sticky-stat:last-child { grid-column: auto; }
+    .fc-sticky-stat b { font-size: 0.98rem; }
+    .fc-sticky-form { grid-template-columns: minmax(0, 1.1fr) minmax(0, 1.4fr) auto auto; gap: 12px; }
+    .fc-sticky-switch { flex-direction: column; align-items: flex-start; justify-content: flex-start; gap: 0; }
+    .fc-sticky-switch > label.fld { margin-bottom: 5px; }
+    .fc-sticky-switch .g-switch { margin: 6px 0; }
+    .fc-sticky-btns { justify-content: flex-end; }
+    .fc-sticky-btns .btn { flex: none; }
+    .fc-prof-actions { gap: 8px; }
+    .fc-prof-actions .btn { flex: none; padding-left: 12px; padding-right: 12px; }
+    .fc-prof-grid { grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); }
   }
 
   label.fld {

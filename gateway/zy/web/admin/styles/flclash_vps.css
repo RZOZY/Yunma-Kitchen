@@ -1,6 +1,7 @@
   /* ==================== VPS监控: dual nodes + history chart ==================== */
-  .dual-nodes-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 13px; margin-bottom: 14px; }
-  .dual-nodes-grid > .card { margin-bottom: 0; min-width: 0; }
+  /* 基础态即窄态单列，双列横向对照由文末 zy-panel 容器断点驱动 */
+  .dual-nodes-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 13px; margin-bottom: 0; }
+  .dual-nodes-grid > .card { margin-bottom: 0; min-width: 0; padding: 14px 16px; }
   .nd-card { display: flex; flex-direction: column; gap: 12px; }
   .nd-card.current { border-color: var(--primary-border); }
   .nd-card.offline { opacity: 0.78; }
@@ -34,20 +35,25 @@
   .nd-svc.err { color: var(--err); }
   .nd-svc.err::before { background: var(--err); box-shadow: 0 0 0 2px var(--err-soft); }
   .nd-svc.unknown { color: var(--muted); }
-  .vh-ctrls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-  .vh-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin-bottom: 8px; font-size: 0.76rem; }
-  .vh-leg { display: inline-flex; align-items: center; gap: 6px; }
-  .vh-leg i { width: 14px; height: 3px; border-radius: 2px; display: inline-block; }
+  /* 历史曲线：控制栏 + 图例 + 图区 + 汇总纵向排布；空间不足时只收缩图区，不挤压文字 */
+  [data-panel-id="mon-history"] > .zy-panel-body { display: flex; flex-direction: column; justify-content: space-between; gap: 8px; }
+  [data-panel-id="mon-history"] > .zy-panel-body > * { flex: none; min-width: 0; }
+  .vh-ctrls { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .vh-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; font-size: 0.76rem; line-height: 1.4; }
+  .vh-legend:empty, .vh-summary:empty { display: none; }
+  .vh-leg { display: inline-flex; align-items: center; gap: 6px; min-width: 0; overflow-wrap: anywhere; }
+  .vh-leg i { flex: none; width: 14px; height: 3px; border-radius: 2px; display: inline-block; }
   .vh-chart {
-    width: 100%; min-height: 160px; border-radius: 14px; overflow: hidden;
+    width: 100%; min-height: 160px; border-radius: 14px; overflow: hidden; box-sizing: border-box;
     background: color-mix(in srgb, var(--surface-low) 50%, transparent); border: 1px solid var(--glass-border);
   }
-  .vh-chart svg { width: 100%; height: auto; display: block; }
+  /* 纵轴标签宽度由脚本动态预留在 viewBox 左侧留白内，此处只保留均匀内边距 */
+  .vh-chart svg { width: 100%; height: auto; display: block; box-sizing: border-box; padding: 4px 8px; overflow: visible; }
   .vh-grid { stroke: var(--border); stroke-width: 1; vector-effect: non-scaling-stroke; }
-  .vh-axis { fill: var(--muted); font-size: 10px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-  .vh-empty { min-height: 200px; display: flex; align-items: center; justify-content: center; text-align: center; padding: 16px; font-size: 0.8rem; color: var(--muted); }
-  .vh-summary { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
-  .vh-sum { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; font-size: 0.76rem; color: var(--muted); }
+  .vh-axis { fill: var(--muted); font-size: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .vh-empty { min-height: 140px; height: 100%; display: flex; align-items: center; justify-content: center; text-align: center; padding: 16px; font-size: 0.8rem; color: var(--muted); }
+  .vh-summary { display: flex; flex-direction: column; gap: 4px; }
+  .vh-sum { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 16px; font-size: 0.76rem; line-height: 1.4; color: var(--muted); }
   .vh-sum b { color: var(--text); }
   /* ==================== 双机节点卡片：居中排版 + 底部组件胶囊均匀分布 ==================== */
   .nd-card { height: 100%; box-sizing: border-box; }
@@ -62,13 +68,56 @@
   }
   .nd-svc { width: 100%; max-width: 152px; box-sizing: border-box; justify-content: center; }
   @media (max-width: 768px) {
-    .dual-nodes-grid { grid-template-columns: minmax(0, 1fr); }
-    .vps-kpis-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
-    .vh-ctrls { width: 100%; }
-    .vh-ctrls .seg-ctrl { width: 100%; display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); }
-    .vh-ctrls .seg-ctrl button { padding: 7px 4px; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-    .vh-axis { font-size: 12px; }
     #opsLogsCard h3 .row-flex { width: 100%; }
     #opsLogsCard h3 select { flex: 1 1 130px; width: auto !important; min-width: 0; }
   }
 
+  /* ==================== 监控页四面板：容器断点 ==================== */
+  /* 主备集群：窄态 2×2 指标，宽态四列 */
+  #peerClusterBody > * { margin-top: 0; margin-bottom: 0; min-width: 0; }
+  #peerClusterBody .peer-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  /* 硬件指标：窄态 2×2 铺满面板，宽态四列居中 */
+  #vpsKpis { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-rows: minmax(96px, 1fr); gap: 9px; min-height: 100%; margin-bottom: 0; }
+  #vpsKpis > .kpi { padding: 12px 8px; }
+  #vpsKpis .val { font-size: 1.08rem; }
+  @container zy-panel (max-width: 719px) {
+    #vpsKpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .dual-nodes-grid { grid-template-columns: minmax(0, 1fr); }
+  }
+  @container zy-panel (min-width: 720px) {
+    #peerClusterBody .peer-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    #vpsKpis { grid-template-columns: repeat(4, minmax(0, 1fr)); grid-auto-rows: minmax(140px, auto); align-content: center; gap: 11px; }
+    #vpsKpis > .kpi { padding: 15px 14px; }
+    #vpsKpis .val { font-size: 1.24rem; }
+    .dual-nodes-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); min-height: 100%; }
+    .dual-nodes-grid .nd-card { gap: 10px; }
+    .dual-nodes-grid .nd-svcs { padding: 4px 0 0; gap: 8px 14px; }
+  }
+
+  /* 桌面多列等高：曲线图区限高，SVG 按 viewBox 等比缩放并居中，坐标轴不裁切 */
+  @container zy-deck-host (min-width: 728px) {
+    [data-panel-id="mon-history"] > .zy-panel-body > .vh-chart { flex: 0 1 auto; }
+    [data-panel-id="mon-history"] .vh-chart { height: clamp(140px, 22dvh, 210px); min-height: 140px; max-height: 210px; }
+    [data-panel-id="mon-history"] .vh-chart svg { width: 100%; height: 100%; max-height: clamp(140px, 22dvh, 210px); }
+    [data-panel-id="mon-history"] .vh-empty { min-height: 140px; }
+    [data-panel-id="mon-history"] .vh-axis { font-size: 14px; }
+  }
+  /* 窄图区缩放比约 0.4，字号按 viewBox 单位放大；网络吞吐标签更长，单独收小字号，均不超过脚本预留的左侧留白 */
+  @container zy-panel (max-width: 719px) {
+    [data-panel-id="mon-history"] > .zy-panel-body { gap: 6px; padding-bottom: 12px; }
+    [data-panel-id="mon-history"] .vh-ctrls { flex-direction: column; align-items: stretch; flex-wrap: nowrap; gap: 6px; }
+    [data-panel-id="mon-history"] .vh-ctrls .seg-ctrl { width: 100%; display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); }
+    [data-panel-id="mon-history"] .vh-ctrls .seg-ctrl button { padding: 5px 4px; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+    [data-panel-id="mon-history"] :is(.vh-legend, .vh-sum) { font-size: 0.72rem; line-height: 1.35; column-gap: 10px; row-gap: 2px; }
+    [data-panel-id="mon-history"] .vh-axis { font-size: 18px; }
+    [data-panel-id="mon-history"]:has([data-vh-metric="net"].active) .vh-axis { font-size: 16px; }
+  }
+  /* 手机单列自然高度：图区随曲线等比伸缩，不留空白 */
+  @container zy-deck-host (max-width: 559px) {
+    .vh-ctrls { flex-direction: column; align-items: stretch; flex-wrap: nowrap; }
+    .vh-ctrls .seg-ctrl { width: 100%; display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); }
+    .vh-ctrls .seg-ctrl button { padding: 7px 4px; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+    [data-panel-id="mon-history"] .vh-chart { min-height: 0; }
+    [data-panel-id="mon-history"] .vh-axis { font-size: 18px; }
+    [data-panel-id="mon-history"]:has([data-vh-metric="net"].active) .vh-axis { font-size: 16px; }
+  }

@@ -5,6 +5,8 @@ function setAddAccountSection(open) {
   var btn = document.getElementById('addAccountToggle');
   var lbl = document.getElementById('addAccountToggleLbl');
   if (!sec) return;
+  /* 独立成面板后常驻展开，避免有号时自动折叠成空卡 */
+  if (!btn || sec.closest('.zy-panel')) open = true;
   sec.classList.toggle('open', !!open);
   if (btn) btn.setAttribute('aria-expanded', open ? 'true' : 'false');
   if (lbl) lbl.textContent = open ? '收起添加' : '添加账号';
@@ -18,6 +20,12 @@ let _ACC_VIEW = 'quota';
 let _ACC_SHOW_UNUSED = true;
 let _ACC_EXPANDED = new Set();
 window._ACC_MATRIX = null;
+/* 账号操作栏仅在账号列表视图显示 */
+function syncAccActionBarView() {
+  const bar = document.getElementById('accActionBar');
+  if (bar) bar.classList.toggle('hidden', _ACC_VIEW !== 'accounts');
+}
+syncAccActionBarView();
 function setAccountsView(view) {
   _ACC_VIEW = view === 'quota' ? 'quota' : 'accounts';
   const a = document.getElementById('accSegList');
@@ -28,6 +36,7 @@ function setAccountsView(view) {
   if (b) { b.classList.toggle('active', _ACC_VIEW === 'quota'); b.setAttribute('aria-selected', _ACC_VIEW === 'quota' ? 'true' : 'false'); }
   if (va) va.classList.toggle('hidden', _ACC_VIEW !== 'accounts');
   if (vb) vb.classList.toggle('hidden', _ACC_VIEW !== 'quota');
+  syncAccActionBarView();
   if (_ACC_VIEW === 'quota' && window._ACC_MATRIX) renderPoolQuotaView(window._ACC_MATRIX);
 }
 function toggleUnusedQuotaModels() {

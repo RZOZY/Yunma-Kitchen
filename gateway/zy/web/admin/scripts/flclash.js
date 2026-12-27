@@ -89,7 +89,8 @@ function renderFcDashboard(d) {
 }
 
 /* --- 粘性出口与自动低延迟容灾 --- */
-window._FC_STICKY = { autoDirty: false, busy: false, policy: null };
+/* *Gen 为各字段的编辑世代，用于识别保存请求在途期间的新修改 */
+window._FC_STICKY = { autoDirty: false, busy: false, policy: null, regionGen: 0, nodeGen: 0, autoGen: 0 };
 
 function fmtBjtTs(sec) {
   const n = Number(sec || 0);
@@ -114,17 +115,21 @@ function toggleFcStickyAuto() {
   const on = sw.getAttribute('aria-checked') !== 'true';
   sw.setAttribute('aria-checked', on ? 'true' : 'false');
   window._FC_STICKY.autoDirty = true;
+  window._FC_STICKY.autoGen++;
 }
 function bindFcStickyForm() {
-  ['fcStickyRegion', 'fcStickyNodeSel'].forEach(id => {
+  [['fcStickyRegion', 'regionGen'], ['fcStickyNodeSel', 'nodeGen']].forEach(([id, genKey]) => {
     const el = document.getElementById(id);
     if (!el || el.dataset.bound === '1') return;
     el.dataset.bound = '1';
-    const mark = () => { el.dataset.dirty = '1'; };
+    const mark = () => { el.dataset.dirty = '1'; window._FC_STICKY[genKey]++; };
     el.addEventListener('input', mark);
     el.addEventListener('change', mark);
   });
 }
+/* 首次渲染前的编辑也须计入世代与 dirty，故脚本加载即绑定（按 dataset.bound 幂等） */
+bindFcStickyForm();
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', bindFcStickyForm);
 function renderFcSticky(sp) {
   bindFcStickyForm();
   if (!sp || typeof sp !== 'object') return;
@@ -163,12 +168,15 @@ function renderFcSticky(sp) {
     sel.value = node && cands.includes(node) ? node : '';
   }
 }
-function fcStickyClearDirty() {
-  ['fcStickyRegion', 'fcStickyNodeSel'].forEach(id => {
+/* 仅清除世代仍与提交快照一致的字段；在途期间又改过的字段保留 dirty */
+function fcStickyClearDirty(snap) {
+  const S = window._FC_STICKY;
+  const same = key => !snap || snap[key] === S[key];
+  [['fcStickyRegion', 'regionGen'], ['fcStickyNodeSel', 'nodeGen']].forEach(([id, genKey]) => {
     const el = document.getElementById(id);
-    if (el) delete el.dataset.dirty;
+    if (el && same(genKey)) delete el.dataset.dirty;
   });
-  window._FC_STICKY.autoDirty = false;
+  if (same('autoGen')) S.autoDirty = false;
 }
 async function saveFcStickyPolicy(triggerFailover) {
   const S = window._FC_STICKY;
@@ -184,6 +192,7 @@ async function saveFcStickyPolicy(triggerFailover) {
     sticky_node: triggerFailover ? '' : (picked && picked !== cur ? picked : ''),
   };
   if (triggerFailover) body.trigger_failover = true;
+  const snap = { regionGen: S.regionGen, nodeGen: S.nodeGen, autoGen: S.autoGen };
   const btn = document.getElementById(triggerFailover ? 'fcStickyFailBtn' : 'fcStickySaveBtn');
   S.busy = true;
   if (btn) { btn.disabled = true; btn.dataset.fcLabel = btn.textContent; btn.textContent = triggerFailover ? '测速择优中...' : '保存中...'; }
@@ -191,7 +200,8 @@ async function saveFcStickyPolicy(triggerFailover) {
     const r = await api('/__zy/admin/mihomo/sticky-policy', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
     });
-    fcStickyClearDirty();
+    bumpFlPollSeq(); /* 保存前发出的状态请求带有旧策略，作废以免覆盖保存结果 */
+    fcStickyClearDirty(snap);
     if (r && r.sticky_policy) renderFcSticky(r.sticky_policy);
     if (triggerFailover) toast(r && r.switched ? '已切换至最优白名单节点' : '当前节点已是最优，无需切换');
     else toast(r && r.switched ? '粘性策略已保存并切换节点' : '粘性策略已保存');
@@ -416,9 +426,15 @@ function renderFcServices() {
 }
 
 /* --- 4.3 Profiles Repository --- */
+/* _FL_PROF_ACTIVE 仅在有效回包落定后归零；非零且不等于最新序号，说明上次加载被作废、尚需补载 */
+let _FL_PROF_SEQ = 0;
+let _FL_PROF_ACTIVE = 0;
 async function loadFcProfiles() {
+  const seq = ++_FL_PROF_SEQ;
+  _FL_PROF_ACTIVE = seq;
   try {
     const d = await api('/__zy/admin/mihomo/profiles');
+    if (seq !== _FL_PROF_SEQ) return;
     window._FL_PROFILES = d;
     const list = d.profiles || [];
     const grid = document.getElementById('fcProfilesGrid');
@@ -470,7 +486,8 @@ async function loadFcProfiles() {
         </div>
       </div>`;
     }).join('');
-  } catch (e) { toast(e.message); }
+  } catch (e) { if (seq === _FL_PROF_SEQ) toast(e.message); }
+  finally { if (seq === _FL_PROF_SEQ) _FL_PROF_ACTIVE = 0; }
 }
 
 function openFcUrlProfileModal() {
@@ -619,14 +636,28 @@ async function closeAllFcConnections() {
   } catch (e) { toast(e.message); }
 }
 
+/* _FL_ACTIVE_SEQ 为在途请求的序号，0 表示空闲；仅当它仍等于最新序号时才算有效单飞。
+   已作废的在途请求不阻塞后续静默轮询，过期回包一律丢弃 */
+let _FL_POLL_SEQ = 0;
+let _FL_ACTIVE_SEQ = 0;
+function bumpFlPollSeq() { _FL_POLL_SEQ++; _FL_PROF_SEQ++; }
 async function loadMihomoTab(silent = false) {
   if (!window._FC_SVC.loaded && !window._FC_SVC.loading) { renderFcServices(); loadFcServices(); }
-  if (!silent) loadFcProfiles();
+  if (silent && _FL_ACTIVE_SEQ > 0 && _FL_ACTIVE_SEQ === _FL_POLL_SEQ) return;
+  /* 切页或保存会作废在途的订阅列表请求，而切回时不再整页加载，由静默轮询补载 */
+  const profStale = _FL_PROF_ACTIVE > 0 && _FL_PROF_ACTIVE !== _FL_PROF_SEQ;
+  if (!silent || profStale) loadFcProfiles();
+  const seq = ++_FL_POLL_SEQ;
+  _FL_ACTIVE_SEQ = seq;
   try {
     const d = await api('/__zy/admin/mihomo/status');
+    if (seq !== _FL_POLL_SEQ) return;
+    if (silent && !document.getElementById('tab-mihomo')?.classList.contains('active')) return;
     window._FL_STATE.data = d;
     renderFcDashboard(d);
   } catch (e) {
-    if (!silent) toast(e.message);
+    if (!silent && seq === _FL_POLL_SEQ) toast(e.message);
+  } finally {
+    if (_FL_ACTIVE_SEQ === seq) _FL_ACTIVE_SEQ = 0;
   }
 }

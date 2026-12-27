@@ -44,7 +44,9 @@
     #admTreeMenu.is-peeking:has(#admMobPeerDot:not(.hidden)) { opacity: 1; }
     #admTreeMenu.is-peeking:has(#admMobPeerDot:not(.hidden)):not(:has(:focus-visible)) .zy-tree-base-glyph { opacity: 0.5; }
 
-    .du-action-bar { bottom: calc(80px + env(safe-area-inset-bottom)); }
+    /* 面板底栏的吸附由 layout.css 的 .zy-panel-foot 负责，仅页面级控制栏需要自行让出底座 */
+    .logs-control-bar { bottom: calc(80px + env(safe-area-inset-bottom)); }
+    .zy-panel-foot .du-action-bar { bottom: auto; }
   }
 
   /* FLClash test buttons: busy state */

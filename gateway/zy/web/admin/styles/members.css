@@ -1,8 +1,35 @@
   /* ==================== 用户管理：居中成员表 + 液态玻璃操作栏 ==================== */
-  /* 成员状态分段器 + 独立「身份组」按钮：紧邻同行，垂直中心齐平 */
-  .du-page-head { display: flex; align-items: center; justify-content: flex-start; gap: 10px; flex-wrap: nowrap !important; }
-  .du-page-head #duStateSeg, .du-page-head .seg-ctrl { margin-right: 0; flex: 0 1 auto; min-width: 0; }
-  .du-page-head .du-roles-btn { flex: 0 0 auto; align-self: stretch; white-space: nowrap; justify-content: center; }
+  /* 状态分段紧邻表头：窄面板与手机端撑满并自动换行，宽面板内按内容收拢 */
+  #tab-keys #duStateSeg {
+    display: flex; flex-wrap: wrap; width: 100%; min-width: 0; max-width: 100%; box-sizing: border-box;
+    margin: 0 0 12px; border-radius: 18px;
+  }
+  #tab-keys #duStateSeg button { flex: 1 1 auto; min-width: 0; min-height: 28px; padding: 7px 6px; }
+  /* 底栏操作条：筛选与选中摘要独占上排，批量操作在下排；选中与否不改变两排归属 */
+  /* 吸附时压在表格行上、菜单压在筛选控件上：用实底避免下层文字透出 */
+  #duActionBar, #duManageMenu { background: var(--liquid-sheen), var(--surface); }
+  #duActionBar { gap: 8px; padding: 10px; }
+  #duActionBar > .du-left { flex: 1 1 100%; }
+  #duActionBar > .du-actions { flex: 1 1 100%; }
+  #duActionBar > .du-left select, #duActionBar > .du-left input {
+    height: 32px; line-height: 30px; min-width: 0; max-width: 100%; box-sizing: border-box;
+  }
+  #duActionBar > .du-left select { flex: 1 1 88px; padding-left: 10px; text-overflow: ellipsis; }
+  #duActionBar > .du-left #duSearchInput { flex: 1 1 150px; }
+  @container zy-panel (min-width: 720px) {
+    #tab-keys #duStateSeg { width: fit-content; }
+    #tab-keys #duStateSeg button { padding: 7px 12px; }
+    #duActionBar { padding: 10px 14px; }
+    #duActionBar > .du-left select { flex: 0 1 auto; min-width: 112px; max-width: 200px; }
+    #duActionBar > .du-left #duSearchInput { flex: 1 1 180px; max-width: 320px; }
+  }
+  /* 手机端输入控件为 16px 字号：收紧下拉内边距以完整显示四字选项，搜索框独占一行 */
+  @media (max-width: 768px) {
+    #duActionBar > .du-left select { padding-left: 8px; padding-right: 20px !important; background-position: right 6px center; }
+    #duActionBar > .du-left #duSearchInput { flex: 1 1 100%; max-width: 100%; }
+  }
+  /* 管控菜单向上弹出，面板与底栏均不得裁切 */
+  .zy-panel[data-panel-id="usr-directory"], .zy-panel[data-panel-id="usr-directory"] > .zy-panel-foot { overflow: visible; }
   .du-seg-cnt { opacity: 0.7; font-size: 0.72rem; margin-left: 2px; }
   .du-table-wrap { overflow-x: auto; }
   .du-cb-col { width: 38px; }
@@ -78,6 +105,13 @@
   .du-clear:hover { color: var(--err); border-color: var(--err); }
   .du-actions .btn:disabled { opacity: 0.42; }
   .du-manage-wrap { position: relative; display: inline-flex; }
+  /* 面板底栏内的操作条：无选中项时左侧不占位；窄面板中管控按钮靠右，保证菜单不越出左缘 */
+  .zy-panel-foot > .du-action-bar > .du-left { flex: 0 1 auto; max-width: 100%; }
+  .zy-panel-foot > .du-action-bar > .du-left:not(:has(> :not(.hidden))) { display: none; }
+  .zy-panel-foot > .du-action-bar > .du-actions { flex: 1 1 auto; }
+  .zy-panel-foot .du-sel-text { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+  .zy-panel-foot .du-manage-wrap { margin-left: auto; }
+  @container zy-panel (min-width: 720px) { .zy-panel-foot .du-manage-wrap { margin-left: 0; } }
   .du-manage-menu {
     position: absolute; right: 0; bottom: calc(100% + 8px); z-index: 30; min-width: 124px;
     padding: 6px; border-radius: 14px; display: flex; flex-direction: column; gap: 4px;
@@ -177,26 +211,7 @@
   @media (max-width: 768px) {
     .du-left, .du-actions { flex: 1 1 100%; }
     .du-left { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-    .du-left #duRoleSel { flex: 0 0 auto; width: auto; min-width: 84px; max-width: 118px; height: 32px; line-height: 30px; padding: 0 24px 0 10px; background-position: right 8px center; overflow: hidden; text-overflow: ellipsis; }
-    .du-left #duSearchInput { flex: 1 1 120px; width: auto; min-width: 0; max-width: none; height: 32px; line-height: 30px; }
     .du-actions { flex-wrap: wrap; justify-content: flex-start; overflow: visible; }
-    /* 分段器与身份组按钮统一锁定 36px 等高；显式 min-height 覆盖 mobile.css 的 .btn { min-height: 40px; } */
-    .du-page-head { flex-wrap: nowrap !important; justify-content: space-between !important; gap: 6px; align-items: center; }
-    .du-page-head #duStateSeg {
-      flex: 1 1 auto !important; width: auto !important; min-width: 0; margin-right: 0 !important;
-      height: 36px !important; min-height: 36px !important; max-height: 36px !important; box-sizing: border-box;
-      display: flex !important; align-items: center; padding: 3px;
-    }
-    .du-page-head #duStateSeg button {
-      height: 100%; min-height: 28px; display: inline-flex; align-items: center; justify-content: center;
-      padding: 0 6px; font-size: 0.75rem; white-space: nowrap; min-width: 0; box-sizing: border-box;
-    }
-    .du-page-head .du-roles-btn {
-      flex: 0 0 auto; white-space: nowrap; padding: 0 12px;
-      height: 36px !important; min-height: 36px !important; max-height: 36px !important;
-      display: inline-flex; align-items: center; justify-content: center;
-      box-sizing: border-box; align-self: center;
-    }
     .pr-foot { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
     .pr-foot #prEvictBtn { grid-column: 1 / -1; }
   }
