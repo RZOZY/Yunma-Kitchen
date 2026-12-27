@@ -15,13 +15,18 @@ const ARENA_STATE = {
   lastDelta: 0,
   pulseDir: '',
   lastCloseAt: 0,
+  /* 试算草稿所属锅次；needConfirm 取 '' / 'window' / 'pool' / 'acked'（换锅已提示，仅保留文案） */
+  draftWindowKey: '',
+  needConfirm: '',
+  clampNote: false,
+  dragging: false,
+  renderPending: false,
 };
 const ARENA_PROB_HIST = [];
+/* 各容器上次写入的 HTML，内容未变时不重建节点 */
+const ARENA_DOM = Object.create(null);
 const ARENA_EMPTY_CAT = `<div class="empty-cat-pad">__SLEEPY_CAT_SVG__</div>`;
-const ARENA_ICO = {
-  pulse: '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>',
-  users: '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>',
-};
+const ARENA_PEER_HINT = '<div class="arena-peer-note">入锅报名后将为你匹配同池胜率 ±10% 内的相近对手</div>';
 
 function arenaNum(v, fb = 0) {
   const n = Number(v);
@@ -39,6 +44,58 @@ function arenaRemainSec(d) {
   const my = (d && d.my_state) || {};
   const w = (d && d.window) || {};
   return arenaNum(w.remaining_seconds ?? (d && d.remaining_seconds) ?? my.seconds_until_close ?? (d && d.seconds_until_close), 0);
+}
+/* 当前开放锅次；未开窗时返回 null */
+function arenaOpenWindow(d) { return (d && d.window_open && d.window) || null; }
+/* 锅次日期，锅次标识与预期锅次共用：依次取锅次对象、快照顶层、大厅同一锅；均缺失时返回空串 */
+function arenaWindowDay(d) {
+  const win = arenaOpenWindow(d);
+  if (!win) return '';
+  const own = win.pt_date || win.bjt_date || d.pt_date || d.bjt_date;
+  if (own) return String(own);
+  const hallWin = (STATE.lottery && STATE.lottery.current_open_window) || null;
+  const sameWin = hallWin && win.window_idx != null && hallWin.window_idx != null
+    && Number(hallWin.window_idx) === Number(win.window_idx) ? hallWin : null;
+  return String((sameWin && (sameWin.pt_date || sameWin.bjt_date)) || '');
+}
+function arenaWindowKey(d) {
+  const win = arenaOpenWindow(d);
+  return win ? lotWindowKey({ pt_date: arenaWindowDay(d), window_idx: win.window_idx }) : '';
+}
+/* 核对草稿所属锅次，换锅时标记需重新确认。返回本次是否发生换锅 */
+function arenaSyncWindowKey(d) {
+  const prev = ARENA_STATE.draftWindowKey;
+  const key = arenaWindowKey(d);
+  /* 同一锅序暂时取不到日期时保留原标识，待日期恢复后再比对 */
+  if (!key || key === prev || (key.startsWith(':') && prev.endsWith(key))) return false;
+  ARENA_STATE.draftWindowKey = key;
+  if (!prev) return false;
+  if (ARENA_STATE.needConfirm !== 'pool') ARENA_STATE.needConfirm = 'window';
+  return true;
+}
+/* 预期锅次：加开锅的 window_idx 为 0，只按是否缺失判断。
+   日期或锅次无法确定时返回 null，调用方不得提交 */
+function arenaExpectedWindow(d) {
+  const win = arenaOpenWindow(d);
+  if (!win || win.window_idx == null || win.window_idx === '') return null;
+  const idx = Number(win.window_idx);
+  if (!Number.isInteger(idx)) return null;
+  const day = arenaWindowDay(d);
+  return day ? { expected_pt_date: day, expected_window_idx: idx } : null;
+}
+const ARENA_WINDOW_SYNC_TEXT = '当前摇号锅次信息同步中，请稍候确认新锅次后重试';
+/* 无法确定预期锅次：拦截提交并立即同步大厅与博弈台快照 */
+function arenaBlockUnknownWindow() {
+  showToast(ARENA_WINDOW_SYNC_TEXT);
+  refreshLotterySilent();
+  loadArenaData(false);
+}
+/* 写操作返回的大厅快照是否仍处于提交时的锅次；未附带快照时不作判断 */
+function arenaSameReturnedWindow(lot, expected) {
+  if (!lot) return true;
+  const win = lot.current_open_window;
+  return Boolean(win) && win.window_idx != null && Number(win.window_idx) === expected.expected_window_idx
+    && [win.pt_date, win.bjt_date].some(day => day && String(day) === expected.expected_pt_date);
 }
 function arenaPoolsOf(d) {
   const raw = (d && (d.pools || d.buckets)) || [];
@@ -163,12 +220,22 @@ function arenaEcgSvg(hist) {
 }
 function arenaPickActivePool(d) {
   const pools = arenaPoolsOf(d);
-  if (!pools.length) return null;
+  if (!pools.length) {
+    /* 开窗中模型池整体消失：草稿作废，池恢复后仍须重新确认 */
+    if (ARENA_STATE.selectedBucket && d && d.window_open) {
+      ARENA_STATE.needConfirm = 'pool';
+      ARENA_STATE.simQuota = null;
+    }
+    return null;
+  }
   const my = (d && d.my_state) || {};
   const myBid = String(my.bucket_id || my.bucket || '');
   if (ARENA_STATE.selectedBucket) {
     const found = pools.find(p => arenaBucketId(p) === ARENA_STATE.selectedBucket);
     if (found) return found;
+    /* 原选池已消失：界面改显示其他池，但提交前必须由用户重新确认 */
+    ARENA_STATE.needConfirm = 'pool';
+    ARENA_STATE.simQuota = null;
   }
   if (my.applied && myBid) {
     const found = pools.find(p => arenaBucketId(p) === myBid);
@@ -223,7 +290,9 @@ function arenaResetSimProb() {
 function arenaSyncSimQuota(pool, my, reset) {
   if (!pool) return null;
   const b = arenaPoolBounds(pool, my);
-  const boundsKey = `${arenaBucketId(pool)}:${b.minQ}:${b.maxQ}:${b.claimable ? 1 : 0}`;
+  const slotKey = `${arenaOpenWindow(ARENA_STATE.data) ? ARENA_STATE.draftWindowKey : ''}|${arenaBucketId(pool)}`;
+  const sameSlot = ARENA_STATE.simBoundsKey.startsWith(`${slotKey}:`);
+  const boundsKey = `${slotKey}:${b.minQ}:${b.maxQ}:${b.claimable ? 1 : 0}`;
   const boundsChanged = Boolean(ARENA_STATE.simBoundsKey && ARENA_STATE.simBoundsKey !== boundsKey);
   ARENA_STATE.simBoundsKey = boundsKey;
   if (!b.claimable) {
@@ -240,6 +309,7 @@ function arenaSyncSimQuota(pool, my, reset) {
   const prevQ = ARENA_STATE.simQuota;
   const curQ = Math.max(b.minQ, Math.min(b.maxQ, Math.round(arenaNum(prevQ, b.minQ))));
   if (curQ !== prevQ) ARENA_STATE.simQuota = curQ;
+  if (sameSlot && curQ < prevQ) ARENA_STATE.clampNote = true;
   if (boundsChanged || curQ !== prevQ) arenaResetSimProb();
   return b;
 }
@@ -253,6 +323,7 @@ function arenaSchedulePoll(open) {
   }, ms);
 }
 window.enterArenaPage = function () {
+  if (!ARENA_STATE.data) renderArena();
   loadArenaData(false);
   arenaSchedulePoll(Boolean(ARENA_STATE.data && ARENA_STATE.data.window_open));
 };
@@ -262,6 +333,19 @@ window.leaveArenaPage = function () {
   ARENA_STATE.simSeq++;
   if (ARENA_STATE.timer) { clearInterval(ARENA_STATE.timer); ARENA_STATE.timer = null; }
   if (ARENA_STATE.simTimer) { clearTimeout(ARENA_STATE.simTimer); ARENA_STATE.simTimer = null; }
+  ARENA_STATE.dragging = false;
+  ARENA_STATE.renderPending = false;
+};
+/* 会话切换：清空上一账号的博弈数据、试算草稿与胜率轨迹（seq / simSeq 只增不减） */
+window.resetArenaState = function () {
+  window.leaveArenaPage();
+  Object.assign(ARENA_STATE, {
+    data: null, error: '', selectedBucket: '', simQuota: null, simServerProb: null, simBoundsKey: '',
+    busy: false, lastProb: null, lastDelta: 0, pulseDir: '', lastCloseAt: 0,
+    draftWindowKey: '', needConfirm: '', clampNote: false,
+  });
+  ARENA_PROB_HIST.length = 0;
+  Object.keys(ARENA_DOM).forEach(id => { delete ARENA_DOM[id]; });
 };
 async function loadArenaData(silent = false) {
   if (STATE.view !== 'portal' || STATE.activePage !== 'arena') return;
@@ -309,6 +393,8 @@ async function loadArenaData(silent = false) {
     }
     const secClose = arenaRemainSec(d);
     ARENA_STATE.lastCloseAt = secClose > 0 ? Date.now() + secClose * 1000 : (d.close_at ? bjtToDate(d.close_at).getTime() : 0);
+    /* 换锅后保留试算份数，但首次提交前须重新确认 */
+    arenaSyncWindowKey(d);
     const activePool = arenaPickActivePool(d);
     arenaSyncSimQuota(activePool, my, false);
     if (prevOpen !== Boolean(d.window_open)) {
@@ -324,6 +410,8 @@ async function loadArenaData(silent = false) {
 }
 function arenaSelectPool(bid) {
   ARENA_STATE.selectedBucket = String(bid || '');
+  ARENA_STATE.needConfirm = '';
+  ARENA_STATE.clampNote = false;
   arenaResetSimProb();
   const pool = arenaPickActivePool(ARENA_STATE.data);
   const my = (ARENA_STATE.data && ARENA_STATE.data.my_state) || {};
@@ -342,6 +430,8 @@ function arenaOnSimInput(val) {
   }
   const q = Math.max(bnd.minQ, Math.min(bnd.maxQ, Math.round(arenaNum(val, bnd.minQ))));
   ARENA_STATE.simQuota = q;
+  /* 按住期间发生的下调提示保留到松手 */
+  if (!ARENA_STATE.dragging) ARENA_STATE.clampNote = false;
   arenaResetSimProb();
   const simSeq = ++ARENA_STATE.simSeq;
   const session = STATE.sessionSeq;
@@ -405,6 +495,22 @@ function arenaUpdateSimReadout() {
     el.innerHTML = `${my.applied ? '试算转投' : '试算申领'} <b>${q}</b> 次 → 预计胜率 <b>${est.toFixed(1)}%</b>`;
   }
 }
+function arenaConfirmText() { return ARENA_STATE.needConfirm === 'pool' ? LOT_POOL_LOST_TEXT : LOT_WINDOW_CHANGED_TEXT; }
+/* 后端判定锅次已变：写回最新快照并提示，绝不自动重投 */
+async function arenaHandleWindowChanged(j) {
+  window.bumpLotStateEpoch();
+  if (j.lottery) renderLotterySnapshot(j.lottery);
+  showToast(j.message || LOT_WINDOW_CHANGED_TEXT);
+  await loadArenaData(false);
+  if (ARENA_STATE.needConfirm === 'window') ARENA_STATE.needConfirm = 'acked';
+}
+/* 写操作成功后收起换锅提示。请求期间轮询新标记的 'window' / 'pool' 属于新草稿，必须保留 */
+function arenaSettleConfirm(submitWinKey, expected, lot) {
+  if (ARENA_STATE.needConfirm === 'window' || ARENA_STATE.needConfirm === 'pool') return false;
+  if (ARENA_STATE.draftWindowKey !== submitWinKey || !arenaSameReturnedWindow(lot, expected)) return false;
+  ARENA_STATE.needConfirm = '';
+  return true;
+}
 async function arenaSubmitApply(bid, quota) {
   const maintBlocked = STATE.maintenanceClosed && !(STATE.lastUser && STATE.lastUser.is_admin);
   if (maintBlocked) return showToast('技术性闭站维护中，暂不可报名');
@@ -413,47 +519,83 @@ async function arenaSubmitApply(bid, quota) {
   const subPool = arenaPoolsOf(subD).find(p => arenaBucketId(p) === String(bid));
   const subBnd = subPool ? arenaPoolBounds(subPool, (subD && subD.my_state) || {}) : null;
   if (!subBnd || !subBnd.claimable || quota == null) return showToast('该池当前暂不可申领');
+  const expected = arenaExpectedWindow(subD);
+  if (!expected) return arenaBlockUnknownWindow();
+  /* 大厅快照可能先于博弈台得知换日，提交前再核对一次 */
+  if (arenaSyncWindowKey(subD)) renderArena();
+  /* 原选池消失后须重新选池；仅剩一个池、无从切换时，提示一次后视为已确认 */
+  if (ARENA_STATE.needConfirm === 'pool') {
+    if (arenaPoolsOf(subD).length <= 1) ARENA_STATE.needConfirm = '';
+    return showToast(LOT_POOL_LOST_TEXT);
+  }
+  /* 换锅后的首次点击只提示确认，再次点击才真正提交 */
+  if (ARENA_STATE.needConfirm === 'window') {
+    ARENA_STATE.needConfirm = 'acked';
+    return showToast(LOT_WINDOW_CHANGED_TEXT);
+  }
   quota = Math.max(subBnd.minQ, Math.min(subBnd.maxQ, Math.round(arenaNum(quota, subBnd.minQ))));
+  const submitWinKey = ARENA_STATE.draftWindowKey;
+  const submitBid = String(bid);
   ARENA_STATE.busy = true;
+  window.bumpLotStateEpoch();
   const session = STATE.sessionSeq;
   const isStale = () => STATE.sessionSeq !== session || STATE.view !== 'portal';
   try {
     const r = await fetch('/api/portal/lottery/apply', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ bucket_id: String(bid), requested_quota: Math.max(1, Math.round(arenaNum(quota, 1))) }),
+      body: JSON.stringify({ bucket_id: submitBid, requested_quota: Math.max(1, Math.round(arenaNum(quota, 1))), ...expected }),
     });
     const j = await r.json().catch(() => ({}));
     if (isStale()) return;
     if (r.status === 401) { showGateView(STATE.lastGate, j.reason || 'unauthenticated', j.message || '登录态已失效'); return; }
+    if (r.status === 409 && j.code === 'window_changed') { await arenaHandleWindowChanged(j); return; }
     if (!r.ok || j.ok === false) { showToast(j.message || j.detail || '操作失败'); return; }
     showToast(j.message || '已更新博弈投注');
-    ARENA_STATE.selectedBucket = String(bid);
     ARENA_STATE.simServerProb = null;
-    if (j.lottery) renderLotteryHall(j.lottery);
+    if (ARENA_STATE.selectedBucket === submitBid && arenaSettleConfirm(submitWinKey, expected, j.lottery)) ARENA_STATE.clampNote = false;
+    window.bumpLotStateEpoch();
+    if (j.lottery) renderLotterySnapshot(j.lottery);
     await loadArenaData(false);
   } catch { if (!isStale()) showToast('网络错误，请重试'); }
-  finally { ARENA_STATE.busy = false; }
+  finally { if (STATE.sessionSeq === session) ARENA_STATE.busy = false; }
 }
 async function arenaCancelApply() {
   if (ARENA_STATE.busy) return;
+  const expected = arenaExpectedWindow(ARENA_STATE.data);
+  if (!expected) return arenaBlockUnknownWindow();
+  if (arenaSyncWindowKey(ARENA_STATE.data)) {
+    renderArena();
+    return showToast(LOT_WINDOW_CHANGED_TEXT);
+  }
+  const submitWinKey = ARENA_STATE.draftWindowKey;
   if (!confirm('确认撤回本锅申请？撤回后可随时重选模型池。')) return;
   ARENA_STATE.busy = true;
+  window.bumpLotStateEpoch();
   const session = STATE.sessionSeq;
   const isStale = () => STATE.sessionSeq !== session || STATE.view !== 'portal';
   try {
-    const r = await fetch('/api/portal/lottery/cancel', { method: 'POST' });
+    const r = await fetch('/api/portal/lottery/cancel', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(expected),
+    });
     const j = await r.json().catch(() => ({}));
     if (isStale()) return;
+    if (r.status === 401) { showGateView(STATE.lastGate, j.reason || 'unauthenticated', j.message || '登录态已失效'); return; }
+    if (r.status === 409 && j.code === 'window_changed') { await arenaHandleWindowChanged(j); return; }
     if (!r.ok || j.ok === false) { showToast(j.message || j.detail || '撤回失败'); return; }
     showToast(j.message || '已撤回本锅申请');
     ARENA_STATE.lastProb = null;
+    ARENA_STATE.lastDelta = 0;
     ARENA_STATE.pulseDir = '';
     ARENA_PROB_HIST.length = 0;
-    if (j.lottery) renderLotteryHall(j.lottery);
+    arenaSettleConfirm(submitWinKey, expected, j.lottery);
+    window.bumpLotStateEpoch();
+    if (j.lottery) renderLotterySnapshot(j.lottery);
     await loadArenaData(false);
   } catch { if (!isStale()) showToast('网络错误，请重试'); }
-  finally { ARENA_STATE.busy = false; }
+  finally { if (STATE.sessionSeq === session) ARENA_STATE.busy = false; }
 }
 function arenaRenderPoolPills(d, selBid, myBid, applied) {
   const pools = arenaPoolsOf(d);
@@ -470,24 +612,16 @@ function arenaRenderPoolPills(d, selBid, myBid, applied) {
   }).join('');
   return `<div class="arena-pool-pills" role="group" aria-label="切换模型池" style="display:flex;flex-wrap:wrap;gap:6px;margin:0 0 10px;">${pills}</div>`;
 }
+/* 开窗态主体；标题、实时角标与倒计时由常驻面板头承载 */
 function arenaRenderHero(d) {
   const my = d.my_state || {};
   const myBid = String(my.bucket_id || my.bucket || '');
-  const cdSec = ARENA_STATE.lastCloseAt > 0 ? Math.max(0, (ARENA_STATE.lastCloseAt - Date.now()) / 1000) : arenaRemainSec(d);
-  const cdTxt = cdSec > 0 ? `距关窗 ${arenaFmtCd(cdSec)}` : '开窗进行中';
   const selPool = arenaPickActivePool(d);
   const selBid = selPool ? arenaBucketId(selPool) : '';
   const applied = Boolean(my.applied);
   const sameInPool = applied && selBid && selBid === myBid;
-  const head = `<div class="arena-head">
-      <h3 class="arena-title">${ARENA_ICO.pulse}${applied ? '实时胜率心电仪' : '开窗博弈中'}</h3>
-      <div class="arena-meta">
-        <span class="arena-live-dot">2.5s 实时</span>
-        <span data-arena-cd class="tnum">${escHtml(cdTxt)}</span>
-      </div>
-    </div>`;
   if (!selPool) {
-    return `<div class="arena-card">${head}<div class="empty-state">${ARENA_EMPTY_CAT}<div class="empty-title">暂无开放模型池</div><div class="empty-sub">请稍后刷新查看。</div></div></div>`;
+    return arenaEmptyHtml('暂无开放模型池', '请稍后刷新查看。');
   }
   const earlyNote = arenaHoldState(d).early ? `<div class="lot-early-note">${lotEarlyNoteHtml(my.expires_at)}</div>` : '';
   const pills = earlyNote + arenaRenderPoolPills(d, selBid, myBid, applied);
@@ -512,12 +646,17 @@ function arenaRenderHero(d) {
     else if (arenaHoldState(d).blocked) { disHint = LOT_HOLD_BLOCK_TEXT; disBtnLbl = '持票中'; }
     else if (!bnd.canApply) { disHint = '当前暂不可申报该模型'; disBtnLbl = '暂不可申'; }
   }
+  const notes = [];
+  if (ARENA_STATE.needConfirm) notes.push(arenaConfirmText());
+  if (ARENA_STATE.clampNote && claimable) notes.push(LOT_CLAMP_TEXT);
+  const noteHtml = notes.length ? `<div class="notice notice-warn" role="status"><span>${notes.join('<br>')}</span></div>` : '';
+  const simKey = `${ARENA_STATE.simBoundsKey}|${applied ? 1 : 0}`;
   const simBox = `<div class="arena-sim-box">
         <div class="arena-sim-head">
           <span>选中 <b>${escHtml(arenaPoolLabel(selPool))}</b> · <span data-arena-sim="readout">拖动滑块试算不同额度胜率</span></span>
           <span class="muted">当前试算 <b data-arena-sim="quota">${claimable ? `${curQ} 次` : '--'}</b></span>
         </div>
-        <input type="range" class="arena-sim-range" min="${minQ}" max="${maxQ}" step="1" value="${curQ}" oninput="arenaOnSimInput(this.value)" aria-label="试算申领次数"${dis} />
+        <input type="range" class="arena-sim-range" data-sim-key="${escHtml(simKey)}" data-sim-bid="${escHtml(selBid)}" min="${minQ}" max="${maxQ}" step="1" value="${curQ}" aria-label="试算申领次数"${dis} />
         <div class="arena-sim-foot">
           <span class="muted" style="font-size:0.74rem;">${claimable ? `范围 ${minQ}–${maxQ} 次 · 滑动试算 · 自动同步服务端精确概率` : escHtml(disHint)}</span>
           <div class="arena-sim-btns">
@@ -527,7 +666,7 @@ function arenaRenderHero(d) {
         </div>
       </div>`;
   if (!applied) {
-    return `<div class="arena-card">${head}${pills}${simBox}</div>`;
+    return `${pills}${simBox}${noteHtml}`;
   }
   const pools = arenaPoolsOf(d);
   const myPool = pools.find(p => arenaBucketId(p) === myBid) || {};
@@ -539,9 +678,7 @@ function arenaRenderHero(d) {
   const deltaHtml = Math.abs(ARENA_STATE.lastDelta) >= 0.1
     ? `<span class="arena-delta ${ARENA_STATE.lastDelta > 0 ? 'up' : 'down'}">${ARENA_STATE.lastDelta > 0 ? '▲ +' : '▼ '}${ARENA_STATE.lastDelta.toFixed(1)}%</span>`
     : '';
-  return `<div class="arena-card">
-      ${head}
-      ${pills}
+  return `${pills}
       <div class="arena-hero">
         <div class="arena-prob-box">
           <div class="arena-meta">
@@ -563,8 +700,7 @@ function arenaRenderHero(d) {
           ${arenaEcgSvg(ARENA_PROB_HIST)}
         </div>
       </div>
-      ${simBox}
-    </div>`;
+      ${simBox}${noteHtml}`;
 }
 function arenaPeerCardHtml(r) {
   const rawName = String((r && (r.display_name || r.global_name || r.username)) || '成员');
@@ -578,12 +714,13 @@ function arenaPeerCardHtml(r) {
     <span class="arena-peer-pct">${escHtml(pct.toFixed(1))}%</span>
   </div>`;
 }
+/* 对手只取后端按本人实际报名池给出的 peer_band，试算切池不影响此处 */
 function arenaRenderPeers(d) {
   const pb = d && d.peer_band;
   let body = '';
   let meta = '';
   if (!pb || !pb.active) {
-    body = `<div class="arena-peer-note">入锅报名后将为你匹配同池胜率 ±10% 内的相近对手</div>`;
+    body = ARENA_PEER_HINT;
   } else {
     const total = Math.max(0, Math.round(arenaNum(pb.total_in_band, 0)));
     const myP = pb.my_win_probability != null ? arenaNormProb(pb.my_win_probability) : null;
@@ -597,22 +734,10 @@ function arenaRenderPeers(d) {
         : `<div class="arena-peer-note">当前暂无胜率差距 ±10% 内的同池对手</div>`;
     }
   }
-  return `<div class="arena-card">
-    <div class="arena-head">
-      <h3 class="arena-title">${ARENA_ICO.users}同池 ±10% 相近对手</h3>
-      <div class="arena-meta">${meta}</div>
-    </div>
-    ${body}
-  </div>`;
+  return { body, meta };
 }
-function arenaRenderClosed() {
-  return `<div class="arena-card">
-    <div class="arena-head">
-      <h3 class="arena-title">${ARENA_ICO.pulse}博弈台</h3>
-      <div class="arena-meta"><span class="arena-live-dot closed">休锅期</span></div>
-    </div>
-    <div class="empty-state">${ARENA_EMPTY_CAT}<div class="empty-title">当前休锅中</div><div class="empty-sub">下一锅开窗后可入锅并实时追踪胜率（北京时间）。</div></div>
-  </div>`;
+function arenaEmptyHtml(title, sub) {
+  return `<div class="empty-state">${ARENA_EMPTY_CAT}<div class="empty-title">${escHtml(title)}</div><div class="empty-sub">${escHtml(sub)}</div></div>`;
 }
 let ARENA_EVENTS_BOUND = false;
 function arenaBindEvents() {
@@ -628,25 +753,95 @@ function arenaBindEvents() {
     else if (act === 'apply') arenaSubmitApply(bid, ARENA_STATE.simQuota);
     else if (act === 'cancel') arenaCancelApply();
   });
+  const root = document.getElementById('arenaRoot');
+  if (!root) return;
+  const isRange = t => Boolean(t && t.matches && t.matches('.arena-sim-range'));
+  root.addEventListener('input', ev => { if (isRange(ev.target)) arenaOnSimInput(ev.target.value); });
+  root.addEventListener('pointerdown', ev => {
+    if (!isRange(ev.target)) return;
+    ARENA_STATE.dragging = true;
+    ARENA_STATE.clampNote = false;
+  });
+  /* 松手位置可能在舞台之外，故在 window 上收尾，并补做拖动期间推迟的重建 */
+  ['pointerup', 'pointercancel'].forEach(type => window.addEventListener(type, () => {
+    if (!ARENA_STATE.dragging) return;
+    ARENA_STATE.dragging = false;
+    if (!ARENA_STATE.renderPending) return;
+    setTimeout(() => { if (ARENA_STATE.renderPending && !ARENA_STATE.dragging) renderArena(); }, 0);
+  }, true));
 }
+function arenaPutHtml(id, html) {
+  const el = document.getElementById(id);
+  if (!el || (ARENA_DOM[id] === html && (el.firstChild || !html))) return;
+  ARENA_DOM[id] = html;
+  el.innerHTML = html;
+}
+function arenaFlow(html) { return `<div class="zy-panel-flow">${html}</div>`; }
+/* 写入试算台主体；同一取值范围内保留滑块节点，仅更新其余内容 */
+function arenaPutConsole(html) {
+  const body = document.getElementById('arenaConsoleBody');
+  if (!body) return;
+  const live = body.querySelector('.arena-sim-range');
+  const focused = Boolean(live) && document.activeElement === live;
+  const next = live ? htmlToFragment(html) : null;
+  const nextRange = next ? next.querySelector('.arena-sim-range') : null;
+  if (live) {
+    const sameKey = Boolean(nextRange) && live.dataset.simKey === nextRange.dataset.simKey;
+    const samePool = Boolean(nextRange) && live.dataset.simBid === nextRange.dataset.simBid && !live.disabled && !nextRange.disabled;
+    if (sameKey || ((ARENA_STATE.dragging || focused) && samePool)) {
+      delete ARENA_DOM.arenaConsoleBody;
+      if (patchAroundNode(body, next, live, nextRange)) {
+        syncRangeNode(live, nextRange, nextRange.getAttribute('value'));
+        live.dataset.simKey = nextRange.dataset.simKey;
+        return;
+      }
+    } else if (ARENA_STATE.dragging) {
+      /* 按住期间关窗或换池：推迟到松手后重建 */
+      ARENA_STATE.renderPending = true;
+      return;
+    }
+  }
+  arenaPutHtml('arenaConsoleBody', html);
+  if (focused) {
+    const fresh = body.querySelector('.arena-sim-range');
+    if (fresh && !fresh.disabled) fresh.focus({ preventScroll: true });
+  }
+}
+/* 五态（加载 / 错误 / 休锅 / 开窗未报名 / 已报名）都只写入两张常驻面板的内容区，不触碰面板外壳 */
 function renderArena() {
   arenaBindEvents();
   const root = document.getElementById('arenaRoot');
   if (!root) return;
+  const scrollers = Array.from(root.querySelectorAll('.zy-panel-body')).map(el => [el, el.scrollTop]);
   const d = ARENA_STATE.data;
-  if (!d) {
-    root.innerHTML = `<div class="arena-card"><div class="empty-state">${ARENA_EMPTY_CAT}<div class="empty-title">${escHtml(ARENA_STATE.error || '正在同步博弈台...')}</div><div class="empty-sub">${ARENA_STATE.error ? '请稍后重试。' : '连接实时胜率引擎中。'}</div></div></div>`;
-    return;
+  const open = Boolean(d && d.window_open);
+  ARENA_STATE.renderPending = false;
+
+  let meta = '<span class="tnum" data-arena-cd></span>';
+  if (open) meta = `<span class="arena-live-dot">2.5s 实时</span>${meta}`;
+  else if (d) meta = `<span class="arena-live-dot closed">休锅期</span>${meta}`;
+  arenaPutHtml('arenaHeadMeta', meta);
+  const cdEl = root.querySelector('#arenaHeadMeta [data-arena-cd]');
+  if (cdEl) {
+    const cdSec = ARENA_STATE.lastCloseAt > 0 ? Math.max(0, (ARENA_STATE.lastCloseAt - Date.now()) / 1000) : arenaRemainSec(d);
+    cdEl.textContent = !open ? '' : (cdSec > 0 ? `距关窗 ${arenaFmtCd(cdSec)}` : '开窗进行中');
   }
-  if (d.window_open) {
-    root.innerHTML = `<div class="arena-stack">${arenaRenderHero(d)}${arenaRenderPeers(d)}</div>`;
-    arenaUpdateSimReadout();
-  } else {
-    root.innerHTML = `<div class="arena-stack">${arenaRenderClosed()}</div>`;
-  }
+
+  let main;
+  if (!d) main = arenaEmptyHtml(ARENA_STATE.error || '正在同步博弈台...', ARENA_STATE.error ? '请稍后重试。' : '连接实时胜率引擎中。');
+  else if (open) main = arenaRenderHero(d);
+  else main = arenaEmptyHtml('当前休锅中', '下一锅开窗后可入锅并实时追踪胜率（北京时间）。');
+  arenaPutConsole(arenaFlow(main));
+  if (open && !ARENA_STATE.renderPending) arenaUpdateSimReadout();
+
+  const peers = arenaRenderPeers(d);
+  arenaPutHtml('arenaPeersMeta', peers.meta);
+  arenaPutHtml('arenaPeersBody', arenaFlow(peers.body));
+
+  scrollers.forEach(([el, top]) => { if (el.scrollTop !== top) el.scrollTop = top; });
 }
 setInterval(() => {
-  if (STATE.activePage !== 'arena' || ARENA_STATE.lastCloseAt <= 0) return;
+  if (STATE.activePage !== 'arena' || ARENA_STATE.lastCloseAt <= 0 || !(ARENA_STATE.data && ARENA_STATE.data.window_open)) return;
   const el = document.querySelector('#arenaRoot [data-arena-cd]');
   if (!el) return;
   const left = Math.max(0, (ARENA_STATE.lastCloseAt - Date.now()) / 1000);

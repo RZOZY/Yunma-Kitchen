@@ -7,10 +7,30 @@ from fastapi.responses import HTMLResponse, Response
 
 from .. import routes
 from .._db.layout_prefs import portal_prefs_subject, valid_subject
+from .._db.lottery_ops import WindowChangedError
 from .._db.standing import PreBlacklistError
 from .context import RouteContext
 
 _PRIVATE = {"Cache-Control": "private, no-store"}
+
+
+def _lottery_expectation(body: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(body, dict):
+        raise ValueError("无效的预期摇号锅次参数")
+    if not {"expected_pt_date", "expected_bjt_date", "expected_window_idx"}.intersection(body):
+        return {}
+    day = body.get("expected_pt_date", body.get("expected_bjt_date"))
+    idx = body.get("expected_window_idx")
+    if not isinstance(day, str) or type(idx) is not int:
+        raise ValueError("无效的预期摇号锅次参数")
+    return {"expected_pt_date": day, "expected_window_idx": idx}
+
+
+def _window_changed(store: Any, did: str, exc: WindowChangedError) -> Response:
+    return routes.JSONResponse({
+        "ok": False, "code": "window_changed", "message": str(exc),
+        "lottery": store.get_portal_lottery_state(did),
+    }, status_code=409, headers=_PRIVATE)
 
 
 async def layout_response(request, *, surface, did=None):
@@ -249,20 +269,26 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         if deny is not None or user is None:
             return deny
         store = routes.get_store()
-        body = await request.json()
-        bucket_id = str((body or {}).get("bucket_id") or "").strip()
         try:
-            req_q = int((body or {}).get("requested_quota") or 0)
+            body = await request.json()
+            expected = _lottery_expectation(body)
+        except ValueError as exc:
+            return routes.JSONResponse({"ok": False, "message": str(exc)}, status_code=400)
+        bucket_id = str(body.get("bucket_id") or "").strip()
+        try:
+            req_q = int(body.get("requested_quota") or 0)
         except (TypeError, ValueError):
             return routes.JSONResponse({"ok": False, "message": "申请份额必须是有效整数"}, status_code=400)
         if store.is_maintenance_closed() and not user["is_admin"]:
             return routes.JSONResponse({"ok": False, "error": "site_maintenance", "message": store.get_maintenance_message()}, status_code=503)
         try:
-            res = store.submit_or_update_lottery_application(user["discord_id"], bucket_id, req_q)
+            res = store.submit_or_update_lottery_application(user["discord_id"], bucket_id, req_q, **expected)
             store.peer.schedule_notify()
             return {**res, "lottery": store.get_portal_lottery_state(user["discord_id"])}
         except PreBlacklistError:
             return deps.pre_blacklist_gate(store)
+        except WindowChangedError as exc:
+            return _window_changed(store, user["discord_id"], exc)
         except ValueError as exc:
             return routes.JSONResponse({"ok": False, "message": str(exc)}, status_code=400)
 
@@ -273,9 +299,12 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             return deny
         store = routes.get_store()
         try:
-            res = store.cancel_lottery_application(user["discord_id"])
+            body = await request.json() if await request.body() else {}
+            res = store.cancel_lottery_application(user["discord_id"], **_lottery_expectation(body))
             store.peer.schedule_notify()
             return {**res, "lottery": store.get_portal_lottery_state(user["discord_id"])}
+        except WindowChangedError as exc:
+            return _window_changed(store, user["discord_id"], exc)
         except ValueError as exc:
             return routes.JSONResponse({"ok": False, "message": str(exc)}, status_code=400)
 

@@ -518,6 +518,41 @@ class _PilotPageParser(HTMLParser):
     "html,section_id,surface,page_id,expected",
     [
         pytest.param(
+            portal_ui.PORTAL_HTML, "p-page-lottery", "portal", "lottery",
+            {
+                "lot-window-status": ("portal.lottery.01", "0", "lotWindowBanner"),
+                "lot-rules": ("portal.lottery.02", "0", "ruleReclaimAt"),
+                "lot-pools": ("portal.lottery.03", "1", "lotPoolsGrid"),
+            },
+            id="portal-lottery",
+        ),
+        pytest.param(
+            portal_ui.PORTAL_HTML, "p-page-arena", "portal", "arena",
+            {
+                "arena-console": ("portal.arena.01", "0", "arenaConsoleBody"),
+                "arena-peers": ("portal.arena.02", "0", "arenaPeersBody"),
+            },
+            id="portal-arena",
+        ),
+        pytest.param(
+            portal_ui.PORTAL_HTML, "p-page-ticket", "portal", "ticket",
+            {
+                "tkt-endpoint-key": ("portal.ticket.01", "0", "userCard"),
+                "tkt-active-bowl": ("portal.ticket.02", "0", "lotBowlCard"),
+                "tkt-lottery-history": ("portal.ticket.03", "0", "recLotteryPane"),
+            },
+            id="portal-ticket",
+        ),
+        pytest.param(
+            portal_ui.PORTAL_HTML, "p-page-records", "portal", "records",
+            {
+                "rec-filters": ("portal.records.01", "0", "recSearch"),
+                "rec-overview": ("portal.records.02", "0", "recStats"),
+                "rec-call-list": ("portal.records.03", "1", "recList"),
+            },
+            id="portal-records",
+        ),
+        pytest.param(
             portal_ui.PORTAL_HTML, "p-page-profile", "portal", "profile",
             {
                 "prof-identity": ("portal.profile.01", "0", None),

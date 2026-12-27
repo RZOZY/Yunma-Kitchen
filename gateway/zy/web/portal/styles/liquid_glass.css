@@ -129,7 +129,7 @@
     .gate-shell { padding: calc(20px + env(safe-area-inset-top)) 12px calc(28px + env(safe-area-inset-bottom)); }
   }
   @media (max-width: 768px) {
-    .p-stage, .p-page, .card, .rec-group, .rec-filter-card { max-width: 100%; min-width: 0; }
+    .p-stage, .p-page, .card, .rec-group { max-width: 100%; min-width: 0; }
     .rec-filter-row { flex-wrap: wrap; }
     .rec-pills { flex-wrap: wrap; }
   }
@@ -230,3 +230,31 @@
     background: var(--liquid-sheen), var(--liquid-bg-soft, var(--surface-low));
   }
   .lot-mult-formula.hidden { display: none; }
+
+  /* ==================== 凭证 / 调用面板：内层去重复卡框，日期头吸顶 ==================== */
+  /* 面板本身已是液态玻璃：动态卡与空态不再叠加自己的卡框 */
+  .zy-panel #lotWinNoticeCard, .zy-panel #lotBowlCard,
+  .zy-panel #recList > .card, .zy-panel #recLotList > .card {
+    margin: 0; padding: 0; border: 0; border-radius: 0; background: none; box-shadow: none;
+    -webkit-backdrop-filter: none; backdrop-filter: none;
+  }
+  .zy-panel #lotBowlCard:empty { display: none; }
+  .zy-panel .rec-stat, .zy-panel .rec-group {
+    background: color-mix(in srgb, var(--surface-low) 55%, transparent);
+    -webkit-backdrop-filter: none; backdrop-filter: none; box-shadow: none;
+  }
+  /* 滚动口顶部不留内边距，吸顶日期头才能与面板头严密贴合 */
+  [data-panel-id="rec-call-list"] > .zy-panel-body,
+  [data-panel-id="tkt-lottery-history"] > .zy-panel-body { padding-top: 0; }
+  @media (min-width: 860px) {
+    [data-panel-id="rec-call-list"] .rec-day-head,
+    [data-panel-id="tkt-lottery-history"] .rec-day-head { top: 0; }
+    /* 真多列态在面板内滚动：上缘取直角并加厚底色，避免行内容从圆角缝隙或底色中透出 */
+    @container zy-deck-host (min-width: 728px) {
+      [data-panel-id="rec-call-list"] .rec-day-head,
+      [data-panel-id="tkt-lottery-history"] .rec-day-head {
+        border-radius: 0 0 14px 14px;
+        background: var(--liquid-sheen), color-mix(in srgb, var(--bg) 90%, transparent);
+      }
+    }
+  }

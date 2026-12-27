@@ -1,7 +1,37 @@
       <!-- ==================== 页面 1.5：博弈 (#arena) ==================== -->
-      <section id="p-page-arena" class="p-page">
-        <div id="arenaRoot">
-          <div class="card"><div class="empty-state"><div class="empty-cat-pad">__SLEEPY_CAT_SVG__</div><div class="empty-title">博弈台筹备中</div><div class="empty-sub">报名摇号后可在这里查看对局。</div></div></div>
+      <section id="p-page-arena" class="p-page" data-deck-page="1">
+        <div id="arenaRoot" class="zy-deck-host">
+          <div class="zy-deck" data-surface="portal" data-page-id="arena">
+            <!-- ① 试算台：面板头常驻，动态内容只写入 #arenaConsoleBody -->
+            <div class="card zy-panel" data-panel-id="arena-console" data-panel-code="portal.arena.01" data-default-pin="0">
+              <div class="zy-panel-head">
+                <h3 class="sec-title">实时胜率心电仪与试算台</h3>
+                <div class="arena-meta" id="arenaHeadMeta"><span class="arena-live-dot closed hidden">休锅期</span><span class="tnum" data-arena-cd></span></div>
+              </div>
+              <div class="zy-panel-body">
+                <div id="arenaConsoleBody">
+                  <div class="zy-panel-flow">
+                    <div class="empty-state"><div class="empty-cat-pad">__SLEEPY_CAT_SVG__</div><div class="empty-title">博弈台筹备中</div><div class="empty-sub">报名摇号后可在这里查看对局。</div></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- ② 同池对手：面板头常驻，动态内容只写入 #arenaPeersBody -->
+            <div class="card zy-panel" data-panel-id="arena-peers" data-panel-code="portal.arena.02" data-default-pin="0">
+              <div class="zy-panel-head">
+                <h3 class="sec-title">同池相近对手</h3>
+                <div class="arena-meta" id="arenaPeersMeta"></div>
+              </div>
+              <div class="zy-panel-body">
+                <div id="arenaPeersBody">
+                  <div class="zy-panel-flow">
+                    <div class="arena-peer-note">入锅报名后将为你匹配同池胜率 ±10% 内的相近对手</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
       </section>
 
