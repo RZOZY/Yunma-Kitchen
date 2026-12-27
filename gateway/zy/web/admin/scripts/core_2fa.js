@@ -37,7 +37,11 @@ async function api(url, opts = {}, _stepUpRetried = false, _csrfRetried = false)
     if (ok) return api(url, opts, true, _csrfRetried);
     throw new Error('已取消高危操作二次验证');
   }
-  if (!r.ok) throw new Error((data && (data.detail || data.message || (data.error && data.error.message) || data.error)) || `HTTP ${r.status}`);
+  if (!r.ok) {
+    const err = new Error((data && (data.detail || data.message || (data.error && data.error.message) || data.error)) || `HTTP ${r.status}`);
+    err.status = r.status;
+    throw err;
+  }
   return data;
 }
 function toast(msg) {
@@ -63,10 +67,12 @@ function openModal(id) {
 const MODAL_SENSITIVE_INPUTS = { modalGrantDirect: 'gdDiscordId', modalBanReason: 'banReasonInput', modalAdmReason: 'admReasonInput' };
 function closeModal(id) {
   const bg = document.getElementById(id);
+  const wasOpen = Boolean(bg && bg.classList.contains('open'));
   if (bg) bg.classList.remove('open');
   const input = MODAL_SENSITIVE_INPUTS[id] ? document.getElementById(MODAL_SENSITIVE_INPUTS[id]) : null;
   if (input) input.value = '';
   syncModalScrollLock();
+  if (wasOpen) admTreeIdleReset();
 }
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') {
@@ -76,6 +82,9 @@ document.addEventListener('keydown', e => {
       if (top.id === 'modalStepUp') cancelStepUp();
       else if (top.id === 'modalAdmReason' && typeof admReasonDone === 'function') admReasonDone(false);
       else closeModal(top.id);
+    } else {
+      toggleAdmAppear(false);
+      admTreeCollapse();
     }
   }
 });
@@ -178,7 +187,7 @@ const ADM_GLOBAL_ACTIONS = {
   audit: { refresh: () => loadAuditActiveView(), save: null },
   'admin-security': { refresh: () => loadAdminAuthConfig(), save: null },
 };
-const ADM_GLOBAL_BTNS = { refresh: ['admGlobalRefreshBtn', 'admMobRefreshBtn'], save: ['admGlobalSaveBtn', 'admMobSaveBtn'] };
+const ADM_GLOBAL_BTNS = { refresh: ['admGlobalRefreshBtn', 'admTreeRefreshBtn'], save: ['admGlobalSaveBtn', 'admTreeSaveBtn'] };
 let ADM_ACTIVE_TAB = 'accounts';
 let ADM_GLOBAL_BUSY = false;
 function admToggleGlobalActions(button) {
@@ -219,14 +228,6 @@ async function admRunGlobalAction(kind) {
 }
 function admGlobalRefresh() { return admRunGlobalAction('refresh'); }
 function admGlobalSave() { return admRunGlobalAction('save'); }
-
-function admSyncMobGlobalBar() {
-  const bar = document.getElementById('admMobGlobalBar');
-  if (!bar) return;
-  const open = ADM_DOCK.mode === 'groups';
-  bar.classList.toggle('open', open);
-  bar.setAttribute('aria-hidden', open ? 'false' : 'true');
-}
 
 const ADM_TABS = ['accounts', 'keys', 'quotas', 'settings', 'mihomo', 'monitor', 'logs', 'audit', 'admin-security'];
 const ADM_LEGACY_TABS = { models: 'quotas', security: 'audit', ops: 'monitor' };
@@ -348,9 +349,7 @@ function showTab(name, btn) {
   if (name === 'quotas') ADM_LOT_ITEMS_STALE = false;
   if (name === 'mihomo') startFlPoll();
   if (name === 'monitor') startMonitorPoll();
-  syncAdmMobNav(name);
   admSyncGlobalActions(name);
-  admSyncMobGlobalBar();
 }
 function setAuditView(view) {
   const targetView = view === 'penalty' || view === 'pre_blacklist' ? view : 'appeals';
@@ -378,163 +377,304 @@ function openPreBlacklistView() {
   setAuditView('pre_blacklist');
 }
 
-/* ---------- Mobile portrait shell ---------- */
+/* ---------- Mobile tree menu ---------- */
 const ADM_TAB_TITLES = {
   accounts: '账号蓄池', keys: '用户管理', quotas: '模型配额', settings: '站点设置', mihomo: 'FLClash',
   monitor: 'VPS监控', logs: '调用日志', audit: '用户审计', 'admin-security': '管理员后台',
 };
-const ADM_TAB_SHORT = { keys: '用户' };
-const ADM_GROUPS = [
-  { id: 'core', label: '核心', tabs: ['accounts', 'keys', 'quotas'] },
-  { id: 'net', label: '网络', tabs: ['mihomo', 'monitor'] },
-  { id: 'risk', label: '风控', tabs: ['logs', 'audit'] },
-  { id: 'sys', label: '系统', tabs: ['settings', 'admin-security'] },
-];
-const admLastTabInGroup = new Map();
-const ADM_DOCK = { mode: 'tabs', group: 'core', tab: 'accounts', shownGroup: '', shownMode: '', anim: 0, quiet: false };
 function admReducedMotion() {
   try { return window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches; } catch (e) { return false; }
 }
-function admGroupOf(tab) { return (ADM_GROUPS.find(g => g.tabs.includes(tab)) || ADM_GROUPS[0]).id; }
 function admNavIcon(tab) {
   const svg = document.querySelector('#nav-' + tab + ' svg');
   return svg ? svg.innerHTML : '<circle cx="12" cy="12" r="8"/>';
 }
-function admDockItemsHtml() {
-  if (ADM_DOCK.mode === 'groups') {
-    const curGroup = admGroupOf(ADM_DOCK.tab);
-    return ADM_GROUPS.map((g, i) =>
-      `<button type="button" class="adm-dock-item group${g.id === curGroup ? ' active' : ''}" style="--i:${i}" aria-label="${g.label}分组" onclick="admDockPickGroup('${g.id}', event)">${g.label}</button>`
-    ).join('');
-  }
-  const g = ADM_GROUPS.find(x => x.id === ADM_DOCK.group) || ADM_GROUPS[0];
-  return g.tabs.map((t, i) =>
-    `<button type="button" class="adm-dock-item${t === ADM_DOCK.tab ? ' active' : ''}" style="--i:${i}" data-mtab="${t}" aria-current="${t === ADM_DOCK.tab ? 'page' : 'false'}" onclick="admMobGo('${t}')"><svg viewBox="0 0 24 24" aria-hidden="true">${admNavIcon(t)}</svg><span>${ADM_TAB_SHORT[t] || ADM_TAB_TITLES[t] || t}</span></button>`
-  ).join('');
+/* 可插拔 N 级树：children 继续下钻，tab 为页面叶节点，action 为终端动作，enabled: false 的节点不渲染 */
+const ADM_TREE_SCHEMA = [
+  {
+    id: 'term-user', label: '用户', kind: 'terminal', action: 'portal-bridge',
+    icon: '<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
+  },
+  {
+    id: 'term-contrib', label: '贡献', kind: 'terminal', enabled: false,
+    icon: '<path d="M12 20s-8-4.8-8-10.4A4.4 4.4 0 0 1 12 7a4.4 4.4 0 0 1 8 2.6C20 15.2 12 20 12 20z"/>',
+  },
+  {
+    id: 'term-admin', label: '管理', kind: 'terminal',
+    icon: '<path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="3"/><circle cx="8" cy="17" r="3"/>',
+    children: [
+      {
+        id: 'grp-core', label: '核心', icon: '<path d="m12 3 9 5-9 5-9-5z"/><path d="m3 13 9 5 9-5"/>',
+        children: [
+          { id: 'leaf-accounts', label: '号池', tab: 'accounts' },
+          { id: 'leaf-keys', label: '用户', tab: 'keys' },
+          { id: 'leaf-quotas', label: '配额', tab: 'quotas' },
+        ],
+      },
+      {
+        id: 'grp-net', label: '网络',
+        icon: '<circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="19" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="M12 7.5V13M12 13l-5.4 3.9M12 13l5.4 3.9"/>',
+        children: [
+          { id: 'leaf-mihomo', label: 'FLC', tab: 'mihomo' },
+          { id: 'leaf-monitor', label: 'VPS', tab: 'monitor' },
+        ],
+      },
+      {
+        id: 'grp-record', label: '记录', icon: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/>',
+        children: [
+          { id: 'leaf-logs', label: '日志', tab: 'logs' },
+          { id: 'leaf-audit', label: '审计', tab: 'audit' },
+        ],
+      },
+      {
+        id: 'grp-site', label: '站点', icon: '<path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M10 21v-6h4v6"/>',
+        children: [{ id: 'leaf-settings', label: '站点', tab: 'settings' }],
+      },
+      {
+        id: 'grp-me', label: '个人', icon: '<rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="11" r="2"/><path d="M6 16a3 3 0 0 1 6 0M15 10h3M15 14h3"/>',
+        children: [{ id: 'leaf-admin-security', label: '个人', tab: 'admin-security' }],
+      },
+    ],
+  },
+];
+const ADM_TREE_ICONS = {
+  ops: '<path d="M4 6h16M4 12h16M4 18h16"/>',
+  refresh: '<path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/>',
+  save: '<path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/>',
+  back: '<path d="M20 12H4M10 6l-6 6 6 6"/>',
+};
+const ADM_TREE_IDLE_MS = 4500;
+/* menuPath 只描述菜单浏览位置，与当前业务页 ADM_ACTIVE_TAB 互不影响；gen 递增后，旧动画定时器全部作废 */
+const ADM_TREE = { open: false, ops: false, menuPath: [], gen: 0, idleTimer: 0, bridging: false };
+function admTreeEl(id) { return document.getElementById(id); }
+function admTreeKids(node) {
+  return ((node ? node.children : ADM_TREE_SCHEMA) || []).filter(n => n.enabled !== false);
 }
-function admDockRender(animate) {
-  const slots = document.getElementById('admDockSlots');
-  const dock = document.getElementById('admMobDock');
-  const toggle = document.getElementById('admDockToggle');
-  if (!slots) return;
-  const groupsMode = ADM_DOCK.mode === 'groups';
-  if (dock) dock.classList.toggle('is-groups', groupsMode);
-  if (toggle) toggle.setAttribute('aria-expanded', groupsMode ? 'true' : 'false');
-  admSyncMobGlobalBar();
-  const token = ++ADM_DOCK.anim;
-  const html = admDockItemsHtml();
-  ADM_DOCK.shownMode = ADM_DOCK.mode;
-  ADM_DOCK.shownGroup = ADM_DOCK.group;
-  if (!animate || admReducedMotion() || !slots.children.length) {
-    slots.classList.remove('entering-groups', 'entering-tabs');
-    slots.innerHTML = html;
-    return;
-  }
-  const olds = [...slots.children];
-  olds.forEach((el, i) => { el.style.setProperty('--i', i); el.classList.add('leaving'); });
-  const exitMs = 150 + Math.max(0, olds.length - 1) * 30;
-  setTimeout(() => {
-    if (token !== ADM_DOCK.anim) return;
-    slots.classList.remove('entering-groups', 'entering-tabs');
-    slots.innerHTML = html;
-    void slots.offsetWidth;
-    slots.classList.add(groupsMode ? 'entering-groups' : 'entering-tabs');
-  }, exitMs);
+/* 只有一个可用终端时锁定在该终端内，不开放第 0 层 */
+function admTreeMinDepth() { return admTreeKids(null).length <= 1 ? 1 : 0; }
+function admTreeNodeAt(path) {
+  return path.reduce((node, id) => admTreeKids(node).find(n => n.id === id) || node, null);
 }
-function admDockRipple(ev) {
-  if (admReducedMotion()) return;
-  const dock = document.getElementById('admMobDock');
-  if (!dock) return;
-  const r = dock.getBoundingClientRect();
-  let x = r.width / 2, y = r.height / 2;
-  if (ev && (ev.clientX || ev.clientY)) { x = ev.clientX - r.left; y = ev.clientY - r.top; }
-  else if (ev && ev.currentTarget && ev.currentTarget.getBoundingClientRect) {
-    const b = ev.currentTarget.getBoundingClientRect();
-    x = b.left + b.width / 2 - r.left; y = b.top + b.height / 2 - r.top;
+function admTreePathTo(tab, node = null, trail = []) {
+  for (const n of admTreeKids(node)) {
+    if (n.tab === tab) return trail;
+    const hit = n.children ? admTreePathTo(tab, n, [...trail, n.id]) : null;
+    if (hit) return hit;
   }
-  const size = Math.max(r.width, r.height) * 2.4;
-  const sp = document.createElement('span');
-  sp.className = 'dock-ripple';
-  sp.style.cssText = `left:${x}px;top:${y}px;width:${size}px;height:${size}px;`;
-  dock.appendChild(sp);
-  const done = () => { if (sp.parentNode) sp.remove(); };
-  sp.addEventListener('animationend', done);
-  setTimeout(done, 1000);
+  return null;
 }
-function admDockToggle(ev) {
-  admDockRipple(ev);
-  if (ADM_DOCK.mode === 'tabs') {
-    ADM_DOCK.mode = 'groups';
+function admTreeHomePath() {
+  return admTreePathTo(ADM_ACTIVE_TAB) || admTreeKids(null).slice(0, admTreeMinDepth()).map(n => n.id);
+}
+function admTreeSvg(inner) { return `<svg viewBox="0 0 24 24" aria-hidden="true">${inner}</svg>`; }
+function admTreeNodeFace(node) {
+  return `${admTreeSvg(node.icon || admNavIcon(node.tab))}<span>${node.label}</span>`;
+}
+function admTreeOpHtml(op, i, id, label, disabled) {
+  return `<button type="button" role="menuitem" class="adm-tree-item icon-only" style="--i:${i}"${id ? ` id="${id}"` : ''} data-tree-op="${op}" aria-label="${label}" title="${label}" aria-disabled="${disabled}"${disabled ? ' disabled' : ''}>${admTreeSvg(ADM_TREE_ICONS[op])}</button>`;
+}
+/* DOM 自上而下排列；--i 从底部起算，保证自下而上错峰展开 */
+function admTreeStackHtml() {
+  if (ADM_TREE.ops) {
+    const canSave = typeof (ADM_GLOBAL_ACTIONS[ADM_ACTIVE_TAB] || {}).save === 'function';
+    return admTreeOpHtml('back', 2, 'admTreeBackBtn', '返回上一级', ADM_TREE.menuPath.length <= admTreeMinDepth())
+      + admTreeOpHtml('save', 1, 'admTreeSaveBtn', '保存当前页', ADM_GLOBAL_BUSY || !canSave)
+      + admTreeOpHtml('refresh', 0, 'admTreeRefreshBtn', '刷新当前页', ADM_GLOBAL_BUSY);
+  }
+  const kids = admTreeKids(admTreeNodeAt(ADM_TREE.menuPath));
+  const activePath = admTreePathTo(ADM_ACTIVE_TAB) || [];
+  return kids.map((n, i) => {
+    const active = n.tab ? n.tab === ADM_ACTIVE_TAB : activePath.includes(n.id);
+    const attrs = n.tab
+      ? ` data-mtab="${n.tab}" title="${ADM_TAB_TITLES[n.tab] || n.label}"${active ? ' aria-current="page"' : ''}`
+      : (n.children ? ' aria-haspopup="menu"' : '');
+    return `<button type="button" role="menuitem" class="adm-tree-item${active ? ' active' : ''}" style="--i:${kids.length - i}" data-tree-node="${n.id}"${attrs}>${admTreeNodeFace(n)}</button>`;
+  }).join('') + admTreeOpHtml('ops', 0, '', '页面操作与返回', false);
+}
+function admTreeBaseHtml() {
+  const node = ADM_TREE.open ? admTreeNodeAt(ADM_TREE.menuPath) : null;
+  let face = '<span class="cat-img adm-tree-cat cat-mirror" aria-hidden="true"></span>';
+  if (ADM_TREE.open && ADM_TREE.ops) face = admTreeSvg(ADM_TREE_ICONS.ops);
+  else if (node) face = admTreeNodeFace(node);
+  return `<span class="adm-tree-face">${face}</span>`;
+}
+function admTreeSyncAria() {
+  const base = admTreeEl('admTreeBaseBtn');
+  const stack = admTreeEl('admTreeStack');
+  // 栈内容即将被替换或隐藏，先把键盘焦点交还底座
+  if (stack.contains(document.activeElement)) base.focus({ preventScroll: true });
+  base.setAttribute('aria-expanded', String(ADM_TREE.open));
+  base.setAttribute('aria-label', !ADM_TREE.open ? '打开导航菜单' : (ADM_TREE.ops ? '返回当前菜单' : '收起导航菜单'));
+  stack.setAttribute('aria-hidden', String(!ADM_TREE.open));
+}
+/* 按当前状态重绘：旧节点淡出，picked 下滑落入底座，随后子项自下而上展开 */
+function admTreeRender(picked) {
+  const menu = admTreeEl('admTreeMenu');
+  const base = admTreeEl('admTreeBaseBtn');
+  const stack = admTreeEl('admTreeStack');
+  const gen = ++ADM_TREE.gen;
+  const wasOpen = menu.classList.contains('is-open');
+  menu.classList.add('is-open');
+  admTreeSyncAria();
+  const commit = () => {
+    if (gen !== ADM_TREE.gen) return;
+    menu.classList.remove('is-dropping');
+    base.innerHTML = admTreeBaseHtml();
+    stack.innerHTML = admTreeStackHtml();
+    stack.classList.add('entering');
+    admSyncGlobalActions();
+  };
+  if (!wasOpen || !stack.children.length || admReducedMotion()) { commit(); return; }
+  stack.classList.remove('entering');
+  for (const el of stack.children) if (el !== picked) el.classList.add('leaving');
+  if (picked) {
+    // offset 系列不受进行中的 transform 影响，连点时落点仍准确
+    const from = stack.offsetTop + picked.offsetTop + picked.offsetHeight / 2;
+    picked.style.setProperty('--drop', (base.offsetTop + base.offsetHeight / 2 - from) + 'px');
+    picked.classList.add('picked');
+    menu.classList.add('is-dropping');
+  }
+  setTimeout(commit, picked ? 240 : 150);
+}
+function admTreeOpen() {
+  toggleAdmAppear(false);
+  ADM_TREE.open = true;
+  ADM_TREE.ops = false;
+  ADM_TREE.menuPath = admTreeHomePath();
+  admTreeIdleReset();
+  admTreeRender(null);
+}
+function admTreeCollapse() {
+  if (!ADM_TREE.open) return;
+  const stack = admTreeEl('admTreeStack');
+  const gen = ++ADM_TREE.gen;
+  ADM_TREE.open = false;
+  ADM_TREE.ops = false;
+  admTreeSyncAria();
+  admTreeEl('admTreeMenu').classList.remove('is-open', 'is-dropping');
+  admTreeEl('admTreeBaseBtn').innerHTML = admTreeBaseHtml();
+  stack.classList.remove('entering');
+  if (admReducedMotion()) {
+    stack.innerHTML = '';
   } else {
-    ADM_DOCK.mode = 'tabs';
-    ADM_DOCK.group = admGroupOf(ADM_DOCK.tab);
+    for (const el of stack.children) el.classList.add('leaving');
+    setTimeout(() => { if (gen === ADM_TREE.gen) stack.innerHTML = ''; }, 170);
   }
-  admDockRender(true);
+  admTreeIdleReset();
 }
-function admDockPickGroup(gid, ev) {
-  const g = ADM_GROUPS.find(x => x.id === gid);
-  if (!g) return;
-  admDockRipple(ev);
-  ADM_DOCK.mode = 'tabs';
-  ADM_DOCK.group = gid;
-  if (admGroupOf(ADM_DOCK.tab) !== gid) {
-    const target = admLastTabInGroup.get(gid) || g.tabs[0];
-    ADM_DOCK.quiet = true;
-    try { showTab(target, document.getElementById('nav-' + target)); } finally { ADM_DOCK.quiet = false; }
-    try { window.scrollTo({ top: 0, behavior: 'smooth' }); } catch (e) { window.scrollTo(0, 0); }
-  }
-  admDockRender(true);
-}
-function syncAdmMobNav(name) {
-  const t = document.getElementById('admMobTitle');
-  if (t) t.textContent = ADM_TAB_TITLES[name] || '管理控制台';
-  const gid = admGroupOf(name);
-  ADM_DOCK.tab = name;
-  admLastTabInGroup.set(gid, name);
-  if (ADM_DOCK.quiet) return;
-  if (ADM_DOCK.mode === 'tabs') {
-    ADM_DOCK.group = gid;
-    if (ADM_DOCK.shownMode === 'tabs' && ADM_DOCK.shownGroup === gid) {
-      document.querySelectorAll('#admDockSlots [data-mtab]').forEach(b => {
-        const on = b.dataset.mtab === name;
-        b.classList.toggle('active', on);
-        b.setAttribute('aria-current', on ? 'page' : 'false');
-      });
-    } else {
-      admDockRender(false);
-    }
-  } else {
-    document.querySelectorAll('#admDockSlots .adm-dock-item.group').forEach((b, i) => b.classList.toggle('active', ADM_GROUPS[i] && ADM_GROUPS[i].id === gid));
-  }
+/* 收起后闲置 4.5 秒贴边半隐；弹窗或外观面板打开期间不进入，关闭时由调用方重新计时 */
+function admTreeIdleReset() {
+  const menu = admTreeEl('admTreeMenu');
+  if (!menu) return;
+  clearTimeout(ADM_TREE.idleTimer);
+  menu.classList.remove('is-peeking');
+  if (ADM_TREE.open) return;
+  ADM_TREE.idleTimer = setTimeout(() => {
+    const pop = admTreeEl('admAppearPop');
+    if (ADM_TREE.open || document.querySelector('.modal-bg.open') || (pop && !pop.classList.contains('hidden'))) return;
+    menu.classList.add('is-peeking');
+  }, ADM_TREE_IDLE_MS);
 }
 function admMobGo(name) {
   showTab(name, document.getElementById('nav-' + name));
-  if (ADM_DOCK.mode === 'groups') { ADM_DOCK.mode = 'tabs'; ADM_DOCK.group = admGroupOf(ADM_DOCK.tab); admDockRender(true); }
-  admSyncMobGlobalBar();
   try { window.scrollTo({ top: 0, behavior: 'smooth' }); } catch (e) { window.scrollTo(0, 0); }
+}
+async function admTreeOpenPortal(btn) {
+  if (ADM_TREE.bridging) return;
+  ADM_TREE.bridging = true;
+  btn.classList.add('is-busy');
+  btn.setAttribute('aria-busy', 'true');
+  try {
+    const r = await api('/__zy/admin/portal-bridge', { method: 'POST' });
+    if (!r || !/^(\/|https?:\/\/)/.test(String(r.bridge_url || ''))) throw new Error('门户地址无效，请稍后重试');
+    admTreeCollapse();
+    window.location.href = r.bridge_url;
+  } catch (e) {
+    const unbound = e.status === 400 || /绑定/.test(e.message || '');
+    toast(e.message || '请先在「个人」页面绑定管理员 Discord 账号');
+    admTreeCollapse();
+    if (unbound) showTab('admin-security');
+  } finally {
+    ADM_TREE.bridging = false;
+    btn.classList.remove('is-busy');
+    btn.removeAttribute('aria-busy');
+  }
+}
+function admTreeRunOp(op, btn) {
+  if (op === 'ops') {
+    ADM_TREE.ops = true;
+    admTreeRender(btn);
+  } else if (op === 'back') {
+    if (ADM_TREE.menuPath.length <= admTreeMinDepth()) return;
+    ADM_TREE.menuPath = ADM_TREE.menuPath.slice(0, -1);
+    ADM_TREE.ops = false;
+    admTreeRender(null);
+  } else {
+    admTreeCollapse();
+    if (op === 'save') admGlobalSave();
+    else admGlobalRefresh();
+  }
+}
+function admTreeOnStackClick(e) {
+  const btn = e.target.closest('.adm-tree-item');
+  if (!btn || btn.disabled || !ADM_TREE.open || btn.matches('.leaving, .picked')) return;
+  if (btn.dataset.treeOp) { admTreeRunOp(btn.dataset.treeOp, btn); return; }
+  const node = admTreeKids(admTreeNodeAt(ADM_TREE.menuPath)).find(n => n.id === btn.dataset.treeNode);
+  if (!node) return;
+  if (node.action === 'portal-bridge') {
+    admTreeOpenPortal(btn);
+  } else if (node.children) {
+    // 父级节点只展开下一层，绝不切换业务页
+    ADM_TREE.menuPath = [...ADM_TREE.menuPath, node.id];
+    admTreeRender(btn);
+  } else if (node.tab) {
+    admTreeCollapse();
+    admMobGo(node.tab);
+  }
+}
+function admTreeOnBaseClick() {
+  if (!ADM_TREE.open) { admTreeOpen(); return; }
+  if (!ADM_TREE.ops) { admTreeCollapse(); return; }
+  ADM_TREE.ops = false;
+  admTreeRender(null);
+}
+function admTreeOnArrow(e) {
+  if (!ADM_TREE.open || (e.key !== 'ArrowUp' && e.key !== 'ArrowDown')) return;
+  const stops = [...document.querySelectorAll('#admTreeStack .adm-tree-item:not(:disabled)'), admTreeEl('admTreeBaseBtn')];
+  const at = stops.indexOf(document.activeElement);
+  e.preventDefault();
+  stops[(at + (e.key === 'ArrowUp' ? -1 : 1) + stops.length) % stops.length].focus({ preventScroll: true });
 }
 function toggleAdmAppear(force) {
   const pop = document.getElementById('admAppearPop');
   const btn = document.getElementById('admAppearBtn');
   if (!pop || !btn) return;
-  const open = typeof force === 'boolean' ? force : pop.classList.contains('hidden');
+  const wasOpen = !pop.classList.contains('hidden');
+  const open = typeof force === 'boolean' ? force : !wasOpen;
   pop.classList.toggle('hidden', !open);
   btn.classList.toggle('active', open);
   btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  if (wasOpen && !open) admTreeIdleReset();
 }
-document.addEventListener('click', e => {
-  const wrap = document.getElementById('admAppearWrap');
-  if (wrap && e.target && !wrap.contains(e.target)) toggleAdmAppear(false);
-});
-document.addEventListener('keydown', e => {
-  if (e.key !== 'Escape') return;
-  toggleAdmAppear(false);
-  if (ADM_DOCK.mode === 'groups') { ADM_DOCK.mode = 'tabs'; ADM_DOCK.group = admGroupOf(ADM_DOCK.tab); admDockRender(true); }
-});
-admLastTabInGroup.set('core', 'accounts');
-admDockRender(false);
+/* 点击重绘会让 e.target 脱离文档，统一用 composedPath 判断是否点在组件外 */
+function admDismissOutside(e) {
+  const path = e.composedPath();
+  if (!path.includes(document.getElementById('admAppearWrap'))) toggleAdmAppear(false);
+  if (!path.includes(document.getElementById('admTreeMenu'))) admTreeCollapse();
+}
+document.addEventListener('pointerdown', admDismissOutside);
+document.addEventListener('click', admDismissOutside);
+(function initAdmTree() {
+  const menu = admTreeEl('admTreeMenu');
+  if (!menu) return;
+  admTreeEl('admTreeBaseBtn').innerHTML = admTreeBaseHtml();
+  admTreeEl('admTreeBaseBtn').addEventListener('click', admTreeOnBaseClick);
+  admTreeEl('admTreeStack').addEventListener('click', admTreeOnStackClick);
+  menu.addEventListener('keydown', admTreeOnArrow);
+  admTreeIdleReset();
+})();
 admSyncGlobalActions('accounts');
-if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => { admSyncGlobalActions(); admSyncMobGlobalBar(); });
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => admSyncGlobalActions());
 
 /* ---------- Dual-active peer cluster ---------- */
 function peerAgo(ts) {
@@ -586,7 +726,11 @@ function renderPeerCluster(ps, remote) {
     if (ps.failover_active) { health = '容灾接管中'; cls = 'b-warn'; dotCls = 'warn'; }
   }
   if (badge) { badge.className = 'badge ' + cls; badge.textContent = health; }
-  if (dot) { dot.className = 'adm-peer-dot' + (dotCls ? ' ' + dotCls : ''); dot.title = '主备集群：' + health; }
+  if (dot) {
+    const alerting = dotCls === 'warn' || dotCls === 'err';
+    dot.className = 'adm-peer-dot ' + (alerting ? dotCls : 'hidden');
+    dot.title = '主备集群：' + health;
+  }
   if (!body) return;
   const roleTxt = /^(primary|main|master)$/i.test(String(ps.role || '')) ? '主节点' : (ps.role ? '姊妹节点' : '单机');
   const peerId = ps.last_peer_node_id || ps.peer_url || '--';

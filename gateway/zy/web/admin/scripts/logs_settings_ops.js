@@ -1,4 +1,4 @@
-/* ==================== 4. 站点设置：标语 + 闭站 + 图文情绪公告编辑器 ==================== */
+/* ==================== 4. 站点设置：闭站 + 图文情绪公告编辑器 ==================== */
 const DEFAULT_MAINT_MSG = '雲猫小锅饭当前处于技术性闭站维护与号池调优中，期间暂停摇号与社区调用（已中签未用额度自动豁免违规审计），整备完成后重新开锅！';
 /* site_announcement 已由图文公告编辑器接管；循环只读取页面上存在的元素 */
 const SETTINGS_KEYS = [
@@ -87,7 +87,6 @@ function readGateRules() {
 
 const ANN_MAX_ITEMS = 12;
 const ANN_MAX_TEXT = 500;
-const ANN_MAX_TAGLINE = 120;
 const ANN_MAX_WEBP_BYTES = 65536;
 const ANN_WEBP_PREFIX = 'data:image/webp;base64,';
 const ANN_IMG_EDGES = [360, 260, 180];
@@ -217,9 +216,6 @@ function annRenderKeepFocus() {
   try { ta.setSelectionRange(sel[0], sel[1]); } catch (e) {}
 }
 async function annPersistOnce(toastMsg) {
-  const tag = document.getElementById('set_site_tagline');
-  const site_tagline = String((tag && tag.value) || '').trim();
-  if (site_tagline.length > ANN_MAX_TAGLINE) { toast(`标语最多 ${ANN_MAX_TAGLINE} 字，公告未自动保存`); return false; }
   /* 纯空草稿仅保留在本地，不提交、不阻断其他公告（尤其是刚选好的配图）落库 */
   const valid = [];
   for (let i = 0; i < ANN_ITEMS.length; i++) {
@@ -235,7 +231,7 @@ async function annPersistOnce(toastMsg) {
   try {
     const r = await api('/__zy/admin/announcements', {
       method: 'PUT', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ site_tagline, announcements: valid.map(v => v.data) })
+      body: JSON.stringify({ announcements: valid.map(v => v.data) })
     });
     if (r && r.ok === false) throw new Error(r.error || r.message || '服务器拒绝保存');
     const saved = Array.isArray(r && r.announcements) ? r.announcements : null;
@@ -246,7 +242,6 @@ async function annPersistOnce(toastMsg) {
       if (fresh) Object.assign(v.src, sv);
       else if (!v.src.id && sv.id) v.src.id = sv.id;
     });
-    if (fresh && tag && document.activeElement !== tag) tag.value = r && typeof r.site_tagline === 'string' ? r.site_tagline : site_tagline;
     ANN_LEGACY_SEEDED = false;
     annRenderKeepFocus();
     if (toastMsg && !ANN_PERSIST.pending) toast(toastMsg);
@@ -376,7 +371,7 @@ function pickAnnImage(idx) {
     if (!it) return;
     it.text = String(t.value || '').slice(0, ANN_MAX_TEXT);
     /* 失焦提交：清空已落库公告的文字也需同步（纯空项由 persist 过滤，不提交） */
-    persistAnnouncementsNow('公告与标语已自动保存');
+    persistAnnouncementsNow('公告已自动保存');
   });
   box.addEventListener('click', e => {
     const b = e.target && e.target.closest ? e.target.closest('[data-ann-act]') : null;
@@ -407,11 +402,6 @@ function pickAnnImage(idx) {
     renderAnnouncementsEditor();
     persistAnnouncementsNow('公告已自动保存');
   });
-})();
-(function bindTaglineAutoSave() {
-  const tag = document.getElementById('set_site_tagline');
-  if (!tag) return;
-  tag.addEventListener('change', () => { persistAnnouncementsNow('公告与标语已自动保存'); });
 })();
 function syncMaintSwitchUi() {
   const inp = document.getElementById('set_site_maintenance_closed');
@@ -451,8 +441,6 @@ async function loadSettingsTab() {
     }
     const msgEl = document.getElementById('set_site_maintenance_message');
     if (msgEl && !String(msgEl.value || '').trim()) msgEl.value = DEFAULT_MAINT_MSG;
-    const tag = document.getElementById('set_site_tagline');
-    if (tag) tag.value = String((a && a.site_tagline != null ? a.site_tagline : s.site_tagline) || '');
     ANN_ITEMS = (Array.isArray(a && a.announcements) ? a.announcements : []).slice(0, ANN_MAX_ITEMS).map(annNormItem);
     /* 旧版单条文本公告：编辑器为空时导入为第 1 条，保存后迁移为图文公告 */
     const legacy = String(s.site_announcement || '').trim();
@@ -486,7 +474,7 @@ async function saveSettings() {
   const secEl = document.getElementById('set_discord_client_secret');
   const sec = secEl ? secEl.value.trim() : '';
   if (sec) payload.discord_client_secret = sec;
-  /* 先经单飞队列落公告（含标语，校验与空草稿过滤规则与自动保存完全一致），成功后再写常规设置 */
+  /* 先经单飞队列落公告（校验与空草稿过滤规则与自动保存完全一致），成功后再写常规设置 */
   const annOk = await persistAnnouncementsNow('');
   if (!annOk) return;
   try {
