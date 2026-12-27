@@ -2,18 +2,17 @@
 
 Follows Ponytail full-mode discipline:
 - Zero external CSS/JS frameworks, external images, or build steps.
-- Hand-crafted scalable inline Black Cat identity matching the fixed reference avatar:
-  1) `BRAND_CAT_HTML` & `FAVICON_LINK_HTML`: background-removed cutout of the fixed reference avatar
-     (deadpan tall-eared black cat), embedded as PNG data URI from `brand_assets.py`.
+- One inline Black Cat identity: the tilted big-eyed black cat cutout `EMPTY_CAT_PNG`
+  (204x178 transparent PNG data URI from `brand_assets.py`), reused everywhere:
+  1) `BRAND_CAT_HTML` & `FAVICON_LINK_HTML`: brand mark (via `.cat-img` CSS) and browser tab icon.
   2) `GUARD_CAT_SVG`: Same cutout at larger size guarding `/login`.
-  3) `SLEEPY_CAT_SVG`: (name kept for compatibility) background-removed big-eyed black cat cutout
-     (`EMPTY_CAT_PNG`, 204x178 transparent PNG) rendered as an <img> for empty states.
+  3) `SLEEPY_CAT_SVG`: (name kept for compatibility) same cutout rendered as an <img> for empty states.
 - Native CSS `color-scheme` + `[data-theme-mode]` strictly supporting 2 modes: `light` (浅色) and `dark` (深色).
 """
 
 from __future__ import annotations
 
-from .brand_assets import CAT_PNG_128, CAT_PNG_256, EMPTY_CAT_PNG
+from .brand_assets import EMPTY_CAT_PNG
 
 THEME_BOOT_SCRIPT = """<script>
 (function(){
@@ -30,16 +29,16 @@ THEME_BOOT_SCRIPT = """<script>
 })();
 </script>"""
 
-# Browser tab favicon: the reference cat cutout itself.
-FAVICON_LINK_HTML = f'<link rel="icon" type="image/png" href="{CAT_PNG_128}" />'
+# Browser tab favicon: the big-eyed black cat cutout itself.
+FAVICON_LINK_HTML = f'<link rel="icon" type="image/png" href="{EMPTY_CAT_PNG}" />'
 
-# Primary Brand Mascot Mark: background-removed reference cat (image set once via `.cat-img` CSS).
+# Primary Brand Mascot Mark: big-eyed black cat cutout (image set once via `.cat-img` CSS).
 BRAND_CAT_HTML = """<span class="brand-cat" aria-hidden="true"><span class="cat-img cat-mark-img"></span></span>"""
 
 # Guard Black Cat for /login: same cutout, larger.
 GUARD_CAT_SVG = """<span class="cat-img guard-cat-img" aria-hidden="true"></span>"""
 
-# Sleepy Loaf Black Cat + Butterfly for Empty States (same tall-eared black cat taking a nap)
+# Empty States: same big-eyed black cat cutout as an <img>.
 SLEEPY_CAT_SVG = f'<img src="{EMPTY_CAT_PNG}" alt="" class="empty-cat-img" aria-hidden="true" decoding="async" />'
 
 THEME_SHARED_CSS = """
@@ -302,14 +301,15 @@ THEME_SHARED_CSS = """
     width: 38px; height: 38px; border-radius: 12px;
     background: linear-gradient(145deg, var(--primary-soft), var(--surface-high));
     border: 1px solid var(--primary-border);
-    display: inline-flex; align-items: flex-end; justify-content: center;
+    display: inline-flex; align-items: center; justify-content: center;
     flex-shrink: 0; overflow: hidden; position: relative;
     transition: transform .18s cubic-bezier(.34,1.56,.64,1);
   }
   .brand-cat:hover { transform: translateY(-1px) scale(1.04); }
-  .cat-img { display: block; background: __CAT_IMG_URL__ center bottom / contain no-repeat; }
+  .cat-img { display: block; background: __CAT_IMG_URL__ center center / contain no-repeat; }
   .cat-mark-img { width: 88%; height: 88%; }
   .guard-cat-img { width: 62px; height: 62px; }
+  .boot-cat-img, .gate-cat-img { align-self: center; }
   .cat-ear-fill {
     fill: #060708;
     stroke: #f7fbfa;
@@ -615,7 +615,7 @@ THEME_SHARED_CSS = """
     border-color: var(--glass-border);
     box-shadow: inset 0 1.5px 0.5px var(--glass-rim), inset 0 -1px 0 var(--liquid-edge-bottom), inset 1px 0 0 var(--liquid-edge-top), var(--shadow-glass);
   }
-""".replace("__CAT_IMG_URL__", f'url("{CAT_PNG_256}")')
+""".replace("__CAT_IMG_URL__", f'url("{EMPTY_CAT_PNG}")')
 
 THEME_SWITCHER_HTML = """<div class="theme-seg" role="group" aria-label="主题选择">
   <button type="button" data-theme-set="light" title="浅色模式">
@@ -741,7 +741,7 @@ __THEME_SHARED_CSS__
     width: 72px; height: 72px; border-radius: 20px;
     background: linear-gradient(150deg, var(--primary-soft), var(--surface-high));
     border: 1px solid var(--primary-border);
-    display: inline-flex; align-items: flex-end; justify-content: center; overflow: hidden;
+    display: inline-flex; align-items: center; justify-content: center; overflow: hidden;
   }
   h1 { font-size: 1.28rem; font-weight: 700; margin: 2px 0 0; letter-spacing: -0.01em; }
   .sub { font-size: 0.83rem; color: var(--muted); text-align: center; margin: 0; line-height: 1.5; }

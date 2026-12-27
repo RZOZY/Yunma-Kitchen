@@ -272,17 +272,12 @@ async function loadMonitorTab(silent = false) {
     if (!silent || !VPS_HIST.loadedAt || Date.now() - VPS_HIST.loadedAt > 60000) loadVpsHistory();
     else renderVpsHistory();
     const v = d.vps || {};
-    const s = d.summary || {};
     const kpis = document.getElementById('vpsKpis');
     if (kpis) kpis.innerHTML = `
       <div class="kpi surface"><div class="lbl">CPU 负载</div><div class="val">${vmNum(v.cpu_percent)}%</div><div class="kpi-sub">${v.is_container_quota ? `配额 ${vmNum(v.cpu_quota_percent)}% (${vmNum(v.cpu_cores)} 核)` : `${vmNum(v.cpu_cores)} 核心`}</div></div>
       <div class="kpi surface"><div class="lbl">内存占用</div><div class="val">${vmNum(v.mem_used_mb)} MB</div><div class="kpi-sub">总计 ${vmNum(v.mem_total_mb)} MB</div></div>
       <div class="kpi surface"><div class="lbl">磁盘占用</div><div class="val">${vmNum(v.disk_used_gb)} GB</div><div class="kpi-sub">总计 ${vmNum(v.disk_total_gb)} GB</div></div>
       <div class="kpi surface"><div class="lbl">实时网速 (↓ / ↑)</div><div class="val">${vmNum(v.net_rx_kbps)} / ${vmNum(v.net_tx_kbps)}</div><div class="kpi-sub">KB/s</div></div>
-      <div class="kpi surface"><div class="lbl">社区成员</div><div class="val">${vmNum(s.discord_users_total)}</div><div class="kpi-sub">已验证身份</div></div>
-      <div class="kpi surface"><div class="lbl">活跃密钥</div><div class="val">${vmNum(s.keys_active)} / ${vmNum(s.keys_total)}</div><div class="kpi-sub">启用 / 总数</div></div>
-      <div class="kpi surface"><div class="lbl">今日成功</div><div class="val" style="color:var(--primary-ink);">${vmNum(s.today_success)}</div><div class="kpi-sub">北京时间 ${escAttr(s.bjt_date || fmtBjtDate())}</div></div>
-      <div class="kpi surface"><div class="lbl">今日异常</div><div class="val">${vmNum(s.today_errors)}</div><div class="kpi-sub">非 200 响应</div></div>
     `;
   } catch (e) { if (!silent) toast(e.message); }
 }

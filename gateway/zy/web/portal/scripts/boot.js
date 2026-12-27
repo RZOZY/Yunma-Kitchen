@@ -28,12 +28,6 @@ function renderStatus(stRes) {
   if (pMaintBox) pMaintBox.classList.toggle('hidden', !maintClosed);
   if (pMaintMsg) pMaintMsg.textContent = maintMsg;
   if (STATE.lottery) { try { renderLotteryApplyBox(); } catch {} }
-  const tagEl = document.getElementById('siteTagline');
-  if (tagEl) {
-    const tagline = String(stRes.site_tagline || '').trim();
-    tagEl.textContent = tagline;
-    tagEl.classList.toggle('hidden', !tagline);
-  }
   renderAnnouncementCard(document.getElementById('announcementBox'), stRes.active_announcement);
   if (stRes.public_base_url) STATE.baseOrigin = stRes.public_base_url.replace(/\/+$/, '');
   document.getElementById('oaiBaseUrl').textContent = `${STATE.baseOrigin}/v1`;

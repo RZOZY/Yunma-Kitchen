@@ -24,7 +24,16 @@ for _p in (_REPO_ROOT, _GATEWAY_DIR, _AISTUDIO_SRC):
 from aistudio_api.application import moon_upstream  # noqa: E402
 from gateway.zy.tests.matrix_samples import sample_capacity
 from gateway import gateway as gw  # noqa: E402
-from gateway.zy import admin_zy_ui, backup_mgr, db as zy_db, discord_auth, mihomo_mgr, portal_ui, ui_theme  # noqa: E402
+from gateway.zy import (  # noqa: E402
+    admin_zy_ui,
+    backup_mgr,
+    brand_assets,
+    db as zy_db,
+    discord_auth,
+    mihomo_mgr,
+    portal_ui,
+    ui_theme,
+)
 
 
 class _CaptureHeadersUpstream:
@@ -306,7 +315,7 @@ def test_prism_ui_design_tokens_zero_emoji_and_admin_no_header_overlap() -> None
     nav_main = sidebar_html.split('<div class="nav-main">', 1)[1].split("</div>", 1)[0]
     assert re.findall(r"<span>([^<]+)</span>", nav_main) == expected_nav_order
 
-    # 5. Streamlined FlClash 服务状态 (dashboard only), dual-VPS 7d history, batch user action bar, mobile 2-char ripple dock, & Portal 6-color accent
+    # 5. FlClash dashboard, dual-VPS history, batch user actions, and Portal 6-color accent
     assert 'data-ppage="records"' in portal_ui.PORTAL_HTML
     assert "/api/portal/records" in portal_ui.PORTAL_HTML
     assert "accent-dot" in portal_ui.PORTAL_HTML
@@ -315,16 +324,17 @@ def test_prism_ui_design_tokens_zero_emoji_and_admin_no_header_overlap() -> None
     assert "/__zy/admin/mihomo/services/probe" in admin_zy_ui.ADMIN_ZY_HTML
     assert "/__zy/admin/vps/history" in admin_zy_ui.ADMIN_ZY_HTML
     assert "/__zy/admin/discord-users/batch" in admin_zy_ui.ADMIN_ZY_HTML
-    assert "dock-ripple" in admin_zy_ui.ADMIN_ZY_HTML
-    for grp_name in ("核心", "网络", "风控", "系统"):
-        assert grp_name in admin_zy_ui.ADMIN_ZY_HTML
     assert '<select id="lot_enabled">' not in admin_zy_ui.ADMIN_ZY_HTML
     assert "/__zy/admin/lottery/windows/" in admin_zy_ui.ADMIN_ZY_HTML
 
-    # 6. Cat PNG cutout, three-bar mobile icon, no AAS_CFG, Beijing time, and concise headings
+    # 6. Shared cat PNG, retired UI elements, no AAS_CFG, Beijing time, and concise headings
+    assert brand_assets.EMPTY_CAT_PNG in ui_theme.FAVICON_LINK_HTML
+    assert brand_assets.EMPTY_CAT_PNG in css
+    for removed in ("taglineSettingCard", "set_site_tagline", "siteTagline", "adm-mob-top"):
+        assert removed not in admin_zy_ui.ADMIN_ZY_HTML
+        assert removed not in portal_ui.PORTAL_HTML
     assert "<img " in ui_theme.SLEEPY_CAT_SVG and "data:image/png;base64," in ui_theme.SLEEPY_CAT_SVG
     assert "<svg" not in ui_theme.SLEEPY_CAT_SVG
-    assert 'd="M4 6h16M4 12h16M4 18h16"' in admin_zy_ui.ADMIN_ZY_HTML
     assert "AAS_CFG" not in admin_zy_ui.ADMIN_ZY_HTML
     assert "太平洋" not in portal_ui.PORTAL_HTML and "太平洋" not in admin_zy_ui.ADMIN_ZY_HTML
     assert "北京时间" in portal_ui.PORTAL_HTML
@@ -357,6 +367,42 @@ def test_prism_ui_design_tokens_zero_emoji_and_admin_no_header_overlap() -> None
     assert "-EncodedCommand" not in bat
     assert "::B64:" in bat
     assert max(len(line) for line in bat.splitlines()) <= 200
+
+
+def test_admin_mobile_tree_menu() -> None:
+    html = admin_zy_ui.ADMIN_ZY_HTML
+    for element_id in ("admTreeMenu", "admTreeBaseBtn", "admTreeStack"):
+        assert html.count(f'id="{element_id}"') == 1
+    assert "scaleX(-1)" in html
+    assert "is-peeking" in html
+    # The desktop toggle also uses this path. Check the mobile actions icon specifically.
+    assert 'd="M4 6h16M4 12h16M4 18h16"' in html.split("const ADM_TREE_ICONS", 1)[1].split("};", 1)[0]
+
+    schema = re.search(r"\bADM_TREE_SCHEMA\s*=\s*\[(.*?)\]\s*;", html, re.DOTALL)
+    assert schema, "Missing ADM_TREE_SCHEMA"
+    # Labels such as 用户 appear at multiple levels, so check each node type separately.
+    nodes = re.findall(r"id:\s*'(term|grp|leaf)-[^']+'[^{}]*?label:\s*'([^']+)'", schema[1])
+    for kind, expected in (
+        ("term", ("用户", "贡献", "管理")),
+        ("grp", ("核心", "网络", "记录", "站点", "个人")),
+        ("leaf", ("号池", "配额", "FLC", "VPS", "日志", "审计")),
+    ):
+        labels = {label for prefix, label in nodes if prefix == kind}
+        assert set(expected) <= labels, f"Missing {kind} labels: {set(expected) - labels}"
+
+
+def test_admin_vps_kpis_only_show_hardware() -> None:
+    script = (_GATEWAY_DIR / "zy/web/admin/scripts/vps_monitor.js").read_text(encoding="utf-8")
+    monitor = re.search(r"function loadMonitorTab\b(.*?)^}", script, re.MULTILINE | re.DOTALL)
+    assert monitor, "Missing loadMonitorTab"
+    kpis = re.search(r"getElementById\('vpsKpis'\).*?kpis\.innerHTML\s*=\s*`(.*?)`;", monitor[1], re.DOTALL)
+    assert kpis, "Missing #vpsKpis rendering in loadMonitorTab"
+    for removed in ("社区成员", "活跃密钥", "今日成功", "今日异常"):
+        assert removed not in kpis[1]
+    assert kpis[1].count('class="kpi surface"') == 4
+    assert re.findall(r'<div class="lbl">([^<]+)</div>', kpis[1]) == [
+        "CPU 负载", "内存占用", "磁盘占用", "实时网速 (↓ / ↑)",
+    ]
 
 
 def test_public_non_commercial_terms_and_privacy_endpoints(tmp_path: Path) -> None:
