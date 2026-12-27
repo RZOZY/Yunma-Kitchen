@@ -6,6 +6,7 @@ from typing import Any
 
 from .. import db
 from . import users_keys as _users
+from .layout_prefs import layout_subject, next_version, save_subject
 
 
 class UsersIdentityMixin:
@@ -152,11 +153,21 @@ class UsersIdentityMixin:
                     # Peer tombstones include the deletion instant. A replacement must sort after it.
                     now = db.math.nextafter(now, db.math.inf)
                     existing_user = None
+                purge = conn.execute("""SELECT deleted_at FROM peer_tombstones
+                    WHERE entity_type='member_purge' AND entity_key=?""", (did,)).fetchone()
+                if purge:
+                    now = max(now, db.math.nextafter(purge[0], db.math.inf))
+                subject = layout_subject(conn, "user:" + did, "portal") or {}
+                reopen = subject.get("purged") or (not subject and purge is not None)
+                if reopen and activate_lease:
+                    save_subject(conn, "user:" + did, "portal", next_version(subject.get("subject_gen", 1)),
+                                 0, 0, self.peer.config.node_id,
+                                 max(now, subject.get("updated_at", 0) + 1e-6, purge[0] + 1e-6 if purge else now))
                 if existing_user is None:
                     if not activate_lease:
                         raise ValueError("请重新登录。")
                     # A deleted account's signed cookies must never match its next session.
-                    session_ver = db.secrets.randbits(52) + 2 if standing else 1
+                    session_ver = db.secrets.randbelow(2**52 - 2) + 2 if standing or purge or reopen else 1
                     tier_id = resolved_tier_id or "default"
                     act_at = now if activate_lease else 0.0
                     act_until = (now + _users.WEEK) if activate_lease else 0.0

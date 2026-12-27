@@ -144,6 +144,32 @@ class SchemaMixin:
                         detail TEXT NOT NULL DEFAULT '',
                         created_at REAL NOT NULL DEFAULT 0
                     );
+                    CREATE TABLE IF NOT EXISTS ui_layout_subjects (
+                        subject_key TEXT NOT NULL, surface TEXT NOT NULL,
+                        subject_gen INTEGER NOT NULL DEFAULT 1, purged INTEGER NOT NULL DEFAULT 0,
+                        reset_epoch INTEGER NOT NULL DEFAULT 0,
+                        origin_node TEXT NOT NULL DEFAULT '', updated_at REAL NOT NULL DEFAULT 0,
+                        PRIMARY KEY (subject_key, surface),
+                        CHECK (surface IN ('portal', 'admin')),
+                        CHECK ((surface = 'admin' AND subject_key = 'admin:global' AND purged = 0)
+                            OR (surface = 'portal' AND subject_key GLOB 'user:[0-9]*')),
+                        CHECK (subject_gen >= 1 AND purged IN (0, 1) AND reset_epoch >= 0)
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_ui_layout_subjects_updated ON ui_layout_subjects(updated_at);
+                    CREATE TABLE IF NOT EXISTS ui_layout_prefs (
+                        subject_key TEXT NOT NULL, surface TEXT NOT NULL,
+                        page_id TEXT NOT NULL, panel_id TEXT NOT NULL,
+                        subject_gen INTEGER NOT NULL DEFAULT 1, reset_epoch INTEGER NOT NULL DEFAULT 0,
+                        pin_mode INTEGER NOT NULL DEFAULT -1, revision INTEGER NOT NULL DEFAULT 1,
+                        origin_node TEXT NOT NULL DEFAULT '', updated_at REAL NOT NULL DEFAULT 0,
+                        PRIMARY KEY (subject_key, surface, page_id, panel_id),
+                        CHECK (surface IN ('portal', 'admin')),
+                        CHECK ((surface = 'admin' AND subject_key = 'admin:global')
+                            OR (surface = 'portal' AND subject_key GLOB 'user:[0-9]*')),
+                        CHECK (pin_mode IN (-1, 0, 1)),
+                        CHECK (subject_gen >= 1 AND reset_epoch >= 0 AND revision >= 1)
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_ui_layout_prefs_updated ON ui_layout_prefs(updated_at);
                     CREATE TABLE IF NOT EXISTS peer_tombstones (
                         entity_type TEXT NOT NULL, entity_key TEXT NOT NULL,
                         deleted_at REAL NOT NULL, origin_node TEXT NOT NULL DEFAULT '',

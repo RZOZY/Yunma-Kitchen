@@ -5,6 +5,7 @@ import sqlite3
 from typing import Any
 
 from .. import db
+from ..identity import member_token
 from ..ua_security import UAVerdict
 from . import users_keys as _users
 
@@ -123,6 +124,7 @@ class UsersApiKeysMixin:
             u = dict(row)
             did = u["discord_id"]
             u.update(_users.identity(u, admin=True))
+            u["purge_ref"] = member_token(did)
             assigned = db._json_loads(u.pop("roles_json"), [])
             primary = self.resolve_primary_role(assigned, roles)
             if role_id and role_id not in map(str, assigned):

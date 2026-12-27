@@ -23,6 +23,7 @@ from urllib.parse import urlencode, urlsplit
 import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
+from ._db.layout_prefs import layout_subject, save_subject, valid_panel, valid_subject
 from .lease_rpc import LeaseRPC
 
 _NODE = re.compile(r"[a-zA-Z0-9_.-]{1,128}")
@@ -43,6 +44,13 @@ _TABLES = {
     "penalty_events": ("uid",),
     "penalty_appeals": ("uid",),
     "discord_pre_blacklist": ("entry_uid",),
+    "ui_layout_subjects": ("subject_key", "surface"),
+    "ui_layout_prefs": ("subject_key", "surface", "page_id", "panel_id"),
+}
+_PURGE_CLOCKS = {
+    "discord_users": ("created_at",), "api_keys": ("created_at",),
+    "user_standing_ledger": ("updated_at",), "penalty_events": ("created_at",),
+    "penalty_appeals": ("created_at", "resolved_at"),
 }
 _CLOCKS = {"user_standing_ledger": "updated_at", "lottery_windows": "MAX(created_at,settled_at)", "penalty_events": "created_at",
            "penalty_appeals": "MAX(created_at,resolved_at)",
@@ -177,6 +185,48 @@ def _where(keys):
 
 def _key(row, keys):
     return "|".join(str(row[k]) for k in keys)
+
+
+def _valid_layout_row(table, row):
+    surface, node, ts = row["surface"], row["origin_node"], row["updated_at"]
+    if (not valid_subject(row["subject_key"], surface)
+            or not isinstance(node, str) or (node and not _NODE.fullmatch(node))
+            or type(ts) not in (int, float) or not 0 <= ts < 2**53):
+        return False
+    for name, minimum in (("subject_gen", 1), ("reset_epoch", 0)):
+        if type(row[name]) is not int or not minimum <= row[name] < 2**53:
+            return False
+    if table == "ui_layout_subjects":
+        return (type(row["purged"]) is int and row["purged"] in (0, 1)
+                and (not row["purged"] or (surface == "portal" and row["reset_epoch"] == 0)))
+    rev = row["revision"]
+    return (type(rev) is int and 1 <= rev < 2**53
+            and (rev != 1 or (row["subject_gen"] == 1 and row["reset_epoch"] == 0))
+            and valid_panel(surface, row, seed=rev == 1))
+
+
+def _subject_rank(row):
+    return (row["subject_gen"], row["purged"], 0 if row["purged"] else row["reset_epoch"],
+            row["updated_at"], row["origin_node"])
+
+
+def _layout_rank(row):
+    # Imports sort by earliest time. Explicit writes always outrank imports.
+    stamp = -row["updated_at"] if row["revision"] == 1 else row["updated_at"]
+    return (row["subject_gen"], row["reset_epoch"], row["revision"], stamp, row["origin_node"], row["pin_mode"])
+
+
+def _accept_layout_version(conn, row):
+    key, surface = row["subject_key"], row["surface"]
+    subject = layout_subject(conn, key, surface) or {}
+    barrier = subject.get("subject_gen", 1), subject.get("reset_epoch", 0)
+    version = row["subject_gen"], row["reset_epoch"]
+    if version < barrier or (subject.get("purged") and version[0] <= barrier[0]):
+        return False
+    if version > barrier:
+        # A delta can carry a panel without the subject that advanced its barrier.
+        save_subject(conn, key, surface, version[0], 0, version[1], row["origin_node"], row["updated_at"])
+    return True
 
 
 def _grant_status_rank(status):
@@ -587,6 +637,14 @@ class PeerSync(LeaseRPC):
                     origin_node=excluded.origin_node WHERE deleted_at<excluded.deleted_at""",
                     (t["entity_type"], t["entity_key"], t["deleted_at"], t["origin_node"]))
             gone = {(t[0], t[1]): t[2] for t in conn.execute("SELECT * FROM peer_tombstones")}
+            if any(kind == "member_purge" for kind, _ in gone):
+                # A permanent tombstone must not cause a separate scan of each history table per member.
+                for table, clocks in _PURGE_CLOCKS.items():
+                    cutoff = " AND ".join(f"{table}.{field}<=deleted_at" for field in clocks)
+                    conn.execute(f"""DELETE FROM {table} WHERE EXISTS (SELECT 1 FROM peer_tombstones
+                        WHERE entity_type='member_purge' AND entity_key={table}.discord_id AND {cutoff})""")
+                self.store._release_purged_grants_locked(conn)
+            layout_targets = set()
             invalidated = {r[0] for r in conn.execute(
                 "SELECT discord_id FROM discord_pre_blacklist WHERE discord_id!=''")}
             conn.execute("""DELETE FROM discord_pre_blacklist WHERE entry_uid IN
@@ -608,8 +666,22 @@ class PeerSync(LeaseRPC):
                 table_cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
                 if "id" not in keys:
                     table_cols.discard("id")
-                for incoming in snapshot.get(table, []):
+                incoming_rows = snapshot.get(table, [])
+                layout = table in ("ui_layout_subjects", "ui_layout_prefs")
+                if layout and not isinstance(incoming_rows, (list, tuple)):
+                    continue
+                for incoming in incoming_rows:
+                    if layout:
+                        if isinstance(incoming, sqlite3.Row):
+                            incoming = dict(incoming)
+                        if (not isinstance(incoming, dict) or not table_cols.issubset(incoming)
+                                or not _valid_layout_row(table, incoming)):
+                            continue
                     row = {k: v for k, v in incoming.items() if k in table_cols}
+                    if table in _PURGE_CLOCKS:
+                        purge_ts = gone.get(("member_purge", row.get("discord_id")), -1)
+                        if max(row[field] for field in _PURGE_CLOCKS[table]) <= purge_ts:
+                            continue
                     if table == "quota_grants":
                         row.setdefault("expires_at", 0.0)
                     values = tuple(row[k] for k in keys)
@@ -630,16 +702,28 @@ class PeerSync(LeaseRPC):
                                 or ("api_key", row["key_id"]) in gone):
                             continue
                     if table in ("quota_grants", "lottery_applications"):
-                        deleted = gone.get(("discord_user", row["discord_id"]), -1)
+                        deleted = max(gone.get((kind, row["discord_id"]), -1)
+                                      for kind in ("discord_user", "member_purge"))
                         if table == "quota_grants" and row["status"] == "active" and row["created_at"] <= deleted:
                             continue
                         if table == "lottery_applications" and row["status"] == "pending" and row["updated_at"] <= deleted:
                             continue
                     if table == "system_settings" and values[0] in _LOCAL_SETTINGS:
                         continue
+                    if table == "ui_layout_prefs" and not _accept_layout_version(conn, row):
+                        continue
                     current = conn.execute(f"SELECT * FROM {table} WHERE {_where(keys)} ORDER BY rowid DESC LIMIT 1",
                                            values).fetchone()
-                    if table == "quota_grant_leases":
+                    if table == "ui_layout_subjects":
+                        if not current or _subject_rank(row) > _subject_rank(dict(current)):
+                            save_subject(conn, *values, row["subject_gen"], row["purged"], row["reset_epoch"],
+                                         row["origin_node"], row["updated_at"])
+                        continue
+                    if table == "ui_layout_prefs":
+                        if current and _layout_rank(row) <= _layout_rank(dict(current)):
+                            continue
+                        layout_targets.add(values[:2])
+                    elif table == "quota_grant_leases":
                         if row["state"] not in ("reserved", "committed", "released", "orphaned_locked"):
                             raise ValueError("Invalid peer lease state")
                         # Only reserved -> terminal is legal, regardless of clock skew.
@@ -744,6 +828,11 @@ class PeerSync(LeaseRPC):
                     else:
                         conn.execute(f"INSERT INTO {table} ({','.join(row)}) VALUES ({','.join('?' for _ in row)})",
                                      tuple(row.values()))
+            for target in layout_targets:
+                conn.execute("""DELETE FROM ui_layout_prefs WHERE rowid IN (
+                    SELECT rowid FROM ui_layout_prefs WHERE subject_key=? AND surface=?
+                    ORDER BY subject_gen DESC,reset_epoch DESC,updated_at DESC,revision DESC,page_id DESC,panel_id DESC
+                    LIMIT -1 OFFSET 128)""", target)
             conn.execute("""DELETE FROM lottery_applications AS a WHERE status NOT IN ('won','lost','disqualified')
                 AND EXISTS (SELECT 1 FROM peer_tombstones WHERE entity_type='lottery_app'
                     AND entity_key=a.pt_date||':'||a.window_idx||':'||a.discord_id AND deleted_at>=a.updated_at)

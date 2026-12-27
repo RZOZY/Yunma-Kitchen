@@ -44,6 +44,30 @@ async function api(url, opts = {}, _stepUpRetried = false, _csrfRetried = false)
   }
   return data;
 }
+/* 面板布局同步专用传输：只附带并按需刷新 CSRF，原样返回 Response；后台静默请求绝不唤起二次验证弹窗 */
+async function admLayoutTransport(url, init, _csrfRetried = false) {
+  const headers = Object.assign({}, init && init.headers);
+  const tok = readCsrfCookie() || CSRF;
+  if (tok) headers['X-CSRF-Token'] = tok;
+  const r = await fetch(url, Object.assign({}, init, { headers }));
+  /* 读取副本判断失败原因，保证返回的响应体仍可由调用方解析 */
+  if (!_csrfRetried && r.status === 403 && isCsrfFailure(r.status, await r.clone().text())) {
+    await initCsrf();
+    return admLayoutTransport(url, init, true);
+  }
+  return r;
+}
+if (window.ZyLayoutPrefs) window.ZyLayoutPrefs.setTransport('admin', (url, init) => admLayoutTransport(url, init));
+/* 静默对齐云端面板布局；单飞去重与 5 秒节流由 ZyLayoutPrefs.pull 统一负责 */
+function pullAdminLayout() {
+  if (window.ZyLayoutPrefs) window.ZyLayoutPrefs.pull('admin');
+}
+/* 切回窗口时两个事件常接连触发，共用同一节流入口，只会发出一次请求 */
+function pullAdminLayoutIfVisible() {
+  if (!document.hidden) pullAdminLayout();
+}
+window.addEventListener('focus', pullAdminLayoutIfVisible);
+document.addEventListener('visibilitychange', pullAdminLayoutIfVisible);
 function toast(msg) {
   const el = document.getElementById('toast');
   const clean = typeof admScrubText === 'function' ? admScrubText(msg) : String(msg ?? '').replace(/(^|[^\d])\d{15,22}(?!\d)/g, '$1***');
@@ -337,6 +361,7 @@ function showTab(name, btn) {
   const navBtn = btn || document.getElementById('nav-' + name);
   if (navBtn) navBtn.classList.add('active');
   if (typeof window.syncZyPanelDeck === 'function') window.syncZyPanelDeck({ surface: 'admin', closeMenus: true, clearTemp: Boolean(isTabSwitch) });
+  pullAdminLayout();
   // 首次进入才回填表单，切回时保留非敏感草稿。手动刷新仍走全局路由。
   if (!ADM_TAB_LOADED.has(name)) {
     ADM_TAB_LOADED.set(name, true);
@@ -1032,6 +1057,7 @@ async function initCsrf() {
   readCsrfCookie();
 }
 async function logoutAdmin() {
+  if (window.ZyLayoutPrefs) window.ZyLayoutPrefs.abortPending('admin');
   await api('/__gateway/logout', { method: 'POST' });
   window.location.href = '/login';
 }

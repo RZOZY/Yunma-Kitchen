@@ -1235,6 +1235,303 @@ PANEL_DECK_SHARED_JS = """
     (surface === 'admin' && subjectKey === 'admin:global')
     || (surface === 'portal' && /^user:u_[0-9a-f]{16}$/.test(String(subjectKey || '')));
   const cleanMode = v => (v === 1 || v === '1' ? 1 : (v === 0 || v === '0' ? 0 : -1));
+
+  /* ---------- 本地缓存：localStorage 优先，不可写时退回本次会话内存（null 表示已删除） ---------- */
+  const storeRead = key => {
+    if (memory.has(key)) return memory.get(key);
+    try { return localStorage.getItem(key); } catch (e) { return null; }
+  };
+  const storeWrite = (key, text) => {
+    try { localStorage.setItem(key, text); memory.delete(key); } catch (e) { memory.set(key, text); }
+  };
+  const storeRemove = key => {
+    try { localStorage.removeItem(key); memory.delete(key); } catch (e) { memory.set(key, null); }
+  };
+  const isCount = (v, min) => Number.isSafeInteger(v) && v >= min;
+  const parseJson = text => {
+    try { return JSON.parse(text); } catch (e) { return null; }
+  };
+  /* 主体屏障 (gen, epoch)：代际或重置纪元不同的单卡记录一律失效 */
+  const barrierKey = (surface, subjectKey) => joinKey(['zy_layout_barrier', surface, subjectKey]);
+  const sameBarrier = (a, b) => Boolean(a && b) && a.gen === b.gen && a.epoch === b.epoch;
+  const compareBarrier = (a, b) => a.gen - b.gen || a.epoch - b.epoch;
+  /* 初代未重置态：只有此时，屏障未知的历史点击才可能仍然有效 */
+  const isPristine = b => b.gen === 1 && b.epoch === 0;
+  function readBarrier(surface, subjectKey) {
+    const b = parseJson(storeRead(barrierKey(surface, subjectKey)));
+    return b && isCount(b.gen, 1) && isCount(b.epoch, 0) ? { gen: b.gen, epoch: b.epoch } : null;
+  }
+  /* 单卡记录两种形态：V2.8.1 遗留纯 "0" / "1"（无屏障信息），或带屏障与云端版本的 JSON；rev 为 0 表示尚未获云端确认 */
+  function readRecord(key) {
+    const text = storeRead(key);
+    if (text === '0' || text === '1') return { legacy: true, mode: Number(text) };
+    const r = text ? parseJson(text) : null;
+    if (!r || ![-1, 0, 1].includes(r.mode) || !isCount(r.gen, 1) || !isCount(r.epoch, 0) || !isCount(r.rev, 0)) return null;
+    return { legacy: false, mode: r.mode, gen: r.gen, epoch: r.epoch, rev: r.rev };
+  }
+  function writeRecord(key, mode, barrier, rev) {
+    storeWrite(key, JSON.stringify({ v: 2, mode, gen: barrier.gen, epoch: barrier.epoch, rev }));
+  }
+  /* 列出某主体在本机的全部单卡记录 */
+  function listRecords(surface, subjectKey) {
+    const prefix = joinKey([PREF_PREFIX, surface, subjectKey]) + '|';
+    const keys = new Set(memory.keys());
+    try {
+      for (let i = 0; i < localStorage.length; i += 1) keys.add(localStorage.key(i));
+    } catch (e) {}
+    const out = [];
+    keys.forEach(key => {
+      if (typeof key !== 'string' || !key.startsWith(prefix) || storeRead(key) === null) return;
+      const parts = key.slice(prefix.length).split('|');
+      try {
+        out.push({ key, pageId: decodeURIComponent(parts[0]), panelId: decodeURIComponent(parts[1] || ''), record: readRecord(key) });
+      } catch (e) {}
+    });
+    return out;
+  }
+
+  /* ---------- 云端同步：乐观写本地，防抖批量上行，静默拉取对齐 ---------- */
+  const SYNC_ENDPOINTS = new Map([
+    ['portal', '/api/portal/layout-prefs'],
+    ['admin', '/__zy/admin/layout-prefs'],
+  ]);
+  const SYNC_ID = /^[a-z0-9][a-z0-9_-]{1,47}$/;
+  const PUSH_DELAY_MS = 150;
+  const PULL_GAP_MS = 5000;
+  const PUSH_MAX_ITEMS = 64;
+  const transports = new Map();
+  /* surface -> 当前会话的同步状态；中止或换号时整体换新，迟到响应凭对象身份判定作废 */
+  const syncStates = new Map();
+  function abortSync(surface) {
+    const st = syncStates.get(surface);
+    if (!st) return;
+    syncStates.delete(surface);
+    clearTimeout(st.timer);
+    st.timer = 0;
+    st.dirty.clear();
+    st.aborters.forEach(ctrl => { try { ctrl.abort(); } catch (e) {} });
+    st.aborters.clear();
+  }
+  function syncStateOf(surface) {
+    const subject = window.ZyLayoutPrefs.subjectKey(surface);
+    const known = syncStates.get(surface);
+    if (known && known.subject === subject) return known;
+    abortSync(surface);
+    const st = {
+      subject,
+      dirty: new Map(),        /* 单卡键 -> { pageId, panelId, mode, barrier }，含在途未确认项 */
+      timer: 0,
+      writing: false,
+      again: false,
+      seeding: false,
+      seedOff: false,
+      pulling: null,
+      pulledAt: 0,
+      resetting: null,
+      aborters: new Set(),
+    };
+    syncStates.set(surface, st);
+    return st;
+  }
+  const isLive = (surface, st) => syncStates.get(surface) === st && window.ZyLayoutPrefs.subjectKey(surface) === st.subject;
+  /* 请求本身被服务端判定无效时放弃该批，避免反复重发；其余失败留待下次拉取成功后再补推 */
+  const isRejected = status => [400, 409, 413, 422].includes(status);
+
+  /* 传输适配器与 fetch 同参 (url, init)，可返回 Response 或已解析的 JSON；任何异常都折算为失败结果，绝不外抛 */
+  async function syncRequest(surface, st, method, path, body) {
+    const init = { method, cache: 'no-store', headers: { 'Accept': 'application/json' } };
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    if (ctrl) {
+      init.signal = ctrl.signal;
+      st.aborters.add(ctrl);
+    }
+    if (body) {
+      init.headers['Content-Type'] = 'application/json';
+      init.body = JSON.stringify(body);
+      init.keepalive = true;
+    }
+    try {
+      const url = SYNC_ENDPOINTS.get(surface) + path;
+      const custom = transports.get(surface);
+      const res = await (custom ? custom(url, init) : fetch(url, init));
+      let status = 200;
+      let data = res;
+      if (res && typeof res.json === 'function') {
+        status = Number(res.status) || (res.ok ? 200 : 0);
+        data = await res.json();
+      }
+      const good = status >= 200 && status < 300 && Boolean(data) && typeof data === 'object' && data.ok !== false;
+      return { ok: good, status, data };
+    } catch (e) {
+      return { ok: false, status: Number(e && e.status) || 0, data: null };
+    } finally {
+      if (ctrl) st.aborters.delete(ctrl);
+    }
+  }
+
+  /* 快照可位于顶层或 layout_prefs 之下；结构不符、终端不符或非当前主体时返回 null */
+  function readSnapshot(surface, raw) {
+    if (!raw || typeof raw !== 'object' || raw.ok === false) return null;
+    const snap = raw.layout_prefs && typeof raw.layout_prefs === 'object' ? raw.layout_prefs : raw;
+    if (snap.ok === false || !Array.isArray(snap.items)) return null;
+    if (snap.surface !== undefined && snap.surface !== surface) return null;
+    const subjectKey = window.ZyLayoutPrefs.subjectKey(surface);
+    const given = typeof snap.prefs_subject === 'string' ? snap.prefs_subject.trim() : '';
+    const subject = surface === 'portal' && /^u_[0-9a-f]{16}$/.test(given) ? 'user:' + given : given;
+    if (!canPersist(surface, subjectKey) || subject !== subjectKey) return null;
+    if (!isCount(snap.subject_gen, 1) || !isCount(snap.reset_epoch, 0)) return null;
+    const items = new Map();
+    snap.items.forEach(it => {
+      if (!it || typeof it.page_id !== 'string' || typeof it.panel_id !== 'string' || ![-1, 0, 1].includes(it.pin_mode)) return;
+      items.set(prefKey(surface, subjectKey, it.page_id, it.panel_id), { mode: it.pin_mode, rev: isCount(it.revision, 1) ? it.revision : 1 });
+    });
+    return { subjectKey, barrier: { gen: snap.subject_gen, epoch: snap.reset_epoch }, items };
+  }
+  /* 屏障未知的点击只能归入初代未重置态；一旦发生过重置或删档，便无从证明它晚于该事件，连同旧屏障的点击一并作废 */
+  function settleDirty(st, barrier) {
+    Array.from(st.dirty).forEach(([key, entry]) => {
+      if (!entry.barrier && isPristine(barrier)) entry.barrier = barrier;
+      else if (!sameBarrier(entry.barrier, barrier)) st.dirty.delete(key);
+    });
+  }
+  /* 快照有效但屏障落后于本机 */
+  function isStaleSnapshot(surface, raw) {
+    const snap = readSnapshot(surface, raw);
+    const known = snap && readBarrier(surface, snap.subjectKey);
+    return Boolean(known) && compareBarrier(snap.barrier, known) < 0;
+  }
+  /*
+   * 采纳云端快照并静默重绘。屏障落后于本机的快照视为迟到响应或对端尚未同步，一律丢弃；
+   * 拉取、冲突与重置回执同此规则，本机屏障只进不退。
+   */
+  function adoptSnapshot(surface, raw) {
+    const snap = readSnapshot(surface, raw);
+    if (!snap) return false;
+    const { subjectKey, barrier, items } = snap;
+    const st = syncStateOf(surface);
+    const known = readBarrier(surface, subjectKey);
+    const order = known ? compareBarrier(barrier, known) : 1;
+    if (order < 0) return false;
+    const merge = order === 0;
+    settleDirty(st, barrier);
+    storeWrite(barrierKey(surface, subjectKey), JSON.stringify(barrier));
+
+    const seedOpen = isPristine(barrier);
+    const seeds = [];
+    listRecords(surface, subjectKey).forEach(({ key, pageId, panelId, record }) => {
+      if (items.has(key) || st.dirty.has(key)) return;
+      if (record && record.legacy && seedOpen) {
+        if (SYNC_ID.test(pageId) && SYNC_ID.test(panelId)) seeds.push({ key, pageId, panelId, mode: record.mode });
+        return;
+      }
+      /* 同屏障内已获确认的记录不会从云端消失，缺失只说明这份快照较旧 */
+      if (merge && record && !record.legacy && record.rev > 0 && sameBarrier(record, barrier)) return;
+      storeRemove(key);
+    });
+    const revOf = key => {
+      const local = readRecord(key);
+      return local && !local.legacy && sameBarrier(local, barrier) ? local.rev : 0;
+    };
+    items.forEach((item, key) => {
+      if (st.dirty.has(key) || (merge && revOf(key) > item.rev)) return;
+      writeRecord(key, item.mode, barrier, item.rev);
+    });
+    st.dirty.forEach((entry, key) => {
+      const item = items.get(key);
+      writeRecord(key, entry.mode, barrier, Math.max(revOf(key), item ? item.rev : 0));
+    });
+
+    if (typeof window.syncZyPanelDeck === 'function') window.syncZyPanelDeck({ surface, keepTemp: true });
+    if (seeds.length) pushSeeds(surface, st, seeds.slice(0, PUSH_MAX_ITEMS));
+    if (st.dirty.size && !st.timer && !st.writing) schedulePush(surface, st);
+    return true;
+  }
+  const toItem = e => ({ page_id: e.pageId, panel_id: e.panelId, pin_mode: e.mode });
+
+  /* V2.8.1 遗留偏好首台导入：成功后才转为带版本记录，失败则原样保留到下次快照 */
+  async function pushSeeds(surface, st, seeds) {
+    if (st.seeding || st.seedOff) return;
+    st.seeding = true;
+    const res = await syncRequest(surface, st, 'PUT', '', { expected_subject: st.subject, seed_only: true, items: seeds.map(toItem) });
+    st.seeding = false;
+    if (!isLive(surface, st)) return;
+    if (!res.ok) {
+      if (isRejected(res.status)) st.seedOff = true;
+      return;
+    }
+    seeds.forEach(({ key }) => {
+      const local = readRecord(key);
+      if (local && local.legacy && !st.dirty.has(key)) writeRecord(key, local.mode, { gen: 1, epoch: 0 }, 1);
+    });
+    adoptSnapshot(surface, res.data);
+  }
+  function schedulePush(surface, st) {
+    clearTimeout(st.timer);
+    st.timer = setTimeout(() => pushDirty(surface, st), PUSH_DELAY_MS);
+  }
+  /* 同一时刻至多一个批次在途，保证同一面板连续点击按顺序到达 */
+  async function pushDirty(surface, st) {
+    clearTimeout(st.timer);
+    st.timer = 0;
+    if (!isLive(surface, st) || !st.dirty.size || st.resetting) return;
+    if (st.writing) { st.again = true; return; }
+    st.writing = true;
+    st.again = false;
+    let more = false;
+    try { more = await pushBatch(surface, st); } finally { st.writing = false; }
+    if (isLive(surface, st) && st.dirty.size && (more || st.again)) schedulePush(surface, st);
+  }
+  /* 返回 true 表示本批已了结，可继续发送剩余项 */
+  async function pushBatch(surface, st) {
+    let current = readBarrier(surface, st.subject);
+    if (!current) {
+      await window.ZyLayoutPrefs.pull(surface, { force: true });
+      if (!isLive(surface, st) || st.resetting) return false;
+      current = readBarrier(surface, st.subject);
+      if (!current) return false;
+    }
+    /* 屏障可能由其他标签页先行取得，未绑定的点击在此按同一规则归入或作废 */
+    const unbound = Array.from(st.dirty).filter(([, entry]) => !entry.barrier);
+    if (unbound.length && isPristine(current)) {
+      unbound.forEach(([, entry]) => { entry.barrier = current; });
+    } else if (unbound.length) {
+      unbound.forEach(([key]) => {
+        const local = readRecord(key);
+        st.dirty.delete(key);
+        if (local && local.legacy) storeRemove(key);
+      });
+      window.syncZyPanelDeck({ surface, keepTemp: true });
+    }
+    const queue = Array.from(st.dirty);
+    if (!queue.length) return false;
+    const base = queue[0][1].barrier;
+    const batch = queue.filter(([, entry]) => sameBarrier(entry.barrier, base)).slice(0, PUSH_MAX_ITEMS);
+    const res = await syncRequest(surface, st, 'PUT', '', {
+      expected_subject: st.subject,
+      base_subject_gen: base.gen,
+      base_reset_epoch: base.epoch,
+      seed_only: false,
+      items: batch.map(([, entry]) => toItem(entry)),
+    });
+    if (!isLive(surface, st)) return false;
+    if (!res.ok && !isRejected(res.status)) return false;
+    /* 冲突来自尚未同步到本机屏障的节点：点击仍有效，留待下次拉取成功后补推，不立即重发 */
+    if (res.ok && res.data.conflict === true && isStaleSnapshot(surface, res.data)) return false;
+    /* 等待期间又被点击过的面板已换成新条目，继续留在队列 */
+    batch.forEach(([key, entry]) => {
+      entry.settled = true;
+      if (st.dirty.get(key) === entry) st.dirty.delete(key);
+    });
+    /* 其余冲突以服务端快照为准，本批不重发 */
+    if (res.ok) adoptSnapshot(surface, res.data);
+    return true;
+  }
+  /* 门户页面存在 id 为 toast 的元素，因此按终端取函数，不可互相兜底 */
+  function notify(surface, text) {
+    if (surface === 'portal' && typeof showToast === 'function') showToast(text);
+    else if (surface === 'admin' && typeof toast === 'function') toast(text);
+  }
+
   window.ZyLayoutPrefs = {
     subjectKey(surface) {
       if (surface === 'admin') return 'admin:global';
@@ -1250,9 +1547,11 @@ PANEL_DECK_SHARED_JS = """
     },
     get(surface, subjectKey, pageId, panelId) {
       const key = prefKey(surface, subjectKey, pageId, panelId);
-      if (memory.has(key)) return memory.get(key);
-      if (!canPersist(surface, subjectKey)) return -1;
-      try { return cleanMode(localStorage.getItem(key)); } catch (e) { return -1; }
+      if (!canPersist(surface, subjectKey)) return memory.has(key) ? memory.get(key) : -1;
+      const record = readRecord(key);
+      if (!record) return -1;
+      const barrier = record.legacy ? null : readBarrier(surface, subjectKey);
+      return barrier && !sameBarrier(record, barrier) ? -1 : record.mode;
     },
     set(surface, subjectKey, pageId, panelId, mode) {
       const key = prefKey(surface, subjectKey, pageId, panelId);
@@ -1261,16 +1560,99 @@ PANEL_DECK_SHARED_JS = """
         memory.set(key, clean);
         return clean;
       }
-      try {
-        if (clean === -1) localStorage.removeItem(key);
-        else localStorage.setItem(key, String(clean));
-        memory.delete(key);
-      } catch (e) {
-        memory.set(key, clean);
+      /* 屏障未知时沿用无屏障的纯值写法，待首次取得云端快照后再升级 */
+      const barrier = readBarrier(surface, subjectKey);
+      if (barrier) {
+        const prev = readRecord(key);
+        writeRecord(key, clean, barrier, prev && !prev.legacy && sameBarrier(prev, barrier) ? prev.rev : 0);
+      } else if (clean === -1) {
+        storeRemove(key);
+      } else {
+        storeWrite(key, String(clean));
+      }
+      if (subjectKey === this.subjectKey(surface) && SYNC_ID.test(pageId) && SYNC_ID.test(panelId)) {
+        const st = syncStateOf(surface);
+        st.dirty.set(key, { pageId, panelId, mode: clean, barrier });
+        schedulePush(surface, st);
       }
       return clean;
     },
+    /* 采纳 /me 等接口随附的快照；返回是否已采纳 */
+    applySnapshot(surface, snap) {
+      return SYNC_ENDPOINTS.has(surface) && adoptSnapshot(surface, snap);
+    },
+    /* 静默拉取：单飞去重并节流，opts.force 跳过节流；任何失败都只返回 false，不清空本地、不提示 */
+    pull(surface, opts) {
+      if (!canPersist(surface, this.subjectKey(surface))) return Promise.resolve(false);
+      const st = syncStateOf(surface);
+      if (st.pulling) return st.pulling;
+      const now = Date.now();
+      if (!(opts && opts.force) && st.pulledAt && Math.abs(now - st.pulledAt) < PULL_GAP_MS) return Promise.resolve(false);
+      st.pulledAt = now;
+      st.pulling = syncRequest(surface, st, 'GET', '').then(res => {
+        st.pulling = null;
+        return isLive(surface, st) && res.ok ? adoptSnapshot(surface, res.data) : false;
+      });
+      return st.pulling;
+    },
+    /* 恢复当前终端全部页面的默认布局；成功返回 true，失败返回 false，会话已切换返回 null */
+    reset(surface) {
+      if (!canPersist(surface, this.subjectKey(surface))) return Promise.resolve(false);
+      const st = syncStateOf(surface);
+      if (st.resetting) return st.resetting;
+      /* 重置前的点击只在发出请求前清空；等待期间的新点击由 adoptSnapshot 按屏障决定去留 */
+      const before = Array.from(st.dirty);
+      clearTimeout(st.timer);
+      st.timer = 0;
+      st.dirty.clear();
+      const resume = () => { if (st.dirty.size && !st.timer) schedulePush(surface, st); };
+      const run = async () => {
+        const res = await syncRequest(surface, st, 'POST', '/reset', { expected_subject: st.subject });
+        if (!isLive(surface, st)) return null;
+        st.resetting = null;
+        if (!res.ok) {
+          /* 重置未生效：仍属当前屏障且未被新点击取代的旧点击放回队列 */
+          const known = readBarrier(surface, st.subject);
+          before.forEach(([key, entry]) => {
+            const current = known ? sameBarrier(entry.barrier, known) : !entry.barrier;
+            if (current && !entry.settled && !st.dirty.has(key)) st.dirty.set(key, entry);
+          });
+          resume();
+          return false;
+        }
+        /* 迟到的旧回执整体忽略：本机屏障、缓存与新点击均已更新，不得回退 */
+        if (isStaleSnapshot(surface, res.data)) {
+          resume();
+          return false;
+        }
+        if (!adoptSnapshot(surface, res.data)) {
+          const pulled = await this.pull(surface, { force: true });
+          if (!isLive(surface, st)) return null;
+          resume();
+          if (!pulled) return false;
+        }
+        resume();
+        window.syncZyPanelDeck({ surface, closeMenus: true, clearTemp: true });
+        notify(surface, '已恢复默认面板布局');
+        return true;
+      };
+      st.resetting = run();
+      return st.resetting;
+    },
+    /* 退出、失效或封禁时调用：取消防抖、中止在途请求、清空待推队列，迟到响应一律作废 */
+    abortPending(surface) {
+      abortSync(surface);
+    },
+    /* fn(url, init) 与 fetch 同参；传入非函数则恢复默认 fetch */
+    setTransport(surface, fn) {
+      if (typeof fn === 'function') transports.set(surface, fn);
+      else transports.delete(surface);
+    },
   };
+  /* 离开页面前立即送出仍在防抖中的点击 */
+  window.addEventListener('pagehide', () => {
+    syncStates.forEach((st, surface) => { if (st.timer) pushDirty(surface, st); });
+  });
 
   /* ---------- 图标与控件 ---------- */
   const glyph = (inner, extra) => '<span class="zy-act-glyph" aria-hidden="true"><svg viewBox="0 0 24 24">' + inner + '</svg>' + (extra || '') + '</span>';
@@ -1351,7 +1733,7 @@ PANEL_DECK_SHARED_JS = """
     });
     return seqs;
   }
-  function renderDeck(deck) {
+  function renderDeck(deck, keepTemp) {
     const pageKey = pageKeyOf(deck);
     let tempId = temporaryPanelIds.get(pageKey);
     const panels = Array.from(deck.querySelectorAll(':scope > .zy-panel'));
@@ -1359,7 +1741,7 @@ PANEL_DECK_SHARED_JS = """
     const maxSeq = Math.max(0, ...seqs.values());
     panels.forEach(panel => {
       const pinned = isPinned(panel, deck);
-      if (pinned && tempId !== undefined && tempId === panel.dataset.panelId) {
+      if (!keepTemp && pinned && tempId !== undefined && tempId === panel.dataset.panelId) {
         temporaryPanelIds.delete(pageKey);
         tempId = undefined;
       }
@@ -1432,6 +1814,7 @@ PANEL_DECK_SHARED_JS = """
    * 按当前主体的偏好重绘面板。opts 均可省略：
    *   closeMenus / clearTemp   收起收纳抽屉 / 释放临时展开名额并清除匿名偏好
    *   surface / pageId         只处理匹配的面板舞台，缺省处理全部
+   *   keepTemp                 云端静默重绘专用：即使面板已固定，也不释放其临时展开名额
    */
   window.syncZyPanelDeck = function(opts) {
     const o = opts || {};
@@ -1440,7 +1823,7 @@ PANEL_DECK_SHARED_JS = """
       if (o.pageId && deck.dataset.pageId !== o.pageId) return;
       if (o.closeMenus && openActs && deck.contains(openActs)) closeDrawer();
       if (o.clearTemp) clearTempForDeck(deck);
-      renderDeck(deck);
+      renderDeck(deck, Boolean(o.keepTemp));
     });
   };
   /* 可重复调用：只为尚无控件的面板头补上收纳激活器 */
@@ -1498,6 +1881,13 @@ PANEL_DECK_SHARED_JS = """
   document.addEventListener('click', e => {
     const btn = e.target && e.target.closest ? e.target.closest('.zy-panel-acts > .zy-act-btn') : null;
     if (btn && !btn.disabled) runAct(btn);
+  });
+  document.addEventListener('click', async e => {
+    const btn = e.target && e.target.closest ? e.target.closest('[data-zy-layout-reset]') : null;
+    const surface = btn ? btn.getAttribute('data-zy-layout-reset') : '';
+    if (!SYNC_ENDPOINTS.has(surface)) return;
+    if (surface === 'admin' && !confirm("确认恢复管理后台全部页面的默认面板布局？该操作将同步至所有管理员设备（明暗主题与强调色不受影响）。")) return;
+    if (await window.ZyLayoutPrefs.reset(surface) === false) notify(surface, '恢复失败，请稍后重试');
   });
   const dismissOutside = e => { if (openActs && !e.composedPath().includes(openActs)) closeDrawer(); };
   document.addEventListener('pointerdown', dismissOutside, true);

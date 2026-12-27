@@ -1,6 +1,22 @@
 /* ==================== 2. 用户管理 ==================== */
 /* ---------- 三态成员列表 + 主身份组筛选 + 底部均匀操作面板 ---------- */
-const duSelectedIds = new Set();
+/* 选中瞬间记下的不可变删档标识：ref -> duPurgeTargetOf(ref)。只存内存，不进 DOM */
+const duSelectedPurgeIds = new Map();
+/* 选中集合自行维护上表，任何入口（含其他脚本直接 clear）都不会漏记；重复选中保留首次记录 */
+const duSelectedIds = new (class extends Set {
+  add(ref) {
+    if (!this.has(ref)) duSelectedPurgeIds.set(ref, duPurgeTargetOf(ref));
+    return super.add(ref);
+  }
+  delete(ref) {
+    duSelectedPurgeIds.delete(ref);
+    return super.delete(ref);
+  }
+  clear() {
+    duSelectedPurgeIds.clear();
+    super.clear();
+  }
+})();
 let DU_USERS = new Map();
 let DU_BUSY = false;
 let DU_LAST = null;
@@ -13,6 +29,7 @@ const DU_STATES = [['all', '全部'], ['normal', '正常'], ['risk', '风险'], 
 const DU_ACTION_LABELS = {
   reverify: '复核', clear_risk: '清风险', clear_penalties: '清DEBUFF', reset_key: '重置Key',
   ban: '封禁', unban: '解封', kick_delete: '踢出重登', add_debuff: '加 1 层 DEBUFF',
+  purge_member: '彻底删除档案与布局',
 };
 const DU_DEFAULT_BUCKETS = ['pg-gemini-4-carbon', 'pg-gemini-4-neon', 'pg-gemini-3.1-pro-preview'];
 
@@ -56,26 +73,41 @@ function duName(u) {
   if (/^\d{15,22}$/.test(nm)) return '成员';
   return (typeof admScrubText === 'function') ? admScrubText(nm) : nm;
 }
-/* 行引用：不透明 member_ref 优先，其次 @username；两者皆无时分配带前缀的临时唯一标识。
+/* 行引用：不透明 member_ref / purge_ref 优先，其次 @username；皆无或同页重名时分配带前缀的临时唯一标识。
    临时标识按对象缓存，保证同一对象多次调用结果一致（Map 键与 DOM data-ref 对齐），
    且绝不使用纯数字 discord_id，避免原始 ID 进入 DOM 属性。 */
 const DU_ANON_REFS = new WeakMap();
 let DU_ANON_SEQ = 0;
 function duRef(u) {
   if (!u) return '';
+  const held = DU_ANON_REFS.get(u);
+  if (held) return held;
+  const opaque = [u.member_ref, u.purge_ref].map(admClean).find(v => /^m_[0-9a-f]{12}$/.test(v));
+  if (opaque) return opaque;
   const code = admClean(u.member_ref);
-  if (code) return code;
+  if (code && !admHasInlineRawId(code)) return code;
   const uname = admClean(u.username).replace(/^@/, '');
   if (uname && !ADM_RAW_ID_RE.test(uname) && !admHasInlineRawId(uname)) return '@' + uname;
-  if (typeof u === 'object') {
-    let ref = DU_ANON_REFS.get(u);
-    if (!ref) {
-      ref = '_anon_' + (++DU_ANON_SEQ).toString(36) + Math.random().toString(36).slice(2, 8);
-      DU_ANON_REFS.set(u, ref);
-    }
-    return ref;
-  }
-  return '_anon_' + Math.random().toString(36).slice(2);
+  return duMintRef(u);
+}
+function duMintRef(u) {
+  const ref = '_anon_' + (++DU_ANON_SEQ).toString(36) + Math.random().toString(36).slice(2, 8);
+  if (typeof u === 'object') DU_ANON_REFS.set(u, ref);
+  return ref;
+}
+/* 建立本页成员表；引用重复时为后来者另发临时标识，避免两名成员合并为同一行 */
+function duIndexUsers(list) {
+  const users = new Map();
+  list.forEach(u => {
+    const ref = duRef(u);
+    users.set(users.has(ref) ? duMintRef(u) : ref, u);
+  });
+  return users;
+}
+/* 选中时记录的删档标识；与当前成员不一致（如用户名已易主）或缺失时返回空串 */
+function duHeldPurgeTarget(ref) {
+  const held = duSelectedPurgeIds.get(ref);
+  return held && held === duPurgeTargetOf(ref) ? held : '';
 }
 /* 选中引用 -> 后端所需 discord_id（仅从内存数据取，不经 DOM） */
 function duTargetOf(ref) {
@@ -86,6 +118,18 @@ function duTargetOf(ref) {
 }
 function duTargetsOf(refs) {
   return (Array.isArray(refs) ? refs : []).map(duTargetOf).filter(Boolean);
+}
+/* 彻底删档不可撤销，只提交不会随改名变化的稳定标识，绝不回退到 @username。
+   仅接受字符串：数字类型的长 ID 已丢失精度，可能指向他人 */
+function duPurgeTargetOf(ref) {
+  const u = DU_USERS.get(ref);
+  if (!u) return '';
+  const pick = (v, ...rules) => {
+    const text = typeof v === 'string' ? v.trim() : '';
+    return rules.some(re => re.test(text)) ? text : '';
+  };
+  const token = /^m_[0-9a-f]{12}$/, rawId = /^[0-9]{15,22}$/;
+  return pick(u.purge_ref, token, rawId) || pick(u.member_ref, token) || pick(u.discord_id, rawId);
 }
 function duAvatarHtml(u, cls) {
   if (typeof admAvatarHtml === 'function') return admAvatarHtml(u, duName(u), cls);
@@ -247,6 +291,14 @@ document.addEventListener('keydown', e => {
   const btn = document.getElementById('duManageBtn');
   if (btn) btn.focus();
 });
+(function bindDuManageMenu() {
+  const menu = document.getElementById('duManageMenu');
+  if (!menu) return;
+  menu.addEventListener('click', e => {
+    const item = e.target && e.target.closest ? e.target.closest('[data-du-key="purge_member"]') : null;
+    if (item && !item.disabled) duManagePick('purge_member');
+  });
+})();
 function duClearSelection() {
   duSelectedIds.clear();
   syncDuSelectionUi();
@@ -447,8 +499,9 @@ function renderKeysOverview(d, queriedRole = DU_STATE.role) {
     const df = document.getElementById('duDebuffFilter');
     if (df) df.value = DU_STATE.debuff_filter;
     syncDuActionsByState();
-    DU_USERS = new Map(list.map(u => [duRef(u), u]));
-    duSelectedIds.forEach(id => { if (!DU_USERS.has(id)) duSelectedIds.delete(id); });
+    DU_USERS = duIndexUsers(list);
+    /* 同一引用在刷新后可能指向另一名成员，只保留删档标识未变的选中项 */
+    duSelectedIds.forEach(id => { if (!duHeldPurgeTarget(id)) duSelectedIds.delete(id); });
     const rows = list.map(u => {
       const ref = duRef(u);
       const st = duStateOf(u);
@@ -485,6 +538,7 @@ function duBatchResultText(r, n, okText) {
 async function duBatch(action) {
   const n = duSelectedIds.size;
   if (!n || DU_BUSY || !DU_ACTION_LABELS[action]) return;
+  if (action === 'purge_member') { await duPurgeMembers(); return; }
   const ids = duTargetsOf([...duSelectedIds]);
   if (!ids.length) { toast('选中的成员缺少有效目标标识'); return; }
   const body = { discord_ids: ids, action };
@@ -499,6 +553,28 @@ async function duBatch(action) {
       method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body)
     });
     toast(duBatchResultText(r, n, `已对 ${n} 位成员执行「${DU_ACTION_LABELS[action]}」`));
+    await loadKeysTab();
+  } catch (e) { toast(e.message); }
+  finally {
+    DU_BUSY = false;
+    syncDuSelectionUi();
+  }
+}
+async function duPurgeMembers() {
+  const ids = [...new Set([...duSelectedIds].map(duHeldPurgeTarget).filter(Boolean))];
+  /* 人数以实际提交的稳定标识为准，确认提示与删除范围保持一致 */
+  const n = ids.length;
+  if (!n) { toast('选中的成员缺少有效目标标识'); return; }
+  if (!confirm(`确认彻底删除选中的 ${n} 位成员档案与云端布局？该操作需二次验证，将永久清除成员档案、登录态、Key 与门户云端面板布局（不可撤销）。`)) return;
+  DU_BUSY = true;
+  syncDuSelectionUi();
+  try {
+    const r = await api('/__zy/admin/discord-users/batch', {
+      method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ discord_ids: ids, action: 'purge_member' })
+    });
+    duSelectedIds.clear();
+    syncDuSelectionUi();
+    toast(duBatchResultText(r, n, `已对 ${n} 位成员执行「${DU_ACTION_LABELS.purge_member}」`));
     await loadKeysTab();
   } catch (e) { toast(e.message); }
   finally {

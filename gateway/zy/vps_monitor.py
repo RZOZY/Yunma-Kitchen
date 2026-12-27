@@ -358,6 +358,7 @@ def local_telemetry(store, *, sample=False, force=False):
         ):
             store.record_vps_metrics_sample(peer.config.node_id, metrics, now=now)
     return {"node_id": peer.config.node_id, "role": peer.config.role, "captured_at": now,
+            "capabilities": ["v2.8.2_layout_purge"],
             "vps": metrics, "services": peer.local_services, "tunnel_state": peer.tunnel_state,
             "is_primary": peer.config.node_id == peer.designated_primary()}
 
