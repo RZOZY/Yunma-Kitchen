@@ -81,6 +81,7 @@ from .ua_security import (
 
 from ._db.models import UNLIMITED, AccessDecision, QuotaReservation
 from ._db.schema import SchemaMixin as _SchemaMixin
+from ._db.layout_prefs import LayoutPrefsMixin
 from ._db.logs_vps import LogsVpsMixin as _LogsVpsMixin
 from ._db.admin_settings import AdminSettingsMixin as _AdminSettingsMixin
 from ._db.catalog import CatalogMixin as _CatalogMixin
@@ -146,6 +147,7 @@ class ZyStore(
     CapacityMixin,
     LeaseMixin,
     _SchemaMixin,
+    LayoutPrefsMixin,
     _LogsVpsMixin,
     _AdminSettingsMixin,
     _CatalogMixin,

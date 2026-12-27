@@ -8,9 +8,10 @@ from typing import Any
 from fastapi import APIRouter, Request
 from fastapi.responses import Response
 
-from .. import routes
+from .. import admin_auth, routes
 from ..request_origin import _origin_key
 from .context import RouteContext
+from .portal import layout_response
 from ..identity import avatar_response, identity, member_token, resolve
 from .._db.panels import direct, lottery_action, panel
 from .._db.lottery import evenly_spaced_window_times
@@ -57,6 +58,27 @@ def _validate_site_settings(store, updates: dict[str, Any]) -> list[dict[str, An
     return None
 
 
+async def _peer_supports_purge(peer):
+    if not peer.enabled:
+        return True
+    now = time.time()
+    max_age = max(60, peer.config.interval * 3)
+
+    def fresh(seen):
+        return type(seen) in (int, float) and now - max_age <= seen <= now + max_age
+
+    remote = peer.remote_telemetry
+    if not isinstance(remote, dict) or not fresh(remote.get("captured_at")):
+        try:
+            remote = await peer.fetch_remote_telemetry()
+        except (ValueError, OSError, routes.httpx.HTTPError, KeyError, RuntimeError, TypeError, AttributeError):
+            return False
+        if not isinstance(remote, dict) or not fresh(remote.get("captured_at", now)):
+            return False
+    capabilities = remote.get("capabilities")
+    return isinstance(capabilities, list) and "v2.8.2_layout_purge" in capabilities
+
+
 def register_routes(router: APIRouter, deps: RouteContext) -> None:
     # ==================================================================
     # 2. Unified Yunma-Kitchen Admin Console & APIs
@@ -76,6 +98,15 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         if deny is not None:
             return deny
         return {"csrf": deps.get_admin_csrf(request)}
+
+    @router.get("/__zy/admin/layout-prefs")
+    @router.put("/__zy/admin/layout-prefs")
+    @router.post("/__zy/admin/layout-prefs/reset")
+    async def admin_layout_prefs(request: Request) -> Response:
+        if (deny := deps.require_admin_api(request)) is not None:
+            deny.headers["Cache-Control"] = "private, no-store"
+            return deny
+        return await layout_response(request, surface="admin")
 
     def _pre_blacklist_public_uid(uid):
         # Locally generated UUIDs are already safe. Legacy peer keys may contain a Snowflake.
@@ -638,6 +669,25 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         except ValueError:
             body = None
         raw = (body.get("targets") or body.get("discord_ids")) if isinstance(body, dict) else None
+        store = routes.get_store()
+        action = body.get("action") if isinstance(body, dict) else None
+        if request.url.path.endswith("/penalties/batch") and action not in (
+                "sub_debuff", "clear_debuff", "add_debuff", "clear_code_strikes", "unfreeze", "unban"):
+            return routes.JSONResponse({"detail": "未知的批量操作"}, status_code=400)
+        if action == "purge_member":
+            if not admin_auth.methods(store.admin_state()):
+                return routes.JSONResponse({
+                    "detail": "彻底删除成员档案需先在「个人 ▸ 2FA 与设备安全」中启用 TOTP 或 Passkey 二次验证",
+                    "code": "mfa_setup_required"}, status_code=403)
+            if (step_deny := deps.require_stepup(request)) is not None:
+                return step_deny
+            if not await _peer_supports_purge(store.peer):
+                return routes.JSONResponse({
+                    "detail": "集群对端节点尚未完成 V2.8.2 升级同步，请待双机版本对齐后再执行彻底删档",
+                    "code": "peer_upgrade_pending"}, status_code=409)
+            if not isinstance(raw, list) or any(
+                    not isinstance(ref, str) or not re.fullmatch(r"m_[0-9a-f]{12}|[0-9]{15,22}", ref) for ref in raw):
+                return routes.JSONResponse({"detail": "彻底删除操作仅接受稳定成员标识"}, status_code=400)
         if not isinstance(raw, list) or not raw or any(
             not isinstance(did, str) or not did.strip() for did in raw
         ):
@@ -645,16 +695,13 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         ids = list(dict.fromkeys(did.strip() for did in raw))
         if len(ids) > 200:
             return routes.JSONResponse({"detail": "每次最多操作 200 名成员"}, status_code=400)
-        store = routes.get_store()
-        action = body.get("action")
         try:
             ids = list(dict.fromkeys(resolve(store, target) for target in ids))
         except ValueError as exc:
             return routes.JSONResponse({"detail": str(exc)}, status_code=400)
         reason = str(body.get("reason") or "管理员调整")
-        if request.url.path.endswith("/penalties/batch") and action not in (
-                "sub_debuff", "clear_debuff", "add_debuff", "clear_code_strikes", "unfreeze", "unban"):
-            return routes.JSONResponse({"detail": "未知的批量操作"}, status_code=400)
+        if action == "purge_member" and store.get_setting("admin_discord_id", "").strip() in ids:
+            return routes.JSONResponse({"detail": "不能彻底删除当前站点管理员账号"}, status_code=400)
         patches = {
             "add_debuff": {"delta_stacks": 1, "reason": reason},
             "sub_debuff": {"delta_stacks": -1, "reason": reason},
@@ -667,7 +714,7 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             "unban": {"is_banned": False, "ban_reason": ""},
             "clear_ua_flags": {"clear_ua_flags": True},
         }
-        if action not in (*patches, "reset_key", "reverify", "kick_delete", "grant_direct"):
+        if action not in (*patches, "reset_key", "reverify", "kick_delete", "grant_direct", "purge_member"):
             return routes.JSONResponse({"detail": "未知的批量操作"}, status_code=400)
         client = deps.get_http_client()
         if action == "reverify" and client is None:
@@ -677,6 +724,7 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
 
         async def apply_one(did):
             async with sem:
+                target = {"purge_ref": member_token(did)} if action == "purge_member" else {"discord_id": did}
                 try:
                     if action == "reverify":
                         rev = await routes.discord_auth.reverify_discord_user(
@@ -687,20 +735,22 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
                         changed = await routes.asyncio.to_thread(direct, store, did, body)
                     elif action == "kick_delete":
                         changed = await routes.asyncio.to_thread(store.kick_delete, did)
+                    elif action == "purge_member":
+                        changed = await routes.asyncio.to_thread(store.purge_member, did)
                     elif action == "reset_key":
                         changed = await routes.asyncio.to_thread(store.rotate_discord_key, did)
                     else:
                         changed = await routes.asyncio.to_thread(store.update_discord_user, did, patches[action])
-                    return {"discord_id": did, "ok": bool(changed),
+                    return {**target, "ok": bool(changed),
                             "message": "操作成功" if changed else "成员或密钥不存在"}
                 except Exception:
-                    return {"discord_id": did, "ok": False, "message": "操作失败"}
+                    return {**target, "ok": False, "message": "操作失败"}
 
         results = await routes.asyncio.gather(*(apply_one(did) for did in ids))
         total = len(ids)
         count = sum(item["ok"] for item in results)
         if count:
-            routes.get_store().peer.schedule_notify()
+            store.peer.schedule_notify()
         return {"ok": True, "action": action, "processed": total, "succeeded": count,
                 "failed": total-count, "results": results, "message": f"已完成 {count}/{total} 名成员的操作"}
 

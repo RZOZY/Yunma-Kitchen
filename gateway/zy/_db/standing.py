@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from .. import db
 from ..identity import resolve
+from .layout_prefs import layout_subject, next_version, save_subject, valid_subject
 
 WEEK = 7 * 86400
 
@@ -261,6 +262,46 @@ class StandingMixin:
             self._remember_signout(conn, did, reason, ts)
         conn.execute("DELETE FROM api_keys WHERE discord_id=?", (did,))
         conn.execute("DELETE FROM discord_users WHERE discord_id=?", (did,))
+        return True
+
+    @staticmethod
+    def _release_purged_grants_locked(conn, did=None, ts=None):
+        # Locally release everything. During a pull preserve activity after each member's purge.
+        if did is None:
+            source = "SELECT entity_key AS did,deleted_at AS ts FROM peer_tombstones WHERE entity_type='member_purge'"
+            grant_cutoff, app_cutoff = "AND created_at<=p.ts", "AND updated_at<=p.ts"
+            params = ()
+        else:
+            source = "SELECT ? AS did,? AS ts"
+            grant_cutoff = app_cutoff = ""
+            params = (did, ts)
+        remaining = "MAX(0,granted_quota-used_valid-orphaned_locked_quota-reclaimed_quota-returned_quota)"
+        conn.execute(f"""UPDATE quota_grants SET status='released',audit_status='exempt_returned',
+            returned_quota=returned_quota+{remaining},returned_eligible=returned_eligible+{remaining},
+            updated_at=p.ts FROM ({source}) p WHERE discord_id=p.did AND status='active' {grant_cutoff}""", params)
+        conn.execute(f"""UPDATE lottery_applications SET status='cancelled',updated_at=p.ts
+            FROM ({source}) p WHERE discord_id=p.did AND status='pending' {app_cutoff}""", params)
+
+    def purge_member(self, did, *, now=None):
+        key = "user:" + did
+        if not valid_subject(key, "portal"):
+            raise ValueError("彻底删除操作仅接受稳定成员标识")
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if did == self._admin_id_locked(conn):
+                raise ValueError("不能彻底删除当前站点管理员账号")
+            ts = db.time.time() if now is None else now
+            self._release_purged_grants_locked(conn, did, ts)
+            for (kid,) in conn.execute("SELECT key_id FROM api_keys WHERE discord_id=?", (did,)):
+                self.peer.tombstone(conn, "api_key", kid, ts, persist=True)
+            for table in ("api_keys", "discord_users", "user_standing_ledger", "penalty_events", "penalty_appeals"):
+                conn.execute(f"DELETE FROM {table} WHERE discord_id=?", (did,))
+            self.peer.tombstone(conn, "discord_user", did, ts, persist=True)
+            self.peer.tombstone(conn, "member_purge", did, ts, persist=True)
+            subject = layout_subject(conn, key, "portal") or {}
+            save_subject(conn, key, "portal", next_version(subject.get("subject_gen", 1)), 1, 0,
+                         self.peer.config.node_id, max(ts, subject.get("updated_at", 0) + 1e-6))
+            conn.execute("DELETE FROM ui_layout_prefs WHERE subject_key=? AND surface='portal'", (key,))
         return True
 
     def _remember_signout(self, conn, subject, reason, ts):

@@ -1,15 +1,51 @@
 from __future__ import annotations
 
-import hmac
 from typing import Any
 
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, Response
 
 from .. import routes
+from .._db.layout_prefs import portal_prefs_subject, valid_subject
 from .._db.standing import PreBlacklistError
-from ..token_crypto import get_portal_secret
 from .context import RouteContext
+
+_PRIVATE = {"Cache-Control": "private, no-store"}
+
+
+async def layout_response(request, *, surface, did=None):
+    """Both authenticated surfaces use the same layout wire format."""
+    store = routes.get_store()
+    key = "user:" + did if surface == "portal" else "admin:global"
+    reset = request.method == "POST"
+    conflict = False
+    try:
+        if request.method == "GET":
+            snap = await routes.asyncio.to_thread(store.get_layout_prefs, key, surface)
+        else:
+            body = await request.json() if await request.body() else {}
+            if not isinstance(body, dict):
+                raise ValueError("无效的布局请求")
+            sv = None
+            if surface == "portal":
+                expected = portal_prefs_subject(did)
+                cookie_did, sv = routes.discord_auth.parse_portal_session_full(
+                    request.cookies.get(routes.discord_auth.PORTAL_COOKIE_NAME))
+                if cookie_did != did or body.get("expected_subject") not in (expected, "user:" + expected):
+                    return routes.JSONResponse({"detail": "登录身份已变更，已放弃旧会话布局写入",
+                                                "code": "subject_mismatch"}, status_code=409, headers=_PRIVATE)
+            snap, conflict = await routes.asyncio.to_thread(
+                store.write_layout_prefs, key, surface, body, session_ver=sv, reset=reset)
+            if not conflict:
+                store.peer.schedule_notify()
+    except PermissionError:
+        return routes.JSONResponse({"detail": "登录状态已失效"}, status_code=401, headers=_PRIVATE)
+    except ValueError:
+        return routes.JSONResponse({"detail": "无效的面板布局请求"}, status_code=400, headers=_PRIVATE)
+    result = {"ok": True, "conflict": conflict, **snap, "layout_prefs": snap}
+    if reset:
+        result["message"] = "已恢复默认面板布局"
+    return routes.JSONResponse(result, headers=_PRIVATE)
 
 
 def _portal_key(row: dict[str, Any]) -> dict[str, Any]:
@@ -83,15 +119,14 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
     @router.get("/api/portal/me")
     async def portal_me(request: Request) -> Any:
         user, deny = await deps.require_portal_user(request)
-        if deny is not None or user is None:
+        if deny is not None:
+            deny.headers.update(_PRIVATE)
             return deny
         store = routes.get_store()
         did = user["discord_id"]
         identity = {k: user[k] for k in ("discord_id", "username", "global_name", "avatar", "is_admin",
                                           "user_state", "is_banned", "penalty_stacks")}
-        identity["prefs_subject"] = "u_" + hmac.digest(
-            get_portal_secret(), f"prefs_subject:v2.8:{did}".encode("utf-8"), "sha256"
-        ).hex()[:16]
+        identity["prefs_subject"] = portal_prefs_subject(did)
         lottery = None
         if not user["is_banned"]:
             if not store.has_complete_upstream_caps():
@@ -101,8 +136,8 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         notice = store.standing_notice(did)
         identity.update({k: notice[k] for k in ("application_frozen", "penalty_stacks", "code_strike_count") if k in notice})
         if user["is_banned"]:
-            return {"logged_in": True, "user_state": "banned", "standing_notice": notice,
-                    "user": identity, "ban_info": user["ban_info"]}
+            return routes.JSONResponse({"logged_in": True, "user_state": "banned", "standing_notice": notice,
+                                        "user": identity, "ban_info": user["ban_info"]}, headers=_PRIVATE)
         key_row = store.get_discord_key(did)
         if not key_row:
             try:
@@ -115,10 +150,18 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
                     activate_lease=False,
                 )
             except PreBlacklistError:
-                return deps.pre_blacklist_gate(store)
+                deny = deps.pre_blacklist_gate(store)
+                deny.headers.update(_PRIVATE)
+                return deny
         tier = store.get_tier(user["tier_id"])
         my_status = lottery.get("my_status") or {}
-        return {
+        layout_prefs = (
+            await routes.asyncio.to_thread(store.get_layout_prefs, "user:" + did, "portal")
+            if valid_subject("user:" + did, "portal")
+            else {"surface": "portal", "prefs_subject": identity["prefs_subject"], "subject_gen": 1, "reset_epoch": 0, "items": []}
+        )
+        return routes.JSONResponse({
+            "layout_prefs": layout_prefs,
             "standing_notice": notice,
             "logged_in": True,
             "user_state": user["user_state"],
@@ -139,7 +182,17 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             "key": _portal_key(key_row),
             "quota": store.get_quota_snapshot_for_key(key_row),
             "lottery": lottery,
-        }
+        }, headers=_PRIVATE)
+
+    @router.get("/api/portal/layout-prefs")
+    @router.put("/api/portal/layout-prefs")
+    @router.post("/api/portal/layout-prefs/reset")
+    async def portal_layout_prefs(request: Request) -> Response:
+        user, deny = await deps.require_portal_user(request)
+        if deny is not None:
+            deny.headers.update(_PRIVATE)
+            return deny
+        return await layout_response(request, surface="portal", did=user["discord_id"])
 
     @router.get("/api/portal/records")
     async def portal_records(request: Request, limit: int = 80) -> Any:

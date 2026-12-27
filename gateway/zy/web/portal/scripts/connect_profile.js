@@ -10,6 +10,14 @@ function resolvePortalPage(raw) {
 window.resolvePortalPage = resolvePortalPage;
 if (typeof window.enterArenaPage !== 'function') window.enterArenaPage = function () {};
 if (typeof window.leaveArenaPage !== 'function') window.leaveArenaPage = function () {};
+/* 静默对齐云端面板布局；单飞去重与 5 秒节流由 ZyLayoutPrefs.pull 统一负责 */
+function pullPortalLayout() {
+  if (!window.ZyLayoutPrefs || document.hidden) return;
+  if (STATE.view === 'portal' && STATE.lastUser && !STATE.lastUser.is_banned) window.ZyLayoutPrefs.pull('portal');
+}
+/* 切回窗口时两个事件常接连触发，共用同一节流入口，只会发出一次请求 */
+window.addEventListener('focus', pullPortalLayout);
+document.addEventListener('visibilitychange', pullPortalLayout);
 function switchPortalPage(page, updateHash = true) {
   const target = resolvePortalPage(page) || 'lottery';
   const prev = STATE.activePage;
@@ -18,6 +26,7 @@ function switchPortalPage(page, updateHash = true) {
   document.querySelectorAll('.p-page').forEach(el => el.classList.toggle('active', el.id === 'p-page-' + target));
   document.querySelectorAll('.p-nav-btn[data-ppage]').forEach(btn => btn.classList.toggle('active', btn.dataset.ppage === target));
   if (typeof window.syncZyPanelDeck === 'function') window.syncZyPanelDeck({ surface: 'portal', closeMenus: true, clearTemp: Boolean(prev && prev !== target) });
+  pullPortalLayout();
   if (updateHash && window.location.hash !== '#' + target) {
     try { window.history.replaceState({}, '', '#' + target); } catch {}
   }

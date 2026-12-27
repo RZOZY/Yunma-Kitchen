@@ -300,6 +300,8 @@ function renderGateRules(rules) {
 /* 会话切换统一收尾：作废在途响应、停止轮询、复位树菜单、关闭弹窗并释放滚动锁 */
 function resetPortalSession() {
   STATE.sessionSeq++;
+  /* 须早于清空身份：未送出的面板布局变更不得带入下个会话 */
+  if (window.ZyLayoutPrefs) window.ZyLayoutPrefs.abortPending('portal');
   stopLotteryPoll();
   if (STATE.activePage === 'arena') window.leaveArenaPage();
   if (typeof resetPortalTreeMenu === 'function') resetPortalTreeMenu();
@@ -415,6 +417,7 @@ async function refreshTicketPage(isLive) {
   if (!me.logged_in || !me.user || !me.key) { showGateView(me.gate, me.reason, me.message); return; }
   /* 刷新期间 Key 被重新生成或销毁时，不用旧快照覆盖新 Key */
   if (!KEY_OP_BUSY && STATE.rawKey === keyBefore) renderConnectInfo(me);
+  else if (window.ZyLayoutPrefs && me.layout_prefs) window.ZyLayoutPrefs.applySnapshot('portal', me.layout_prefs);
   const results = await Promise.allSettled([
     portalRefreshFetch('/api/portal/lottery', isLive).then(lot => {
       if (!lot || !isLive()) return;

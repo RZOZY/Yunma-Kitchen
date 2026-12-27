@@ -1,4 +1,5 @@
 async function logoutPortal() {
+  if (window.ZyLayoutPrefs) window.ZyLayoutPrefs.abortPending('portal');
   resetPortalSession();
   try {
     await fetch('/auth/discord/logout', { method: 'POST', headers: { 'Accept': 'application/json' } });
@@ -187,6 +188,7 @@ async function refreshSessionGate(reason, message) {
 }
 
 function showBannedSession(meRes) {
+  if (window.ZyLayoutPrefs) window.ZyLayoutPrefs.abortPending('portal');
   resetPortalSession();
   clearPortalAppealDrafts();
   STATE.lastUser = meRes.user;
@@ -204,6 +206,8 @@ function showBannedSession(meRes) {
 function renderConnectInfo(meRes) {
   // Populate authenticated user, key, activation, and personal quota.
   STATE.lastUser = meRes.user;
+  /* 仅正常登录会走到这里；旧节点不下发 layout_prefs 时保留本地布局 */
+  if (window.ZyLayoutPrefs && meRes.layout_prefs) window.ZyLayoutPrefs.applySnapshot('portal', meRes.layout_prefs);
   STATE.lastQuota = meRes.quota || {};
   STATE.activation = meRes.activation || null;
   STATE.keyDestroyed = Boolean(meRes.key.destroyed);
