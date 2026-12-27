@@ -247,7 +247,7 @@ function arenaSchedulePoll(open) {
   if (ARENA_STATE.timer) { clearInterval(ARENA_STATE.timer); ARENA_STATE.timer = null; }
   const ms = open ? 2500 : 12000;
   ARENA_STATE.timer = setInterval(() => {
-    if (STATE.activePage !== 'arena') { window.leaveArenaPage(); return; }
+    if (STATE.activePage !== 'arena' || STATE.view !== 'portal') { window.leaveArenaPage(); return; }
     if (document.hidden) return;
     loadArenaData(true);
   }, ms);
@@ -257,16 +257,24 @@ window.enterArenaPage = function () {
   arenaSchedulePoll(Boolean(ARENA_STATE.data && ARENA_STATE.data.window_open));
 };
 window.leaveArenaPage = function () {
+  /* 作废在途的博弈数据与试算响应 */
+  ARENA_STATE.seq++;
+  ARENA_STATE.simSeq++;
   if (ARENA_STATE.timer) { clearInterval(ARENA_STATE.timer); ARENA_STATE.timer = null; }
   if (ARENA_STATE.simTimer) { clearTimeout(ARENA_STATE.simTimer); ARENA_STATE.simTimer = null; }
 };
 async function loadArenaData(silent = false) {
+  if (STATE.view !== 'portal' || STATE.activePage !== 'arena') return;
   const seq = ++ARENA_STATE.seq;
+  const session = STATE.sessionSeq;
+  const isStale = () => seq !== ARENA_STATE.seq || STATE.sessionSeq !== session
+    || STATE.view !== 'portal' || STATE.activePage !== 'arena';
   try {
     const r = await fetch('/api/portal/lottery/arena', { cache: 'no-store' });
-    if (seq !== ARENA_STATE.seq) return;
+    if (isStale()) return;
     if (r.status === 401) {
       const j = await r.json().catch(() => ({}));
+      if (isStale()) return;
       window.leaveArenaPage();
       showGateView(STATE.lastGate, j.reason || 'unauthenticated', j.message || '登录态已失效，请重新登录。');
       return;
@@ -277,7 +285,7 @@ async function loadArenaData(silent = false) {
       return;
     }
     const d = await r.json();
-    if (seq !== ARENA_STATE.seq) return;
+    if (isStale()) return;
     const prevOpen = ARENA_STATE.data ? Boolean(ARENA_STATE.data.window_open) : null;
     ARENA_STATE.error = '';
     ARENA_STATE.data = d;
@@ -303,12 +311,12 @@ async function loadArenaData(silent = false) {
     ARENA_STATE.lastCloseAt = secClose > 0 ? Date.now() + secClose * 1000 : (d.close_at ? bjtToDate(d.close_at).getTime() : 0);
     const activePool = arenaPickActivePool(d);
     arenaSyncSimQuota(activePool, my, false);
-    if (prevOpen !== Boolean(d.window_open) && STATE.activePage === 'arena') {
+    if (prevOpen !== Boolean(d.window_open)) {
       arenaSchedulePoll(Boolean(d.window_open));
     }
     renderArena();
   } catch (e) {
-    if (!silent) {
+    if (!silent && !isStale()) {
       ARENA_STATE.error = '网络波动，暂未连上博弈台';
       if (!ARENA_STATE.data) renderArena();
     }
@@ -336,17 +344,20 @@ function arenaOnSimInput(val) {
   ARENA_STATE.simQuota = q;
   arenaResetSimProb();
   const simSeq = ++ARENA_STATE.simSeq;
+  const session = STATE.sessionSeq;
+  const isStale = () => simSeq !== ARENA_STATE.simSeq || STATE.sessionSeq !== session
+    || STATE.view !== 'portal' || STATE.activePage !== 'arena';
   arenaUpdateSimReadout();
   const bid = arenaBucketId(pool);
   ARENA_STATE.simTimer = setTimeout(async () => {
-    if (simSeq !== ARENA_STATE.simSeq) return;
+    if (isStale()) return;
     ARENA_STATE.simTimer = null;
     try {
       const r = await fetch(`/api/portal/lottery/arena?sim_bucket=${encodeURIComponent(bid)}&sim_quota=${encodeURIComponent(q)}`, { cache: 'no-store' });
-      if (simSeq !== ARENA_STATE.simSeq) return;
+      if (isStale()) return;
       if (!r.ok) return;
       const j = await r.json();
-      if (simSeq !== ARENA_STATE.simSeq) return;
+      if (isStale()) return;
       const sp = j && (j.sim_win_prob_pct ?? (j.simulation && j.simulation.win_prob_pct));
       if (sp != null && ARENA_STATE.simQuota === q && ARENA_STATE.selectedBucket === bid) {
         ARENA_STATE.simServerProb = arenaNormProb(sp);
@@ -404,6 +415,8 @@ async function arenaSubmitApply(bid, quota) {
   if (!subBnd || !subBnd.claimable || quota == null) return showToast('该池当前暂不可申领');
   quota = Math.max(subBnd.minQ, Math.min(subBnd.maxQ, Math.round(arenaNum(quota, subBnd.minQ))));
   ARENA_STATE.busy = true;
+  const session = STATE.sessionSeq;
+  const isStale = () => STATE.sessionSeq !== session || STATE.view !== 'portal';
   try {
     const r = await fetch('/api/portal/lottery/apply', {
       method: 'POST',
@@ -411,6 +424,7 @@ async function arenaSubmitApply(bid, quota) {
       body: JSON.stringify({ bucket_id: String(bid), requested_quota: Math.max(1, Math.round(arenaNum(quota, 1))) }),
     });
     const j = await r.json().catch(() => ({}));
+    if (isStale()) return;
     if (r.status === 401) { showGateView(STATE.lastGate, j.reason || 'unauthenticated', j.message || '登录态已失效'); return; }
     if (!r.ok || j.ok === false) { showToast(j.message || j.detail || '操作失败'); return; }
     showToast(j.message || '已更新博弈投注');
@@ -418,16 +432,19 @@ async function arenaSubmitApply(bid, quota) {
     ARENA_STATE.simServerProb = null;
     if (j.lottery) renderLotteryHall(j.lottery);
     await loadArenaData(false);
-  } catch { showToast('网络错误，请重试'); }
+  } catch { if (!isStale()) showToast('网络错误，请重试'); }
   finally { ARENA_STATE.busy = false; }
 }
 async function arenaCancelApply() {
   if (ARENA_STATE.busy) return;
   if (!confirm('确认撤回本锅申请？撤回后可随时重选模型池。')) return;
   ARENA_STATE.busy = true;
+  const session = STATE.sessionSeq;
+  const isStale = () => STATE.sessionSeq !== session || STATE.view !== 'portal';
   try {
     const r = await fetch('/api/portal/lottery/cancel', { method: 'POST' });
     const j = await r.json().catch(() => ({}));
+    if (isStale()) return;
     if (!r.ok || j.ok === false) { showToast(j.message || j.detail || '撤回失败'); return; }
     showToast(j.message || '已撤回本锅申请');
     ARENA_STATE.lastProb = null;
@@ -435,7 +452,7 @@ async function arenaCancelApply() {
     ARENA_PROB_HIST.length = 0;
     if (j.lottery) renderLotteryHall(j.lottery);
     await loadArenaData(false);
-  } catch { showToast('网络错误，请重试'); }
+  } catch { if (!isStale()) showToast('网络错误，请重试'); }
   finally { ARENA_STATE.busy = false; }
 }
 function arenaRenderPoolPills(d, selBid, myBid, applied) {

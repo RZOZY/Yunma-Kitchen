@@ -23,16 +23,21 @@ function startLotteryPoll() {
 }
 
 async function refreshLotterySilent() {
+  if (STATE.view !== 'portal') return;
+  const session = STATE.sessionSeq;
+  const isStale = () => STATE.sessionSeq !== session || STATE.view !== 'portal';
   try {
     const r = await fetch('/api/portal/lottery', { cache: 'no-store' });
+    if (isStale()) return;
     if (r.status === 401) {
       const sj = await r.json().catch(() => ({}));
+      if (isStale()) return;
       showGateView(STATE.lastGate, sj.reason || 'unauthenticated', sj.message || '登录态已失效，请重新登录。');
       return;
     }
     if (r.ok) {
       const lot = await r.json().catch(() => null);
-      if (lot) {
+      if (lot && !isStale()) {
         renderLotterySnapshot(lot);
         /* 同步刷新信誉横幅：优先使用最新 standing_notice，否则合并最新 my_status */
         const my = lot.my_status || {};
@@ -400,7 +405,6 @@ function renderMyTicketSection(lot) {
   if (!lot || !lot.lottery_mode_enabled) {
     renderWinNoticeCard(null);
     document.getElementById('lotBowlCard').replaceChildren();
-    document.getElementById('lotHistoryList').replaceChildren();
     return;
   }
   const cfg = lot.config || {};
@@ -475,7 +479,7 @@ function renderMyTicketSection(lot) {
       ${pausedHtml}
       ${bowlWarn}
       <div class="bowl-actions">
-        <button class="btn btn-primary btn-sm" type="button" onclick="switchPortalPage('connect');copyText(document.getElementById('oaiBaseUrl').textContent, '已复制酒馆接入地址')">复制酒馆地址并接入</button>
+        <button class="btn btn-primary btn-sm" type="button" onclick="copyText(document.getElementById('oaiBaseUrl').textContent, '已复制酒馆接入地址')">复制酒馆地址并接入</button>
         <button class="btn btn-tonal btn-sm" type="button" onclick="releaseLotteryGrant()"${relBlocked ? ` disabled aria-disabled="true" title="${escHtml(exemptHint)}"` : ` title="${escHtml(exemptHint)}"`}>退回剩余额度</button>
       </div>
       <div class="bowl-release-hint${relBlocked ? ' blocked' : ''}" role="note">
@@ -501,35 +505,6 @@ function renderMyTicketSection(lot) {
   }
 
   syncTicketExpiryClock();
-
-  // 今日摇号记录
-  const hist = my.today_history || [];
-  const stMap = Object.assign(Object.create(null), {
-    won: ['b-ok', '已中签'],
-    expired_reclaimed: ['b-dim', '周期到点自动收回'],
-    lost: ['b-dim', '未中签'],
-    cancelled: ['b-dim', '已撤回'],
-    disqualified: ['b-err', '已取消资格'],
-    pending: ['b-primary', '等待开奖'],
-  });
-  document.getElementById('lotHistoryList').innerHTML = hist.length ? hist.map(h => {
-    const rawStatus = (h.grant_status === 'expired_reclaimed' || h.status === 'expired_reclaimed') ? 'expired_reclaimed' : (h.status || '--');
-    const [cls, txt] = (typeof rawStatus === 'string' && Object.prototype.hasOwnProperty.call(stMap, rawStatus))
-      ? stMap[rawStatus] : ['b-dim', escHtml(rawStatus)];
-    const noteStr = String(h.note || '').trim();
-    const eggBadge = noteStr.includes('彩蛋')
-      ? `<span class="badge b-ok" style="margin-left:6px;" title="${escHtml(noteStr)}">${escHtml(noteStr.length <= 10 ? noteStr : '彩蛋')}</span>`
-      : '';
-    return `<div class="pen-item" style="margin-bottom:6px;">
-      <div>
-        ${Number(h.window_idx) === 0 ? '<span class="badge b-dim">管理员直发</span>' : `<span class="badge b-dim">第${escHtml(h.window_idx)}锅</span>`}
-        <b class="mono" style="margin-left:6px;font-size:0.82rem;">${escHtml(shortBucketTitle(h.display_name, h.bucket_id))}</b>
-        <span class="muted tnum" style="margin-left:8px;">申请 ${escHtml(h.requested_quota)} 次${h.granted_quota > 0 ? ` → 中签 ${escHtml(h.granted_quota)} 次` : ''}</span>
-        ${eggBadge}
-      </div>
-      <span class="badge ${cls}">${txt}</span>
-    </div>`;
-  }).join('') : '<div class="muted" style="text-align:center;padding:8px 0;">今日暂无个人摇号记录</div>';
 }
 
 function renderReputationSection(lot) {
@@ -822,6 +797,9 @@ async function submitLotteryApply() {
   const maintBlocked = STATE.maintenanceClosed && !(STATE.lastUser && STATE.lastUser.is_admin);
   if (maintBlocked) return showToast('技术性闭站维护中，暂不可报名');
   if (!STATE.selectedBucketId) return;
+  const applySession = STATE.sessionSeq;
+  const applyPage = STATE.activePage;
+  const isStale = () => STATE.sessionSeq !== applySession || STATE.view !== 'portal';
   try {
     const r = await fetch('/api/portal/lottery/apply', {
       method: 'POST',
@@ -829,26 +807,35 @@ async function submitLotteryApply() {
       body: JSON.stringify({ bucket_id: STATE.selectedBucketId, requested_quota: STATE.selectedQuota }),
     });
     const j = await r.json().catch(() => ({}));
+    if (isStale()) return;
     if (r.status === 401) {
       showGateView(STATE.lastGate, j.reason || 'unauthenticated', j.message || '登录态已失效，请重新登录。');
       return;
     }
     if (!r.ok || j.ok === false) return showToast(j.message || j.detail || '报名失败');
-    showToast(`${j.message || '志愿已提交，关窗时统一公平摇号'} · 正在进入博弈台`);
+    showToast(`${j.message || '志愿已提交，关窗时统一公平摇号'} · 正在进入凭证页`);
     closeApplyModal();
     if (j.lottery) renderLotterySnapshot(j.lottery);
     else await refreshLotterySilent();
-    setTimeout(() => switchPortalPage('arena'), 450);
+    setTimeout(() => {
+      /* 延迟期间会话已变更或用户已自行切页时，取消自动跳转 */
+      if (STATE.sessionSeq !== applySession || STATE.activePage !== applyPage || STATE.view !== 'portal') return;
+      const alreadyOnTicket = STATE.activePage === 'ticket';
+      switchPortalPage('ticket');
+      if (alreadyOnTicket && typeof loadRecords === 'function') loadRecords();
+    }, 450);
   } catch {
-    showToast('网络错误，请重试');
+    if (!isStale()) showToast('网络错误，请重试');
   }
 }
 
 async function cancelLotteryApply() {
   if (!confirm('确认撤回本锅摇号申请？')) return;
+  const session = STATE.sessionSeq;
   try {
     const r = await fetch('/api/portal/lottery/cancel', { method: 'POST' });
     const j = await r.json().catch(() => ({}));
+    if (STATE.sessionSeq !== session || STATE.view !== 'portal') return;
     if (!r.ok || j.ok === false) return showToast(j.message || j.detail || '撤回失败');
     showToast(j.message || '已撤回本锅申请');
     closeApplyModal();
@@ -874,13 +861,17 @@ async function releaseLotteryGrant() {
     ? '确认退回碗里剩余额度？退回后剩余次数将并入下一锅且本次免计浪费度，同时你的今日调用额度将清零。'
     : '今日窗口已全部结束，此时退回不免计浪费度。仍确认退回剩余额度吗？';
   if (!confirm(msg)) return;
+  const session = STATE.sessionSeq;
   try {
     const r = await fetch('/api/portal/lottery/release', { method: 'POST' });
     const j = await r.json().catch(() => ({}));
+    if (STATE.sessionSeq !== session || STATE.view !== 'portal') return;
     if (!r.ok || j.ok === false) return showToast(j.message || j.detail || '退回失败');
     showToast(j.message || '已退回剩余额度');
     if (j.lottery) renderLotterySnapshot(j.lottery);
     else await refreshLotterySilent();
+    /* 退票在凭证页操作，同步更新下方摇号流水 */
+    if (STATE.view === 'portal' && STATE.activePage === 'ticket') loadRecords();
   } catch {
     showToast('网络错误，请重试');
   }
@@ -893,6 +884,7 @@ async function submitAppeal() {
   if (inp) inp.value = '';
   STATE.appealDraft = '';
   if (!reason) return showToast('请先填写申诉理由');
+  const session = STATE.sessionSeq;
   try {
     const r = await fetch('/api/portal/appeals', {
       method: 'POST',
@@ -900,6 +892,7 @@ async function submitAppeal() {
       body: JSON.stringify({ reason }),
     });
     const j = await r.json().catch(() => ({}));
+    if (STATE.sessionSeq !== session || STATE.view !== 'portal') return;
     if (r.status === 401) {
       showGateView(STATE.lastGate, j?.reason || 'unauthenticated', j?.message || '登录态已失效，请重新登录。');
       return;

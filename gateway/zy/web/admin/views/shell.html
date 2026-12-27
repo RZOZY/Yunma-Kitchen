@@ -1,21 +1,10 @@
 <!-- ==================== Mobile portrait shell (<= 820px) ==================== -->
-<div class="adm-appear-wrap" id="admAppearWrap">
-  <span class="adm-peer-dot hidden" id="admMobPeerDot" title="双活集群状态异常"></span>
-  <button type="button" class="adm-icon-btn" id="admAppearBtn" title="外观设置" aria-label="外观设置" aria-haspopup="dialog" aria-expanded="false" aria-controls="admAppearPop" onclick="toggleAdmAppear()"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18c1.1 0 1.8-.8 1.8-1.7 0-.5-.2-.9-.5-1.2-.3-.3-.5-.7-.5-1.2 0-.9.8-1.7 1.7-1.7H16a5 5 0 0 0 5-5c0-4-4-7.2-9-7.2z"/><circle cx="7.5" cy="11.5" r="1.1"/><circle cx="10" cy="7.5" r="1.1"/><circle cx="14.5" cy="7.5" r="1.1"/></svg></button>
-  <div class="adm-appear-pop hidden" id="admAppearPop" role="dialog" aria-label="外观设置">
-    <div class="adm-appear-lbl">显示模式</div>
-    __THEME_SWITCHER_HTML__
-    <div class="adm-appear-lbl">主题色</div>
-    __ACCENT_PICKER_HTML__
-    <div class="adm-appear-links">
-      <a class="btn btn-ghost btn-sm" href="/__zy/admin/portal-bridge" target="_blank" rel="noopener">打开门户</a>
-      <button type="button" class="adm-logout" onclick="logoutAdmin()" aria-label="退出登录" title="退出登录"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
-    </div>
-  </div>
-</div>
-<nav class="adm-tree-menu" id="admTreeMenu" aria-label="移动端导航">
-  <div class="adm-tree-stack" id="admTreeStack" role="menu" aria-hidden="true"></div>
-  <button type="button" class="adm-tree-base" id="admTreeBaseBtn" aria-label="打开导航菜单" aria-expanded="false" aria-controls="admTreeStack"></button>
+<nav class="adm-tree-menu zy-tree-menu" id="admTreeMenu" aria-label="移动端导航">
+  <div class="adm-tree-stack zy-tree-stack" id="admTreeStack" role="menu" aria-hidden="true"></div>
+  <button type="button" class="adm-tree-base zy-tree-base" id="admTreeBaseBtn" aria-label="打开导航菜单" aria-expanded="false" aria-controls="admTreeStack">
+    <span class="zy-tree-base-glyph" aria-hidden="true"></span>
+    <span class="peer-dot adm-peer-dot hidden" id="admMobPeerDot" aria-hidden="true"></span>
+  </button>
 </nav>
 
 <div class="mobile-top">

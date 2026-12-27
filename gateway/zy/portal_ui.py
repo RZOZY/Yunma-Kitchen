@@ -25,6 +25,8 @@ from .ui_theme import (
     THEME_SHARED_CSS,
     THEME_SWITCHER_HTML,
     THEME_WIDGET_JS,
+    TREE_MENU_SHARED_CSS,
+    TREE_MENU_SHARED_JS,
 )
 from .web.portal import build_portal_html
 
@@ -34,10 +36,10 @@ PORTAL_HTML = (
     .replace("__BRAND_CAT_HTML__", BRAND_CAT_HTML)
     .replace("__SLEEPY_CAT_SVG__", SLEEPY_CAT_SVG)
     .replace("__THEME_BOOT_SCRIPT__", THEME_BOOT_SCRIPT)
-    .replace("__THEME_SHARED_CSS__", THEME_SHARED_CSS)
+    .replace("__THEME_SHARED_CSS__", THEME_SHARED_CSS + "\n" + TREE_MENU_SHARED_CSS)
     .replace("__THEME_SWITCHER_HTML__", THEME_SWITCHER_HTML)
     .replace("__ACCENT_PICKER_HTML__", ACCENT_PICKER_HTML)
-    .replace("__THEME_WIDGET_JS__", THEME_WIDGET_JS)
+    .replace("__THEME_WIDGET_JS__", THEME_WIDGET_JS + "\n" + TREE_MENU_SHARED_JS)
 )
 
 __all__ = ["PORTAL_HTML"]

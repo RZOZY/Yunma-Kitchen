@@ -1,43 +1,34 @@
-const VALID_PORTAL_PAGES = ['lottery', 'arena', 'ticket', 'connect', 'profile', 'records', 'lotlog', 'reputation'];
-const PORTAL_PROFILE_ALIASES = { records: 'calls', lotlog: 'lotlog', reputation: 'reputation' };
-const PROFILE_VIEW_HASH = { calls: 'records', lotlog: 'lotlog', reputation: 'reputation' };
+const VALID_PORTAL_PAGES = ['lottery', 'arena', 'ticket', 'records', 'profile'];
+/* 旧版深链别名，统一归一到现行页面 */
+const PORTAL_PAGE_ALIASES = { connect: 'ticket', lotlog: 'ticket', credentials: 'ticket', calls: 'records', reputation: 'profile' };
+/* 接受页面名、旧别名或带 # 的 hash；无法识别时返回空串 */
+function resolvePortalPage(raw) {
+  const key = String(raw || '').replace(/^#/, '');
+  if (VALID_PORTAL_PAGES.includes(key)) return key;
+  return Object.prototype.hasOwnProperty.call(PORTAL_PAGE_ALIASES, key) ? PORTAL_PAGE_ALIASES[key] : '';
+}
+window.resolvePortalPage = resolvePortalPage;
 if (typeof window.enterArenaPage !== 'function') window.enterArenaPage = function () {};
 if (typeof window.leaveArenaPage !== 'function') window.leaveArenaPage = function () {};
 function switchPortalPage(page, updateHash = true) {
-  const requested = VALID_PORTAL_PAGES.includes(page) ? page : 'lottery';
-  const sub = PORTAL_PROFILE_ALIASES[requested] || null;
-  const target = sub ? 'profile' : requested;
+  const target = resolvePortalPage(page) || 'lottery';
   const prev = STATE.activePage;
   if (prev === 'arena' && target !== 'arena') { try { window.leaveArenaPage && window.leaveArenaPage(); } catch (e) {} }
   STATE.activePage = target;
   document.querySelectorAll('.p-page').forEach(el => el.classList.toggle('active', el.id === 'p-page-' + target));
   document.querySelectorAll('.p-nav-btn[data-ppage]').forEach(btn => btn.classList.toggle('active', btn.dataset.ppage === target));
-  if (target === 'profile') {
-    setProfileView(sub || STATE.profileView || 'calls', updateHash);
-  } else if (updateHash && window.location.hash !== '#' + target) {
+  if (updateHash && window.location.hash !== '#' + target) {
     try { window.history.replaceState({}, '', '#' + target); } catch {}
   }
-  if (target === 'arena') { try { window.enterArenaPage && window.enterArenaPage(); } catch (e) {} }
-}
-function setProfileView(view, updateHash = true) {
-  const v = ['calls', 'lotlog', 'reputation'].includes(view) ? view : 'calls';
-  STATE.profileView = v;
-  [['profSegRecords', 'calls'], ['profSegLotlog', 'lotlog'], ['profSegRep', 'reputation']].forEach(([id, key]) => {
-    const b = document.getElementById(id);
-    if (!b) return;
-    b.classList.toggle('active', key === v);
-    b.setAttribute('aria-selected', key === v ? 'true' : 'false');
-  });
-  const recEl = document.getElementById('p-page-records');
-  const repEl = document.getElementById('p-page-reputation');
-  if (recEl) recEl.classList.toggle('hidden', v === 'reputation');
-  if (repEl) repEl.classList.toggle('hidden', v !== 'reputation');
-  if (v === 'calls') switchRecTab('calls');
-  else if (v === 'lotlog') switchRecTab('lottery');
-  else if (typeof refreshLotterySilent === 'function') refreshLotterySilent();
-  const hash = PROFILE_VIEW_HASH[v];
-  if (updateHash && STATE.activePage === 'profile' && window.location.hash !== '#' + hash) {
-    try { window.history.replaceState({}, '', '#' + hash); } catch {}
+  if (target === 'arena') {
+    try { window.enterArenaPage && window.enterArenaPage(); } catch (e) {}
+  } else if (target === 'ticket' || target === 'records') {
+    /* 沿用当前筛选条件；凭证页每次进入都更新摇号流水，调用页仅首次加载 */
+    const needLoad = !REC.loaded || (target === 'ticket' && prev !== 'ticket');
+    if (needLoad && !REC.loading) loadRecords();
+  } else if (target === 'profile') {
+    renderProfileRep();
+    refreshLotterySilent();
   }
 }
 function renderProfileCard(uname, tierName, avatarUrl) {
@@ -91,8 +82,10 @@ window.setProfileTitle = function (text) {
   renderProfileRep();
 };
 window.addEventListener('hashchange', () => {
-  const h = (window.location.hash || '').replace(/^#/, '');
-  if (VALID_PORTAL_PAGES.includes(h)) switchPortalPage(h, false);
+  /* 未进入门户时不切页，登录后由 loadPortal 读取 hash */
+  if (STATE.view !== 'portal') return;
+  const page = resolvePortalPage(window.location.hash);
+  if (page) switchPortalPage(page);
 });
 function openApplyModal() {
   const m = document.getElementById('lotApplyModal');
@@ -108,30 +101,86 @@ function closeApplyModal() {
   const m = document.getElementById('lotApplyModal');
   if (m) m.classList.remove('open');
   document.documentElement.classList.toggle('modal-open', !!document.querySelector('.p-modal-bg.open'));
+  if (window.PORTAL_TREE_CTRL) window.PORTAL_TREE_CTRL.resetIdle();
 }
 document.addEventListener('keydown', e => {
-  if (e.key === 'Escape') closeApplyModal();
+  if (e.key !== 'Escape') return;
+  const m = document.getElementById('lotApplyModal');
+  if (m && m.classList.contains('open')) closeApplyModal();
 });
+/* 桌面侧栏与移动端树菜单共用的角标状态 */
+function portalBadgeState() {
+  const my = (STATE.lottery && STATE.lottery.my_status) || {};
+  const stacks = Number(my.penalty_stacks || 0);
+  let profile = '';
+  if (my.application_frozen) profile = 'err';
+  else if (stacks > 0) profile = 'warn';
+  else if ((my.appeals || []).some(a => a.status === 'pending')) profile = 'info';
+  return { hasGrant: Boolean(my.active_grant), stacks, profile };
+}
 function syncNavBadges() {
   try { renderProfileRep(); } catch (e) {}
   const tEl = document.getElementById('navBadgeTicket');
-  const rEl = document.getElementById('navBadgeRep');
-  const my = (STATE.lottery && STATE.lottery.my_status) || {};
-  const hasGrant = Boolean(my.active_grant);
-  if (tEl) {
-    if (hasGrant) tEl.innerHTML = '<span class="p-nav-dot ok" title="碗里有有效饭票"></span>';
-    else tEl.innerHTML = '';
+  const pEl = document.getElementById('navBadgeProfile') || document.getElementById('navBadgeRep');
+  const { hasGrant, stacks, profile } = portalBadgeState();
+  if (tEl) tEl.innerHTML = hasGrant ? '<span class="p-nav-dot ok" title="碗里有有效饭票"></span>' : '';
+  if (pEl) {
+    if (profile === 'err') pEl.innerHTML = `<span class="badge b-err tnum" style="padding:1px 6px;font-size:0.68rem;">冻结</span>`;
+    else if (profile === 'warn') pEl.innerHTML = `<span class="badge b-warn tnum" style="padding:1px 6px;font-size:0.68rem;">${stacks}层</span>`;
+    else if (profile === 'info') pEl.innerHTML = `<span class="badge b-info" style="padding:1px 6px;font-size:0.68rem;">审中</span>`;
+    else pEl.innerHTML = '';
   }
-  const stacks = Number(my.penalty_stacks || 0);
-  const frozen = Boolean(my.application_frozen);
-  const pendingApp = (my.appeals || []).some(a => a.status === 'pending');
-  if (rEl) {
-    if (frozen) rEl.innerHTML = `<span class="badge b-err tnum" style="padding:1px 6px;font-size:0.68rem;">冻结</span>`;
-    else if (stacks > 0) rEl.innerHTML = `<span class="badge b-warn tnum" style="padding:1px 6px;font-size:0.68rem;">${stacks}层</span>`;
-    else if (pendingApp) rEl.innerHTML = `<span class="badge b-info" style="padding:1px 6px;font-size:0.68rem;">审中</span>`;
-    else rEl.innerHTML = '';
-  }
+  if (window.PORTAL_TREE_CTRL) window.PORTAL_TREE_CTRL.render();
 }
+
+/* ---------- 移动端树菜单（用户终端） ---------- */
+const PORTAL_TREE_SCHEMA = [
+  {
+    id: 'term-user', label: '用户', kind: 'terminal',
+    icon: '<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
+    children: [
+      {
+        id: 'grp-hall', label: '大厅', icon: '<path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M10 21v-6h4v6"/>',
+        children: [
+          { id: 'leaf-lottery', label: '休栖', tab: 'lottery', icon: '<path d="M4 11h16v3a6 6 0 0 1-6 6h-4a6 6 0 0 1-6-6z"/><path d="M2 11h20M9 7c0-1 1-1 1-2M14 7c0-1 1-1 1-2"/>' },
+          { id: 'leaf-arena', label: '博弈', tab: 'arena', icon: '<path d="M3 12h4l3-7 4 14 3-7h4"/>' },
+        ],
+      },
+      {
+        id: 'grp-center', label: '中心', icon: '<rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="11" r="2"/><path d="M6 16a3 3 0 0 1 6 0M15 10h3M15 14h3"/>',
+        // 『中心』全局唯一，仅挂载在已解锁的最高权限终端下
+        enabled: window.resolveZyCenterOwner(['user']) === 'user',
+        children: [
+          { id: 'leaf-ticket', label: '凭证', tab: 'ticket', icon: '<path d="M3 8a2 2 0 0 0 2-2h14a2 2 0 0 0 2 2v2a2 2 0 0 0 0 4v2a2 2 0 0 0-2 2H5a2 2 0 0 0-2-2v-2a2 2 0 0 0 0-4z"/><path d="M13 6v12"/>' },
+          { id: 'leaf-records', label: '调用', tab: 'records', icon: '<path d="M9 6h12M9 12h12M9 18h12M4 6h.01M4 12h.01M4 18h.01"/>' },
+          { id: 'leaf-profile', label: '个人', tab: 'profile', icon: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="10" r="3"/><path d="M6.5 19a6 6 0 0 1 11 0"/>' },
+        ],
+      },
+    ],
+  },
+];
+window.PORTAL_TREE_CTRL = window.createZyTreeMenu({
+  menu: 'portalTreeMenu',
+  stack: 'portalTreeStack',
+  base: 'portalTreeBaseBtn',
+  nodes: PORTAL_TREE_SCHEMA,
+  getActiveTab: () => STATE.activePage || 'lottery',
+  onSelect: node => {
+    switchPortalPage(node.tab);
+    window.scrollTo(0, 0);
+  },
+  onRefresh: () => portalGlobalRefresh(),
+  saveDisabled: true,
+  isBusy: () => Boolean(STATE.refreshBusy),
+  opIds: { refresh: 'portalTreeRefreshBtn', save: 'portalTreeSaveBtn', back: 'portalTreeBackBtn' },
+  getItemBadgeHtml: node => {
+    const { hasGrant, profile } = portalBadgeState();
+    if (node.tab === 'ticket' && hasGrant) return '<span class="p-tree-dot ok" title="碗里有有效饭票"></span>';
+    if (node.tab === 'profile' && profile) return `<span class="p-tree-dot ${profile}"></span>`;
+    return '';
+  },
+});
+window.resetPortalTreeMenu = function () { window.PORTAL_TREE_CTRL.reset(); };
 
 function shortBucketTitle(name, fallbackId) {
   const raw = String(name || fallbackId || '').trim();
@@ -191,9 +240,12 @@ let KEY_OP_BUSY = false;
 async function portalKeyRequest(path, failMsg) {
   if (KEY_OP_BUSY) return null;
   KEY_OP_BUSY = true;
+  const session = STATE.sessionSeq;
   try {
     const r = await fetch(path, { method: 'POST', headers: { 'Accept': 'application/json' } });
     const j = await r.json().catch(() => ({}));
+    /* 会话已结束时丢弃响应，避免明文 Key 回填到已清理的页面 */
+    if (STATE.sessionSeq !== session || STATE.view !== 'portal') return null;
     if (r.status === 401) {
       showGateView(STATE.lastGate, j.reason || 'unauthenticated', j.message || '登录态已失效，请重新登录。');
       return null;
@@ -243,4 +295,3 @@ async function regenerateKey() {
 window.destroyKey = destroyKey;
 window.regenerateKey = regenerateKey;
 window.rotateKey = regenerateKey;
-

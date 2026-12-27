@@ -1,23 +1,11 @@
 __THEME_WIDGET_JS__
 window.zySetAccent = window.zySetAccent || window.setEggAccent;
 window.zySetTheme = window.zySetTheme || window.setEggTheme;
-function toggleAppearPop(force) {
-  const pop = document.getElementById('appearPop');
-  const btn = document.getElementById('appearBtn');
-  if (!pop || !btn) return;
-  const open = typeof force === 'boolean' ? force : pop.classList.contains('hidden');
-  pop.classList.toggle('hidden', !open);
-  btn.classList.toggle('active', open);
-  btn.setAttribute('aria-expanded', open ? 'true' : 'false');
-}
-document.addEventListener('click', e => {
-  const wrap = document.getElementById('appearWrap');
-  if (wrap && !wrap.contains(e.target)) toggleAppearPop(false);
-});
-document.addEventListener('keydown', e => { if (e.key === 'Escape') toggleAppearPop(false); });
 
 const STATE = {
   view: 'boot',
+  /* 会话代数：退出、失效或封禁时递增，迟到的异步响应据此丢弃 */
+  sessionSeq: 0,
   refreshBusy: false,
   rawKey: '',
   maskedKey: '',
@@ -309,10 +297,25 @@ function renderGateRules(rules) {
   list.parentElement.classList.toggle('hidden', !list.childElementCount);
 }
 
+/* 会话切换统一收尾：作废在途响应、停止轮询、复位树菜单、关闭弹窗并释放滚动锁 */
+function resetPortalSession() {
+  STATE.sessionSeq++;
+  stopLotteryPoll();
+  if (STATE.activePage === 'arena') window.leaveArenaPage();
+  if (typeof resetPortalTreeMenu === 'function') resetPortalTreeMenu();
+  document.querySelectorAll('.p-modal-bg.open').forEach(m => m.classList.remove('open'));
+  document.documentElement.classList.remove('modal-open');
+  if (typeof REC !== 'undefined') {
+    REC.seq++;
+    /* 被作废的请求不会再复位加载标记，此处一并清除，保证重新进入时能再次加载 */
+    REC.loading = false;
+    REC.loaded = false;
+  }
+}
+
 function showGateView(gate, reason, message) {
   const sessionEnded = STATE.view === 'portal' || STATE.view === 'banned';
-  stopLotteryPoll();
-  if (sessionEnded && STATE.activePage === 'arena') window.leaveArenaPage();
+  resetPortalSession();
   const g = gate || STATE.lastGate || {};
   STATE.lastGate = g;
   STATE.activation = null;
@@ -385,88 +388,88 @@ function showGateView(gate, reason, message) {
   if (sessionEnded) void refreshSessionGate(reason, message);
 }
 
-// 记录接口同时返回调用和摇号流水，手动刷新只更新当前子视图的缓存和 DOM。
-function renderRefreshedRecords(data, view) {
-  const previous = REC.data || recNormalize(null);
-  const current = recNormalize(data);
-  document.getElementById('recNotice').classList.add('hidden');
-  if (view === 'lotlog') {
-    REC.data = { ...previous, lottery_history: current.lottery_history };
-    renderRecLottery();
-  } else {
-    REC.data = { ...current, lottery_history: previous.lottery_history };
-    renderRecFilters();
-    renderRecStats();
-    renderRecList();
+/* 刷新失败时抛错；会话已变更或已转入门禁 / 封禁视图时返回 null */
+async function portalRefreshFetch(path, isLive) {
+  const response = await fetch(path, { cache: 'no-store' });
+  const data = await response.json().catch(() => null);
+  if (!isLive()) return null;
+  if (response.status === 401) {
+    const reason = data?.reason || 'unauthenticated';
+    showGateView(data?.gate || STATE.lastGate, reason, data?.message || getReasonMessage(reason) || '登录态已失效，请重新登录。');
+    return null;
   }
+  if (response.status === 403 && data?.error === 'account_banned') {
+    await loadPortal();
+    return null;
+  }
+  if (!response.ok || !data || data.ok === false) throw new Error(data?.message || '');
+  return data;
+}
+
+async function refreshTicketPage(isLive) {
+  /* 先核验身份：封禁或失效时不再请求其余接口 */
+  const keyBefore = STATE.rawKey;
+  const me = await portalRefreshFetch('/api/portal/me', isLive);
+  if (!me) return;
+  if (me.user_state === 'banned') { showBannedSession(me); return; }
+  if (!me.logged_in || !me.user || !me.key) { showGateView(me.gate, me.reason, me.message); return; }
+  /* 刷新期间 Key 被重新生成或销毁时，不用旧快照覆盖新 Key */
+  if (!KEY_OP_BUSY && STATE.rawKey === keyBefore) renderConnectInfo(me);
+  const results = await Promise.allSettled([
+    portalRefreshFetch('/api/portal/lottery', isLive).then(lot => {
+      if (!lot || !isLive()) return;
+      renderMyTicketSection(lot);
+      syncNavBadges();
+    }),
+    portalRefreshFetch('/api/portal/status', isLive).then(st => {
+      if (st && isLive()) renderStatus(st);
+    }),
+    loadRecords(),
+  ]);
+  const failed = results.find(r => r.status === 'rejected');
+  if (failed) throw failed.reason;
 }
 
 async function portalGlobalRefresh() {
   if (STATE.refreshBusy || STATE.view !== 'portal') return;
   const page = STATE.activePage;
-  const view = STATE.profileView || 'calls';
-  const buttons = document.querySelectorAll('#portalGlobalRefreshBtn, #portalMobRefreshBtn');
-  STATE.refreshBusy = true;
-  buttons.forEach(btn => {
-    btn.disabled = true;
-    btn.setAttribute('aria-busy', 'true');
-  });
+  const session = STATE.sessionSeq;
+  const isLive = () => STATE.sessionSeq === session && STATE.view === 'portal';
+  const btn = document.getElementById('portalGlobalRefreshBtn');
+  const syncBusy = busy => {
+    STATE.refreshBusy = busy;
+    if (btn) {
+      btn.disabled = busy;
+      if (busy) btn.setAttribute('aria-busy', 'true');
+      else btn.removeAttribute('aria-busy');
+    }
+    if (window.PORTAL_TREE_CTRL) window.PORTAL_TREE_CTRL.syncOps();
+  };
+  syncBusy(true);
   try {
     if (page === 'arena') {
       await loadArenaData(false);
-      return;
+    } else if (page === 'ticket') {
+      await refreshTicketPage(isLive);
+    } else if (page === 'records') {
+      await loadRecords();
+    } else if (page === 'lottery' || page === 'profile') {
+      const data = await portalRefreshFetch('/api/portal/lottery', isLive);
+      if (!data || STATE.activePage !== page) return;
+      if (page === 'lottery') {
+        renderLotteryHall(data);
+      } else {
+        renderReputationSection(data);
+        renderProfileRep();
+      }
+      syncNavBadges();
     }
-    let path;
-    let recordSeq;
-    if (page === 'lottery' || page === 'ticket' || (page === 'profile' && view === 'reputation')) {
-      path = '/api/portal/lottery';
-    } else if (page === 'connect') {
-      path = '/api/portal/me';
-    } else if (page === 'profile') {
-      if (REC.loading) return;
-      recordSeq = REC.seq;
-      const params = new URLSearchParams({
-        range: REC.range, status: REC.status, protocol: REC.protocol,
-        model: REC.model, q: REC.q, limit: String(REC.limit),
-      });
-      path = '/api/portal/records?' + params;
-    } else {
-      return;
-    }
-
-    const response = await fetch(path, { cache: 'no-store' });
-    const data = await response.json().catch(() => null);
-    if (STATE.view !== 'portal') return;
-    if (response.status === 401) {
-      const reason = data?.reason || 'unauthenticated';
-      showGateView(data?.gate || STATE.lastGate, reason, data?.message || getReasonMessage(reason) || '登录态已失效，请重新登录。');
-      return;
-    }
-    if (STATE.activePage !== page || (page === 'profile' && (STATE.profileView || 'calls') !== view)) return;
-    if (!response.ok || !data || data.ok === false) {
-      showToast(data?.message || '刷新失败，请稍后重试');
-      return;
-    }
-    if (page === 'lottery') renderLotteryHall(data);
-    else if (page === 'ticket') renderMyTicketSection(data);
-    else if (page === 'connect') {
-      if (data.user_state === 'banned') showBannedSession(data);
-      else if (!data.logged_in || !data.user || !data.key) showGateView(data.gate, data.reason, data.message);
-      else renderConnectInfo(data);
-    } else if (view === 'reputation') {
-      renderReputationSection(data);
-      renderProfileRep();
-    } else if (REC.seq === recordSeq) {
-      renderRefreshedRecords(data, view);
-    }
-  } catch {
-    showToast('刷新失败，请稍后重试');
+  } catch (e) {
+    /* 网络或解析异常只给统一提示，仅透传服务端返回的 message */
+    const serverMsg = e && e.name === 'Error' ? e.message : '';
+    if (isLive() && STATE.activePage === page) showToast(serverMsg || '刷新失败，请稍后重试');
   } finally {
-    STATE.refreshBusy = false;
-    buttons.forEach(btn => {
-      btn.disabled = false;
-      btn.removeAttribute('aria-busy');
-    });
+    syncBusy(false);
   }
 }
 

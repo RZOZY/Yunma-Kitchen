@@ -450,7 +450,7 @@ def test_flclash_5_module_workbench_and_gggateway_ui_contracts() -> None:
     assert "/__zy/admin/upstreams" not in ADMIN_ZY_HTML
     assert "thinking_levels" in ADMIN_ZY_HTML
     assert "-xhigh" not in PORTAL_HTML
-    for nav_label in ("大厅", "我的饭票", "酒馆接入", "信誉与申诉"):
+    for nav_label in ("大厅", "中心", "休栖", "博弈", "凭证", "调用", "个人"):
         assert nav_label in PORTAL_HTML, f"Missing portal nav {nav_label}"
     assert "本锅暂无可申配额" in PORTAL_HTML and "lotApplyModal" in PORTAL_HTML
 
