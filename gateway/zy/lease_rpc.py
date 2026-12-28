@@ -61,7 +61,7 @@ class LeaseRPC:
             self._boot_lock.close()
             self._boot_lock = None
 
-    def _install_epoch(self, target, epoch, *, emergency=False):
+    def _install_epoch(self, target, epoch, *, emergency=False, received_fence=False):
         with self.store._lock:
             if epoch <= self.current_write_epoch:
                 raise ValueError("过期的主站切换请求")
@@ -69,9 +69,23 @@ class LeaseRPC:
             now = time.time()
             with closing(self.store._connect()) as conn, conn:
                 conn.execute("BEGIN IMMEDIATE")
-                if emergency:
+                if emergency and not fenced and not received_fence:
+                    # A standby can have replicated newer leases since its last local
+                    # epoch installation. An offline takeover must not reuse their epoch.
+                    latest = conn.execute("SELECT MAX(write_epoch) FROM admin_unlock_leases").fetchone()[0]
+                    epoch = max(epoch, (latest or 0) + 1)
                     conn.execute("""UPDATE quota_grants SET status='expired_cluster_failover',
                         audit_status='exempt_outage',updated_at=? WHERE status='active'""", (now,))
+                if emergency:
+                    # A retried fence may already have transferred leases before the
+                    # operator requested emergency takeover. Do not honor those either.
+                    conn.execute("""UPDATE admin_unlock_leases SET revoked_at=?,revoked_reason='emergency',
+                        updated_at=? WHERE write_epoch=? AND revoked_at=0 AND expires_at>?""",
+                        (now, now, epoch, now))
+                elif not received_fence:
+                    # Only the outgoing writer selects surviving sessions. A standby
+                    # must never advance extra leases from its own stale replica.
+                    self.store.advance_active_leases_epoch(conn, self.current_write_epoch, epoch, now)
                 conn.executemany("INSERT OR REPLACE INTO gateway_local VALUES(?,?)",
                                  [("epoch", epoch), ("fenced", int(fenced))])
                 conn.execute("INSERT OR REPLACE INTO system_settings(key,value,updated_at) VALUES(?,?,?)",
@@ -90,18 +104,22 @@ class LeaseRPC:
             return await send(client)
 
     async def promote(self, emergency=False):
-        if self.is_draw_primary():
+        if self.is_auth_primary() and self.is_draw_primary():
             return
         try:
-            fence = await self._post_peer("fence-epoch", {"target": self.config.node_id})
+            fence = await self._post_peer("fence-epoch", {"target": self.config.node_id, "emergency": emergency})
         except httpx.TransportError as exc:
             if not emergency:
                 raise ValueError("旧主站未确认隔离，无法切换") from exc
             self._install_epoch(self.config.node_id, self.current_write_epoch+1, emergency=True)
             return
         # The old primary fenced all writes before sampling its final snapshot.
-        self.merge(fence["snapshot"])
-        self._install_epoch(self.config.node_id, int(fence["epoch"]))
+        epoch = int(fence["epoch"])
+        with self.store._lock:
+            if epoch <= self.current_write_epoch:
+                raise ValueError("过期的主站切换请求")
+            self.merge(fence["snapshot"], fenced_epoch=None if emergency else epoch)
+            self._install_epoch(self.config.node_id, epoch, emergency=emergency, received_fence=True)
         self.store.freeze_prior_boot(self.config.node_id, self.node_boot_seq)
         if fence.get("snapshot") and fence["snapshot"].get("node_id"):
             self.store.freeze_prior_boot(fence["snapshot"]["node_id"], fence["snapshot"].get("node_boot_seq", 0))
@@ -243,8 +261,8 @@ class LeaseRPC:
         if endpoint == "fence-epoch":
             if sender != data["target"]:
                 raise ValueError("Invalid target")
-            if self.is_draw_primary():
-                self._install_epoch(sender, self.current_write_epoch+1)
+            if self.is_auth_primary() and self.is_draw_primary():
+                self._install_epoch(sender, self.current_write_epoch+1, emergency=data.get("emergency") is True)
             elif not self.is_fenced or sender != self.designated_primary():
                 raise PermissionError("not_primary")
             return dict(epoch=self.current_write_epoch, snapshot=self.snapshot())

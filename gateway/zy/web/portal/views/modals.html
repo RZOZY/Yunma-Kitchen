@@ -5,6 +5,33 @@
   </div>
 </div>
 
+<!-- 管理员独立二次验证：交互由脚本按 data-admin-unlock-action 委托，补录链接的 href 由脚本写入 -->
+<div class="p-modal-bg" id="portalAdminUnlockModal">
+  <div class="p-modal p-admin-unlock-modal" role="dialog" aria-modal="true" aria-label="管理员身份验证" aria-describedby="portalAdminUnlockHint">
+    <div class="p-unlock-head">
+      <h3 class="p-unlock-title">管理员身份验证</h3>
+      <button type="button" class="p-unlock-close" data-admin-unlock-action="close" aria-label="关闭">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </div>
+    <p class="p-unlock-hint" id="portalAdminUnlockHint">进入管理终端需完成独立二次验证（30 分钟无操作自动锁定）</p>
+    <div class="p-unlock-notice hidden" id="portalAdminUnlockNotice">
+      <span id="portalAdminUnlockNoticeText"></span>
+      <a class="btn btn-tonal" id="portalAdminLoginLink" rel="noopener noreferrer">前往管理域初始化 / 补录密钥</a>
+    </div>
+    <div class="p-unlock-totp" id="portalAdminUnlockTotpBox">
+      <input id="portalAdminUnlockCode" class="p-unlock-code" type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="one-time-code" maxlength="6" placeholder="000000" aria-label="6 位动态验证码" />
+      <button type="button" class="btn btn-primary" id="portalAdminUnlockTotpBtn" data-admin-unlock-action="totp">验证 6 位动态验证码</button>
+    </div>
+    <div class="p-unlock-or" id="portalAdminUnlockOr">或</div>
+    <button type="button" class="btn btn-ghost" id="portalAdminUnlockPkBtn" data-admin-unlock-action="passkey">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 11v3a8 8 0 0 1-1 4"/><path d="M8.5 7.5A5 5 0 0 1 17 11v1.5a12 12 0 0 1-.6 3.8"/><path d="M6 10a6.5 6.5 0 0 1 .7-2.9"/><path d="M6 13.5a14 14 0 0 1-.4 3.5"/><path d="M14 13.5c0 2.3-.4 4.4-1.2 6.3"/><path d="M4.5 4.9A9.5 9.5 0 0 1 21.5 11v1"/></svg>
+      Passkey 指纹 / 硬件密钥验证
+    </button>
+    <div class="p-unlock-msg" id="portalAdminUnlockMsg" role="status" aria-live="polite"></div>
+  </div>
+</div>
+
 <div class="toast" id="toast"></div>
 <div id="zyTipBox" role="tooltip"></div>
 

@@ -28,7 +28,8 @@
         <button class="btn btn-primary" type="button" id="stepUpTotpBtn" onclick="submitStepUpTotp()">验证 6 位 TOTP 验证码</button>
       </div>
       <div class="su-or" id="stepUpOr">或</div>
-      <button class="btn btn-tonal" type="button" id="stepUpPkBtn" onclick="stepUpPasskey()"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 11v3a8 8 0 0 1-1 4"/><path d="M8.5 7.5A5 5 0 0 1 17 11v1.5a12 12 0 0 1-.6 3.8"/><path d="M6 10a6.5 6.5 0 0 1 .7-2.9"/><path d="M6 13.5a14 14 0 0 1-.4 3.5"/><path d="M14 13.5c0 2.3-.4 4.4-1.2 6.3"/><path d="M4.5 4.9A9.5 9.5 0 0 1 21.5 11v1"/></svg>Passkey 刷脸 / 指纹验证</button>
+      <button class="btn btn-tonal" type="button" id="stepUpPkBtn" data-stepup-pk-scope="parent"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 11v3a8 8 0 0 1-1 4"/><path d="M8.5 7.5A5 5 0 0 1 17 11v1.5a12 12 0 0 1-.6 3.8"/><path d="M6 10a6.5 6.5 0 0 1 .7-2.9"/><path d="M6 13.5a14 14 0 0 1-.4 3.5"/><path d="M14 13.5c0 2.3-.4 4.4-1.2 6.3"/><path d="M4.5 4.9A9.5 9.5 0 0 1 21.5 11v1"/></svg>Passkey 指纹 / 硬件密钥验证</button>
+      <button class="btn btn-ghost hidden" type="button" id="stepUpLegacyPkBtn" data-stepup-pk-scope="admin_host">改用旧管理域密钥验证</button>
       <div class="su-msg" id="stepUpMsg"></div>
     </div>
   </div>

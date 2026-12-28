@@ -543,7 +543,7 @@ async def quota_page(request: Request) -> Response:
     if not gw()._is_admin_entry(request):
         return gw().JSONResponse({"error": "not found"}, status_code=404)
     if not gw()._admin_cookie_ok(request):
-        return gw().RedirectResponse(url="/login", status_code=302)
+        return gw().admin_auth.session_denied(request, html=True)
     return gw().HTMLResponse(gw().QUOTA_HTML, headers={"Cache-Control": "no-store"})
 
 
@@ -816,7 +816,7 @@ async def logs_page(request: Request) -> Response:
     if not gw()._is_admin_entry(request):
         return gw().JSONResponse({"error": "not found"}, status_code=404)
     if not gw()._admin_cookie_ok(request):
-        return gw().RedirectResponse(url="/login", status_code=302)
+        return gw().admin_auth.session_denied(request, html=True)
     return gw().HTMLResponse(gw().LOGS_HTML, headers={"Cache-Control": "no-store"})
 
 
@@ -864,7 +864,7 @@ async def native_admin_page(request: Request) -> Response:
     if not gw()._is_admin_entry(request):
         return gw().JSONResponse({"error": "not found"}, status_code=404)
     if not gw()._admin_cookie_ok(request):
-        return gw().RedirectResponse(url="/login", status_code=302)
+        return gw().admin_auth.session_denied(request, html=True)
     try:
         from gateway.zy.admin_zy_ui import ADMIN_ZY_HTML
     except ModuleNotFoundError:
@@ -1257,5 +1257,6 @@ async def zy_admin_ssh_sso(request: Request, t: str = "") -> Response:
             t_path.unlink(missing_ok=True)
         return _fail()
     resp = gw().RedirectResponse(url="/admin", status_code=302)
-    gw()._issue_admin_cookie(resp, secure=gw()._is_https_request(request), mfa=True)
+    await gw()._issue_admin_cookie(resp, request=request, secure=gw()._is_https_request(request),
+                                    mfa=True, source="ssh_sso")
     return resp

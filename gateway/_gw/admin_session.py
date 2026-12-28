@@ -278,7 +278,7 @@ async def gateway_login(request: Request) -> Response:
         return gw().JSONResponse({"success": False, "message": "请输入密码"}, status_code=400)
 
     store = gw().zy_db.get_store()
-    state = store.admin_state()
+    state = await gw().admin_auth.auth_state(store)
     encoded = state["admin_password_hash"]
     if not await gw().asyncio.to_thread(gw().admin_auth.verify_password, pwd, encoded, "" if encoded else gw()._admin_password()):
         gw()._login_fail(rate_key)
@@ -288,9 +288,9 @@ async def gateway_login(request: Request) -> Response:
         )
 
     gw()._login_success(rate_key)
-    if state != store.admin_state():
+    if state != await gw().admin_auth.auth_state(store):
         return gw().admin_auth.failure("认证配置已变更，请重试")
-    return gw()._admin_auth.first_factor(request, state, "password", body.get("trust_device") is True,
+    return await gw()._admin_auth.first_factor(request, state, "password", body.get("trust_device") is True,
                                     legacy_portal=portal_ok and not gw().GATEWAY_ADMIN_HOST)
 
 
@@ -300,15 +300,12 @@ async def gateway_logout(request: Request) -> Response:
     csrf_deny = gw()._check_admin_csrf(request)
     if csrf_deny is not None:
         return csrf_deny
-    raw = request.headers.get("cookie") or ""
-    for part in raw.split(";"):
-        if "=" in part:
-            k, v = part.split("=", 1)
-            if k.strip() == gw()._ADMIN_COOKIE:
-                gw()._ADMIN_SESSIONS.pop(v.strip(), None)
+    session = gw()._admin_auth.read(request, gw()._ADMIN_COOKIE, "session")
+    if session.get("lease_id"):
+        await gw().admin_auth.revoke(request, session["lease_id"])
     secure = gw()._is_https_request(request)
     resp = gw().JSONResponse({"success": True})
-    for name in ("gw_stepup", "gw_pre2fa", "gw_wa_chal"):
+    for name in ("gw_stepup", "gw_pre2fa", "gw_wa_chal", "zy_portal_admin_lease"):
         resp.delete_cookie(name, secure=secure, httponly=True)
     resp.delete_cookie(gw()._ADMIN_COOKIE, path="/", secure=secure, httponly=True, samesite="lax")
     resp.delete_cookie(gw()._ADMIN_CSRF_COOKIE, path="/", secure=secure, httponly=False, samesite="lax")
@@ -483,72 +480,47 @@ def _extract_cookie(request: Request, name: str) -> str:
     return ""
 
 
-def _issue_admin_cookie(resp: Response, uid: int = 1, *, secure=False, mfa=False,
-                        trust_device=False, ver=None, stepup=True) -> None:
+async def _issue_admin_cookie(resp: Response, uid: int = 1, *, request: Request, secure=False, mfa=False,
+                              trust_device=False, ver=None, stepup=False, stepup_exp=None,
+                              source="login", existing_lease_id: str | None = None) -> None:
     ttl = 30 * 86400 if trust_device else gw()._ADMIN_TTL
+    auth = gw().admin_auth
     if ver is None:
-        ver = int(gw().zy_db.get_store().get_setting("admin_sessions_ver", "1"))
+        state = await auth.auth_state(gw().zy_db.get_store())
+        ver = int(state["admin_sessions_ver"])
+    if existing_lease_id is None:
+        lease = await auth.create_lease(request, ver, source)
+    else:
+        lease = request.state.redeemed_lease
+        if lease["lease_id"] != existing_lease_id or lease["admin_ver"] != ver:
+            raise auth.AuthDenied(auth.locked())
+        stepup = False
     secret = gw()._admin_secret()
-    token = gw().admin_auth.sign(secret, "session", int(gw().time.time()) + ttl, uid=uid, ver=ver,
-                            mfa=int(mfa), trust=trust_device)
-    gw().admin_auth.cookie(resp, gw()._ADMIN_COOKIE, token, ttl, secure)
+    token = auth.sign(secret, "session", int(gw().time.time()) + ttl, uid=uid, ver=ver,
+                      lease_id=lease["lease_id"], write_epoch=lease["write_epoch"],
+                      mfa=int(mfa), trust=trust_device)
+    auth.cookie(resp, gw()._ADMIN_COOKIE, token, ttl, secure)
     resp.set_cookie(gw()._ADMIN_CSRF_COOKIE, gw()._csrf_token_for(token), max_age=ttl, httponly=False,
                     samesite="lax", secure=secure, path="/")
     if stepup:
-        gw().admin_auth.issue_stepup(resp, secret, token, secure)
+        auth.issue_stepup(resp, secret, token, secure, stepup_exp)
 
 
 def _parse_admin_cookie(request: Request) -> tuple[bool, int | None]:
-    token = (request.cookies.get(gw()._ADMIN_COOKIE, "") if hasattr(request, "cookies")
-             else gw()._extract_cookie(request, gw()._ADMIN_COOKIE))
+    token = request.cookies.get(gw()._ADMIN_COOKIE, "")
     if not token or (gw().GATEWAY_ADMIN_HOST and not (gw()._is_admin_host(request) or gw()._local_admin(request))):
         return False, None
-    state = gw().zy_db.get_store().admin_state()
-    ver = int(state["admin_sessions_ver"])
-    data = gw().admin_auth.read_token(gw()._admin_secret(), token, "session")
-    if data:
-        if data["ver"] != ver or (gw().admin_auth.methods(state) and data["mfa"] != 1):
-            return False, None
-        return True, data["uid"]
-    if ver != 1 or gw().admin_auth.methods(state) or gw().GATEWAY_ADMIN_HOST or not token.isascii():
+    auth = gw().admin_auth
+    data = auth.read_token(gw()._admin_secret(), token, "session")
+    if not data.get("lease_id") or "write_epoch" not in data:
         return False, None
-    # Legacy v1 cookies are accepted only on the original unconfigured gateway.
-    exp = gw()._ADMIN_SESSIONS.get(token)
-    if exp:
-        if gw().time.time() > exp:
-            gw()._ADMIN_SESSIONS.pop(token, None)
-            return False, None
-        parts = token.split(".")
-        if len(parts) == 3 and parts[0].isdigit():
-            return True, int(parts[0])
-        return True, None
-    parts = token.split(".")
-    if len(parts) == 3:
-        uid_str, exp_str, sig = parts
-        try:
-            uid_val = int(uid_str)
-            exp_ts = int(exp_str)
-        except ValueError:
-            return False, None
-        if gw().time.time() > exp_ts:
-            return False, None
-        expected = gw().hmac.new(
-            gw()._admin_secret(), f"{uid_str}.{exp_str}".encode("utf-8"), gw().hashlib.sha256
-        ).hexdigest()
-        if gw().hmac.compare_digest(sig, expected):
-            return True, uid_val
+    # Only the async middleware may check leases. A missing verdict never authorizes.
+    lease = getattr(request.state, "admin_lease", None)
+    if (not lease or lease["lease_id"] != data["lease_id"] or lease["admin_ver"] != data["ver"]
+            or not (0 <= data["write_epoch"] <= lease["write_epoch"])
+            or lease["expires_at"] <= gw().time.time() or lease["revoked_at"]):
         return False, None
-    if len(parts) == 2:
-        exp_str, sig = parts
-        try:
-            exp_ts = int(exp_str)
-        except ValueError:
-            return False, None
-        if gw().time.time() > exp_ts:
-            return False, None
-        expected = gw().hmac.new(gw()._admin_secret(), exp_str.encode("utf-8"), gw().hashlib.sha256).hexdigest()
-        return gw().hmac.compare_digest(sig, expected), None
-    return False, None
+    return True, data["uid"]
 
 
 def _admin_cookie_ok(request: Request) -> bool:
@@ -560,7 +532,7 @@ async def slug_admin_page(request: Request) -> Response:
     if not gw()._is_admin_entry(request):
         return gw().JSONResponse({"error": "not found"}, status_code=404)
     if not gw()._admin_cookie_ok(request):
-        return gw().RedirectResponse(url="/login", status_code=302)
+        return gw().admin_auth.session_denied(request, html=True)
     return gw().HTMLResponse(gw().SLUG_ADMIN_HTML, headers={"Cache-Control": "no-store"})
 
 
@@ -877,7 +849,7 @@ def _require_admin_api(request: Request) -> Response | None:
     if not gw()._is_admin_entry(request):
         return gw().JSONResponse({"error": "not found"}, status_code=404)
     if not gw()._admin_cookie_ok(request):
-        return gw().JSONResponse({"success": False, "message": "未登录"}, status_code=401)
+        return gw().admin_auth.session_denied(request)
     csrf_deny = gw()._check_admin_csrf(request)
     if csrf_deny is not None:
         return csrf_deny

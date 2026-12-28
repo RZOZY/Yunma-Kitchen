@@ -452,23 +452,35 @@ def latest_oauth_sequence(ctx_hash: str) -> int:
         return _OAUTH_CTX_SEQUENCES.get(ctx_hash, 0)
 
 
-def issue_portal_bridge_ticket(discord_id: str, ttl_seconds: float = 60.0) -> str:
+ADMIN_TABS = ("accounts", "keys", "quotas", "settings", "mihomo", "monitor", "logs", "audit", "admin-security")
+PORTAL_PAGES = ("lottery", "arena", "ticket", "records", "profile")
+BRIDGE_TARGETS = {
+    "portal_to_admin": ("target_tab", ADMIN_TABS),
+    "admin_to_portal": ("target_page", PORTAL_PAGES),
+}
+
+
+def issue_portal_bridge_ticket(discord_id: str, *, direction: str, lease: dict, target: str) -> str:
+    field, allowed = BRIDGE_TARGETS[direction]
+    if target not in allowed or not discord_id or not lease["browser_bind_hash"]:
+        raise ValueError("invalid bridge")
     return _sign_payload({
-        "typ": "portal_bridge",
-        "did": str(discord_id),
-        "n": secrets.token_urlsafe(18),
-        "exp": time.time() + min(60.0, max(1.0, float(ttl_seconds))),
+        "typ": "portal_bridge", "direction": direction, field: target,
+        "did": str(discord_id), "lease_id": lease["lease_id"], "admin_ver": lease["admin_ver"],
+        "write_epoch": lease["write_epoch"], "browser_bind_hash": lease["browser_bind_hash"],
+        "nonce": secrets.token_urlsafe(24), "exp": time.time() + 30,
     })
 
 
-def verify_portal_bridge_ticket(ticket: str) -> tuple[bool, str, str, float]:
-    # _verify_signed checks the HMAC and rejects non-finite or expired timestamps.
+def verify_portal_bridge_ticket(ticket: str, direction: str) -> dict:
     data = _verify_signed(ticket)
-    if data and data.get("typ") == "portal_bridge":
-        did, nonce = data.get("did"), data.get("n")
-        if isinstance(did, str) and did.strip() and isinstance(nonce, str) and nonce.strip():
-            return True, did.strip(), nonce.strip(), float(data["exp"])
-    return False, "", "", 0.0
+    field, allowed = BRIDGE_TARGETS[direction]
+    if (data and data.get("typ") == "portal_bridge" and data.get("direction") == direction
+            and data.get(field) in allowed and type(data.get("admin_ver")) is int
+            and type(data.get("write_epoch")) is int
+            and all(data.get(k) for k in ("did", "nonce", "lease_id", "browser_bind_hash"))):
+        return data
+    return {}
 
 
 def sanitize_return_to(raw: str | None) -> str:

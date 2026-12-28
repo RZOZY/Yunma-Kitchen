@@ -14,20 +14,66 @@ from __future__ import annotations
 
 from .brand_assets import EMPTY_CAT_PNG
 
-THEME_BOOT_SCRIPT = """<script>
-(function(){
-  try {
-    var m = localStorage.getItem('egg_theme');
-    document.documentElement.dataset.themeMode = (m === 'dark') ? 'dark' : 'light';
-    var a = localStorage.getItem('zy_fc_accent');
-    var valid = ['mint','ocean','indigo','emerald','amber','sakura'];
-    document.documentElement.dataset.fcAccent = (valid.indexOf(a) >= 0) ? a : 'mint';
-  } catch (e) {
-    document.documentElement.dataset.themeMode = 'light';
-    document.documentElement.dataset.fcAccent = 'mint';
+# Cross-subdomain appearance cookie `zy_appear=<mode>.<accent>`: non-sensitive, whitelist-validated,
+# shared by the boot script and the theme widget so both derive the same cookie Domain.
+_APPEAR_COOKIE_JS = r"""
+  var VALID_ACCENTS = ['mint', 'ocean', 'indigo', 'emerald', 'amber', 'sakura'];
+  /* Bare public suffixes: second-level registries under a ccTLD, then shared multi-tenant platforms */
+  var CC_SUFFIX_RE = /^(?:co|com|net|org|gov|govt|edu|ac|mil|go|or|ne|gr|ad|ed|lg|nic|nom|sch|school|id|biz|info|gob|gouv|gv|re|asso|presse|tm|ltd|plc|me|nhs|police|mod|gen|ind|firm|web|store|arts|rec|pp|msk|spb|asn|csiro|conf|oz|cri|geek|iwi|kiwi|maori|health|parliament|act|nsw|nt|qld|sa|tas|vic|wa|int|pro|ngo|soc|med|law|eng|agr|art|bio|blog|coop|eco|emp|esp|etc|eti|far|fot|fst|g12|ggf|imb|inf|jor|jus|leg|lel|mat|mus|not|ntr|odo|ppg|psc|psi|qsl|radio|slg|srv|taxi|teo|tmp|trd|tur|vet|vlog|wiki|zlg|bj|sh|tj|cq|he|sx|nm|ln|jl|hl|js|zj|ah|fj|jx|sd|ha|hb|hn|gd|gx|hi|sc|gz|yn|xz|sn|gs|qh|nx|xj|tw|hk|mo)\.[a-z]{2}$/;
+  var PLATFORM_SUFFIXES = ['github.io', 'gitlab.io', 'pages.dev', 'workers.dev', 'netlify.app', 'vercel.app', 'herokuapp.com', 'appspot.com', 'cloudfront.net', 'azurewebsites.net', 'onrender.com', 'fly.dev', 'railway.app', 'eu.org', 'uk.com', 'us.com', 'de.com', 'eu.com', 'blogspot.com', 'firebaseapp.com', 'web.app', 's3.amazonaws.com'];
+  /* '' = host-only cookie: localhost, IPv4, IPv6 and single-label hosts, or a bare public suffix.
+     Otherwise the portal host itself, so the admin. / www. siblings share it and nothing wider does. */
+  function appearCookieDomain(hostname) {
+    var h = String(hostname || '').toLowerCase().replace(/\.+$/, '');
+    if (!h || h === 'localhost' || /^\d+(?:\.\d+){3}$/.test(h) || h.indexOf(':') >= 0 || h.indexOf('.') < 0) return '';
+    var cand = h.replace(/^(?:admin|www)\./, '');
+    if (cand.indexOf('.') < 0 || CC_SUFFIX_RE.test(cand) || PLATFORM_SUFFIXES.indexOf(cand) >= 0) return '';
+    return '.' + cand;
   }
+  function readAppearCookie() {
+    try {
+      var parts = document.cookie.split(';');
+      for (var i = 0; i < parts.length; i++) {
+        var item = parts[i].trim();
+        if (item.indexOf('zy_appear=') !== 0) continue;
+        var v = item.slice(10).split('.');
+        if (v.length === 2 && (v[0] === 'light' || v[0] === 'dark') && VALID_ACCENTS.indexOf(v[1]) >= 0) return { mode: v[0], accent: v[1] };
+      }
+    } catch (e) {}
+    return null;
+  }
+  function writeAppearCookie(mode, accent) {
+    try {
+      var base = 'zy_appear=' + mode + '.' + accent + '; Path=/; Max-Age=31536000; SameSite=Lax'
+        + (location.protocol === 'https:' ? '; Secure' : '');
+      var domain = appearCookieDomain(location.hostname);
+      document.cookie = base + (domain ? '; Domain=' + domain : '');
+      var cur = domain ? readAppearCookie() : null;
+      if (domain && (!cur || cur.mode !== mode || cur.accent !== accent)) document.cookie = base;
+    } catch (e) {}
+  }
+  /* null when this origin has never stored a valid preference */
+  function readStoredAppear() {
+    try {
+      var m = localStorage.getItem('egg_theme'), a = localStorage.getItem('zy_fc_accent');
+      var okMode = m === 'light' || m === 'dark', okAccent = VALID_ACCENTS.indexOf(a) >= 0;
+      if (okMode || okAccent) return { mode: okMode ? m : 'light', accent: okAccent ? a : 'mint' };
+    } catch (e) {}
+    return null;
+  }
+"""
+
+THEME_BOOT_SCRIPT = """<script>
+(function(){__APPEAR_COOKIE_JS__
+  var look = readAppearCookie();
+  if (!look) {
+    look = readStoredAppear();
+    if (look) writeAppearCookie(look.mode, look.accent);
+  }
+  document.documentElement.dataset.themeMode = look ? look.mode : 'light';
+  document.documentElement.dataset.fcAccent = look ? look.accent : 'mint';
 })();
-</script>"""
+</script>""".replace("__APPEAR_COOKIE_JS__", _APPEAR_COOKIE_JS)
 
 # Browser tab favicon: the big-eyed black cat cutout itself.
 FAVICON_LINK_HTML = f'<link rel="icon" type="image/png" href="{EMPTY_CAT_PNG}" />'
@@ -638,9 +684,7 @@ ACCENT_PICKER_HTML = """<div class="accent-dots" role="group" aria-label="主题
 </div>"""
 
 THEME_WIDGET_JS = """
-(function initEggThemeAndTips() {
-  var VALID_ACCENTS = ['mint', 'ocean', 'indigo', 'emerald', 'amber', 'sakura'];
-  function syncThemeButtons(mode) {
+(function initEggThemeAndTips() {__APPEAR_COOKIE_JS__  function syncThemeButtons(mode) {
     document.querySelectorAll('[data-theme-set]').forEach(function(btn) {
       btn.setAttribute('aria-pressed', btn.getAttribute('data-theme-set') === mode ? 'true' : 'false');
     });
@@ -650,20 +694,51 @@ THEME_WIDGET_JS = """
       btn.setAttribute('aria-pressed', btn.getAttribute('data-accent-set') === accent ? 'true' : 'false');
     });
   }
+  function currentMode() { return document.documentElement.dataset.themeMode === 'dark' ? 'dark' : 'light'; }
+  function currentAccent() {
+    var a = document.documentElement.dataset.fcAccent;
+    return VALID_ACCENTS.indexOf(a) >= 0 ? a : 'mint';
+  }
+  function storeLocal(key, value) {
+    try { if (localStorage.getItem(key) !== value) localStorage.setItem(key, value); } catch (e) {}
+  }
+  /* The cookie is written before localStorage: other tabs re-read it on the storage event */
   window.setEggTheme = function(mode) {
     var clean = (mode === 'dark') ? 'dark' : 'light';
     document.documentElement.dataset.themeMode = clean;
-    try { localStorage.setItem('egg_theme', clean); } catch (e) {}
+    writeAppearCookie(clean, currentAccent());
+    storeLocal('egg_theme', clean);
     syncThemeButtons(clean);
   };
   window.setEggAccent = function(accent) {
     var clean = (VALID_ACCENTS.indexOf(accent) >= 0) ? accent : 'mint';
     document.documentElement.dataset.fcAccent = clean;
-    try { localStorage.setItem('zy_fc_accent', clean); } catch (e) {}
+    writeAppearCookie(currentMode(), clean);
+    storeLocal('zy_fc_accent', clean);
     syncAccentButtons(clean);
   };
-  syncThemeButtons(document.documentElement.dataset.themeMode === 'dark' ? 'dark' : 'light');
-  syncAccentButtons(document.documentElement.dataset.fcAccent || 'mint');
+  /* Align this tab with a choice made in another tab or on a sibling subdomain */
+  function syncAppear() {
+    var look = readAppearCookie() || readStoredAppear();
+    if (look) {
+      var root = document.documentElement;
+      if (root.dataset.themeMode !== look.mode) root.dataset.themeMode = look.mode;
+      if (root.dataset.fcAccent !== look.accent) root.dataset.fcAccent = look.accent;
+      storeLocal('egg_theme', look.mode);
+      storeLocal('zy_fc_accent', look.accent);
+    }
+    syncThemeButtons(currentMode());
+    syncAccentButtons(currentAccent());
+  }
+  syncAppear();
+  window.addEventListener('focus', syncAppear);
+  window.addEventListener('pageshow', syncAppear);
+  window.addEventListener('storage', function(e) {
+    if (!e.key || e.key === 'egg_theme' || e.key === 'zy_fc_accent') syncAppear();
+  });
+  document.addEventListener('visibilitychange', function() {
+    if (document.visibilityState === 'visible') syncAppear();
+  });
   document.addEventListener('click', function(e) {
     var btn = e.target && e.target.closest ? e.target.closest('[data-theme-set]') : null;
     if (btn) { window.setEggTheme(btn.getAttribute('data-theme-set')); return; }
@@ -713,7 +788,7 @@ THEME_WIDGET_JS = """
   document.addEventListener('focusout', function() { if (activeTip) hideTip(); });
   window.addEventListener('scroll', hideTip, true);
 })();
-"""
+""".replace("__APPEAR_COOKIE_JS__", _APPEAR_COOKIE_JS)
 
 # Single-point tree menu shared by the admin console and the portal.  Kept out of
 # THEME_SHARED_CSS / THEME_WIDGET_JS on purpose: /login must not carry any menu code.
@@ -2210,6 +2285,15 @@ __THEME_SHARED_CSS__
     font-size: 0.82rem; line-height: 1.5; padding: 9px 12px; border-radius: 12px;
     background: var(--err-soft); color: var(--err); border: 1px solid var(--err-soft);
   }
+  .lock-note {
+    display: flex; align-items: flex-start; gap: 9px; margin-bottom: 14px;
+    font-size: 0.82rem; line-height: 1.5; padding: 10px 12px; border-radius: 12px;
+    background: var(--primary-soft); color: var(--primary-ink); border: 1px solid var(--primary-border);
+  }
+  .lock-note svg {
+    width: 16px; height: 16px; flex-shrink: 0; margin-top: 2px;
+    stroke: currentColor; fill: none; stroke-width: 1.85; stroke-linecap: round; stroke-linejoin: round;
+  }
   .btn-wide { width: 100%; min-height: 46px; font-size: 0.92rem; border-radius: 14px; }
   .btn-wide svg { width: 18px; height: 18px; }
   .btn-passkey { box-shadow: 0 6px 18px -6px var(--primary-border); }
@@ -2270,14 +2354,19 @@ __THEME_SHARED_CSS__
     <p class="sub" id="subTitle">黑猫看锅中 · 验证管理员身份进入后台</p>
   </div>
 
+  <div class="lock-note hidden" id="lockedNotice" role="status">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2.5"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>
+    <span>管理会话已闲置超时或已锁定，请重新验证进入</span>
+  </div>
   <div class="alert hidden" id="errBox" role="alert"></div>
 
   <!-- Step 1: primary login -->
   <div class="step" id="step1">
-    <button class="btn btn-primary btn-wide btn-passkey hidden" type="button" id="pkBtn" onclick="passkeyLogin(this)">
+    <button class="btn btn-primary btn-wide btn-passkey hidden" type="button" id="pkBtn" data-login-action="passkey">
       <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 11v3a8 8 0 0 1-1 4"/><path d="M8.5 7.5A5 5 0 0 1 17 11v1.5a12 12 0 0 1-.6 3.8"/><path d="M6 10a6.5 6.5 0 0 1 .7-2.9"/><path d="M6 13.5a14 14 0 0 1-.4 3.5"/><path d="M14 13.5c0 2.3-.4 4.4-1.2 6.3"/><path d="M4.5 4.9A9.5 9.5 0 0 1 21.5 11v1"/></svg>
-      Passkey 通行密钥一键进入
+      Passkey 指纹 / 硬件密钥验证
     </button>
+    <button class="link-btn hidden" type="button" data-pk-scope="admin_host">改用旧管理域密钥验证</button>
     <div class="note hidden" id="pkNote">尚未绑定 Passkey，可在后台「安全审计」中为本设备添加通行密钥。</div>
     <div class="divider hidden" id="pkDivider">或使用管理员密码</div>
 
@@ -2292,12 +2381,12 @@ __THEME_SHARED_CSS__
     </form>
 
     <div class="divider hidden" id="dcDivider">或</div>
-    <button class="btn btn-ghost btn-wide hidden" type="button" id="dcBtn" onclick="discordAdminLogin()">
+    <button class="btn btn-ghost btn-wide hidden" type="button" id="dcBtn" data-login-action="discord">
       <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M8.5 7.6a13 13 0 0 1 7 0M8.5 16.6c2.3.7 4.7.7 7 0"/><path d="M7.4 7.8 5 8.6C3.5 11.3 2.8 14 3 17c1.4 1.1 2.9 1.8 4.5 2.2l1-1.8M16.6 7.8l2.4.8c1.5 2.7 2.2 5.4 2 8.4-1.4 1.1-2.9 1.8-4.5 2.2l-1-1.8"/><circle cx="9.5" cy="13" r="1"/><circle cx="14.5" cy="13" r="1"/></svg>
       使用本人 Discord 验证
     </button>
 
-    <label class="trust"><input type="checkbox" id="trust1" checked onchange="syncTrust(this.checked)" /><span>信任此设备 30 天（免重复二步验证，高危操作仍需验码）</span></label>
+    <label class="trust"><input type="checkbox" id="trust1" checked data-trust-sync /><span>信任此设备 30 天（免重复二步验证，高危操作仍需验码）</span></label>
   </div>
 
   <!-- Step 2: second factor -->
@@ -2307,12 +2396,13 @@ __THEME_SHARED_CSS__
       <input id="totp" class="totp-input" type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="one-time-code" maxlength="6" placeholder="000000" aria-label="6 位动态验证码" />
       <button class="btn btn-primary btn-wide" type="submit" id="totpBtn">验证并进入</button>
     </form>
-    <button class="btn btn-ghost btn-wide hidden" type="button" id="pk2Btn" onclick="passkeyLogin(this)">
+    <button class="btn btn-ghost btn-wide hidden" type="button" id="pk2Btn" data-login-action="passkey">
       <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 11v3a8 8 0 0 1-1 4"/><path d="M8.5 7.5A5 5 0 0 1 17 11v1.5a12 12 0 0 1-.6 3.8"/><path d="M6 10a6.5 6.5 0 0 1 .7-2.9"/><path d="M6 13.5a14 14 0 0 1-.4 3.5"/><path d="M14 13.5c0 2.3-.4 4.4-1.2 6.3"/><path d="M4.5 4.9A9.5 9.5 0 0 1 21.5 11v1"/></svg>
-      改用 Passkey 刷脸 / 指纹验证
+      改用 Passkey 指纹 / 硬件密钥验证
     </button>
-    <label class="trust"><input type="checkbox" id="trust2" checked onchange="syncTrust(this.checked)" /><span>信任此设备 30 天（免重复二步验证，高危操作仍需验码）</span></label>
-    <button class="link-btn" type="button" onclick="backToStep1()">← 返回重新登录</button>
+    <button class="link-btn hidden" type="button" data-pk-scope="admin_host">改用旧管理域密钥验证</button>
+    <label class="trust"><input type="checkbox" id="trust2" checked data-trust-sync /><span>信任此设备 30 天（免重复二步验证，高危操作仍需验码）</span></label>
+    <button class="link-btn" type="button" data-login-action="back">← 返回重新登录</button>
   </div>
 
   <div class="msg" id="msg"></div>
@@ -2324,7 +2414,7 @@ __THEME_SHARED_CSS__
 </div>
 <script>
 __THEME_WIDGET_JS__
-var OPTS = { has_passkey: false, has_totp: false, has_discord_admin: false, two_fa_enabled: false, discord_login_url: '/auth/discord/admin-login' };
+var OPTS = { has_passkey: false, has_legacy_fallback: false, has_totp: false, has_discord_admin: false, two_fa_enabled: false, discord_login_url: '/auth/discord/admin-login' };
 var f = document.getElementById('f'), pw = document.getElementById('pw'),
     sb = document.getElementById('sb'), msg = document.getElementById('msg'),
     tg = document.getElementById('tg');
@@ -2443,15 +2533,29 @@ function bufToB64u(buf) {
   for (var i = 0; i < u.length; i++) s += String.fromCharCode(u[i]);
   return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
-async function passkeyLogin(btn) {
+var pkBusy = false;
+function setPkBusy(on) {
+  pkBusy = on;
+  document.querySelectorAll('[data-login-action="passkey"], [data-pk-scope]').forEach(function (b) { b.disabled = on; });
+}
+/* 同时持有父域与旧管理域密钥时，才提供旧管理域密钥入口 */
+function syncLegacyFallback() {
+  var hasFallback = OPTS.has_legacy_fallback === true || (OPTS.has_parent_passkey === true && OPTS.has_legacy_passkey === true);
+  var on = hasFallback && Boolean(window.PublicKeyCredential);
+  document.querySelectorAll('[data-pk-scope="admin_host"]').forEach(function (b) { b.classList.toggle('hidden', !on); });
+}
+async function passkeyLogin(rpScope) {
+  if (pkBusy) return;
   if (!window.PublicKeyCredential || !navigator.credentials) { setMsg('当前浏览器不支持 Passkey，请改用其他方式', 'err'); return; }
   setMsg(''); showError('');
-  var label = btn ? btn.innerHTML : '';
-  if (btn) { btn.disabled = true; }
+  setPkBusy(true);
   try {
-    var optRes = await postJson('/__zy/admin/auth/passkey/login/options', { portal: PORTAL });
+    var optBody = { portal: PORTAL };
+    if (rpScope) optBody.rp_scope = rpScope;
+    var optRes = await postJson('/__zy/admin/auth/passkey/login/options', optBody);
     if (!optRes.ok) throw new Error(errText(optRes, 'Passkey 暂不可用'));
     var o = optRes.data || {};
+    if (o.has_legacy_fallback === true) { OPTS.has_legacy_fallback = true; syncLegacyFallback(); }
     var pk = o.publicKey || (o.options && (o.options.publicKey || o.options)) || o;
     var publicKey = Object.assign({}, pk, { challenge: b64uToBuf(pk.challenge) });
     if (Array.isArray(pk.allowCredentials)) {
@@ -2468,15 +2572,32 @@ async function passkeyLogin(btn) {
         userHandle: bufToB64u(cred.response.userHandle)
       }
     };
-    var res = await postJson('/__zy/admin/auth/passkey/login/verify', { credential: credential, trust_device: trustOn(), portal: PORTAL });
+    var verifyBody = { credential: credential, trust_device: trustOn(), portal: PORTAL };
+    if (o.challenge_ticket) verifyBody.challenge_ticket = o.challenge_ticket;
+    var res = await postJson('/__zy/admin/auth/passkey/login/verify', verifyBody);
     if (res.ok && res.data.success) { goAdmin(); return; }
     setMsg(errText(res, 'Passkey 验证失败'), 'err');
   } catch (err) {
     var name = err && err.name;
     setMsg(name === 'NotAllowedError' ? '已取消 Passkey 验证或操作超时' : ((err && err.message) || 'Passkey 验证失败'), 'err');
   }
-  if (btn) { btn.disabled = false; btn.innerHTML = label; }
+  setPkBusy(false);
 }
+
+/* ---------- Delegated controls ---------- */
+document.addEventListener('click', function (e) {
+  var el = e.target && e.target.closest ? e.target.closest('[data-pk-scope], [data-login-action]') : null;
+  if (!el) return;
+  var scope = el.getAttribute('data-pk-scope');
+  if (scope) { passkeyLogin(scope); return; }
+  var action = el.getAttribute('data-login-action');
+  if (action === 'passkey') passkeyLogin();
+  else if (action === 'discord') discordAdminLogin();
+  else if (action === 'back') backToStep1();
+});
+document.addEventListener('change', function (e) {
+  if (e.target && e.target.matches && e.target.matches('[data-trust-sync]')) syncTrust(e.target.checked);
+});
 
 /* ---------- Startup ---------- */
 var ERR_MAP = {
@@ -2484,21 +2605,25 @@ var ERR_MAP = {
   not_admin: '该 Discord 账号不是本站管理员。',
   invalid_oauth_state: '登录状态已失效，请重新发起验证。',
   pre2fa_expired: '二步验证已超时，请重新登录。',
-  rate_limited: '尝试过于频繁，请稍后再试。'
+  rate_limited: '尝试过于频繁，请稍后再试。',
+  cluster_sync_unavailable: '集群主站暂不可达，认证服务已进入只读保护状态，请稍后重试。'
 };
 function applyOptions() {
   var pkOk = OPTS.has_passkey && Boolean(window.PublicKeyCredential);
   show('pkBtn', pkOk); show('pkDivider', pkOk);
   show('pkNote', !OPTS.has_passkey && OPTS.two_fa_enabled);
   show('dcBtn', OPTS.has_discord_admin); show('dcDivider', OPTS.has_discord_admin);
+  syncLegacyFallback();
 }
 (async function init() {
   var params = new URLSearchParams(location.search);
   var errParam = params.get('error');
   var pre2fa = params.get('pre_2fa') === '1';
-  if (errParam || pre2fa) {
+  var locked = params.get('locked') === '1';
+  if (errParam || pre2fa || params.has('locked')) {
     try { history.replaceState({}, '', location.pathname + location.hash); } catch (e) {}
   }
+  show('lockedNotice', locked);
   if (errParam) showError(ERR_MAP[errParam] || errParam);
   try {
     var r = await fetch('/__zy/admin/auth/public-options', { cache: 'no-store', credentials: 'same-origin' });

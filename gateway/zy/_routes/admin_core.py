@@ -89,7 +89,7 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         if not deps.is_admin_entry(request):
             return routes.JSONResponse({"error": "not found"}, status_code=404)
         if not deps.admin_cookie_ok(request):
-            return routes.RedirectResponse(url="/login", status_code=302)
+            return admin_auth.session_denied(request, html=True)
         return routes.HTMLResponse(routes.ADMIN_ZY_HTML)
 
     @router.get("/__zy/admin/csrf")
@@ -199,18 +199,32 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             if not allowed:
                 return routes.JSONResponse({"detail": "拒绝跨源请求"}, status_code=403)
 
-        did = routes.get_store().get_setting("admin_discord_id", "").strip()
+        try:
+            body = await request.json() if not navigate and await request.body() else {}
+            page = body.get("target_page", request.query_params.get("target_page", "lottery"))
+            if page not in routes.discord_auth.PORTAL_PAGES:
+                raise ValueError()
+        except (ValueError, AttributeError, RecursionError):
+            return admin_auth.failure("无效的门户页面", 400)
+        auth = request.app.state.admin_auth
+        parent, _, public, admin_origin = auth.domains(request)
+        if not parent or auth.origin(request) != admin_origin:
+            return admin_auth.missing()
+        lease = request.state.admin_lease
+        state = await admin_auth.auth_state(routes.get_store())
+        did = state["admin_discord_id"].strip()
         if not did:
             return routes.JSONResponse({"detail": "尚未绑定管理员 Discord ID"}, status_code=400)
-        local = (request.url.hostname in {"127.0.0.1", "localhost", "::1"}
-                 and "cf-connecting-ip" not in request.headers and "cf-ray" not in request.headers)
-        origin = "" if local else deps.public_origin(request)
-        ticket = routes.discord_auth.issue_portal_bridge_ticket(did)
+        if lease["admin_ver"] != int(state["admin_sessions_ver"]) or lease["discord_id"] not in ("", did):
+            return admin_auth.locked()
+        origin = "" if parent in admin_auth.LOOPBACK else public
+        ticket = routes.discord_auth.issue_portal_bridge_ticket(did, direction="admin_to_portal",
+                                                                lease=lease, target=page)
         target = f"{origin}/auth/portal-bridge?ticket={routes.quote(ticket)}"
-        headers = {"Cache-Control": "no-store"}
+        headers = admin_auth.BRIDGE_HEADERS
         if navigate:
             return routes.RedirectResponse(url=target, status_code=302, headers=headers)
-        return routes.JSONResponse({"ok": True, "bridge_url": target, "expires_in": 60}, headers=headers)
+        return routes.JSONResponse({"ok": True, "bridge_url": target, "expires_in": 30}, headers=headers)
 
     @router.get("/__zy/admin/overview")
     async def admin_overview(request: Request) -> Any:
