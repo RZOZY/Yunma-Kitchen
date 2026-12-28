@@ -1,31 +1,31 @@
 <!-- ==================== MODALS ==================== -->
-<div class="modal-bg" id="modalBanReason" onclick="if(event.target===this)closeModal('modalBanReason')">
+<div class="modal-bg" id="modalBanReason" data-adm-backdrop="modalBanReason">
   <div class="modal ban-modal" role="dialog" aria-label="封禁成员">
-    <h3><span>封禁成员</span><button class="btn btn-ghost btn-sm" type="button" onclick="closeModal('modalBanReason')" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
+    <h3><span>封禁成员</span><button class="btn btn-ghost btn-sm" type="button" data-adm-action="modal-close" data-adm-modal="modalBanReason" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
     <div class="ban-target" id="banTargetText"></div>
     <div class="ban-pills" id="banReasonPills">
-      <button type="button" class="ban-pill" data-reason="中转盗刷" onclick="banPickReason(this)">中转盗刷</button>
-      <button type="button" class="ban-pill" data-reason="异常脚本" onclick="banPickReason(this)">异常脚本</button>
-      <button type="button" class="ban-pill" data-reason="账号共享" onclick="banPickReason(this)">账号共享</button>
-      <button type="button" class="ban-pill" data-reason="违反群规" onclick="banPickReason(this)">违反群规</button>
-      <button type="button" class="ban-pill" data-reason="测试封禁" onclick="banPickReason(this)">测试封禁</button>
+      <button type="button" class="ban-pill" data-reason="中转盗刷" data-adm-action="ban-pick">中转盗刷</button>
+      <button type="button" class="ban-pill" data-reason="异常脚本" data-adm-action="ban-pick">异常脚本</button>
+      <button type="button" class="ban-pill" data-reason="账号共享" data-adm-action="ban-pick">账号共享</button>
+      <button type="button" class="ban-pill" data-reason="违反群规" data-adm-action="ban-pick">违反群规</button>
+      <button type="button" class="ban-pill" data-reason="测试封禁" data-adm-action="ban-pick">测试封禁</button>
     </div>
-    <input id="banReasonInput" maxlength="120" placeholder="自定义封禁理由（可选）" oninput="banSyncPills()" />
+    <input id="banReasonInput" maxlength="120" placeholder="自定义封禁理由（可选）" data-adm-input="ban-reason" />
     <div class="row-flex" style="justify-content:flex-end;margin-top:14px;">
-      <button class="btn btn-ghost" type="button" onclick="closeModal('modalBanReason')">取消</button>
-      <button class="btn btn-red" type="button" id="banConfirmBtn" onclick="confirmBan()">确认封禁</button>
+      <button class="btn btn-ghost" type="button" data-adm-action="modal-close" data-adm-modal="modalBanReason">取消</button>
+      <button class="btn btn-red" type="button" id="banConfirmBtn" data-adm-action="ban-confirm">确认封禁</button>
     </div>
   </div>
 </div>
 
-<div class="modal-bg" id="modalStepUp" onclick="if(event.target===this)cancelStepUp()">
+<div class="modal-bg" id="modalStepUp" data-adm-backdrop="modalStepUp">
   <div class="modal" role="dialog" aria-label="高危操作二次验证">
-    <h3><span>高危操作二次验证</span><button class="btn btn-ghost btn-sm" type="button" style="width:auto;min-height:0;" onclick="cancelStepUp()" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
+    <h3><span>高危操作二次验证</span><button class="btn btn-ghost btn-sm" type="button" style="width:auto;min-height:0;" data-adm-action="stepup-cancel" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
     <div class="su-box">
       <div class="aas-note">该操作涉及管理员凭证或数据导出，请完成一次身份验证；验证有效期内无需重复验证。</div>
       <div class="su-box" id="stepUpTotpBox">
         <input id="stepUpCode" class="su-code" type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="one-time-code" maxlength="6" placeholder="000000" aria-label="6 位 TOTP 验证码" />
-        <button class="btn btn-primary" type="button" id="stepUpTotpBtn" onclick="submitStepUpTotp()">验证 6 位 TOTP 验证码</button>
+        <button class="btn btn-primary" type="button" id="stepUpTotpBtn" data-adm-action="stepup-totp">验证 6 位 TOTP 验证码</button>
       </div>
       <div class="su-or" id="stepUpOr">或</div>
       <button class="btn btn-tonal" type="button" id="stepUpPkBtn" data-stepup-pk-scope="parent"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 11v3a8 8 0 0 1-1 4"/><path d="M8.5 7.5A5 5 0 0 1 17 11v1.5a12 12 0 0 1-.6 3.8"/><path d="M6 10a6.5 6.5 0 0 1 .7-2.9"/><path d="M6 13.5a14 14 0 0 1-.4 3.5"/><path d="M14 13.5c0 2.3-.4 4.4-1.2 6.3"/><path d="M4.5 4.9A9.5 9.5 0 0 1 21.5 11v1"/></svg>Passkey 指纹 / 硬件密钥验证</button>
@@ -35,9 +35,9 @@
   </div>
 </div>
 
-<div class="modal-bg" id="modalLocalGuide" onclick="if(event.target===this)closeModal('modalLocalGuide')">
+<div class="modal-bg" id="modalLocalGuide" data-adm-backdrop="modalLocalGuide">
   <div class="modal">
-    <h3><span>本地抓号说明（多号连抓）</span><button class="btn btn-ghost btn-sm" onclick="closeModal('modalLocalGuide')" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
+    <h3><span>本地抓号说明（多号连抓）</span><button class="btn btn-ghost btn-sm" data-adm-action="modal-close" data-adm-modal="modalLocalGuide" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
     <ol style="padding-left:18px; line-height:1.85; font-size:0.88rem;">
       <li>点击<b>「下载抓号器 (.bat)」</b>并<b>双击运行</b>（Windows 原生免装依赖）。</li>
       <li>自动唤起本机正版 Chrome / Edge 打开 <code>aistudio.google.com</code>，使用 <b>Passkey / YubiKey / Google 账号</b>登录。</li>
@@ -45,14 +45,14 @@
       <li><b>一次下载 2 小时内可连续抓取多个账号</b>：每抓完一个按回车即可继续登录下一个号，无需重复下载。</li>
     </ol>
     <div class="row-flex" style="justify-content:flex-end; margin-top:12px;">
-      <a class="btn btn-primary btn-sm" href="/__zy/admin/accounts/local-login-bat" onclick="closeModal('modalLocalGuide');toast('已下载，双击运行即可')">立即下载 (.bat)</a>
+      <a class="btn btn-primary btn-sm" href="/__zy/admin/accounts/local-login-bat" data-adm-action="local-bat-download">立即下载 (.bat)</a>
     </div>
   </div>
 </div>
 
-<div class="modal-bg" id="modalImportAcc" onclick="if(event.target===this)closeModal('modalImportAcc')">
+<div class="modal-bg" id="modalImportAcc" data-adm-backdrop="modalImportAcc">
   <div class="modal">
-    <h3><span>导入 Cookie</span><button class="btn btn-ghost btn-sm" onclick="closeModal('modalImportAcc')" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
+    <h3><span>导入 Cookie</span><button class="btn btn-ghost btn-sm" data-adm-action="modal-close" data-adm-modal="modalImportAcc" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
     <div class="imp-fmt-tips">
       <div><b>支持 3 种标准格式：</b></div>
       <div>1. 浏览器导出的 JSON Cookie 数组</div>
@@ -72,47 +72,47 @@
     <div>
       <div class="row-flex" style="justify-content:space-between; align-items:center; margin-bottom:5px;">
         <label class="fld" style="margin:0;">Cookie 内容 <span class="tip" tabindex="0" data-tip="留空序号将自动探测全部子账号">?</span></label>
-        <button class="btn btn-ghost btn-sm" type="button" onclick="pasteImpCookies()">从剪贴板粘贴</button>
+        <button class="btn btn-ghost btn-sm" type="button" data-adm-action="import-paste">从剪贴板粘贴</button>
       </div>
       <textarea id="impAccCookies" rows="6" class="mono" placeholder="粘贴 JSON 数组、键值 JSON、Cookie 头或 Netscape..."></textarea>
     </div>
     <div class="row-flex" style="justify-content:flex-end; margin-top:14px;">
-      <button class="btn btn-ghost" onclick="closeModal('modalImportAcc')">取消</button>
-      <button class="btn btn-primary" id="btnDoImportAcc" onclick="doImportAccounts()">开始探测并导入</button>
+      <button class="btn btn-ghost" data-adm-action="modal-close" data-adm-modal="modalImportAcc">取消</button>
+      <button class="btn btn-primary" id="btnDoImportAcc" data-adm-action="import-run">开始探测并导入</button>
     </div>
   </div>
 </div>
 
-<div class="modal-bg" id="modalPrimaryRoles" onclick="if(event.target===this)closeModal('modalPrimaryRoles')">
+<div class="modal-bg" id="modalPrimaryRoles" data-adm-backdrop="modalPrimaryRoles">
   <div class="modal pr-modal" role="dialog" aria-label="身份组门禁">
-    <h3><span>身份组门禁</span><button class="btn btn-ghost btn-sm" type="button" onclick="closeModal('modalPrimaryRoles')" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
+    <h3><span>身份组门禁</span><button class="btn btn-ghost btn-sm" type="button" data-adm-action="modal-close" data-adm-modal="modalPrimaryRoles" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
     <div class="pr-gate">
       <label class="pr-switch">
         <span>启用等级线准入</span>
-        <input id="prRankedEnabled" type="checkbox" role="switch" aria-controls="prMinRanked" onchange="onPrRankedToggle(this.checked)" disabled />
+        <input id="prRankedEnabled" type="checkbox" role="switch" aria-controls="prMinRanked" data-adm-change="pr-ranked" disabled />
         <span class="pr-track" aria-hidden="true"></span>
       </label>
       <label class="pr-threshold" for="prMinRanked">
         <span>最低准入等级</span>
-        <select id="prMinRanked" aria-describedby="prRankedHint" onchange="onPrMinRankedChange(this.value)" disabled></select>
+        <select id="prMinRanked" aria-describedby="prRankedHint" data-adm-change="pr-min-ranked" disabled></select>
       </label>
       <p class="pr-hint" id="prRankedHint">优先级数值越小，等级越高。同级及以上自动设为等级阶梯，可手动改回「仅展示装饰」。线外白名单仍可通行。</p>
       <div class="pr-gate-sum" id="prGateSummary" aria-live="polite"></div>
     </div>
     <div id="prRolesList"></div>
-    <button type="button" class="btn btn-ghost btn-sm pr-add" id="btnAddPrimaryRole" onclick="addPrimaryRoleRow()">+ 新增身份组</button>
+    <button type="button" class="btn btn-ghost btn-sm pr-add" id="btnAddPrimaryRole" data-adm-action="pr-add">+ 新增身份组</button>
     <div class="pr-result hidden" id="prResult" role="status" aria-live="polite"></div>
     <div class="pr-foot">
-      <button class="btn btn-tonal" type="button" id="prPreviewBtn" onclick="previewPrimaryRoles()">预览影响人数</button>
-      <button class="btn btn-primary" type="button" id="prSaveBtn" onclick="savePrimaryRoles(false)">仅保存规则</button>
-      <button class="btn btn-red" type="button" id="prEvictBtn" onclick="savePrimaryRoles(true)">保存并移出不达标用户</button>
+      <button class="btn btn-tonal" type="button" id="prPreviewBtn" data-adm-action="pr-preview">预览影响人数</button>
+      <button class="btn btn-primary" type="button" id="prSaveBtn" data-adm-action="pr-save">仅保存规则</button>
+      <button class="btn btn-red" type="button" id="prEvictBtn" data-adm-action="pr-save-evict">保存并移出不达标用户</button>
     </div>
   </div>
 </div>
 
-<div class="modal-bg" id="modalBucket" onclick="if(event.target===this)closeModal('modalBucket')">
+<div class="modal-bg" id="modalBucket" data-adm-backdrop="modalBucket">
   <div class="modal">
-    <h3><span>编辑标准 pg-* 模型池参数</span><button class="btn btn-ghost btn-sm" onclick="closeModal('modalBucket')" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
+    <h3><span>编辑标准 pg-* 模型池参数</span><button class="btn btn-ghost btn-sm" data-adm-action="modal-close" data-adm-modal="modalBucket" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
     <div class="modal-grid-2">
       <div style="grid-column: 1 / -1;"><label class="fld">标准模型 ID（如 pg-gemini-3.7-flash）</label><input id="bkId" class="mono" placeholder="pg-gemini-3.7-flash" /></div>
       <div style="grid-column: 1 / -1;"><label class="fld">展示名称</label><input id="bkName" placeholder="pg-gemini-3.7-flash" /></div>
@@ -123,15 +123,15 @@
       <div style="grid-column: 1 / -1;"><label class="fld">匹配关键词（逗号分隔，如 gemini-3.7-flash）</label><input id="bkPatterns" class="mono" placeholder="gemini-3.7-flash" /></div>
     </div>
     <div class="row-flex" style="justify-content:flex-end; margin-top:14px;">
-      <button class="btn btn-ghost" onclick="closeModal('modalBucket')">取消</button>
-      <button class="btn btn-primary" onclick="saveBucket()">保存</button>
+      <button class="btn btn-ghost" data-adm-action="modal-close" data-adm-modal="modalBucket">取消</button>
+      <button class="btn btn-primary" data-adm-action="bucket-save">保存</button>
     </div>
   </div>
 </div>
 
-<div class="modal-bg" id="modalGrantDirect" onclick="if(event.target===this)closeModal('modalGrantDirect')">
+<div class="modal-bg" id="modalGrantDirect" data-adm-backdrop="modalGrantDirect">
   <div class="modal">
-    <h3><span>手动直发单模型饭票</span><button class="btn btn-ghost btn-sm" onclick="closeModal('modalGrantDirect')" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
+    <h3><span>手动直发单模型饭票</span><button class="btn btn-ghost btn-sm" data-adm-action="modal-close" data-adm-modal="modalGrantDirect" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
     <div class="grid-2" style="gap:10px;">
       <div><label class="fld">目标成员</label><input id="gdDiscordId" class="mono" placeholder="输入 @username（兼容 Discord 数字 ID）" /></div>
       <div><label class="fld">模型池</label><select id="gdBucketId"></select></div>
@@ -158,43 +158,43 @@
       <div class="gd-expire-tip muted tnum" id="gdExpireTip" style="margin-top:6px; font-size:0.76rem; color:var(--primary-ink);">预计到期：下一常规锅开奖时自动收回</div>
     </div>
     <div class="row-flex" style="justify-content:flex-end; margin-top:14px;">
-      <button class="btn btn-ghost" onclick="closeModal('modalGrantDirect')">取消</button>
-      <button class="btn btn-primary" onclick="submitGrantDirect()">确认直发</button>
+      <button class="btn btn-ghost" data-adm-action="modal-close" data-adm-modal="modalGrantDirect">取消</button>
+      <button class="btn btn-primary" data-adm-action="grant-submit">确认直发</button>
     </div>
   </div>
 </div>
-<div class="modal-bg" id="modalAdmReason" onclick="if(event.target===this)admReasonDone(false)">
+<div class="modal-bg" id="modalAdmReason" data-adm-backdrop="modalAdmReason">
   <div class="modal">
-    <h3><span id="admReasonTitle">填写原因</span><button class="btn btn-ghost btn-sm" onclick="admReasonDone(false)" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
+    <h3><span id="admReasonTitle">填写原因</span><button class="btn btn-ghost btn-sm" data-adm-action="reason-cancel" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
     <div id="admReasonTarget" class="muted" style="margin-bottom:8px;font-size:0.82rem;"></div>
     <div class="ban-pills" id="admReasonPills" style="margin-bottom:8px;"></div>
-    <input id="admReasonInput" class="fld" style="width:100%;box-sizing:border-box;" onkeydown="if(event.key==='Enter')admReasonDone(true)" />
+    <input id="admReasonInput" class="fld" style="width:100%;box-sizing:border-box;" data-adm-keydown="reason-enter" />
     <div class="row-flex" style="justify-content:flex-end; margin-top:14px; gap:8px;">
-      <button class="btn btn-ghost" onclick="admReasonDone(false)">取消</button>
-      <button class="btn btn-primary" id="admReasonConfirmBtn" onclick="admReasonDone(true)">确认</button>
+      <button class="btn btn-ghost" data-adm-action="reason-cancel">取消</button>
+      <button class="btn btn-primary" id="admReasonConfirmBtn" data-adm-action="reason-confirm">确认</button>
     </div>
   </div>
 </div>
 
 <!-- FlClash Modals -->
-<div class="modal-bg" id="modalFcUrlProfile" onclick="if(event.target===this)closeModal('modalFcUrlProfile')">
+<div class="modal-bg" id="modalFcUrlProfile" data-adm-backdrop="modalFcUrlProfile">
   <div class="modal">
-    <h3><span>新增远程订阅配置</span><button class="btn btn-ghost btn-sm" onclick="closeModal('modalFcUrlProfile')" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
+    <h3><span>新增远程订阅配置</span><button class="btn btn-ghost btn-sm" data-adm-action="modal-close" data-adm-modal="modalFcUrlProfile" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
     <div class="grid-2" style="gap:10px;">
       <div><label class="fld">配置名称（选填）</label><input id="fcUrlProfName" placeholder="如 机场主订阅" /></div>
       <div><label class="fld">自动更新间隔（分钟，0=关闭）</label><input id="fcUrlProfAutoMin" type="number" min="0" value="720" /></div>
       <div style="grid-column: 1 / -1;"><label class="fld">FlClash / Clash Meta 订阅链接</label><input id="fcUrlProfUrl" class="mono" placeholder="https://..." /></div>
     </div>
     <div class="row-flex" style="justify-content:flex-end; margin-top:14px;">
-      <button class="btn btn-ghost" onclick="closeModal('modalFcUrlProfile')">取消</button>
-      <button class="btn btn-primary" onclick="saveFcUrlProfile()">拉取并激活</button>
+      <button class="btn btn-ghost" data-adm-action="modal-close" data-adm-modal="modalFcUrlProfile">取消</button>
+      <button class="btn btn-primary" data-adm-action="fc-url-save">拉取并激活</button>
     </div>
   </div>
 </div>
 
-<div class="modal-bg" id="modalFcYamlProfile" onclick="if(event.target===this)closeModal('modalFcYamlProfile')">
+<div class="modal-bg" id="modalFcYamlProfile" data-adm-backdrop="modalFcYamlProfile">
   <div class="modal" style="max-width:720px;">
-    <h3><span id="fcYamlModalTitle">导入 / 编辑本地 YAML 配置</span><button class="btn btn-ghost btn-sm" onclick="closeModal('modalFcYamlProfile')" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
+    <h3><span id="fcYamlModalTitle">导入 / 编辑本地 YAML 配置</span><button class="btn btn-ghost btn-sm" data-adm-action="modal-close" data-adm-modal="modalFcYamlProfile" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
     <input type="hidden" id="fcYamlProfId" />
     <div style="margin-bottom:10px;">
       <label class="fld">配置名称</label>
@@ -202,15 +202,15 @@
     </div>
     <textarea id="fcYamlProfContent" rows="13" class="mono" placeholder="proxies:&#10;  - name: ..."></textarea>
     <div class="row-flex" style="justify-content:flex-end; margin-top:14px;">
-      <button class="btn btn-ghost" onclick="closeModal('modalFcYamlProfile')">取消</button>
-      <button class="btn btn-primary" onclick="saveFcYamlProfile()">保存并热重载</button>
+      <button class="btn btn-ghost" data-adm-action="modal-close" data-adm-modal="modalFcYamlProfile">取消</button>
+      <button class="btn btn-primary" data-adm-action="fc-yaml-save">保存并热重载</button>
     </div>
   </div>
 </div>
 
-<div class="modal-bg" id="modalFcProfileMeta" onclick="if(event.target===this)closeModal('modalFcProfileMeta')">
+<div class="modal-bg" id="modalFcProfileMeta" data-adm-backdrop="modalFcProfileMeta">
   <div class="modal">
-    <h3><span>编辑配置设置</span><button class="btn btn-ghost btn-sm" onclick="closeModal('modalFcProfileMeta')" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
+    <h3><span>编辑配置设置</span><button class="btn btn-ghost btn-sm" data-adm-action="modal-close" data-adm-modal="modalFcProfileMeta" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></h3>
     <input type="hidden" id="fcMetaProfId" />
     <div class="grid-2" style="gap:10px;">
       <div><label class="fld">配置名称</label><input id="fcMetaProfName" /></div>
@@ -218,26 +218,26 @@
       <div style="grid-column: 1 / -1;"><label class="fld">更新订阅 URL（留空保持原 URL 不变）</label><input id="fcMetaProfUrl" class="mono" placeholder="https://..." /></div>
     </div>
     <div class="row-flex" style="justify-content:flex-end; margin-top:14px;">
-      <button class="btn btn-ghost" onclick="closeModal('modalFcProfileMeta')">取消</button>
-      <button class="btn btn-primary" onclick="saveFcProfileMeta()">保存设置</button>
+      <button class="btn btn-ghost" data-adm-action="modal-close" data-adm-modal="modalFcProfileMeta">取消</button>
+      <button class="btn btn-primary" data-adm-action="fc-meta-save">保存设置</button>
     </div>
   </div>
 </div>
 
-<div class="modal-bg" id="modalFcOverrideRules" onclick="if(event.target===this)closeModal('modalFcOverrideRules')">
+<div class="modal-bg" id="modalFcOverrideRules" data-adm-backdrop="modalFcOverrideRules">
   <div class="modal" style="max-width:680px;">
     <h3>
       <span>前置分流覆写规则 (Override Rules)</span>
       <div class="row-flex">
-        <button class="btn btn-tonal btn-sm" type="button" onclick="insertAnthropicOverrideRule()">+ 插入 Claude 分流示例</button>
-        <button class="btn btn-ghost btn-sm" onclick="closeModal('modalFcOverrideRules')" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+        <button class="btn btn-tonal btn-sm" type="button" data-adm-action="fc-rules-insert">+ 插入 Claude 分流示例</button>
+        <button class="btn btn-ghost btn-sm" data-adm-action="modal-close" data-adm-modal="modalFcOverrideRules" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
       </div>
     </h3>
     <div class="muted" style="margin-bottom:8px;font-size:0.8rem;">每行一条标准 Clash 规则（置顶插入原订阅 rules 之前，优先级最高）。</div>
     <textarea id="fcOverrideRulesInput" rows="10" class="mono" placeholder="DOMAIN-SUFFIX,anthropic.com,静态家宽组"></textarea>
     <div class="row-flex" style="justify-content:flex-end; margin-top:14px;">
-      <button class="btn btn-ghost" onclick="closeModal('modalFcOverrideRules')">取消</button>
-      <button class="btn btn-primary" onclick="saveFcOverrideRules()">保存并热重载</button>
+      <button class="btn btn-ghost" data-adm-action="modal-close" data-adm-modal="modalFcOverrideRules">取消</button>
+      <button class="btn btn-primary" data-adm-action="fc-rules-save">保存并热重载</button>
     </div>
   </div>
 </div>

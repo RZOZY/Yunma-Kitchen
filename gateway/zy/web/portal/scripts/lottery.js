@@ -185,7 +185,7 @@ function renderLotteryHall(lot) {
       const isSel = STATE.selectedBucketId === p.id;
       const fullTitle = p.display_name || p.id;
       const shortTitle = shortBucketTitle(p.display_name, p.id);
-      return `<div class="lot-pool-card ${isSel ? 'selected' : ''} ${isApplied ? 'applied' : ''}" data-bid="${escHtml(p.id)}" onclick="selectLotteryPool(this.dataset.bid, true)">
+      return `<div class="lot-pool-card ${isSel ? 'selected' : ''} ${isApplied ? 'applied' : ''}" data-bid="${escHtml(p.id)}" data-lot-action="pool-select">
         <div class="lot-pool-name" title="${escHtml(fullTitle)}">${escHtml(shortTitle)}</div>
         <div class="lot-pool-avail tnum">${escHtml(mainNum)} <span style="font-size:0.74rem;font-weight:500;color:var(--muted);">${mainUnit}</span></div>
         <div class="lot-pool-sub tnum" style="font-weight:600;color:var(--text);">${dailyLine}</div>
@@ -286,8 +286,8 @@ function renderMyTicketSection(lot) {
       ${pausedHtml}
       ${bowlWarn}
       <div class="bowl-actions">
-        <button class="btn btn-primary btn-sm" type="button" onclick="copyText(document.getElementById('oaiBaseUrl').textContent, '已复制酒馆接入地址')">复制酒馆地址并接入</button>
-        <button class="btn btn-tonal btn-sm" type="button" onclick="releaseLotteryGrant()"${relBlocked ? ` disabled aria-disabled="true" title="${escHtml(exemptHint)}"` : ` title="${escHtml(exemptHint)}"`}>退回剩余额度</button>
+        <button class="btn btn-primary btn-sm" type="button" data-lot-action="copy-base-url">复制酒馆地址并接入</button>
+        <button class="btn btn-tonal btn-sm" type="button" data-lot-action="grant-release"${relBlocked ? ` disabled aria-disabled="true" title="${escHtml(exemptHint)}"` : ` title="${escHtml(exemptHint)}"`}>退回剩余额度</button>
       </div>
       <div class="bowl-release-hint${relBlocked ? ' blocked' : ''}" role="note">
         <span>${escHtml(exemptHint)}</span>
@@ -299,7 +299,7 @@ function renderMyTicketSection(lot) {
     bowlEl.innerHTML = `
       <div class="bowl-model">今日未持有效饭票</div>
       ${pausedHtml}
-      <button class="btn btn-primary btn-sm" type="button" style="margin-top:8px;" onclick="switchPortalPage('lottery')">前往休栖厅申领健康号池</button>
+      <button class="btn btn-primary btn-sm" type="button" style="margin-top:8px;" data-lot-action="goto-lottery">前往休栖厅申领健康号池</button>
     `;
   } else {
     bowlEl.className = 'card';
@@ -307,7 +307,7 @@ function renderMyTicketSection(lot) {
       <div class="empty-cat-pad">__SLEEPY_CAT_SVG__</div>
       <div class="empty-title">碗里还没有中签饭票</div>
       <div class="empty-sub">前往休栖厅选择心仪的标准 pg-* 模型并调节份数，申请越少中签权重越高。</div>
-      <button class="btn btn-primary btn-sm" type="button" style="margin-top:6px;" onclick="switchPortalPage('lottery')">前往休栖厅</button>
+      <button class="btn btn-primary btn-sm" type="button" style="margin-top:6px;" data-lot-action="goto-lottery">前往休栖厅</button>
     </div>`;
   }
 
@@ -414,9 +414,9 @@ function renderReputationSection(lot) {
     ${penHtml ? `<div style="margin-bottom:12px;"><div class="muted" style="font-size:0.77rem;margin-bottom:5px;">最近惩罚记录</div>${penHtml}</div>` : ''}
     ${(stacks > 0 || my.application_frozen) ? `
       <div style="margin-bottom:12px;">
-        <textarea id="appealReasonInput" rows="3" placeholder="如因误判、临时断网或特殊情况导致未用完，请如实说明理由提交管理员复核..." oninput="STATE.appealDraft=this.value">${escHtml(curDraft)}</textarea>
+        <textarea id="appealReasonInput" rows="3" placeholder="如因误判、临时断网或特殊情况导致未用完，请如实说明理由提交管理员复核..." data-lot-input="appeal-draft">${escHtml(curDraft)}</textarea>
         <div style="display:flex;justify-content:flex-end;margin-top:8px;">
-          <button class="btn btn-primary btn-sm" type="button" onclick="submitAppeal()" ${hasPending ? 'disabled' : ''}>${hasPending ? '已有待审核申诉' : '提交申诉'}</button>
+          <button class="btn btn-primary btn-sm" type="button" data-lot-action="appeal-submit" ${hasPending ? 'disabled' : ''}>${hasPending ? '已有待审核申诉' : '提交申诉'}</button>
         </div>
       </div>
     ` : `<div class="notice notice-ok" style="margin-bottom:10px;"><span>当前信誉满分，无需申诉。继续保持良性使用即可！</span></div>`}

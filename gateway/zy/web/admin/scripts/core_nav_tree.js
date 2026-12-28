@@ -481,6 +481,67 @@ if (typeof window.initZyPanelDeck === 'function') window.initZyPanelDeck();
 admSyncGlobalActions('accounts');
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => admSyncGlobalActions());
 
+/* ---------- 模型配额页事件委托 ---------- */
+/* 承接 tab_models.html 与 models_upstreams.js 模板：只认显式白名单动作。
+   锅次序号、步长等载荷须转回数字，业务函数内部按严格相等比较 */
+document.addEventListener('click', e => {
+  const btn = e.target && e.target.closest ? e.target.closest('[data-mod-action]') : null;
+  if (!btn || btn.disabled) return;
+  const d = btn.dataset;
+  switch (d.modAction) {
+    case 'bonus-toggle': toggleLotBonusPicker(); break;
+    case 'bonus-close': toggleLotBonusPicker(false); break;
+    case 'bonus-open': openBonusLotteryWindow(Number(d.modMinutes)); break;
+    case 'settle-now': settleLotteryNow(); break;
+    case 'grant-direct': openGrantDirectModal(); break;
+    case 'lot-daily': applyLotDaily(Number(d.modCount)); break;
+    case 'lot-preset': setLotPreset(d.modKey, Number(d.modVal)); break;
+    case 'time-add': addLotTime(); break;
+    case 'time-preset': applyLotTimePreset(d.modTimes); break;
+    case 'time-edit': editLotTime(Number(d.modIdx)); break;
+    case 'time-commit': commitLotTime(Number(d.modIdx)); break;
+    case 'time-remove': removeLotTime(Number(d.modIdx)); break;
+    case 'minutes-step': stepLotMinutes(Number(d.modDelta)); break;
+    case 'safety-step': stepLotSafety(Number(d.modDelta)); break;
+    case 'config-save': saveLotteryConfig(); break;
+    case 'window-settle': lotWindowAction(Number(d.modIdx), 'settle_now'); break;
+    case 'window-open': lotWindowAction(Number(d.modIdx), 'open_now'); break;
+    case 'seed-toggle': toggleLotSeed(Number(d.modIdx)); break;
+    case 'seed-copy': lotCopy(d.v, d.modLabel); break;
+    case 'bucket-edit': editSelectedBucket(); break;
+    case 'bucket-add': openModal('modalBucket'); break;
+    case 'items-clear': lotItemsClearSel(); break;
+    case 'items-batch': lotItemsBatch(d.modKey); break;
+  }
+});
+document.addEventListener('input', e => {
+  const el = e.target && e.target.closest ? e.target.closest('[data-mod-input]') : null;
+  if (!el) return;
+  switch (el.dataset.modInput) {
+    case 'lot-minutes': syncLotUi(); break;
+    case 'lot-safety-pct': onLotSafetyPctInput(el.value); break;
+    case 'items-search': onLotItemsSearch(el.value); break;
+  }
+});
+document.addEventListener('change', e => {
+  const el = e.target && e.target.closest ? e.target.closest('[data-mod-change]') : null;
+  if (!el) return;
+  switch (el.dataset.modChange) {
+    case 'lot-safety-pct': syncLotSafetyPctDisplay(); break;
+    case 'items-filter': onLotItemsFilter(el.dataset.modKey, el.value); break;
+  }
+});
+document.addEventListener('keydown', e => {
+  const el = e.target && e.target.closest ? e.target.closest('[data-mod-keydown]') : null;
+  if (!el) return;
+  switch (el.dataset.modKeydown) {
+    case 'time-edit':
+      if (e.key === 'Enter') { e.preventDefault(); commitLotTime(Number(el.dataset.modIdx)); }
+      else if (e.key === 'Escape') { e.preventDefault(); cancelLotTimeEdit(); }
+      break;
+  }
+});
+
 /* ---------- Dual-active peer cluster ---------- */
 function peerAgo(ts) {
   let t = Number(ts || 0);

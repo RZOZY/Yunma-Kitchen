@@ -607,3 +607,54 @@ function renderActivationCard() {
     lifeBadge.classList.remove('hidden');
   }
 }
+
+/* ==================== 门户静态视图中央事件委托：仅在此单次注册，动作一律走显式白名单 ==================== */
+/* error 事件不冒泡，须在捕获阶段监听；头像加载失败时移除图片，露出底层首字 */
+document.addEventListener('error', (e) => {
+  const t = e.target;
+  if (t && t.matches && t.matches('img[data-zy-avatar-img]')) t.remove();
+}, true);
+
+/* 在弹窗内按下、拖到遮罩才松开时，浏览器会把 click 派发给遮罩，须按落点排除以免误关 */
+let _portalPointerDownEl = null;
+document.addEventListener('pointerdown', (e) => { _portalPointerDownEl = e.target; }, { capture: true, passive: true });
+document.addEventListener('mousedown', (e) => { _portalPointerDownEl = e.target; }, { capture: true, passive: true });
+
+document.addEventListener('click', (e) => {
+  const downEl = _portalPointerDownEl;
+  _portalPointerDownEl = null;
+  const target = e.target instanceof Element ? e.target : null;
+  if (!target) return;
+  /* 遮罩仅在按下与点击目标均是遮罩自身时关闭，弹窗内部点击或拖出不关闭 */
+  const backdropEl = target.closest('[data-portal-backdrop]');
+  if (backdropEl && e.target === backdropEl) {
+    if (downEl && downEl !== backdropEl) return;
+    switch (backdropEl.dataset.portalBackdrop) {
+      case 'lotApplyModal': closeApplyModal(); break;
+      default: break;
+    }
+    return;
+  }
+  const actionEl = target.closest('[data-portal-action]');
+  if (!actionEl) return;
+  switch (actionEl.dataset.portalAction) {
+    case 'logout': logoutPortal(); break;
+    case 'submit-ban-appeal': submitBanAppeal(); break;
+    case 'rec-search-clear': clearRecSearch(); break;
+    case 'rec-load-more': loadMoreRecords(); break;
+    case 'copy-base-url': copyText(document.getElementById('oaiBaseUrl').textContent, '已复制 OpenAI 兼容接口地址'); break;
+    case 'key-toggle': toggleKeyMask(); break;
+    case 'key-copy': copyText(STATE.rawKey, '已复制个人 API Key'); break;
+    case 'key-regen': regenerateKey(); break;
+    default: break;
+  }
+});
+
+document.addEventListener('input', (e) => {
+  const inputEl = e.target instanceof Element ? e.target.closest('[data-portal-input]') : null;
+  if (!inputEl) return;
+  switch (inputEl.dataset.portalInput) {
+    case 'rec-search': onRecSearchInput(inputEl.value); break;
+    default: break;
+  }
+});

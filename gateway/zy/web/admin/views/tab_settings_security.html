@@ -13,7 +13,7 @@
           </div>
           <div class="maint-head-right">
             <input type="hidden" id="set_site_maintenance_closed" value="0" />
-            <button type="button" role="switch" class="g-switch" id="set_site_maintenance_closed_sw" aria-checked="false" aria-label="切换技术性闭站" onclick="toggleMaintClosedSwitch()"></button>
+            <button type="button" role="switch" class="g-switch" id="set_site_maintenance_closed_sw" aria-checked="false" aria-label="切换技术性闭站" data-adm-action="maint-toggle"></button>
           </div>
         </div>
         <div>
@@ -22,7 +22,7 @@
         </div>
         <div class="maint-sub">开启后暂停社区 Discord 登录、摇号与社区 Key 调用；管理员后台与绑定管理员的 Discord Key 不受影响，闭站期间未用中签额度自动豁免违规审计。</div>
         <div class="ann-editor">
-          <div class="ann-editor-head"><span class="muted" id="annCountLbl">0 / 12 条（启用项随机推送）</span><button type="button" class="btn btn-tonal btn-sm" id="annAddBtn" onclick="addAnnouncementItem()">+ 新增公告</button></div>
+          <div class="ann-editor-head"><span class="muted" id="annCountLbl">0 / 12 条（启用项随机推送）</span><button type="button" class="btn btn-tonal btn-sm" id="annAddBtn" data-adm-action="ann-add">+ 新增公告</button></div>
           <div id="annEditorList" class="ann-editor-list"></div>
         </div>
       </div></div>
@@ -129,10 +129,10 @@
         <div class="aas-sec">
           <h4>当前会话</h4>
           <div class="aas-row">
-            <button class="btn btn-tonal btn-sm" type="button" onclick="openPortalBridge(this)">打开小锅饭门户</button>
+            <button class="btn btn-tonal btn-sm" type="button" data-adm-action="portal-bridge">打开小锅饭门户</button>
             <button class="btn btn-tonal btn-sm" type="button" data-zy-layout-reset="admin">恢复默认布局</button>
             <button class="btn btn-ghost btn-sm" type="button" data-adm-action="lock">锁定管理</button>
-            <button class="btn btn-red btn-sm" type="button" onclick="logoutAdmin()">退出登录</button>
+            <button class="btn btn-red btn-sm" type="button" data-adm-action="logout">退出登录</button>
           </div>
         </div>
       </div>
@@ -147,13 +147,13 @@
       <div class="aas-grid">
         <div class="aas-sec">
           <div class="aas-note" id="aasDiscordStatus">未绑定</div>
-          <div class="aas-row"><button class="btn btn-tonal btn-sm" type="button" onclick="startAdminDiscordBind()">OAuth 一键绑定</button></div>
+          <div class="aas-row"><button class="btn btn-tonal btn-sm" type="button" data-adm-action="discord-bind">OAuth 一键绑定</button></div>
         </div>
         <div class="aas-sec">
           <div class="aas-row">
             <input id="aasDiscordId" class="mono" placeholder="Discord ID" />
-            <button class="btn btn-ghost btn-sm" type="button" onclick="saveAdminDiscord()">保存绑定</button>
-            <button class="btn btn-red btn-sm" type="button" id="aasDiscordUnbindBtn" onclick="unbindAdminDiscord()">解绑</button>
+            <button class="btn btn-ghost btn-sm" type="button" data-adm-action="discord-save">保存绑定</button>
+            <button class="btn btn-red btn-sm" type="button" id="aasDiscordUnbindBtn" data-adm-action="discord-unbind">解绑</button>
           </div>
         </div>
       </div>
@@ -176,14 +176,14 @@
           <input id="aasNewPw" type="password" placeholder="新密码（至少 10 位）" autocomplete="new-password" />
           <input id="aasNewPw2" type="password" placeholder="再次输入新密码" autocomplete="new-password" />
           <div class="aas-note" id="aasPwNote">修改密码属于高危操作，提交时可能需要完成二次验证。</div>
-          <div class="aas-row"><button class="btn btn-primary btn-sm" type="button" id="aasPwBtn" onclick="changeAdminPassword()">更新密码</button></div>
+          <div class="aas-row"><button class="btn btn-primary btn-sm" type="button" id="aasPwBtn" data-adm-action="password-change">更新密码</button></div>
         </div>
 
         <div class="aas-sec">
           <h4><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>动态验证码 <span class="tip" tabindex="0" data-tip="支持 iOS 密码等 TOTP 应用">?</span> <span class="badge b-dim" id="aasTotpBadge">未启用</span></h4>
           <div class="aas-row">
-            <button class="btn btn-tonal btn-sm" type="button" id="aasTotpSetupBtn" onclick="setupAdminTotp()">开启 / 重置 TOTP</button>
-            <button class="btn btn-red btn-sm hidden" type="button" id="aasTotpDisableBtn" onclick="disableAdminTotp()">停用 TOTP</button>
+            <button class="btn btn-tonal btn-sm" type="button" id="aasTotpSetupBtn" data-adm-action="totp-setup">开启 / 重置 TOTP</button>
+            <button class="btn btn-red btn-sm hidden" type="button" id="aasTotpDisableBtn" data-adm-action="totp-disable">停用 TOTP</button>
           </div>
           <div class="aas-setup hidden" id="aasTotpSetup">
             <div class="aas-qr" id="aasTotpQr"></div>
@@ -191,11 +191,11 @@
               <div class="aas-note">用身份验证器扫描二维码，或手动输入以下密钥：</div>
               <div class="aas-secret" id="aasTotpSecret"></div>
               <div class="aas-row">
-                <button class="btn btn-ghost btn-sm" type="button" onclick="copyAdminTotpSecret()">复制密钥</button>
+                <button class="btn btn-ghost btn-sm" type="button" data-adm-action="totp-copy">复制密钥</button>
                 <a class="btn btn-ghost btn-sm" id="aasTotpUri" href="#">在密码 App 中打开</a>
               </div>
               <input id="aasTotpCode" class="aas-code" type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="one-time-code" maxlength="6" placeholder="000000" />
-              <button class="btn btn-primary btn-sm" type="button" id="aasTotpEnableBtn" onclick="enableAdminTotp()">确认启用</button>
+              <button class="btn btn-primary btn-sm" type="button" id="aasTotpEnableBtn" data-adm-action="totp-enable">确认启用</button>
             </div>
           </div>
         </div>
@@ -213,7 +213,7 @@
         <div class="aas-sec">
           <h4><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="14" height="11" rx="2"/><rect x="15" y="9" width="7" height="12" rx="1.5"/><path d="M6 19h6"/></svg>信任设备</h4>
           <div class="aas-note">当前信任凭证版本：<b class="tnum" id="aasSessVer">--</b>。吊销后，所有勾选过「信任此设备 30 天」的手机和电脑都需要重新完成二步验证。</div>
-          <div class="aas-row"><button class="btn btn-red btn-sm" type="button" onclick="revokeAdminSessions()">注销全部信任设备</button></div>
+          <div class="aas-row"><button class="btn btn-red btn-sm" type="button" data-adm-action="sessions-revoke">注销全部信任设备</button></div>
         </div>
       </div>
       </div></div>

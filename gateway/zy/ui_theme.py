@@ -21,7 +21,7 @@ from .web import read_asset
 # shared by the boot script and the theme widget so both derive the same cookie Domain.
 _APPEAR_COOKIE_JS = read_asset("shared", "appear_cookie.js")
 
-THEME_BOOT_SCRIPT = """<script>
+THEME_BOOT_SCRIPT = """<script nonce="__CSP_NONCE__">
 (function(){__APPEAR_COOKIE_JS__
   var look = readAppearCookie();
   if (!look) {

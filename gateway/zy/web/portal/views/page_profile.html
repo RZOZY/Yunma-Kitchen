@@ -11,8 +11,8 @@
                 <div class="zy-panel-flow">
                   <div class="rec-search">
                     <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-                    <input id="recSearch" type="text" placeholder="搜索模型、模型池、协议、状态码或报错信息" autocomplete="off" oninput="onRecSearchInput(this.value)" />
-                    <button type="button" class="rec-search-clear hidden" id="recSearchClear" onclick="clearRecSearch()" aria-label="清除搜索">&times;</button>
+                    <input id="recSearch" type="text" placeholder="搜索模型、模型池、协议、状态码或报错信息" autocomplete="off" data-portal-input="rec-search" />
+                    <button type="button" class="rec-search-clear hidden" id="recSearchClear" data-portal-action="rec-search-clear" aria-label="清除搜索">&times;</button>
                   </div>
                   <div class="rec-seg rec-seg-full" id="recStatusSeg" role="tablist" aria-label="状态筛选"></div>
                   <div class="rec-filter-row"><span class="rec-filter-lbl">时间</span><div class="rec-pills" id="recRangePills"></div></div>
@@ -38,7 +38,7 @@
               <div class="zy-panel-body">
                 <div id="recList"><div class="rec-loading">正在加载调用记录...</div></div>
                 <div class="rec-more hidden" id="recMoreWrap">
-                  <button class="btn btn-ghost btn-sm" type="button" onclick="loadMoreRecords()">加载更多</button>
+                  <button class="btn btn-ghost btn-sm" type="button" data-portal-action="rec-load-more">加载更多</button>
                 </div>
               </div>
             </div>
@@ -87,7 +87,7 @@
                       <a href="/privacy" target="_blank" rel="noopener">隐私政策</a>
                     </div>
                     <button class="btn btn-tonal btn-sm" type="button" data-zy-layout-reset="portal">恢复默认布局</button>
-                    <button class="btn btn-red btn-sm" type="button" onclick="logoutPortal()">退出登录</button>
+                    <button class="btn btn-red btn-sm" type="button" data-portal-action="logout">退出登录</button>
                   </div>
                 </div>
               </div>

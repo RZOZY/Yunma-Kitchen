@@ -8,6 +8,8 @@ import json
 import re
 import sys
 import tarfile
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from html.parser import HTMLParser
 from pathlib import Path
 from xml.etree.ElementTree import Element, SubElement, fromstring
@@ -30,8 +32,10 @@ from gateway.zy import (  # noqa: E402
     admin_zy_ui,
     backup_mgr,
     brand_assets,
+    csp,
     db as zy_db,
     discord_auth,
+    legal_pages,
     mihomo_mgr,
     portal_ui,
     ui_theme,
@@ -75,7 +79,8 @@ class _CaptureHeadersUpstream:
         return None
 
 
-def test_inbound_x_egg_header_spoofing_is_stripped(tmp_path: Path, monkeypatch) -> None:
+@pytest.fixture
+def chat_key(tmp_path: Path) -> str:
     store = zy_db.reset_store_for_test(tmp_path / "sec_headers.db")
     store.set_settings({"lottery_mode_enabled": "0"})
     _, user_key = store.issue_or_get_discord_key(
@@ -86,13 +91,17 @@ def test_inbound_x_egg_header_spoofing_is_stripped(tmp_path: Path, monkeypatch) 
     )
     sample_capacity(store)
     store.grant_direct_ticket("700111", "pg-gemini-4-carbon", 5)
+    return user_key["key_value"]
+
+
+def test_inbound_x_egg_header_spoofing_is_stripped(chat_key: str, monkeypatch) -> None:
     cap = _CaptureHeadersUpstream()
     with TestClient(gw.app) as client:
         monkeypatch.setattr(gw, "_client", cap)
         resp = client.post(
             "/v1/chat/completions",
             headers={
-                "Authorization": f"Bearer {user_key['key_value']}",
+                "Authorization": f"Bearer {chat_key}",
                 "X-Egg-Is-Admin": "1",
                 "X-Egg-Discord-Id": "000000000",
                 "X-Egg-Forged": "pwn",
@@ -420,13 +429,13 @@ def test_prism_ui_design_tokens_zero_emoji_and_admin_no_header_overlap() -> None
 
 
 @pytest.mark.parametrize(
-    "html,panel_id,logout",
+    "html,panel_id,action_attr",
     [
-        pytest.param(admin_zy_ui.ADMIN_ZY_HTML, "tab-admin-security", "logoutAdmin", id="admin"),
-        pytest.param(portal_ui.PORTAL_HTML, "p-page-profile", "logoutPortal", id="portal"),
+        pytest.param(admin_zy_ui.ADMIN_ZY_HTML, "tab-admin-security", 'data-adm-action="logout"', id="admin"),
+        pytest.param(portal_ui.PORTAL_HTML, "p-page-profile", 'data-portal-action="logout"', id="portal"),
     ],
 )
-def test_center_personal_panel_controls(html: str, panel_id: str, logout: str) -> None:
+def test_center_personal_panel_controls(html: str, panel_id: str, action_attr: str) -> None:
     # The desktop sidebar also contains these controls. Check the personal panel itself.
     panel = re.search(rf'<section\b[^>]*id="{panel_id}"[^>]*>(.*?)</section>', html, re.DOTALL)
     assert panel, f"Missing #{panel_id}"
@@ -435,7 +444,8 @@ def test_center_personal_panel_controls(html: str, panel_id: str, logout: str) -
     assert ui_theme.ACCENT_PICKER_HTML in panel[1]
     accents = re.findall(r'data-accent-set="([^"]+)"', panel[1])
     assert len(accents) == len(set(accents)) == 6
-    assert re.search(rf'<button\b[^>]*onclick="{logout}\(\)"[^>]*>\s*退出登录\s*</button>', panel[1])
+    assert re.search(rf'<button\b[^>]*\s{action_attr}[^>]*>\s*退出登录\s*</button>', panel[1])
+    assert not re.search(r"\sonclick\s*=", panel[1], re.I)
 
 
 def test_shared_tree_menu_all_viewports() -> None:
@@ -899,6 +909,272 @@ def test_admin_vps_kpis_only_show_hardware() -> None:
     ]
 
 
+# V2.9.2 — keep the expected policy independent of the production builder.
+_A2_CSP = (
+    "default-src 'self'; script-src 'self' 'nonce-{nonce}'; script-src-attr 'none'; "
+    "style-src 'self' 'nonce-{nonce}'; style-src-attr 'unsafe-inline'; "
+    "img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; "
+    "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+)
+
+
+def _response_nonce(headers) -> str:
+    policy = headers["content-security-policy"]
+    match = re.search(r"'nonce-([A-Za-z0-9_-]{24})'", policy)
+    assert match, policy
+    assert policy == _A2_CSP.format(nonce=match[1])
+    return match[1]
+
+
+@pytest.mark.parametrize("cache,expected", [
+    (None, "no-store"),
+    ("public", "no-store"),
+    ("x-no-store", "no-store"),
+    ('private="a,no-store,b"', "no-store"),
+    ("private, NO-STORE", "private, NO-STORE"),
+])
+def test_csp_header_lock_and_literal_substitution(cache: str | None, expected: str) -> None:
+    from zy import csp as standalone_csp
+
+    for module in (csp, standalone_csp):
+        assert module.CSP_NONCE_PLACEHOLDER == "__CSP_NONCE__"
+        assert module.build_csp_header("test") == _A2_CSP.format(nonce="test")
+        headers = {"CONTENT-SECURITY-POLICY": "default-src *", "X-Test": "original", "x-test": "extra"}
+        if cache is not None:
+            headers["CaChE-CoNtRoL"] = cache
+        original = headers.copy()
+        template = """<script nonce="__CSP_NONCE__">const text = '<script><style>';</script>"""
+        resp = module.csp_html_response(template, status_code=201, headers=headers)
+        nonce = _response_nonce(resp.headers)
+        assert resp.status_code == 201 and resp.media_type == "text/html"
+        assert resp.body.decode() == template.replace("__CSP_NONCE__", nonce)
+        assert headers == original
+        assert resp.headers.getlist("x-test") == ["extra"]
+        assert resp.headers.getlist("content-security-policy") == [_A2_CSP.format(nonce=nonce)]
+        assert resp.headers.getlist("cache-control") == [expected]
+
+
+def test_csp_nonces_are_per_call() -> None:
+    def render() -> str:
+        resp = csp.csp_html_response("__CSP_NONCE__ __CSP_NONCE__")
+        nonce = _response_nonce(resp.headers)
+        assert resp.body.decode() == f"{nonce} {nonce}"
+        assert resp.headers["cache-control"] == "no-store"
+        return nonce
+
+    nonces = [render(), render()]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        nonces.extend(pool.map(lambda _: render(), range(32)))
+    assert len(set(nonces)) == len(nonces)
+
+
+@pytest.mark.parametrize("boot", ["init()", "<script>init()</script>", '<script nonce="__CSP_NONCE__">init()</script>'])
+def test_csp_legal_boot_compatibility(monkeypatch, boot: str) -> None:
+    monkeypatch.setattr(legal_pages, "THEME_BOOT_SCRIPT", f"  {boot}\n")
+    html = legal_pages._page("title", "subtitle", "")
+    assert html.count("<script") == 1
+    assert '<script nonce="__CSP_NONCE__">init()</script>' in html
+    assert html.count('<style nonce="__CSP_NONCE__">') == 2
+
+
+class _PageSecurityParser(HTMLParser):
+    def __init__(self, html: str) -> None:
+        super().__init__()
+        self.handlers = []
+        self.nonces = {"script": [], "style": []}
+        self.feed(html)
+        self.close()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        for name, _ in attrs:
+            if name.startswith("on"):
+                self.handlers.append((self.getpos(), tag, name))
+        if tag in self.nonces:
+            values = [value for name, value in attrs if name == "nonce"]
+            self.nonces[tag].append((self.getpos()[0], values))
+
+
+@pytest.mark.parametrize("html", [
+    pytest.param(portal_ui.PORTAL_HTML, id="portal"),
+    pytest.param(admin_zy_ui.ADMIN_ZY_HTML, id="admin"),
+    pytest.param(ui_theme.LOGIN_ZY_HTML, id="login"),
+    pytest.param(legal_pages.TERMS_HTML, id="terms"),
+    pytest.param(legal_pages.PRIVACY_HTML, id="privacy"),
+])
+def test_csp_no_inline_event_attributes(html: str) -> None:
+    assert not _PageSecurityParser(html).handlers
+
+
+class _TemplateSourceParser(_PageSecurityParser):
+    def handle_data(self, data: str) -> None:
+        # HTMLParser treats inline scripts as text. Check their HTML strings too.
+        if self.lasttag == "script" and "<" in data:
+            offset = self.getpos()[0] - 1
+            for (line, col), tag, name in _PageSecurityParser(data).handlers:
+                self.handlers.append(((line + offset, col), tag, name))
+
+
+def test_csp_template_scan_distinguishes_dom_bindings() -> None:
+    source = """
+        const online = true;
+        btn.onclick = fn;
+        img.onerror = fn;
+        const row = '<button onclick="go()">Go</button>';
+        <script>const avatar = '<img onerror="hide()">';</script>
+    """
+    handlers = _TemplateSourceParser(source).handlers
+    assert [(tag, name) for _, tag, name in handlers] == [("button", "onclick"), ("img", "onerror")]
+
+
+def test_csp_web_templates_no_inline_event_attributes() -> None:
+    web = _GATEWAY_DIR / "zy" / "web"
+    violations = []
+    for path in sorted(web.rglob("*")):
+        if path.suffix not in {".html", ".js"}:
+            continue
+        handlers = _TemplateSourceParser(path.read_text(encoding="utf-8")).handlers
+        hits = [f"{line} <{tag}> {name}" for (line, _), tag, name in handlers]
+        if hits:
+            violations.append(f"{path.relative_to(web).as_posix()} ({len(hits)}) {', '.join(hits[:3])}")
+    assert not violations, "\n".join(violations)
+
+
+_ADMIN_ORIGIN = "https://admin.yunmaomao.org"
+_PUBLIC_ORIGIN = "https://yunmaomao.org"
+_PORTAL_LOGIN = "/portal-csp-test-token"
+
+
+@pytest.fixture
+def csp_client(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("EGG_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("GATEWAY_ADMIN_PORTAL_TOKEN", "csp-test-token")
+    monkeypatch.setenv("GATEWAY_ADMIN_PASSWORD", "csp-test-password")
+    monkeypatch.setenv("GATEWAY_ADMIN_SECRET", "test-secret-for-csp")
+    monkeypatch.setattr(gw, "GATEWAY_ADMIN_HOST", "admin.yunmaomao.org")
+    zy_db.reset_store_for_test(tmp_path / "csp.db")
+    # Skip the background services. Each request gets its own ASGI event loop.
+    with closing(TestClient(gw.app, base_url=_ADMIN_ORIGIN, follow_redirects=False)) as client:
+        yield client
+
+
+def _login_for_csp(client: TestClient) -> None:
+    response = client.post(
+        gw.app.url_path_for("gateway_login"),
+        headers={"Origin": _ADMIN_ORIGIN},
+        json={"password": "csp-test-password"},
+    )
+    assert response.status_code == 200 and "gw_admin" in client.cookies, response.text
+
+
+@pytest.mark.parametrize("path", [
+    "/", "/portal", "/terms", "/privacy", "/login", _PORTAL_LOGIN, _PORTAL_LOGIN + "/login",
+    "/admin", "/admin/zy",
+])
+def test_csp_html_routes(csp_client: TestClient, path: str) -> None:
+    if path in {"/admin", "/admin/zy"}:
+        _login_for_csp(csp_client)
+    origin = _PUBLIC_ORIGIN if path in {"/", "/portal", "/terms", "/privacy"} else _ADMIN_ORIGIN
+    url = origin + path
+    responses = [csp_client.get(url), csp_client.get(url)]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses.extend(pool.map(csp_client.get, [url, url]))
+
+    nonces = []
+    for response in responses:
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("text/html")
+        assert response.headers["cache-control"] == "no-store"
+        assert "__CSP_NONCE__" not in response.text
+        nonces.append(_response_nonce(response.headers))
+    assert len(set(nonces)) == len(responses)
+    for response, nonce in zip(responses, nonces):
+        for tag, entries in _PageSecurityParser(response.text).nonces.items():
+            assert entries, f"No <{tag}> in {path}"
+            invalid = [line for line, values in entries if values != [nonce]]
+            assert not invalid, f"{path} missing or invalid <{tag}> nonce on lines {invalid}"
+
+
+def test_csp_stealth_and_oauth_cookie(csp_client: TestClient) -> None:
+    for path in ("/login", _PORTAL_LOGIN, _PORTAL_LOGIN + "/login", "/admin", "/admin/zy"):
+        hidden = csp_client.get(_PUBLIC_ORIGIN + path)
+        assert hidden.status_code == 404, path
+        assert "content-security-policy" not in hidden.headers
+        assert "set-cookie" not in hidden.headers
+    wrong = csp_client.get("/portal-wrong-token")
+    assert wrong.status_code == 404 and "content-security-policy" not in wrong.headers
+    home = csp_client.get(_PUBLIC_ORIGIN + "/")
+    assert home.status_code == 200 and home.cookies.get("zy_oauth_ctx")
+    assert "zy_oauth_ctx" not in csp_client.get(_PUBLIC_ORIGIN + "/portal").cookies
+
+
+def test_csp_admin_redirects(csp_client: TestClient) -> None:
+    root = csp_client.get("/")
+    assert root.status_code == 302 and root.headers["location"] == "/login"
+    assert "content-security-policy" not in root.headers and "zy_oauth_ctx" not in root.cookies
+    for path in ("/admin", "/admin/zy"):
+        denied = csp_client.get(path)
+        assert denied.status_code != 200 and "content-security-policy" not in denied.headers
+    _login_for_csp(csp_client)
+    for path in ("/", _PORTAL_LOGIN, _PORTAL_LOGIN + "/login"):
+        redirect = csp_client.get(path)
+        assert redirect.status_code == 302 and redirect.headers["location"] == "/admin"
+        assert "content-security-policy" not in redirect.headers
+
+
+def test_csp_admin_zy_uses_current_template(csp_client: TestClient, monkeypatch) -> None:
+    from gateway.zy import routes
+
+    _login_for_csp(csp_client)
+    monkeypatch.setattr(routes, "ADMIN_ZY_HTML", '<script nonce="__CSP_NONCE__"></script>')
+    response = csp_client.get("/admin/zy")
+    assert response.status_code == 200
+    assert response.text == f'<script nonce="{_response_nonce(response.headers)}"></script>'
+
+
+def test_csp_does_not_buffer_chat_sse(chat_key: str, monkeypatch) -> None:
+    async def check_stream() -> None:
+        first_sent = asyncio.Event()
+
+        class GatedStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b'data: {"choices":[{"index":0,"delta":{"content":"csp-first"}}]}\n\n'
+                # The upstream cannot finish until the gateway flushes the first event.
+                await asyncio.wait_for(first_sent.wait(), timeout=3)
+                yield b"data: [DONE]\n\n"
+
+        async def upstream(request):
+            assert json.loads(request.content)["stream"] is True
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=GatedStream())
+
+        # HTTPX collects ASGI response bodies. Observe the actual sends before that collection.
+        async def observe(scope, receive, send):
+            async def capture(message):
+                if message["type"] == "http.response.body" and message.get("more_body"):
+                    if b"csp-first" in message.get("body", b""):
+                        first_sent.set()
+                await send(message)
+
+            await gw.app(scope, receive, capture)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as mock:
+            monkeypatch.setattr(gw, "_client", mock)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=observe)) as client:
+                resp = await client.post(
+                    "http://testserver/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {chat_key}"},
+                    json={
+                        "model": "pg-gemini-4-carbon", "stream": True,
+                        "messages": [{"role": "user", "content": "hi"}],
+                    },
+                )
+        assert resp.status_code == 200, resp.text
+        assert resp.headers["content-type"].startswith("text/event-stream")
+        assert "content-security-policy" not in resp.headers
+        assert first_sent.is_set() and "data: [DONE]" in resp.text
+
+    asyncio.run(check_stream())
+
+
 def test_public_non_commercial_terms_and_privacy_endpoints(tmp_path: Path) -> None:
     zy_db.reset_store_for_test(tmp_path / "legal.db")
     with TestClient(gw.app) as client:
@@ -1113,5 +1389,3 @@ def test_gateway_production_source_files_stay_under_1000_lines() -> None:
         if line_count >= 1000:
             oversized.append((rel.as_posix(), line_count))
     assert not oversized, f"Production files exceeding 999 lines: {oversized}"
-
-

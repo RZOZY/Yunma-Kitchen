@@ -83,12 +83,12 @@
       <div id="banAppealStatus" class="ban-appeal-status hidden"></div>
       <div id="banAppealForm" class="ban-appeal-form">
         <textarea id="banAppealInput" rows="3" maxlength="800" placeholder="请客观说明封禁误判原因或整改说明..."></textarea>
-        <button type="button" class="btn btn-primary" id="banAppealSubmitBtn" onclick="submitBanAppeal()">提交申诉</button>
+        <button type="button" class="btn btn-primary" id="banAppealSubmitBtn" data-portal-action="submit-ban-appeal">提交申诉</button>
       </div>
     </section>
 
     <div class="gate-foot">
-      <button type="button" class="btn btn-ghost" onclick="logoutPortal()">退出登录</button>
+      <button type="button" class="btn btn-ghost" data-portal-action="logout">退出登录</button>
     </div>
   </main>
 </div>

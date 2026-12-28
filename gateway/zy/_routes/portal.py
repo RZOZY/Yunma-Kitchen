@@ -86,11 +86,11 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
 
     @router.get("/terms", response_class=routes.HTMLResponse)
     async def terms_page() -> HTMLResponse:
-        return routes.HTMLResponse(routes.TERMS_HTML)
+        return routes.csp_html_response(routes.TERMS_HTML)
 
     @router.get("/privacy", response_class=routes.HTMLResponse)
     async def privacy_page() -> HTMLResponse:
-        return routes.HTMLResponse(routes.PRIVACY_HTML)
+        return routes.csp_html_response(routes.PRIVACY_HTML)
 
     def _ensure_portal_oauth_ctx(request: Request, resp: Response) -> str:
         ctx = (request.cookies.get("zy_oauth_ctx") or "").strip()
@@ -108,7 +108,7 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         if request.url.path == "/" and deps.is_admin_host(request):
             # The destination verifies the lease. Root navigation never performs an RPC.
             return routes.RedirectResponse("/admin" if request.cookies.get("gw_admin") else "/login", 302)
-        resp = routes.HTMLResponse(routes.PORTAL_HTML)
+        resp = routes.csp_html_response(routes.PORTAL_HTML)
         _ensure_portal_oauth_ctx(request, resp)
         return resp
 

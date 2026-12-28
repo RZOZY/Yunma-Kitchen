@@ -221,17 +221,31 @@ function loadMoreRecords() {
   loadRecords();
 }
 
+/* 筛选控件由 render 反复重绘，点击委托仅在脚本顶层单次注册，动作一律走显式白名单 */
+document.addEventListener('click', e => {
+  const btn = e.target instanceof Element ? e.target.closest('[data-rec-action]') : null;
+  if (!btn) return;
+  const { recAction, recKey, recVal, recIdx } = btn.dataset;
+  switch (recAction) {
+    case 'filter': setRecFilter(recKey, recVal); break;
+    case 'model': setRecModelIdx(Number(recIdx)); break;
+    case 'chip-clear': clearRecChip(recKey); break;
+    case 'clear-all': clearAllRecFilters(); break;
+    default: break;
+  }
+});
+
 function renderRecFilters() {
   const d = REC.data || recNormalize(null);
   const segEl = document.getElementById('recStatusSeg');
   if (segEl) {
     const opts = [['all', '全部', d.counts.all], ['success', '成功', d.counts.success], ['failure', '失败', d.counts.failure]];
     segEl.innerHTML = opts.map(([k, lbl, n]) =>
-      `<button type="button" role="tab" class="${REC.status === k ? 'active' : ''}" aria-selected="${REC.status === k}" onclick="setRecFilter('status','${k}')">${lbl} <span class="cnt tnum">${recNum(n)}</span></button>`
+      `<button type="button" role="tab" class="${REC.status === k ? 'active' : ''}" aria-selected="${REC.status === k}" data-rec-action="filter" data-rec-key="status" data-rec-val="${k}">${lbl} <span class="cnt tnum">${recNum(n)}</span></button>`
     ).join('');
   }
   const pill = (key, val, label, active) =>
-    `<button type="button" class="rec-pill${active ? ' active' : ''}" onclick="setRecFilter('${key}','${val}')">${escHtml(label)}</button>`;
+    `<button type="button" class="rec-pill${active ? ' active' : ''}" data-rec-action="filter" data-rec-key="${key}" data-rec-val="${val}">${escHtml(label)}</button>`;
   const rEl = document.getElementById('recRangePills');
   if (rEl) rEl.innerHTML = REC_RANGES.map(([v, l]) => pill('range', v, l, REC.range === v)).join('');
   REC.protocol = '';
@@ -240,17 +254,17 @@ function renderRecFilters() {
   if (mEl && mRow) {
     mRow.classList.toggle('hidden', !d.models.length);
     mEl.innerHTML = d.models.map((m, i) =>
-      `<button type="button" class="rec-pill${REC.model === m.model ? ' active' : ''}" title="${escHtml(m.model)}" onclick="setRecModelIdx(${i})"><span class="mono">${escHtml(m.model)}</span><span class="cnt">(${recNum(m.count)})</span></button>`
+      `<button type="button" class="rec-pill${REC.model === m.model ? ' active' : ''}" title="${escHtml(m.model)}" data-rec-action="model" data-rec-idx="${i}"><span class="mono">${escHtml(m.model)}</span><span class="cnt">(${recNum(m.count)})</span></button>`
     ).join('');
   }
   const chips = [];
-  const chip = (key, label) => `<span class="rec-chip"><span>${escHtml(label)}</span><button type="button" aria-label="移除筛选" onclick="clearRecChip('${key}')">&times;</button></span>`;
+  const chip = (key, label) => `<span class="rec-chip"><span>${escHtml(label)}</span><button type="button" aria-label="移除筛选" data-rec-action="chip-clear" data-rec-key="${key}">&times;</button></span>`;
   if (REC.q) chips.push(chip('q', '搜索：' + REC.q));
   if (REC.status !== 'all') chips.push(chip('status', REC.status === 'success' ? '仅成功' : '仅失败'));
   if (REC.range !== 'current_cycle') chips.push(chip('range', (REC_RANGES.find(x => x[0] === REC.range) || ['', REC.range])[1]));
   if (REC.model) chips.push(chip('model', REC.model));
   const aEl = document.getElementById('recActiveChips');
-  if (aEl) aEl.innerHTML = chips.length ? chips.join('') + '<button type="button" class="rec-clear-all" onclick="clearAllRecFilters()">全部清除</button>' : '';
+  if (aEl) aEl.innerHTML = chips.length ? chips.join('') + '<button type="button" class="rec-clear-all" data-rec-action="clear-all">全部清除</button>' : '';
 }
 
 function renderRecStats() {

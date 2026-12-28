@@ -14,7 +14,7 @@
                         <span>Base URL</span>
                       </div>
                     </div>
-                    <div class="endpoint-click" onclick="copyText(document.getElementById('oaiBaseUrl').textContent, '已复制 OpenAI 兼容接口地址')" title="点击复制接口地址">
+                    <div class="endpoint-click" data-portal-action="copy-base-url" title="点击复制接口地址">
                       <div class="ep-url mono tnum" id="heroEndpointDisplay">--</div>
                     </div>
                     <span id="oaiBaseUrl" class="hidden"></span>
@@ -32,9 +32,9 @@
                         <div class="muted tnum" id="userMeta"></div>
                       </div>
                       <div style="display:flex; gap:6px; flex-wrap:wrap;">
-                        <button class="btn btn-ghost btn-sm" type="button" id="keyToggleBtn" onclick="toggleKeyMask()">显示 / 隐藏</button>
-                        <button class="btn btn-tonal btn-sm" type="button" id="keyCopyBtn" onclick="copyText(STATE.rawKey, '已复制个人 API Key')">复制 Key</button>
-                        <button class="btn btn-tonal btn-sm" type="button" id="keyRegenBtn" onclick="regenerateKey()">重新生成</button>
+                        <button class="btn btn-ghost btn-sm" type="button" id="keyToggleBtn" data-portal-action="key-toggle">显示 / 隐藏</button>
+                        <button class="btn btn-tonal btn-sm" type="button" id="keyCopyBtn" data-portal-action="key-copy">复制 Key</button>
+                        <button class="btn btn-tonal btn-sm" type="button" id="keyRegenBtn" data-portal-action="key-regen">重新生成</button>
                       </div>
                     </div>
                     <div class="code-bar mono">

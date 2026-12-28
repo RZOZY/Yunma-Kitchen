@@ -42,15 +42,15 @@
       <div class="zy-panel-body">
         <div class="vh-ctrls">
           <div class="seg-ctrl" role="tablist" aria-label="时间跨度" id="vhRangeSeg">
-            <button type="button" data-vh-range="1h" onclick="setVpsHistRange('1h')">1 小时</button>
-            <button type="button" data-vh-range="24h" class="active" onclick="setVpsHistRange('24h')">24 小时</button>
-            <button type="button" data-vh-range="7d" onclick="setVpsHistRange('7d')">7 天</button>
+            <button type="button" data-vh-range="1h" data-mon-action="hist-range">1 小时</button>
+            <button type="button" data-vh-range="24h" class="active" data-mon-action="hist-range">24 小时</button>
+            <button type="button" data-vh-range="7d" data-mon-action="hist-range">7 天</button>
           </div>
           <div class="seg-ctrl" role="tablist" aria-label="指标" id="vhMetricSeg">
-            <button type="button" data-vh-metric="cpu" class="active" onclick="setVpsHistMetric('cpu')">CPU 负载</button>
-            <button type="button" data-vh-metric="mem" onclick="setVpsHistMetric('mem')">内存占用</button>
-            <button type="button" data-vh-metric="net" onclick="setVpsHistMetric('net')">网络吞吐</button>
-            <button type="button" data-vh-metric="req" onclick="setVpsHistMetric('req')">请求趋势</button>
+            <button type="button" data-vh-metric="cpu" class="active" data-mon-action="hist-metric">CPU 负载</button>
+            <button type="button" data-vh-metric="mem" data-mon-action="hist-metric">内存占用</button>
+            <button type="button" data-vh-metric="net" data-mon-action="hist-metric">网络吞吐</button>
+            <button type="button" data-vh-metric="req" data-mon-action="hist-metric">请求趋势</button>
           </div>
         </div>
         <div class="vh-legend" id="vhLegend"></div>

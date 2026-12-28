@@ -67,7 +67,7 @@ function admAvatarHtml(u, name, cls) {
   const ini = admInitial(name || admDisplayName(u));
   const fb = `<span class="du-avatar-ini">${escAttr(ini)}</span>`;
   /* 加载失败直接移除 <img>，露出下层浅青圆底首字 */
-  const img = url ? `<img src="${escAttr(url)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="this.remove()" />` : '';
+  const img = url ? `<img src="${escAttr(url)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" data-zy-avatar-img="1" />` : '';
   return `<span class="du-avatar${cls ? ' ' + cls : ''}" aria-hidden="true">${fb}${img}</span>`;
 }
 function admMemberHtml(u, name, extraCls, opts) {
@@ -588,12 +588,12 @@ function renderLogsHistory() {
     const day = String(g.pt_date);
     const open = LOGS_STATE.openDays.has(day);
     return `<div class="logs-acc-item${open ? ' open' : ''}" data-day="${day}">
-      <div class="logs-acc-head" role="button" tabindex="0" aria-expanded="${open}" onclick="toggleLogHistoryDay('${day}')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();toggleLogHistoryDay('${day}');}">
+      <div class="logs-acc-head" role="button" tabindex="0" aria-expanded="${open}" data-log-action="day-toggle" data-log-keydown="day-toggle" data-log-day="${day}">
         <svg class="ico logs-acc-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
         <b class="mono tnum">${day}</b>
         <span class="muted tnum">共 ${Number(g.total) || 0} 条（成功 ${Number(g.ok) || 0} / 异常 ${Number(g.err) || 0}）</span>
         <span class="lot-gap" style="flex:1;"></span>
-        <button type="button" class="btn btn-ghost btn-sm logs-acc-del" onclick="event.stopPropagation(); deleteLogsByDate('${day}')" onkeydown="event.stopPropagation()">删除</button>
+        <button type="button" class="btn btn-ghost btn-sm logs-acc-del" data-log-action="day-delete" data-log-day="${day}">删除</button>
       </div>
       <div class="logs-acc-body"${open ? '' : ' hidden'}>${open ? logsDayBodyHtml(day) : ''}</div>
     </div>`;
@@ -704,4 +704,54 @@ async function clearAllLogs() {
     await loadLogsTab();
   } catch (e) { toast(e.message); }
 }
+
+/* ---------- 页面事件委托 ---------- */
+/* 调用日志与用户审计页的静态控件及日志折叠模板：只认显式白名单动作。
+   closest 取最内层动作，日志折叠头内的『删除』不会连带触发展开；表格行、分段与分页仍由各自监听负责 */
+document.addEventListener('click', e => {
+  const btn = e.target && e.target.closest ? e.target.closest('[data-log-action]') : null;
+  if (!btn || btn.disabled) return;
+  const d = btn.dataset;
+  switch (d.logAction) {
+    case 'today-clear': deleteLogsByDate(LOGS_STATE.todayDate); break;
+    case 'all-clear': clearAllLogs(); break;
+    case 'day-toggle': toggleLogHistoryDay(d.logDay); break;
+    case 'day-delete': deleteLogsByDate(d.logDay); break;
+    case 'audit-view': setAuditView(d.logKey); break;
+    case 'appeal-clear': appealClearSelection(); break;
+    case 'appeal-batch': batchResolveAppeals(d.logKey); break;
+    case 'appeal-reduce': resolveAppeal('reduce'); break;
+    case 'penalty-clear': penClearSelection(); break;
+    case 'penalty-act': secPenaltyAct(d.logKey); break;
+    case 'pre-bl-submit': submitPreBlacklist(); break;
+  }
+});
+document.addEventListener('input', e => {
+  const el = e.target && e.target.closest ? e.target.closest('[data-log-input]') : null;
+  if (!el) return;
+  switch (el.dataset.logInput) {
+    case 'logs-member': onLogsMemberInput(el.value); break;
+    case 'appeal-search': onAppealSearchInput(el.value); break;
+    case 'penalty-search': onPenSearchInput(el.value); break;
+    case 'pre-bl-search': onPreBlacklistSearch(el.value); break;
+  }
+});
+document.addEventListener('change', e => {
+  const el = e.target && e.target.closest ? e.target.closest('[data-log-change]') : null;
+  if (!el) return;
+  switch (el.dataset.logChange) {
+    case 'logs-filter': onLogsFilterChange(); break;
+    case 'appeal-filter': onAppealFilterChange(); break;
+  }
+});
+document.addEventListener('keydown', e => {
+  const el = e.target && e.target.closest ? e.target.closest('[data-log-keydown]') : null;
+  /* 焦点在内部按钮上时交还给按钮自身，否则 preventDefault 会吞掉它的键盘点击 */
+  if (!el || e.target.closest('button, [data-log-action]') !== el) return;
+  switch (el.dataset.logKeydown) {
+    case 'day-toggle':
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleLogHistoryDay(el.dataset.logDay); }
+      break;
+  }
+});
 

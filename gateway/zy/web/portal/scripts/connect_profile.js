@@ -65,7 +65,7 @@ function renderProfileCard(uname, tierName, avatarUrl) {
   const av = document.getElementById('profAvatar');
   if (av) {
     const iniChar = escHtml(String(uname || '?').replace(/^[@#]+/, '').trim().slice(0, 1).toUpperCase() || '?');
-    av.innerHTML = `<span class="prof-avatar-ini">${iniChar}</span>` + (avatarUrl ? `<img src="${escHtml(avatarUrl)}" alt="" referrerpolicy="no-referrer" onerror="this.remove()" />` : '');
+    av.innerHTML = `<span class="prof-avatar-ini">${iniChar}</span>` + (avatarUrl ? `<img src="${escHtml(avatarUrl)}" alt="" referrerpolicy="no-referrer" data-zy-avatar-img="1" />` : '');
   }
   renderProfileRep();
   /* 登录或刷新身份后，按当前成员重读面板固定偏好 */

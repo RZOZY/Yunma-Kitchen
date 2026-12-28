@@ -64,7 +64,7 @@ function renderLotPills(key) {
   if (!host || !field) return;
   const cur = Number(field.value);
   host.innerHTML = LOT_PRESETS[key].map(([v, label]) =>
-    `<button type="button" class="lot-pill${Math.abs(cur - v) < 1e-6 ? ' active' : ''}" onclick="setLotPreset('${key}', ${v})">${label}</button>`
+    `<button type="button" class="lot-pill${Math.abs(cur - v) < 1e-6 ? ' active' : ''}" data-mod-action="lot-preset" data-mod-key="${key}" data-mod-val="${v}">${label}</button>`
   ).join('');
 }
 
@@ -106,7 +106,7 @@ function renderLotDailyPills() {
   const host = lotEl('lotDailyPills');
   if (host) {
     host.innerHTML = Array.from({ length: LOT_DAILY_MAX }, (_, i) => i + 1).map(n =>
-      `<button type="button" class="lot-pill${n === cur ? ' active' : ''}" aria-pressed="${n === cur}" onclick="applyLotDaily(${n})">${n} 锅</button>`
+      `<button type="button" class="lot-pill${n === cur ? ' active' : ''}" aria-pressed="${n === cur}" data-mod-action="lot-daily" data-mod-count="${n}">${n} 锅</button>`
     ).join('');
   }
   const add = lotEl('lotAddTimeBtn');
@@ -126,10 +126,10 @@ function renderLotTimeChips() {
   const ts = lotTimes();
   host.innerHTML = ts.map((t, i) => {
     if (LOT_UI.editIdx === i) {
-      return `<span class="lot-chip editing"><span>第${i + 1}锅</span><input type="time" id="lotTimeEdit" value="${escAttr(lotNormTime(t) || '12:00')}" onkeydown="if(event.key==='Enter'){event.preventDefault();commitLotTime(${i});}else if(event.key==='Escape'){cancelLotTimeEdit();}" /><button type="button" class="lot-chip-x" title="确定" aria-label="确定" onclick="commitLotTime(${i})">${LOT_ICON_CHECK}</button></span>`;
+      return `<span class="lot-chip editing"><span>第${i + 1}锅</span><input type="time" id="lotTimeEdit" value="${escAttr(lotNormTime(t) || '12:00')}" data-mod-keydown="time-edit" data-mod-idx="${i}" /><button type="button" class="lot-chip-x" title="确定" aria-label="确定" data-mod-action="time-commit" data-mod-idx="${i}">${LOT_ICON_CHECK}</button></span>`;
     }
     const only = ts.length <= 1;
-    return `<span class="lot-chip"><button type="button" class="lot-chip-main" title="点击修改开窗时刻" onclick="editLotTime(${i})">第${i + 1}锅 <b>${escAttr(t)}</b></button><button type="button" class="lot-chip-x" title="${only ? '至少保留一锅' : '移除该锅'}" aria-label="移除第${i + 1}锅" ${only ? 'disabled' : ''} onclick="removeLotTime(${i})">&times;</button></span>`;
+    return `<span class="lot-chip"><button type="button" class="lot-chip-main" title="点击修改开窗时刻" data-mod-action="time-edit" data-mod-idx="${i}">第${i + 1}锅 <b>${escAttr(t)}</b></button><button type="button" class="lot-chip-x" title="${only ? '至少保留一锅' : '移除该锅'}" aria-label="移除第${i + 1}锅" ${only ? 'disabled' : ''} data-mod-action="time-remove" data-mod-idx="${i}">&times;</button></span>`;
   }).join('');
   if (LOT_UI.editIdx >= 0) {
     const inp = lotEl('lotTimeEdit');
@@ -232,16 +232,16 @@ function renderLotWindows() {
     const sub = w.server_seed ? `种子 ${String(w.server_seed).slice(0, 10)}…` : (w.seed_hash ? `封印 ${String(w.seed_hash).slice(0, 10)}…` : '--');
     const expanded = isSettled && LOT_UI.seedOpen.has(String(idx));
     let act = '';
-    if (isOpen) act = `<button type="button" class="btn btn-primary btn-sm" onclick="lotWindowAction(${idx}, 'settle_now')">立即截止开奖</button>`;
-    else if (isSettled) act = `<button type="button" class="btn btn-ghost btn-sm" aria-expanded="${expanded}" onclick="toggleLotSeed(${idx})">${expanded ? '收起种子' : '开奖种子'}</button>`;
-    else act = `<button type="button" class="btn btn-tonal btn-sm" onclick="lotWindowAction(${idx}, 'open_now')">立即提前开锅</button>`;
+    if (isOpen) act = `<button type="button" class="btn btn-primary btn-sm" data-mod-action="window-settle" data-mod-idx="${idx}">立即截止开奖</button>`;
+    else if (isSettled) act = `<button type="button" class="btn btn-ghost btn-sm" aria-expanded="${expanded}" data-mod-action="seed-toggle" data-mod-idx="${idx}">${expanded ? '收起种子' : '开奖种子'}</button>`;
+    else act = `<button type="button" class="btn btn-tonal btn-sm" data-mod-action="window-open" data-mod-idx="${idx}">立即提前开锅</button>`;
     let seedPanel = '';
     if (expanded) {
       const wApps = apps.filter(a => Number(a.window_idx) === idx);
       const applied = w.applied_count ?? w.applied ?? wApps.length;
       const won = w.won_count ?? w.won ?? wApps.filter(a => a.status === 'won').length;
       const granted = w.granted_total ?? w.granted ?? grants.filter(g => Number(g.window_idx) === idx).reduce((sum, g) => sum + Number(g.granted_quota || 0), 0);
-      const row = (k, v, label) => v ? `<div class="lot-seed-row"><span class="k"><span>${k}</span><button type="button" class="lot-copy" data-v="${escAttr(v)}" onclick="lotCopy(this.dataset.v, '${label}')">复制</button></span><code class="mono">${escAttr(v)}</code></div>` : '';
+      const row = (k, v, label) => v ? `<div class="lot-seed-row"><span class="k"><span>${k}</span><button type="button" class="lot-copy" data-v="${escAttr(v)}" data-mod-action="seed-copy" data-mod-label="${label}">复制</button></span><code class="mono">${escAttr(v)}</code></div>` : '';
       seedPanel = `<div class="lot-seed">
         ${row('公开种子 server_seed', w.server_seed || '', '已复制开奖种子')}
         ${row('种子封印 SHA-256', w.seed_hash || '', '已复制种子封印')}

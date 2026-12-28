@@ -17,7 +17,7 @@
           <div class="fc-kv"><span class="muted">内存占用</span><span class="tnum" id="fcDashMem">0 MB</span></div>
           <div class="fc-kv"><span class="muted">活跃连接</span><span class="tnum" id="fcDashConnCnt">0 条活跃连接</span></div>
         </div>
-        <button class="btn btn-red btn-sm fc-kv-btn" type="button" onclick="closeAllFcConnections()" data-tip="断开全部长连接以重置出口">断开重置长连接</button>
+        <button class="btn btn-red btn-sm fc-kv-btn" type="button" data-fl-action="connections-close" data-tip="断开全部长连接以重置出口">断开重置长连接</button>
       </div></div>
     </div>
 
@@ -62,10 +62,10 @@
           </div>
           <div class="fc-sticky-field fc-sticky-switch">
             <label class="fld">自动容灾</label>
-            <button type="button" class="g-switch" role="switch" aria-checked="true" id="fcStickyAuto" aria-label="自动容灾开关" onclick="toggleFcStickyAuto()"></button>
+            <button type="button" class="g-switch" role="switch" aria-checked="true" id="fcStickyAuto" aria-label="自动容灾开关" data-fl-action="sticky-auto"></button>
           </div>
           <div class="fc-sticky-btns">
-            <button class="btn btn-tonal btn-sm" type="button" id="fcStickyFailBtn" onclick="saveFcStickyPolicy(true)" data-tip="测速白名单节点并切换最优">立即测速择优</button>
+            <button class="btn btn-tonal btn-sm" type="button" id="fcStickyFailBtn" data-fl-action="sticky-failover" data-tip="测速白名单节点并切换最优">立即测速择优</button>
           </div>
         </div>
       </div></div>
@@ -76,10 +76,10 @@
       <div class="zy-panel-head">
         <h3><span class="h-title">订阅配置管理</span></h3>
         <div class="row-flex fc-prof-actions zy-panel-head-tools is-row">
-          <button class="btn btn-primary btn-sm" type="button" onclick="openFcUrlProfileModal()">新增订阅</button>
-          <button class="btn btn-tonal btn-sm" type="button" onclick="openFcYamlProfileModal()">导入 YAML</button>
-          <button class="btn btn-ghost btn-sm" type="button" onclick="refreshAllFcProfiles()">更新全部</button>
-          <button class="btn btn-ghost btn-sm" type="button" onclick="openFcOverrideModal()">分流覆写</button>
+          <button class="btn btn-primary btn-sm" type="button" data-fl-action="profile-url-add">新增订阅</button>
+          <button class="btn btn-tonal btn-sm" type="button" data-fl-action="profile-yaml-import">导入 YAML</button>
+          <button class="btn btn-ghost btn-sm" type="button" data-fl-action="profiles-refresh">更新全部</button>
+          <button class="btn btn-ghost btn-sm" type="button" data-fl-action="override-open">分流覆写</button>
         </div>
       </div>
       <div class="zy-panel-body">
