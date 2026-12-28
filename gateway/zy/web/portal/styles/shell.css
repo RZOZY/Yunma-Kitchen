@@ -2,47 +2,6 @@
   .portal-shell {
     display: flex; min-height: 100vh; width: 100%;
   }
-  nav.p-side {
-    width: 200px; flex-shrink: 0; background: var(--side); border-right: 1px solid var(--outline-variant, var(--border));
-    padding: 18px 10px 16px; display: flex; flex-direction: column; gap: 6px;
-    position: sticky; top: 0; height: 100vh; overflow-y: auto;
-  }
-  .p-side-brand {
-    display: flex; flex-direction: column; align-items: center; justify-content: center;
-    text-align: center; gap: 8px; padding: 4px 4px 14px;
-    border-bottom: 1px solid var(--border); margin-bottom: 6px;
-  }
-  .p-side-brand-row { display: flex; align-items: center; justify-content: center; gap: 6px; flex-wrap: wrap; }
-  .p-side-brand .brand-cat { width: 40px; height: 40px; border-radius: 13px; }
-  .p-side-brand h1 { margin: 0; font-size: 1.05rem; font-weight: 700; letter-spacing: -0.01em; line-height: 1.25; }
-  .p-nav-list { display: flex; flex-direction: column; gap: 4px; margin: auto 0; width: 100%; }
-  .p-nav-btn {
-    appearance: none; width: 100%; text-align: center; position: relative;
-    background: transparent; border: none; box-shadow: none; outline: none; color: var(--muted);
-    height: 40px; padding: 0 16px; border-radius: 10px; cursor: pointer;
-    font-size: 0.87rem; font-weight: 600; line-height: 1; white-space: nowrap; letter-spacing: 0.01em;
-    display: flex; align-items: center; justify-content: center; gap: 8px;
-    transition: background .16s var(--ease-press, ease), color .16s ease, transform .12s var(--ease-press, ease);
-  }
-  .p-nav-btn::before {
-    content: ""; position: absolute; left: 3px; top: 50%;
-    width: 3px; height: 16px; margin-top: -8px; border-radius: 3px;
-    background: var(--primary); opacity: 0; transform: scaleY(0.4);
-    transition: opacity .18s ease, transform .2s var(--ease-press, ease);
-  }
-  .p-nav-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-  .p-nav-btn:hover { background: var(--surface-high); color: var(--text); }
-  .p-nav-btn:active { transform: scale(0.985); }
-  .p-nav-btn.active {
-    background: var(--primary-soft); color: var(--primary-ink);
-  }
-  .p-nav-btn.active::before { opacity: 1; transform: scaleY(1); }
-  .p-nav-btn:focus-visible { box-shadow: 0 0 0 2px var(--primary-border); }
-  #navBadgeTicket, #navBadgeProfile {
-    position: absolute; right: 12px; top: 50%; transform: translateY(-50%);
-    display: inline-flex; align-items: center; line-height: 0;
-  }
-  #navBadgeTicket:empty, #navBadgeProfile:empty { display: none; }
 
   /* Monochrome inline glyphs (replaces colour emoji) */
   .ico {
@@ -52,12 +11,7 @@
   }
   .badge .ico, .seed-pill .ico { width: 13px; height: 13px; margin-right: 0; vertical-align: -2px; }
   button > .ico:only-child { margin-right: 0; width: 16px; height: 16px; }
-  .p-nav-dot {
-    width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; display: inline-block;
-  }
-  .p-nav-dot.ok { background: var(--ok); }
-  .p-nav-dot.err { background: var(--err); }
-  /* Tree menu badge dots (#portalTreeMenu: 凭证 / 个人) */
+  /* Tree menu badge dots (#portalTreeMenu: 中心 / 凭证) */
   .p-tree-dot {
     display: block; box-sizing: border-box; width: 12px; height: 12px; border-radius: 50%; flex-shrink: 0;
     border: 2px solid var(--surface); background: var(--muted);
@@ -66,41 +20,18 @@
   .p-tree-dot.warn { background: var(--warn); }
   .p-tree-dot.err { background: var(--err); }
   .p-tree-dot.info { background: var(--info); }
-  .p-side-foot {
-    padding-top: 12px; border-top: 1px solid var(--border);
-    display: flex; flex-direction: column; align-items: center; gap: 6px;
-  }
-  .p-side-foot > * { max-width: 100%; }
-  #headerActions { display: flex; align-items: center; justify-content: center; gap: 6px; flex-wrap: wrap; }
-  /* Older boot scripts also inject a logout button beside the user chip. */
-  #headerActions > button[onclick="logoutPortal()"] { display: none; }
-  .p-refresh, .p-logout {
-    display: inline-grid; place-items: center; flex: none; width: 36px; height: 36px;
-    margin: 0; padding: 0; border: 0; border-radius: 50%; cursor: pointer;
-    color: var(--text); background: var(--liquid-sheen), var(--liquid-bg-soft, var(--surface-high));
-  }
-  .p-refresh { border: 1px solid var(--glass-border); }
-  .p-refresh:hover { color: var(--primary-ink); background: var(--primary-soft); }
-  .p-refresh:disabled { opacity: 0.42; cursor: not-allowed; }
-  .p-refresh svg, .p-logout svg {
-    width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.75;
-    stroke-linecap: round; stroke-linejoin: round;
-  }
-  .p-logout { color: var(--err); background: color-mix(in srgb, var(--err) 10%, transparent); }
-  .p-logout:hover { background: color-mix(in srgb, var(--err) 18%, transparent); }
-  .p-logout svg { width: 20px; height: 20px; stroke-width: 2.4; }
   .p-side-legal {
     display: flex; align-items: center; justify-content: center; gap: 6px; height: 40px;
     font-size: 0.7rem; color: var(--muted); opacity: 0.85;
   }
   .p-side-legal a { color: inherit; text-decoration: none; white-space: nowrap; }
   .p-side-legal a:hover { color: var(--primary-ink); text-decoration: underline; }
-  .p-side-foot .theme-seg { width: 100%; justify-content: space-between; }
-  .p-side-foot .theme-seg button { flex: 1; justify-content: center; }
   .p-main {
-    flex: 1; min-width: 0; padding: 24px 28px 64px;
+    flex: 1; min-width: 0; padding: 24px 28px 76px;
     display: flex; flex-direction: column; align-items: center;
   }
+  /* 树菜单有效钉住展开时让出左侧安全道（底座占 10..64px） */
+  html[data-zy-tree-pinned-open="1"] .p-main { padding-left: 76px; padding-right: 28px; }
   .p-stage { width: 100%; max-width: 1360px; }
   .p-page { display: none; animation: pFadeIn .16s ease; }
   /* 未迁移到面板舞台的页面维持原宽度并居中；页顶横幅随舞台全宽对齐 */
@@ -130,9 +61,8 @@
   #portalAppearSessionCard .p-side-legal { font-size: 0.78rem; opacity: 1; }
   #portalAppearSessionCard .btn-red { min-height: 36px; }
 
-  /* Mobile: sidebar gives way to the bottom-left tree menu (#portalTreeMenu) */
+  /* Mobile: single column with safe-area insets around the tree menu (#portalTreeMenu) */
   @media (max-width: 859px) {
     .portal-shell { flex-direction: column; }
-    nav.p-side { display: none; }
     .p-main { padding: calc(14px + env(safe-area-inset-top)) 12px calc(88px + env(safe-area-inset-bottom)); }
   }

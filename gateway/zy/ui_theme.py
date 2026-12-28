@@ -717,21 +717,22 @@ THEME_WIDGET_JS = """
 
 # Single-point tree menu shared by the admin console and the portal.  Kept out of
 # THEME_SHARED_CSS / THEME_WIDGET_JS on purpose: /login must not carry any menu code.
-# Hidden by default; each page opts in by container id at its own breakpoint (820px / 859px).
+# Visible at every viewport.  Hover wake and the pin are desktop-only (above 820px admin / 859px portal).
 TREE_MENU_SHARED_CSS = """
   /* ==================== Shared bottom-left tree menu (Liquid Glass) ==================== */
   /* 栈绝对定位，容器宽度恒等于底座，半隐位移因此始终是底座的一半 */
   .zy-tree-menu {
     --tree-cell: 54px; --tree-gap: 8px;
-    display: none; position: fixed; z-index: 70; width: var(--tree-cell); height: var(--tree-cell);
+    display: block; position: fixed; z-index: 70; width: var(--tree-cell); height: var(--tree-cell);
     left: max(10px, env(safe-area-inset-left)); bottom: calc(12px + env(safe-area-inset-bottom));
     transition: left .32s var(--ease-press, ease), transform .32s var(--ease-press, ease), opacity .32s ease;
   }
-  @media (max-width: 820px) { #admTreeMenu { display: block; } }
-  @media (max-width: 859px) { #portalTreeMenu { display: block; } }
+  /* 全视口显示：优先级高于页面样式里遗留的单类隐藏规则 */
+  nav.zy-tree-menu { display: block; }
   .zy-tree-menu.is-peeking { left: 0; transform: translateX(-50%); opacity: 0.45; }
-  /* 有异常角标时半隐态保持更高可见度 */
-  .zy-tree-menu.is-peeking:has(.adm-peer-dot:not(.hidden)) { opacity: 0.8; }
+  /* 有告警圆点时半隐态保持不透明，只淡化猫猫本体 */
+  .zy-tree-menu.is-peeking:has(.peer-dot:is(.warn, .err, .info):not(.hidden)) { opacity: 1; }
+  .zy-tree-menu.is-peeking:has(.peer-dot:is(.warn, .err, .info):not(.hidden)):not(:has(:focus-visible)) .zy-tree-base-glyph { opacity: 0.5; }
   .zy-tree-menu.is-peeking:has(:focus-visible) { left: max(10px, env(safe-area-inset-left)); transform: none; opacity: 1; }
   /* 半隐时向右扩大触控热区 */
   .zy-tree-menu.is-peeking .zy-tree-base::before { content: ""; position: absolute; inset: -8px -18px -8px 0; }
@@ -739,6 +740,8 @@ TREE_MENU_SHARED_CSS = """
     position: absolute; left: 0; bottom: calc(100% + var(--tree-gap)); width: 100%;
     display: flex; flex-direction: column; gap: var(--tree-gap);
   }
+  /* 透明桥接：鼠标跨越栈底与底座之间的缝隙时不算离开 */
+  .zy-tree-menu.is-open .zy-tree-stack::after { content: ""; position: absolute; left: 0; right: 0; top: 100%; height: var(--tree-gap); }
   .zy-tree-base, .zy-tree-item {
     appearance: none; position: relative; box-sizing: border-box; flex: 0 0 auto; cursor: pointer;
     width: var(--tree-cell); height: var(--tree-cell); margin: 0; padding: 0; border-radius: 999px;
@@ -769,11 +772,50 @@ TREE_MENU_SHARED_CSS = """
   .zy-tree-face { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; animation: zyTreeFace .2s ease; }
   .zy-tree-cat { width: 42px; height: 37px; }
   .cat-mirror { transform: scaleX(-1); }
-  /* 角标：底座右上缘的集群异常点，与菜单项右上缘的业务角标 */
-  .zy-tree-base .peer-dot, .zy-tree-base .adm-peer-dot {
-    position: absolute; top: -1px; right: -1px; left: auto; z-index: 3; width: 11px; height: 11px; border-radius: 50%; pointer-events: none;
+  /* 角标：底座右上缘的状态圆点，与菜单项右上缘的业务角标 */
+  .zy-tree-base .peer-dot, .zy-tree-base .adm-peer-dot, .zy-tree-base .p-base-dot {
+    position: absolute; top: 2px; right: 2px; left: auto; z-index: 3; box-sizing: border-box; width: 12px; height: 12px; border-radius: 50%; pointer-events: none;
+    background: var(--muted); box-shadow: 0 0 0 2px var(--surface); transition: background .2s ease, box-shadow .2s ease;
   }
+  .zy-tree-base .peer-dot.hidden, .zy-tree-base .adm-peer-dot.hidden, .zy-tree-base .p-base-dot.hidden { display: none; }
+  .zy-tree-base .peer-dot.ok, .zy-tree-base .adm-peer-dot.ok, .zy-tree-base .p-base-dot.ok { background: var(--ok); }
+  .zy-tree-base .peer-dot.info, .zy-tree-base .adm-peer-dot.info, .zy-tree-base .p-base-dot.info { background: var(--info); }
+  .zy-tree-base .peer-dot.warn, .zy-tree-base .adm-peer-dot.warn, .zy-tree-base .p-base-dot.warn { background: var(--warn); box-shadow: 0 0 0 2px var(--surface), 0 0 8px 1px var(--warn); }
+  .zy-tree-base .peer-dot.err, .zy-tree-base .adm-peer-dot.err, .zy-tree-base .p-base-dot.err { background: var(--err); box-shadow: 0 0 0 2px var(--surface), 0 0 8px 1px var(--err); }
   .zy-tree-badge { position: absolute; top: -2px; right: -2px; z-index: 1; display: flex; pointer-events: none; }
+  .p-tree-pill {
+    --pill: var(--muted); display: inline-flex; align-items: center; box-sizing: border-box; height: 16px; padding: 0 5px; border-radius: 999px;
+    font-size: 0.6rem; font-weight: 700; line-height: 1; white-space: nowrap; color: var(--pill);
+    background: linear-gradient(color-mix(in srgb, var(--pill) 14%, transparent), color-mix(in srgb, var(--pill) 14%, transparent)), var(--surface);
+    border: 1px solid color-mix(in srgb, var(--pill) 45%, transparent);
+  }
+  .p-tree-pill.err { --pill: var(--err); }
+  .p-tree-pill.warn { --pill: var(--warn); }
+  .p-tree-pill.info { --pill: var(--info); }
+  /* 钉住按钮：栈与底座的兄弟节点，居中悬于展开栈正上方，始终落在底座所在的同一竖列内 */
+  .zy-tree-pin {
+    appearance: none; display: none; position: absolute; box-sizing: border-box; width: 36px; height: 36px; margin: 0; padding: 0;
+    left: calc((var(--tree-cell) - 36px) / 2);
+    bottom: calc(100% + var(--tree-count, 0) * (var(--tree-cell) + var(--tree-gap)) + 6px);
+    align-items: center; justify-content: center; border-radius: 999px; cursor: pointer; color: var(--muted);
+    background: var(--liquid-sheen), var(--liquid-bg-strong, var(--glass-bg));
+    -webkit-backdrop-filter: blur(var(--liquid-blur, 28px)) saturate(205%) contrast(104%); backdrop-filter: blur(var(--liquid-blur, 28px)) saturate(205%) contrast(104%);
+    border: 1px solid var(--glass-border);
+    box-shadow: inset 0 1.5px 0.5px var(--glass-rim), inset 0 -1px 0 var(--liquid-edge-bottom), var(--shadow-glass);
+    animation: zyTreeFace .2s ease; transition: bottom .2s var(--ease-press, ease), color .2s ease, border-color .2s ease;
+  }
+  .zy-tree-menu.is-open.is-desktop-fine .zy-tree-pin { display: flex; }
+  /* 透明桥接：覆盖钉住钮与栈顶之间的 6px 缝隙（含自身 1px 描边） */
+  .zy-tree-pin::before { content: ""; position: absolute; top: 100%; height: 7px; left: calc((34px - var(--tree-cell)) / 2); width: var(--tree-cell); }
+  .zy-tree-menu .zy-tree-pin svg { width: 16px; height: 16px; }
+  .zy-tree-pin:hover { color: var(--primary-ink); }
+  .zy-tree-pin:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+  .zy-tree-pin[aria-pressed="true"] { color: var(--primary); border-color: var(--primary-border); }
+  .zy-tree-pin[aria-pressed="true"] .zy-tree-pin-fill { fill: currentColor; }
+  .zy-tree-pin[data-pin-yielded="1"] svg { opacity: 0.45; }
+  @media (max-width: 820px) { #admTreeMenu .zy-tree-pin { display: none !important; } }
+  @media (max-width: 859px) { #portalTreeMenu .zy-tree-pin { display: none !important; } }
+  @media (hover: none), (pointer: coarse) { .zy-tree-menu .zy-tree-pin { display: none !important; } }
   .zy-tree-stack.entering .zy-tree-item { animation: zyTreeIn .34s cubic-bezier(0.22, 1.25, 0.36, 1) backwards; animation-delay: calc(var(--i, 0) * 38ms); }
   .zy-tree-stack .zy-tree-item.leaving { pointer-events: none; animation: zyTreeOut .15s ease forwards; }
   .zy-tree-stack .zy-tree-item.picked { z-index: 2; pointer-events: none; animation: zyTreeDrop .24s cubic-bezier(0.3, 0.7, 0.2, 1) forwards; }
@@ -789,8 +831,8 @@ TREE_MENU_SHARED_CSS = """
     .zy-tree-cat { width: 34px; height: 30px; }
   }
   @media (prefers-reduced-motion: reduce) {
-    .zy-tree-menu, .zy-tree-base, .zy-tree-base-glyph, .zy-tree-item { transition: none; }
-    .zy-tree-face, .zy-tree-stack .zy-tree-item, .zy-tree-stack.entering .zy-tree-item,
+    .zy-tree-menu, .zy-tree-base, .zy-tree-base-glyph, .zy-tree-item, .zy-tree-pin { transition: none; }
+    .zy-tree-face, .zy-tree-pin, .zy-tree-stack .zy-tree-item, .zy-tree-stack.entering .zy-tree-item,
     .zy-tree-stack .zy-tree-item.leaving, .zy-tree-stack .zy-tree-item.picked { animation: none; }
   }
 """
@@ -811,6 +853,7 @@ TREE_MENU_SHARED_JS = """
     save: '<path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/>',
     back: '<path d="M20 12H4M10 6l-6 6 6 6"/>',
   };
+  const PIN_ICON = '<g transform="rotate(45 12 12)"><path d="M12 17v5"/><path class="zy-tree-pin-fill" d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></g>';
   const CAT_FACE = '<span class="cat-img zy-tree-cat cat-mirror" aria-hidden="true"></span>';
   const MODAL_OPEN = '.modal-bg.open, .p-modal-bg.open';
   const svg = inner => '<svg viewBox="0 0 24 24" aria-hidden="true">' + inner + '</svg>';
@@ -819,6 +862,33 @@ TREE_MENU_SHARED_JS = """
   const reducedMotion = () => Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
   const resolveEl = ref => (typeof ref === 'string' ? document.getElementById(ref) : ref) || null;
 
+  /* ---------- 钉住偏好：仅存本机，按 surface 与身份隔离；localStorage 不可写时退回会话内存 ---------- */
+  const PIN_MIN_WIDTH = 1276;    /* 76px 左道 + 1172px 三列舞台 + 28px 右内边距 */
+  const PIN_MIN_HEIGHT = 500;
+  const LEAVE_MS = 300;          /* 须大于 240ms 的切层动画 */
+  const HOVER_CLICK_MS = 320;
+  const pinMemory = new Map();
+  function readPin(key) {
+    if (pinMemory.has(key)) return pinMemory.get(key);
+    try { return localStorage.getItem(key) === '1'; } catch (e) { return false; }
+  }
+  function writePin(key, on) {
+    try {
+      if (on) localStorage.setItem(key, '1');
+      else localStorage.removeItem(key);
+      pinMemory.delete(key);
+    } catch (e) {
+      pinMemory.set(key, on);
+    }
+  }
+  /* 任一可见实例处于有效钉住展开态时，页面主体为其让出左侧安全道 */
+  const pinnedProbes = [];
+  function syncPinnedFlag() {
+    const root = document.documentElement;
+    if (pinnedProbes.some(probe => probe())) root.dataset.zyTreePinnedOpen = '1';
+    else delete root.dataset.zyTreePinnedOpen;
+  }
+
   /*
    * 单点 N 级树菜单工厂（每个容器只创建一次）。
    * 节点：{ id, label, icon?, enabled?, children? | tab? | action? }，icon 为 SVG 内部标记，enabled: false 不渲染。
@@ -826,13 +896,16 @@ TREE_MENU_SHARED_JS = """
    *   menu / stack / base      元素或其 id
    *   nodes                    顶层节点数组，或返回该数组的函数
    *   getActiveTab()           当前业务页的 tab
-   *   onSelect(node)           点击页面叶节点，菜单已先行收起
+   *   onSelect(node)           点击页面叶节点；未钉住时菜单已先行收起
    *   onAction(node, btn)      点击动作节点，可返回 Promise；完成前显示忙碌，完成后收起
-   *   onRefresh() / onSave()   底部操作，菜单已先行收起
+   *   onRefresh() / onSave()   底部操作；未钉住时菜单已先行收起
    *   canSave() / isBusy()     动态可用性；saveDisabled: true 或未提供 canSave 时，保存常驻置灰
    *   opIds                    { refresh, save, back } 操作按钮的可选 id
    *   getIcon(node) / getTitle(node) / getItemBadgeHtml(node)   可选；角标返回可信 HTML 或空值
    *   idleMs                   闲置半隐时长，默认 4500
+   *   surface                  'admin' | 'portal'，钉住偏好的存储分区
+   *   surfaceBreakpoint        桌面断点（820 / 859），视口宽于它才启用悬停与钉住
+   *   pinScope()               当前身份（'admin:global' / 'user:u_xxxx'）；返回空串时钉住只在本次会话内有效，不落盘
    */
   window.createZyTreeMenu = function(opts) {
     const menu = resolveEl(opts.menu);
@@ -840,13 +913,88 @@ TREE_MENU_SHARED_JS = """
     const base = resolveEl(opts.base);
     if (!menu || !stack || !base) {
       const noop = () => {};
-      return { open: noop, collapse: noop, reset: noop, resetIdle: noop, syncOps: noop, render: noop, isOpen: () => false };
+      return { open: noop, collapse: noop, reset: noop, resetIdle: noop, syncOps: noop, render: noop, isOpen: () => false,
+        syncActive: noop, syncIdentity: noop, isPinnedPref: () => false, isPinnedOpen: () => false, setPinnedPref: noop };
     }
     const idleMs = opts.idleMs || 4500;
     const opIds = opts.opIds || {};
+    const prefix = menu.id.replace(/TreeMenu$/, '') || 'zy';
+    const surface = opts.surface || (prefix === 'adm' ? 'admin' : prefix);
+    const surfaceBreakpoint = opts.surfaceBreakpoint || (surface === 'admin' ? 820 : 859);
+    const mqlFine = window.matchMedia ? window.matchMedia('(hover: hover) and (pointer: fine)') : null;
     /* menuPath 只描述菜单浏览位置，与当前业务页互不影响；gen 递增后，旧动画定时器全部作废 */
-    const state = { open: false, ops: false, animating: false, pending: false, menuPath: [], gen: 0, idleTimer: 0 };
+    const state = { open: false, ops: false, animating: false, pending: false, menuPath: [], gen: 0, idleTimer: 0,
+      hovering: false, shifted: false, hoverOpenedAt: 0, leaveTimer: 0, scope: '', pinPref: false, tempCollapsed: false, held: false };
+    const pointer = { x: null, y: null };
+    let lastPointerType = '';
     let glyphHtml = null;
+
+    /* 钉住钮必须是 menu 的直接子节点：栈内只允许出现导航与操作项 */
+    const pin = document.getElementById(`${prefix}TreePinBtn`) || document.createElement('button');
+    pin.type = 'button';
+    pin.className = 'zy-tree-pin';
+    pin.id = `${prefix}TreePinBtn`;
+    pin.setAttribute('aria-label', '钉住菜单');
+    pin.innerHTML = svg(PIN_ICON);
+    menu.insertBefore(pin, stack);
+
+    /* ---------- 钉住状态 ---------- */
+    const desktopWide = () => window.innerWidth > surfaceBreakpoint;
+    const desktopFine = () => window.innerWidth > surfaceBreakpoint && Boolean((mqlFine && mqlFine.matches) || lastPointerType === 'mouse');
+    const canHoldPin = () => desktopFine() && document.documentElement.clientWidth >= PIN_MIN_WIDTH && window.innerHeight >= PIN_MIN_HEIGHT;
+    const effectivePinned = () => Boolean(state.pinPref && !state.tempCollapsed && canHoldPin());
+    const isPinnedOpen = () => state.open && effectivePinned();
+    const keepAlive = () => state.hovering || effectivePinned() || state.animating || state.pending || Boolean(menu.querySelector(':focus-visible'));
+    const pinKey = scope => `zy_tree_pin|${surface}|${scope}`;
+    function readScope() {
+      const scope = typeof opts.pinScope === 'function' ? String(opts.pinScope() || '') : '';
+      return scope === 'user:anon' ? '' : scope;
+    }
+    function loadPin() {
+      state.scope = readScope();
+      state.pinPref = Boolean(state.scope) && readPin(pinKey(state.scope));
+    }
+    function syncPin() {
+      const yielded = state.pinPref && !canHoldPin();
+      pin.setAttribute('aria-pressed', String(state.pinPref));
+      if (yielded) pin.dataset.pinYielded = '1';
+      else delete pin.dataset.pinYielded;
+      pin.title = yielded ? '已开启钉住（当前窗口较窄已自动让位）' : (state.pinPref ? '取消钉住' : '钉住菜单');
+      syncPinnedFlag();
+    }
+    /* 视口、指针或身份变化后重新判定：够宽则恢复常驻，刚失去条件则自动让位 */
+    function syncViewport() {
+      const holds = canHoldPin();
+      const yielding = state.held && !holds && state.pinPref && state.open;
+      state.held = holds;
+      menu.classList.toggle('is-desktop-fine', desktopFine());
+      if (effectivePinned()) open();
+      else if (yielding) {
+        if (keepAlive()) armLeave();
+        else collapse();
+      }
+      syncPin();
+    }
+    function setPinnedPref(on) {
+      state.pinPref = Boolean(on);
+      state.tempCollapsed = false;
+      /* 写入前重读身份，避免用过期的 scope 覆盖上一账号的偏好 */
+      state.scope = readScope();
+      if (state.scope) writePin(pinKey(state.scope), state.pinPref);
+      syncViewport();
+      if (!state.pinPref) armLeave();
+    }
+    /* 登录或切换成员后重读偏好；身份变化时不沿用上一身份的展开状态 */
+    function syncIdentity() {
+      if (readScope() !== state.scope) {
+        loadPin();
+        state.tempCollapsed = false;
+        if (state.open && !effectivePinned()) close(true);
+      } else if (state.scope) {
+        state.pinPref = readPin(pinKey(state.scope));
+      }
+      syncViewport();
+    }
 
     /* ---------- 树与路径 ---------- */
     const roots = () => (typeof opts.nodes === 'function' ? opts.nodes() : opts.nodes) || [];
@@ -906,7 +1054,7 @@ TREE_MENU_SHARED_JS = """
       return '<button type="button" role="menuitem" class="zy-tree-item' + (active ? ' active' : '') + '" style="--i:' + i + '"'
         + ' data-tree-node="' + esc(node.id) + '" title="' + esc(title) + '"'
         + (node.tab ? ' data-mtab="' + esc(node.tab) + '"' + (active ? ' aria-current="page"' : '') : (node.children ? ' aria-haspopup="menu"' : ''))
-        + '>' + nodeFace(node) + (badge ? '<span class="zy-tree-badge">' + badge + '</span>' : '') + '</button>';
+        + '>' + nodeFace(node) + (badge ? '<span class="zy-tree-badge" aria-hidden="true">' + badge + '</span>' : '') + '</button>';
     }
     /* DOM 自上而下排列；--i 从底部起算，保证自下而上错峰展开 */
     function stackHtml() {
@@ -931,12 +1079,16 @@ TREE_MENU_SHARED_JS = """
       glyphHtml = face;
       glyph.innerHTML = '<span class="zy-tree-face">' + face + '</span>';
     }
-    function syncAria() {
-      // 栈内容即将被替换或隐藏，先把键盘焦点交还底座
-      if (stack.contains(document.activeElement)) base.focus({ preventScroll: true });
+    function labelBase() {
       base.setAttribute('aria-expanded', String(state.open));
       base.setAttribute('aria-label', !state.open ? '打开导航菜单' : (state.ops ? '返回当前菜单' : '收起导航菜单'));
       stack.setAttribute('aria-hidden', String(!state.open));
+    }
+    function syncAria() {
+      // 栈内容即将被替换或隐藏，先把键盘焦点交还底座；收起时钉住钮同样会消失
+      const focused = document.activeElement;
+      if (stack.contains(focused) || (!state.open && pin === focused)) base.focus({ preventScroll: true });
+      labelBase();
     }
     function syncOps() {
       const busy = isBusy();
@@ -956,6 +1108,7 @@ TREE_MENU_SHARED_JS = """
       trimPath();
       drawGlyph();
       stack.innerHTML = stackHtml();
+      menu.style.setProperty('--tree-count', stack.children.length);
       syncOps();
     }
     /* 切换层级：旧节点淡出，picked 下滑落入底座，随后子项自下而上展开 */
@@ -988,29 +1141,48 @@ TREE_MENU_SHARED_JS = """
     function render() {
       if (!state.open) { drawGlyph(); return; }
       if (state.animating) return;
-      const focused = stack.contains(document.activeElement) ? document.activeElement.dataset : null;
-      const key = focused && (focused.treeNode || focused.treeOp);
+      const focused = stack.contains(document.activeElement) ? document.activeElement : null;
+      const key = focused && focused.matches(':focus-visible') && (focused.dataset.treeNode || focused.dataset.treeOp);
+      // 鼠标点击留下的焦点先交还底座；重绘后再聚焦会被浏览器当成键盘焦点，导致移开鼠标也不收起
+      if (focused && !key) base.focus({ preventScroll: true });
       stack.classList.remove('entering');
       draw();
       if (!key) return;
       const next = Array.from(stack.children).find(el => !el.disabled && (el.dataset.treeNode || el.dataset.treeOp) === key);
       (next || base).focus({ preventScroll: true });
     }
+    /* 业务页已切换：展开中的菜单回到该页所在层级并刷新高亮 */
+    function syncActive() {
+      if (state.open) {
+        state.ops = false;
+        state.menuPath = homePath();
+        labelBase();
+      }
+      render();
+      syncOps();
+      syncViewport();
+    }
 
     /* ---------- 展开、收起与闲置半隐 ---------- */
     function open() {
       if (state.open) return;
+      clearTimeout(state.leaveTimer);
       state.open = true;
       state.ops = false;
+      state.tempCollapsed = false;
       state.menuPath = homePath();
       resetIdle();
       transition(null);
+      syncPin();
     }
     function close(instant) {
       const gen = ++state.gen;
+      clearTimeout(state.leaveTimer);
       state.open = false;
       state.ops = false;
       state.animating = false;
+      state.hoverOpenedAt = 0;
+      if (state.shifted) state.hovering = state.shifted = false;
       syncAria();
       menu.classList.remove('is-open', 'is-dropping');
       stack.classList.remove('entering');
@@ -1022,12 +1194,30 @@ TREE_MENU_SHARED_JS = """
         setTimeout(() => { if (gen === state.gen) stack.innerHTML = ''; }, 170);
       }
       resetIdle();
+      syncPin();
     }
-    function collapse() { if (state.open) close(false); }
-    /* 会话切换时使用：立即收起并清空浏览路径 */
+    /* 有效钉住时的收起只是本轮暂时收起，不改动钉住偏好；下次展开即恢复常驻 */
+    function collapse() {
+      if (!state.open) return;
+      if (effectivePinned()) state.tempCollapsed = true;
+      close(false);
+    }
+    /* 菜单外点击、选页等顺带收起：钉住期间保持常驻 */
+    function dismiss() { if (!effectivePinned()) collapse(); }
+    /* 会话切换时使用：立即收起、清空浏览路径，并按新身份重读钉住偏好 */
     function reset() {
       close(true);
+      /* close 会重新武装闲置计时；复位后不得残留任何计时器或半隐态，由下次进入门户时重新计时 */
+      clearTimeout(state.idleTimer);
+      state.idleTimer = 0;
+      clearTimeout(state.leaveTimer);
+      state.leaveTimer = 0;
+      menu.classList.remove('is-peeking');
       state.menuPath = [];
+      state.hovering = false;
+      state.tempCollapsed = false;
+      loadPin();
+      syncPin();
     }
     /* 收起后闲置贴边半隐；任一弹窗打开期间暂停，弹窗关闭后重新计时 */
     function resetIdle() {
@@ -1039,6 +1229,61 @@ TREE_MENU_SHARED_JS = """
         else menu.classList.add('is-peeking');
       }, idleMs);
     }
+
+    /* ---------- 鼠标悬停唤醒与离开收起 ---------- */
+    function armLeave() {
+      clearTimeout(state.leaveTimer);
+      if (!state.open) return;
+      state.leaveTimer = setTimeout(() => {
+        if (!state.open) return;
+        if (!keepAlive()) collapse();
+        // 仅被动画或进行中的动作挡住时，稍后再判定一次
+        else if (!state.hovering && (state.animating || state.pending)) armLeave();
+      }, LEAVE_MS);
+    }
+    function hoverIn() {
+      clearTimeout(state.leaveTimer);
+      state.hovering = true;
+      state.shifted = false;
+      if (state.open) return;
+      open();
+      state.hoverOpenedAt = Date.now();
+    }
+    function hoverOut() {
+      state.hovering = state.shifted = false;
+      if (desktopWide()) armLeave();
+    }
+    const isMouse = e => e.pointerType === 'mouse';
+    /* 菜单切层、滑出会让元素在静止的鼠标下移动，浏览器随之补发进出事件；坐标未变即不是用户的动作 */
+    const isStill = e => e.clientX === pointer.x && e.clientY === pointer.y;
+    menu.addEventListener('pointerenter', e => {
+      if (isMouse(e) && desktopWide() && !e.buttons && (state.open || !isStill(e))) hoverIn();
+    });
+    menu.addEventListener('pointerleave', e => {
+      if (!isMouse(e)) return;
+      if (state.open && e.relatedTarget && isStill(e)) state.shifted = true;
+      else hoverOut();
+    });
+    function trackPointer(e) {
+      if (e.pointerType !== lastPointerType) {
+        lastPointerType = e.pointerType;
+        syncViewport();
+      }
+      if (!isMouse(e)) return;
+      pointer.x = e.clientX;
+      pointer.y = e.clientY;
+      if (!state.hovering || state.shifted) {
+        if (menu.contains(e.target)) {
+          if (e.type === 'pointerdown') state.hovering = true;
+          else if (desktopWide() && !e.buttons) hoverIn();
+        } else if (state.shifted && e.clientX > menu.getBoundingClientRect().right) {
+          // 切层后栈变矮时，鼠标仍在菜单竖列内移动不算离开
+          hoverOut();
+        }
+      }
+    }
+    window.addEventListener('pointermove', trackPointer, { capture: true, passive: true });
+    window.addEventListener('pointerdown', trackPointer, { capture: true, passive: true });
 
     /* ---------- 交互 ---------- */
     function runOp(op, btn) {
@@ -1053,7 +1298,12 @@ TREE_MENU_SHARED_JS = """
       } else {
         const fn = op === 'save' ? opts.onSave : opts.onRefresh;
         if (opDisabled(op)) { syncOps(); return; }
-        collapse();
+        if (effectivePinned()) {
+          state.ops = false;
+          transition(null);
+        } else {
+          collapse();
+        }
         if (typeof fn === 'function') fn();
       }
     }
@@ -1072,7 +1322,7 @@ TREE_MENU_SHARED_JS = """
         btn.classList.remove('is-busy');
         btn.removeAttribute('aria-busy');
         // 等待期间用户已自行操作菜单时，不再强制收起
-        if (gen === state.gen) collapse();
+        if (gen === state.gen) dismiss();
       }
     }
     stack.addEventListener('click', e => {
@@ -1088,15 +1338,23 @@ TREE_MENU_SHARED_JS = """
         state.menuPath = state.menuPath.concat(node.id);
         transition(btn);
       } else if (node.tab) {
-        collapse();
+        dismiss();
         if (typeof opts.onSelect === 'function') opts.onSelect(node);
+        if (state.open) syncActive();
       }
     });
     base.addEventListener('click', () => {
       if (!state.open) { open(); return; }
+      // 悬停刚自动展开，紧随其后的点击本意是打开而非收起
+      if (Date.now() - state.hoverOpenedAt < HOVER_CLICK_MS) return;
       if (!state.ops) { collapse(); return; }
       state.ops = false;
       transition(null);
+    });
+    pin.addEventListener('click', e => {
+      // 桥接热区属于按钮的伪元素，落在缝隙里的点击不算点中图钉
+      if (e.detail && e.clientY > pin.getBoundingClientRect().bottom) return;
+      setPinnedPref(!state.pinPref);
     });
     menu.addEventListener('keydown', e => {
       if (!state.open || (e.key !== 'ArrowUp' && e.key !== 'ArrowDown')) return;
@@ -1107,17 +1365,26 @@ TREE_MENU_SHARED_JS = """
     });
     /* 捕获阶段先于页面自身的 Escape 处理判断弹窗，避免同一次按键既关弹窗又收菜单 */
     window.addEventListener('keydown', e => {
-      if (e.key === 'Escape' && !hasOpenModal()) collapse();
+      if (e.key === 'Escape' && !hasOpenModal() && !document.querySelector('.zy-panel-acts.is-act-open')) collapse();
     }, true);
     /* 点击重绘会让 e.target 脱离文档，统一用 composedPath 判断是否点在组件外 */
-    const dismissOutside = e => { if (!e.composedPath().includes(menu)) collapse(); };
+    const dismissOutside = e => { if (!e.composedPath().includes(menu)) dismiss(); };
     document.addEventListener('pointerdown', dismissOutside);
     document.addEventListener('click', dismissOutside);
 
+    window.addEventListener('resize', syncViewport);
+    if (mqlFine && mqlFine.addEventListener) mqlFine.addEventListener('change', syncViewport);
+
+    pinnedProbes.push(() => isPinnedOpen() && menu.getClientRects().length > 0);
+    loadPin();
     syncAria();
     drawGlyph();
     resetIdle();
-    return { open, collapse, reset, resetIdle, syncOps, render, isOpen: () => state.open };
+    syncPin();
+    // 等页面脚本全部就绪后再恢复钉住常驻，避免回调读到尚未初始化的页面状态
+    Promise.resolve().then(syncViewport);
+    return { open, collapse, reset, resetIdle, syncOps, render, isOpen: () => state.open,
+      syncActive, syncIdentity, isPinnedPref: () => state.pinPref, isPinnedOpen, setPinnedPref };
   };
 })();
 """

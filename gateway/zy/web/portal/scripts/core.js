@@ -249,8 +249,14 @@ function clearPortalAppealDrafts() {
 
 function switchView(view) {
   STATE.view = view;
-  /* gate、banned、boot 均不保留申诉草稿 */
-  if (view !== 'portal') clearPortalAppealDrafts();
+  /* gate、banned、boot 均不保留申诉草稿，并立即收起树菜单、清空计时器与钉住标记 */
+  if (view !== 'portal') {
+    clearPortalAppealDrafts();
+    if (window.PORTAL_TREE_CTRL && typeof window.PORTAL_TREE_CTRL.reset === 'function') window.PORTAL_TREE_CTRL.reset();
+  } else if (window.PORTAL_TREE_CTRL && typeof window.PORTAL_TREE_CTRL.resetIdle === 'function') {
+    /* reset 不留计时器，进入门户时须重新开始闲置半隐计时 */
+    window.PORTAL_TREE_CTRL.resetIdle();
+  }
   document.getElementById('bootView').classList.toggle('hidden', view !== 'boot');
   document.getElementById('gateView').classList.toggle('hidden', view !== 'gate');
   const bv = document.getElementById('bannedView');
@@ -458,6 +464,31 @@ async function portalRefreshFetch(path, isLive) {
   return data;
 }
 
+/* 账号主体只认 u_ 加 16 位十六进制；anon、user:anon 等占位一律视为缺失 */
+const PORTAL_VALID_SUBJ_RE = /^(?:user:)?u_[0-9a-f]{16}$/;
+function portalNormSubject(raw) {
+  const s = typeof raw === 'string' ? raw.trim() : '';
+  if (!PORTAL_VALID_SUBJ_RE.test(s)) return '';
+  return s.startsWith('user:') ? s : 'user:' + s;
+}
+/* 账号比对用的身份串：依次取有效主体、member_ref、用户名；展示名可重复，不作依据，全部缺失时返回空串 */
+function portalUserIdentity(user, liveSubj) {
+  const subject = portalNormSubject(liveSubj) || portalNormSubject(user && user.prefs_subject);
+  if (subject) return subject;
+  if (user && typeof user.member_ref === 'string' && user.member_ref.trim()) return 'ref:' + user.member_ref.trim();
+  if (user && typeof user.username === 'string' && user.username.trim()) return 'uname:' + user.username.trim().toLowerCase();
+  return '';
+}
+/* 任一侧缺少可靠身份时按已切换处理，仅同一用户对象视为同一账号 */
+function portalSameAccount(prevUser, prevSubj, nextUser, nextSubj) {
+  const a = portalUserIdentity(prevUser, prevSubj);
+  const b = portalUserIdentity(nextUser, nextSubj);
+  if (a && b) return a === b;
+  return Boolean(prevUser && prevUser === nextUser);
+}
+window.portalUserIdentity = portalUserIdentity;
+window.portalSameAccount = portalSameAccount;
+
 async function refreshTicketPage(isLive) {
   /* 先核验身份：封禁或失效时不再请求其余接口 */
   const keyBefore = STATE.rawKey;
@@ -465,9 +496,19 @@ async function refreshTicketPage(isLive) {
   if (!me) return;
   if (me.user_state === 'banned') { showBannedSession(me); return; }
   if (!me.logged_in || !me.user || !me.key) { showGateView(me.gate, me.reason, me.message); return; }
-  /* 刷新期间 Key 被重新生成或销毁时，不用旧快照覆盖新 Key */
-  if (!KEY_OP_BUSY && STATE.rawKey === keyBefore) renderConnectInfo(me);
-  else if (window.ZyLayoutPrefs && me.layout_prefs) window.ZyLayoutPrefs.applySnapshot('portal', me.layout_prefs);
+  /* 身份同步与 Key 覆盖保护相互独立：账号已切换时，即使 Key 操作在途也必须整体换成新账号 */
+  const prevUser = STATE.lastUser;
+  const prevSubj = window.ZyLayoutPrefs ? window.ZyLayoutPrefs.subjectKey('portal') : '';
+  STATE.lastUser = me.user;
+  const nextSubj = window.ZyLayoutPrefs ? window.ZyLayoutPrefs.subjectKey('portal') : '';
+  const identityChanged = !portalSameAccount(prevUser, prevSubj, me.user, nextSubj);
+  /* 同一账号刷新期间 Key 被重新生成或销毁时，不用旧快照覆盖新 Key */
+  if (identityChanged || (!KEY_OP_BUSY && STATE.rawKey === keyBefore)) {
+    renderConnectInfo(me);
+  } else {
+    if (window.ZyLayoutPrefs && me.layout_prefs) window.ZyLayoutPrefs.applySnapshot('portal', me.layout_prefs);
+    if (window.PORTAL_TREE_CTRL && typeof window.PORTAL_TREE_CTRL.syncIdentity === 'function') window.PORTAL_TREE_CTRL.syncIdentity();
+  }
   const lotTok = window.beginLotGet();
   const results = await Promise.allSettled([
     portalRefreshFetch('/api/portal/lottery', isLive).then(lot => {
@@ -490,14 +531,8 @@ async function portalGlobalRefresh() {
   const page = STATE.activePage;
   const session = STATE.sessionSeq;
   const isLive = () => STATE.sessionSeq === session && STATE.view === 'portal';
-  const btn = document.getElementById('portalGlobalRefreshBtn');
   const syncBusy = busy => {
     STATE.refreshBusy = busy;
-    if (btn) {
-      btn.disabled = busy;
-      if (busy) btn.setAttribute('aria-busy', 'true');
-      else btn.removeAttribute('aria-busy');
-    }
     if (window.PORTAL_TREE_CTRL) window.PORTAL_TREE_CTRL.syncOps();
   };
   syncBusy(true);
@@ -544,13 +579,8 @@ function toggleKeyMask() {
 
 function renderActivationCard() {
   const lifeBadge = document.getElementById('lifetimeTicketBadge');
-  const svcDot = document.getElementById('serviceDot');
   if (lifeBadge) {
     lifeBadge.textContent = (STATE.lastUser && STATE.lastUser.is_admin === true) ? '管理员直通' : '7 天登录租约';
     lifeBadge.classList.remove('hidden');
-  }
-  if (svcDot) {
-    svcDot.className = 'dot-st dot-ok';
-    svcDot.textContent = '运行中';
   }
 }

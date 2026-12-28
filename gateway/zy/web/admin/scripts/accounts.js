@@ -5,6 +5,30 @@ let ACC_SAVING = false;
 window._TIER_QUOTAS_AUTHORITATIVE = null;
 const accStrategy = document.getElementById('rotatorStrategySel');
 const capStrategy = document.getElementById('cap_strategy');
+/* 三个保存阶段各自的干净快照（控件 id → 原始值）；分开记录，部分保存失败时未落库的阶段仍算未保存 */
+const _ACC_CLEAN = { cap: null, quotas: null, limits: null };
+const ACC_STAGE_IDS = {
+  cap: ['cap_resident_workers', 'cap_max_workers', 'cap_startup_concurrency', 'cap_per_account_concurrency', 'cap_strategy',
+    'cap_switch_max_retries', 'cap_quota_exhausted_switch_limit', 'cap_min_switch_interval_sec', 'cap_protect_ultra_tier'],
+  quotas: TQ_MODELS.flatMap(({key, tiers}) => tiers.flatMap(tier =>
+    ['daily_limit', 'daily_token_limit'].map(field => `tq_${key}_${tier}_${field}`))),
+  limits: TICKET_UNIT_RULES.flatMap(({prefix}) => ['_ticket_tokens', '_hard_max'].map(suffix => 'set_' + prefix + suffix)),
+};
+function accRawValue(id) {
+  const el = document.getElementById(id);
+  if (!el) return '';
+  return id === 'cap_protect_ultra_tier' ? el.getAttribute('aria-checked') : el.value;
+}
+function accStageSnapshot(stage) {
+  return Object.fromEntries(ACC_STAGE_IDS[stage].map(id => [id, accRawValue(id)]));
+}
+function accAllSnapshots() {
+  return { cap: accStageSnapshot('cap'), quotas: accStageSnapshot('quotas'), limits: accStageSnapshot('limits') };
+}
+/* 不看 ACC_LOADED：刷新在途或失败时控件仍保留草稿，须继续与上次成功加载的基线比较；首次加载前基线为 null，恒为未修改 */
+window.accountsHasUnsavedChanges = function accountsHasUnsavedChanges() {
+  return Object.values(_ACC_CLEAN).some(clean => clean && Object.keys(clean).some(id => accRawValue(id) !== clean[id]));
+};
 function setAccountsReady(ready) {
   ACC_LOADED = ready;
   ADM_GLOBAL_ACTIONS.accounts.save = ready ? saveAccountsTab : null;
@@ -27,6 +51,8 @@ accStrategy.onchange = async () => {
   setAccountsReady(false);
   try {
     await accountRequest('/__zy/admin/rotator/strategy', 'POST', { strategy });
+    // 此接口只保存策略，其余容量草稿仍须保持未保存状态
+    if (_ACC_CLEAN.cap) _ACC_CLEAN.cap.cap_strategy = strategy;
     toast('调度策略已切换');
   } catch (e) {
     accStrategy.value = capStrategy.value = previous;
@@ -91,6 +117,7 @@ async function loadAccountsTab() {
     }
     fillAccountLimits(reference.value, settings.value, tierQuotas.value?.editable_quotas);
     renderPoolCapacity(capacity.value);
+    Object.assign(_ACC_CLEAN, accAllSnapshots());
     setAccountsReady(true);
   } catch (e) {
     if (seq !== ACC_LOAD_SEQ) return;
@@ -119,6 +146,8 @@ async function saveAccountsTab() {
   }
   if (error) return toast('输入限制：' + error);
 
+  // 与提交内容同一时刻取样，保存在途期间的新修改仍算未保存
+  const submitted = accAllSnapshots();
   ACC_SAVING = true;
   accStrategy.disabled = capStrategy.disabled = true;
   const saved = [];
@@ -126,16 +155,19 @@ async function saveAccountsTab() {
   let cap, result, refresh, message;
   try {
     cap = await accountRequest('/__zy/admin/pool-capacity', 'PUT', capacity);
+    _ACC_CLEAN.cap = submitted.cap;
     saved.push(stage);
     stage = '理论上限';
     result = await accountRequest('/__zy/admin/tier-quotas', 'PUT', {
       editable_quotas: quotas.editable_quotas, pending_ticket_tokens,
     });
+    _ACC_CLEAN.quotas = submitted.quotas;
     saved.push(stage);
     // 上限已生效，立即刷新矩阵，不让刷新失败阻断输入限制的提交。
     refresh = refreshAccountsOnly().catch(e => `，刷新账号蓄池失败：${e.message}`);
     stage = '输入限制';
     await accountRequest('/__zy/admin/settings', 'POST', settings);
+    _ACC_CLEAN.limits = submitted.limits;
     saved.push(stage);
     message = saved.join('、') + '已保存';
   } catch (e) {

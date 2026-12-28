@@ -24,7 +24,7 @@ function switchPortalPage(page, updateHash = true) {
   if (prev === 'arena' && target !== 'arena') { try { window.leaveArenaPage && window.leaveArenaPage(); } catch (e) {} }
   STATE.activePage = target;
   document.querySelectorAll('.p-page').forEach(el => el.classList.toggle('active', el.id === 'p-page-' + target));
-  document.querySelectorAll('.p-nav-btn[data-ppage]').forEach(btn => btn.classList.toggle('active', btn.dataset.ppage === target));
+  if (window.PORTAL_TREE_CTRL && typeof window.PORTAL_TREE_CTRL.syncActive === 'function') window.PORTAL_TREE_CTRL.syncActive();
   if (typeof window.syncZyPanelDeck === 'function') window.syncZyPanelDeck({ surface: 'portal', closeMenus: true, clearTemp: Boolean(prev && prev !== target) });
   pullPortalLayout();
   if (updateHash && window.location.hash !== '#' + target) {
@@ -120,7 +120,7 @@ document.addEventListener('keydown', e => {
   const m = document.getElementById('lotApplyModal');
   if (m && m.classList.contains('open')) closeApplyModal();
 });
-/* 桌面侧栏与移动端树菜单共用的角标状态 */
+/* 树菜单底座圆点与各节点角标共用的状态 */
 function portalBadgeState() {
   const my = (STATE.lottery && STATE.lottery.my_status) || {};
   const stacks = Number(my.penalty_stacks || 0);
@@ -132,20 +132,23 @@ function portalBadgeState() {
 }
 function syncNavBadges() {
   try { renderProfileRep(); } catch (e) {}
-  const tEl = document.getElementById('navBadgeTicket');
-  const pEl = document.getElementById('navBadgeProfile') || document.getElementById('navBadgeRep');
   const { hasGrant, stacks, profile } = portalBadgeState();
-  if (tEl) tEl.innerHTML = hasGrant ? '<span class="p-nav-dot ok" title="碗里有有效饭票"></span>' : '';
-  if (pEl) {
-    if (profile === 'err') pEl.innerHTML = `<span class="badge b-err tnum" style="padding:1px 6px;font-size:0.68rem;">冻结</span>`;
-    else if (profile === 'warn') pEl.innerHTML = `<span class="badge b-warn tnum" style="padding:1px 6px;font-size:0.68rem;">${stacks}层</span>`;
-    else if (profile === 'info') pEl.innerHTML = `<span class="badge b-info" style="padding:1px 6px;font-size:0.68rem;">审中</span>`;
-    else pEl.innerHTML = '';
+  const dot = document.getElementById('portalTreeDot');
+  if (dot) {
+    /* 底座只显示最高优先级：冻结 > 违约 > 审核中 > 有效饭票 */
+    let tone = 'hidden';
+    let title = '';
+    if (profile === 'err') { tone = 'err'; title = '申领已冻结'; }
+    else if (profile === 'warn') { tone = 'warn'; title = '当前 ' + stacks + ' 层违约'; }
+    else if (profile === 'info') { tone = 'info'; title = '申诉审核中'; }
+    else if (hasGrant) { tone = 'ok'; title = '碗里有有效饭票'; }
+    dot.className = 'peer-dot p-base-dot ' + tone;
+    dot.title = title;
   }
   if (window.PORTAL_TREE_CTRL) window.PORTAL_TREE_CTRL.render();
 }
 
-/* ---------- 移动端树菜单（用户终端） ---------- */
+/* ---------- 全视口树菜单（用户终端） ---------- */
 const PORTAL_TREE_SCHEMA = [
   {
     id: 'term-user', label: '用户', kind: 'terminal',
@@ -175,6 +178,14 @@ window.PORTAL_TREE_CTRL = window.createZyTreeMenu({
   menu: 'portalTreeMenu',
   stack: 'portalTreeStack',
   base: 'portalTreeBaseBtn',
+  surface: 'portal',
+  surfaceBreakpoint: 859,
+  /* 钉住偏好按成员隔离；subjectKey 已自带 user: 前缀，匿名或非门户视图一律返回空串 */
+  pinScope: () => {
+    if (STATE.view !== 'portal' || !STATE.lastUser || STATE.lastUser.is_banned) return '';
+    const k = window.ZyLayoutPrefs && typeof window.ZyLayoutPrefs.subjectKey === 'function' ? window.ZyLayoutPrefs.subjectKey('portal') : '';
+    return k && k !== 'user:anon' ? k : '';
+  },
   nodes: PORTAL_TREE_SCHEMA,
   getActiveTab: () => STATE.activePage || 'lottery',
   onSelect: node => {
@@ -186,16 +197,40 @@ window.PORTAL_TREE_CTRL = window.createZyTreeMenu({
   isBusy: () => Boolean(STATE.refreshBusy),
   opIds: { refresh: 'portalTreeRefreshBtn', save: 'portalTreeSaveBtn', back: 'portalTreeBackBtn' },
   getItemBadgeHtml: node => {
-    const { hasGrant, profile } = portalBadgeState();
-    if (node.tab === 'ticket' && hasGrant) return '<span class="p-tree-dot ok" title="碗里有有效饭票"></span>';
-    if (node.tab === 'profile' && profile) return `<span class="p-tree-dot ${profile}"></span>`;
+    const { hasGrant, stacks, profile } = portalBadgeState();
+    if (node.id === 'grp-center') {
+      const agg = profile || (hasGrant ? 'ok' : '');
+      return agg ? '<span class="p-tree-dot ' + agg + '"></span>' : '';
+    }
+    if (node.tab === 'ticket') return hasGrant ? '<span class="p-tree-dot ok"></span>' : '';
+    if (node.tab === 'profile') {
+      if (profile === 'err') return '<span class="p-tree-pill err">冻结</span>';
+      if (profile === 'warn') return '<span class="p-tree-pill warn tnum">' + stacks + '层</span>';
+      if (profile === 'info') return '<span class="p-tree-pill info">审中</span>';
+    }
     return '';
+  },
+  getTitle: node => {
+    const { hasGrant, stacks, profile } = portalBadgeState();
+    const repText = profile === 'err' ? '申领已冻结' : (profile === 'warn' ? '当前 ' + stacks + ' 层违约' : (profile === 'info' ? '申诉审核中' : ''));
+    if (node.tab === 'ticket') return hasGrant ? '凭证（碗里有有效饭票）' : '凭证';
+    if (node.tab === 'profile') return profile === 'err' ? '个人（申领已冻结）' : (profile === 'warn' ? '个人（当前 ' + stacks + ' 层违约）' : (profile === 'info' ? '个人（申诉审核中）' : '个人'));
+    if (node.id === 'grp-center') {
+      const detail = repText || (hasGrant ? '碗里有有效饭票' : '');
+      return detail ? '中心（' + detail + '）' : '中心';
+    }
+    return node.label;
   },
 });
 window.resetPortalTreeMenu = function () {
-  window.PORTAL_TREE_CTRL.reset();
-  /* 先清空身份再同步面板，避免上一位成员的展开状态与固定偏好带入下个会话 */
+  /* 必须最先清空身份：reset 期间 pinScope 才会返回空串，上一位成员的钉住与固定偏好不会带入下个会话 */
   STATE.lastUser = null;
+  const dot = document.getElementById('portalTreeDot');
+  if (dot) {
+    dot.className = 'peer-dot p-base-dot hidden';
+    dot.title = '';
+  }
+  window.PORTAL_TREE_CTRL.reset();
   if (typeof window.syncZyPanelDeck === 'function') window.syncZyPanelDeck({ surface: 'portal', closeMenus: true, clearTemp: true });
 };
 if (typeof window.initZyPanelDeck === 'function') window.initZyPanelDeck();
@@ -259,11 +294,19 @@ async function portalKeyRequest(path, failMsg) {
   if (KEY_OP_BUSY) return null;
   KEY_OP_BUSY = true;
   const session = STATE.sessionSeq;
+  const userBefore = STATE.lastUser;
+  const subjBefore = window.ZyLayoutPrefs && typeof window.ZyLayoutPrefs.subjectKey === 'function' ? window.ZyLayoutPrefs.subjectKey('portal') : '';
+  /* 原地换票不会递增 sessionSeq，须同时用 core.js 的统一规则比对账号 */
+  const isStale = () => {
+    const subjNow = window.ZyLayoutPrefs && typeof window.ZyLayoutPrefs.subjectKey === 'function' ? window.ZyLayoutPrefs.subjectKey('portal') : '';
+    return STATE.sessionSeq !== session || STATE.view !== 'portal'
+      || !portalSameAccount(userBefore, subjBefore, STATE.lastUser, subjNow);
+  };
   try {
     const r = await fetch(path, { method: 'POST', headers: { 'Accept': 'application/json' } });
     const j = await r.json().catch(() => ({}));
-    /* 会话已结束时丢弃响应，避免明文 Key 回填到已清理的页面 */
-    if (STATE.sessionSeq !== session || STATE.view !== 'portal') return null;
+    /* 会话已结束或账号已切换时丢弃响应，避免明文 Key 与错误提示串到其他账号 */
+    if (isStale()) return null;
     if (r.status === 401) {
       showGateView(STATE.lastGate, j.reason || 'unauthenticated', j.message || '登录态已失效，请重新登录。');
       return null;
@@ -278,7 +321,7 @@ async function portalKeyRequest(path, failMsg) {
     }
     return j;
   } catch {
-    showToast('网络错误，请重试');
+    if (!isStale()) showToast('网络错误，请重试');
     return null;
   } finally {
     KEY_OP_BUSY = false;

@@ -1,8 +1,4 @@
   /* ==================== Liquid Glass v2 (液态玻璃) — admin surfaces ==================== */
-  nav.sidebar {
-    background: var(--liquid-sheen), var(--liquid-bg-soft, var(--liquid-bg));
-    -webkit-backdrop-filter: blur(var(--liquid-blur, 28px)) saturate(205%) contrast(104%); backdrop-filter: blur(var(--liquid-blur, 28px)) saturate(205%) contrast(104%);
-  }
   .card, .kpi.surface, .bucket-card, .fc-bento-card, .fc-acc-card, .fc-prof-card, .hero-tile, .acc-card, .fc-svc-list, .peer-card {
     background: var(--liquid-sheen), var(--liquid-bg, var(--surface));
     -webkit-backdrop-filter: blur(var(--liquid-blur, 28px)) saturate(205%) contrast(104%); backdrop-filter: blur(var(--liquid-blur, 28px)) saturate(205%) contrast(104%);
@@ -35,8 +31,7 @@
   html[data-theme-mode="dark"] .fc-view-seg button.active { background: var(--liquid-sheen), color-mix(in srgb, var(--surface-highest) 78%, transparent); }
   .fc-svc-actions .fc-svc-iconbtn:hover, .lot-chip.editing { background: var(--liquid-bg-strong, var(--surface)); }
   .fc-ping-btn { background: var(--liquid-sheen), var(--liquid-bg-soft, var(--surface)); border-color: var(--glass-border); }
-  .nav-btn.active { background: var(--liquid-sheen), var(--primary-soft); box-shadow: inset 0 1px 0 var(--glass-rim); }
-  .nav-btn:active, .fc-subtab:active, .fc-node:active, .adm-dock-item:active { filter: brightness(1.04); }
+  .fc-subtab:active, .fc-node:active, .adm-dock-item:active { filter: brightness(1.04); }
   .aas-secret { background: color-mix(in srgb, var(--surface) 60%, transparent); }
   thead th { background: transparent; }
 

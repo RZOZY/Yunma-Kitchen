@@ -1,6 +1,8 @@
 /* ==================== 3. MODELS, LOTTERY & BUCKETS ==================== */
 /* --- 摇号调控面板：pill 控件、开窗时刻编辑、可交互锅次卡片 --- */
 const LOT_UI = { lot: null, editIdx: -1, seedOpen: new Set(), bonusOpen: false, saving: false };
+/* 最近一次由服务端回填后的排班快照，用于判断是否有未保存的修改 */
+let _LOT_CLEAN_SNAP = null;
 const LOT_FIELD = { minutes: 'lot_window_minutes', safety: 'lot_pool_safety_ratio' };
 const LOT_PRESETS = {
   minutes: [[15, '15 分钟'], [30, '30 分钟'], [45, '45 分钟'], [60, '60 分钟']],
@@ -549,6 +551,18 @@ function onLotItemsSearch(val) {
   });
 })();
 
+function lotScheduleSnapshot() {
+  return JSON.stringify([
+    lotTimes().join(','),
+    lotEl('lot_window_minutes')?.value ?? '',
+    lotSafetyRatio(),
+    lotEl('lot_safety_pct')?.value ?? '',
+  ]);
+}
+window.quotasHasUnsavedChanges = function quotasHasUnsavedChanges() {
+  if (!LOT_UI.lot || !_LOT_CLEAN_SNAP) return false;
+  return LOT_UI.editIdx >= 0 || lotScheduleSnapshot() !== _LOT_CLEAN_SNAP;
+};
 function renderAdminLotteryPanel(lot) {
   if (!lot) return;
   const cfg = lot.config || {};
@@ -574,6 +588,7 @@ function renderAdminLotteryPanel(lot) {
     : (nextW ? `下一锅：第 ${nextW.window_idx} 锅 (${nextW.label_bjt})` : `今日全部已开奖 (北京时间 ${lot.bjt_date || fmtBjtDate()})`);
 
   renderLotWindows();
+  _LOT_CLEAN_SNAP = lotScheduleSnapshot();
 }
 
 async function saveLotteryConfig() {

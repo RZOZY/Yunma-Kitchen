@@ -218,12 +218,9 @@ const ADM_GLOBAL_ACTIONS = {
   audit: { refresh: () => loadAuditActiveView(), save: null },
   'admin-security': { refresh: () => loadAdminAuthConfig(), save: null },
 };
-const ADM_GLOBAL_BTNS = { refresh: ['admGlobalRefreshBtn', 'admTreeRefreshBtn'], save: ['admGlobalSaveBtn', 'admTreeSaveBtn'] };
+const ADM_GLOBAL_BTNS = { refresh: ['admTreeRefreshBtn'], save: ['admTreeSaveBtn'] };
 let ADM_ACTIVE_TAB = 'accounts';
 let ADM_GLOBAL_BUSY = false;
-function admToggleGlobalActions(button) {
-  button.setAttribute('aria-expanded', button.getAttribute('aria-expanded') !== 'true' ? 'true' : 'false');
-}
 function admGlobalBtns(kind) {
   return ADM_GLOBAL_BTNS[kind].map(id => document.getElementById(id)).filter(Boolean);
 }
@@ -355,7 +352,7 @@ function admClearNumericSearchFilters(leavingTab, leavingSubView) {
     });
   }
 }
-function showTab(name, btn) {
+function showTab(name) {
   name = ADM_LEGACY_TABS[name] || name;
   if (!ADM_TABS.includes(name) || !document.getElementById('tab-' + name)) name = 'accounts';
   const isTabSwitch = ADM_ACTIVE_TAB && name !== ADM_ACTIVE_TAB;
@@ -366,10 +363,7 @@ function showTab(name, btn) {
   stopFlPoll();
   stopMonitorPoll();
   document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
-  document.querySelectorAll('.nav-btn').forEach(b => b.classList.remove('active'));
   document.getElementById('tab-' + name).classList.add('active');
-  const navBtn = btn || document.getElementById('nav-' + name);
-  if (navBtn) navBtn.classList.add('active');
   if (typeof window.syncZyPanelDeck === 'function') window.syncZyPanelDeck({ surface: 'admin', closeMenus: true, clearTemp: Boolean(isTabSwitch) });
   pullAdminLayout();
   // 首次进入才回填表单，切回时保留非敏感草稿。手动刷新仍走全局路由。
@@ -384,6 +378,8 @@ function showTab(name, btn) {
   if (name === 'mihomo') startFlPoll();
   if (name === 'monitor') startMonitorPoll();
   admSyncGlobalActions(name);
+  // 须在当前页标识更新之后同步，否则菜单仍会高亮上一页
+  if (ADM_TREE_CTRL && typeof ADM_TREE_CTRL.syncActive === 'function') ADM_TREE_CTRL.syncActive();
 }
 function setAuditView(view) {
   const targetView = view === 'penalty' || view === 'pre_blacklist' ? view : 'appeals';
@@ -408,18 +404,29 @@ function setAuditView(view) {
   loadAuditActiveView();
 }
 function openPreBlacklistView() {
-  showTab('audit', document.getElementById('nav-audit'));
+  showTab('audit');
   setAuditView('pre_blacklist');
 }
 
-/* ---------- Mobile tree menu ---------- */
+/* ---------- Tree menu ---------- */
 const ADM_TAB_TITLES = {
   accounts: '账号蓄池', keys: '用户管理', quotas: '模型配额', settings: '站点设置', mihomo: 'FLClash',
   monitor: 'VPS监控', logs: '调用日志', audit: '用户审计', 'admin-security': '管理员后台',
 };
+/* 页面图标的唯一来源：24×24 单色线性 SVG 的内部路径 */
+const ADM_TAB_ICONS = {
+  accounts: '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
+  keys: '<circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/>',
+  quotas: '<rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 2v2M15 2v2M9 20v2M15 20v2M20 9h2M20 14h2M2 9h2M2 14h2"/>',
+  settings: '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1 7 17M17 7l2.1-2.1"/>',
+  mihomo: '<circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>',
+  monitor: '<path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/>',
+  logs: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M16 13H8M16 17H8M10 9H8"/>',
+  audit: '<rect x="5" y="4" width="14" height="17" rx="2"/><path d="M9 4V3h6v1"/><path d="m9 13 2 2 4-4"/>',
+  'admin-security': '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><rect x="9" y="10.5" width="6" height="5" rx="1"/><path d="M10.5 10.5V9a1.5 1.5 0 0 1 3 0v1.5"/>',
+};
 function admNavIcon(tab) {
-  const svg = document.querySelector('#nav-' + tab + ' svg');
-  return svg ? svg.innerHTML : '<circle cx="12" cy="12" r="8"/>';
+  return ADM_TAB_ICONS[tab] || '<circle cx="12" cy="12" r="8"/>';
 }
 /* 可插拔 N 级树：children 继续下钻，tab 为页面叶节点，action 为终端动作，enabled: false 的节点不渲染 */
 const ADM_TREE_SCHEMA = [
@@ -478,14 +485,35 @@ const ADM_TREE_ICONS = {
   back: '<path d="M20 12H4M10 6l-6 6 6 6"/>',
 };
 function admMobGo(name) {
-  showTab(name, document.getElementById('nav-' + name));
+  showTab(name);
   try { window.scrollTo({ top: 0, behavior: 'smooth' }); } catch (e) { window.scrollTo(0, 0); }
+}
+/* 任一配置页存在未保存的修改；各页脚本自行提供检测，FLClash 粘性策略直接读取其脏标记 */
+function admHasUnsavedChanges() {
+  if (typeof window.accountsHasUnsavedChanges === 'function' && window.accountsHasUnsavedChanges()) return true;
+  if (typeof window.quotasHasUnsavedChanges === 'function' && window.quotasHasUnsavedChanges()) return true;
+  if (typeof window.settingsHasUnsavedChanges === 'function' && window.settingsHasUnsavedChanges()) return true;
+  return Boolean((window._FC_STICKY && window._FC_STICKY.autoDirty)
+    || (document.getElementById('fcStickyRegion')?.dataset.dirty === '1')
+    || (document.getElementById('fcStickyNodeSel')?.dataset.dirty === '1')
+    || (document.getElementById('fcStickyNode')?.dataset.dirty === '1'));
 }
 /* 桥接票据为一次性短时凭证：请求进行中忽略重复触发 */
 let ADM_PORTAL_BRIDGING = false;
 window.openPortalBridge = async function openPortalBridge(btn) {
   if (ADM_PORTAL_BRIDGING) return;
+  if (admHasUnsavedChanges()) {
+    if (!confirm('当前页面有未保存的配置修改，确认继续打开小锅饭门户吗？')) return;
+  }
   ADM_PORTAL_BRIDGING = true;
+  // 新标签页须在点击的同步调用栈内预开，等票据返回后再开会被浏览器拦截
+  let win = null;
+  if (window.innerWidth > 820) {
+    try {
+      win = window.open('about:blank', '_blank');
+      if (win) win.opener = null;
+    } catch {}
+  }
   if (btn) {
     btn.classList.add('is-busy');
     btn.setAttribute('aria-busy', 'true');
@@ -496,8 +524,10 @@ window.openPortalBridge = async function openPortalBridge(btn) {
     if (!bridgeUrl || /[\\\u0000-\u001f]/.test(bridgeUrl) || !/^(\/(?!\/)|https?:\/\/)/.test(bridgeUrl)) {
       throw new Error('打开门户失败');
     }
-    window.location.href = bridgeUrl;
+    if (win && !win.closed) win.location.replace(bridgeUrl);
+    else window.location.href = bridgeUrl;
   } catch (e) {
+    if (win && !win.closed) try { win.close(); } catch {}
     if (e && (e.status === 400 || /绑定/.test(e.message || ''))) {
       toast(e.message || '请先在「个人」页面绑定管理员 Discord 账号');
       showTab('admin-security');
@@ -517,6 +547,9 @@ const ADM_TREE_CTRL = window.createZyTreeMenu({
   stack: 'admTreeStack',
   base: 'admTreeBaseBtn',
   nodes: ADM_TREE_SCHEMA,
+  surface: 'admin',
+  surfaceBreakpoint: 820,
+  pinScope: () => 'admin:global',
   getActiveTab: () => ADM_ACTIVE_TAB,
   onSelect: n => admMobGo(n.tab),
   onAction: (n, btn) => n.action === 'portal-bridge' ? openPortalBridge(btn) : null,
