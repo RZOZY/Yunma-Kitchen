@@ -45,6 +45,7 @@ SCRIPTS = (
     "scripts/core.js",             # theme widget hook, STATE, helpers, Beijing-time, gate/activation
     "scripts/records.js",          # 调用记录 / 摇号流水
     "scripts/connect_profile.js",  # routing, 个人中心, apply modal, nav badges, key rotation
+    "scripts/lottery_draft.js",    # lottery polling, draft state machine, countdown clocks, apply box
     "scripts/lottery.js",          # 四锅摇号大厅 rendering, apply / cancel / release, appeals
     "scripts/boot.js",             # logout, countdown, status rendering, loadPortal() bootstrap
     "scripts/arena.js",            # 博弈台 (#p-page-arena)

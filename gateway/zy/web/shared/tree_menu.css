@@ -1,0 +1,117 @@
+
+  /* ==================== Shared bottom-left tree menu (Liquid Glass) ==================== */
+  /* 栈绝对定位，容器宽度恒等于底座，半隐位移因此始终是底座的一半 */
+  .zy-tree-menu {
+    --tree-cell: 54px; --tree-gap: 8px;
+    display: block; position: fixed; z-index: 70; width: var(--tree-cell); height: var(--tree-cell);
+    left: max(10px, env(safe-area-inset-left)); bottom: calc(12px + env(safe-area-inset-bottom));
+    transition: left .32s var(--ease-press, ease), transform .32s var(--ease-press, ease), opacity .32s ease;
+  }
+  /* 全视口显示：优先级高于页面样式里遗留的单类隐藏规则 */
+  nav.zy-tree-menu { display: block; }
+  .zy-tree-menu.is-peeking { left: 0; transform: translateX(-50%); opacity: 0.45; }
+  /* 有告警圆点时半隐态保持不透明，只淡化猫猫本体 */
+  .zy-tree-menu.is-peeking:has(.peer-dot:is(.warn, .err, .info):not(.hidden)) { opacity: 1; }
+  .zy-tree-menu.is-peeking:has(.peer-dot:is(.warn, .err, .info):not(.hidden)):not(:has(:focus-visible)) .zy-tree-base-glyph { opacity: 0.5; }
+  .zy-tree-menu.is-peeking:has(:focus-visible) { left: max(10px, env(safe-area-inset-left)); transform: none; opacity: 1; }
+  /* 半隐时向右扩大触控热区 */
+  .zy-tree-menu.is-peeking .zy-tree-base::before { content: ""; position: absolute; inset: -8px -18px -8px 0; }
+  .zy-tree-stack {
+    position: absolute; left: 0; bottom: calc(100% + var(--tree-gap)); width: 100%;
+    display: flex; flex-direction: column; gap: var(--tree-gap);
+  }
+  /* 透明桥接：鼠标跨越栈底与底座之间的缝隙时不算离开 */
+  .zy-tree-menu.is-open .zy-tree-stack::after { content: ""; position: absolute; left: 0; right: 0; top: 100%; height: var(--tree-gap); }
+  .zy-tree-base, .zy-tree-item {
+    appearance: none; position: relative; box-sizing: border-box; flex: 0 0 auto; cursor: pointer;
+    width: var(--tree-cell); height: var(--tree-cell); margin: 0; padding: 0; border-radius: 999px;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
+    color: var(--text); font-family: inherit; font-size: 0.7rem; font-weight: 700; line-height: 1.1; white-space: nowrap;
+    background: var(--liquid-sheen), var(--liquid-bg-strong, var(--glass-bg));
+    -webkit-backdrop-filter: blur(var(--liquid-blur, 28px)) saturate(205%) contrast(104%); backdrop-filter: blur(var(--liquid-blur, 28px)) saturate(205%) contrast(104%);
+    border: 1px solid var(--glass-border);
+    box-shadow: inset 0 1.5px 0.5px var(--glass-rim), inset 1px 0 0 var(--liquid-edge-top), inset 0 -1px 0 var(--liquid-edge-bottom), var(--shadow-glass);
+    -webkit-tap-highlight-color: transparent; touch-action: manipulation;
+    transition: background .2s ease, color .2s ease, border-color .2s ease, transform .14s var(--ease-press, ease);
+  }
+  .zy-tree-base { z-index: 1; }
+  .zy-tree-base, .zy-tree-item.active, .zy-tree-item.picked {
+    background: var(--liquid-sheen), linear-gradient(var(--primary-soft), var(--primary-soft)), var(--liquid-bg-strong, var(--glass-bg));
+  }
+  .zy-tree-item.active, .zy-tree-item.picked, .zy-tree-menu.is-open .zy-tree-base { color: var(--primary-ink); border-color: var(--primary-border); }
+  .zy-tree-base:active, .zy-tree-item:active { transform: scale(0.94); }
+  .zy-tree-base:focus-visible, .zy-tree-item:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+  .zy-tree-menu svg { width: 19px; height: 19px; flex: none; margin: 0; pointer-events: none; stroke: currentColor; fill: none; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+  .zy-tree-item.icon-only svg, .zy-tree-face > svg:only-child { width: 22px; height: 22px; }
+  .zy-tree-item:disabled { cursor: not-allowed; color: var(--muted); }
+  .zy-tree-item:disabled svg { opacity: 0.42; }
+  .zy-tree-item.is-busy { cursor: progress; }
+  .zy-tree-item.is-busy svg { opacity: 0.5; }
+  .zy-tree-base-glyph { display: flex; align-items: center; justify-content: center; pointer-events: none; transition: opacity .16s ease; }
+  .zy-tree-menu.is-dropping .zy-tree-base-glyph { opacity: 0; }
+  .zy-tree-face { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; animation: zyTreeFace .2s ease; }
+  .zy-tree-cat { width: 42px; height: 37px; }
+  .cat-mirror { transform: scaleX(-1); }
+  /* 角标：底座右上缘的状态圆点，与菜单项右上缘的业务角标 */
+  .zy-tree-base .peer-dot, .zy-tree-base .adm-peer-dot, .zy-tree-base .p-base-dot {
+    position: absolute; top: 2px; right: 2px; left: auto; z-index: 3; box-sizing: border-box; width: 12px; height: 12px; border-radius: 50%; pointer-events: none;
+    background: var(--muted); box-shadow: 0 0 0 2px var(--surface); transition: background .2s ease, box-shadow .2s ease;
+  }
+  .zy-tree-base .peer-dot.hidden, .zy-tree-base .adm-peer-dot.hidden, .zy-tree-base .p-base-dot.hidden { display: none; }
+  .zy-tree-base .peer-dot.ok, .zy-tree-base .adm-peer-dot.ok, .zy-tree-base .p-base-dot.ok { background: var(--ok); }
+  .zy-tree-base .peer-dot.info, .zy-tree-base .adm-peer-dot.info, .zy-tree-base .p-base-dot.info { background: var(--info); }
+  .zy-tree-base .peer-dot.warn, .zy-tree-base .adm-peer-dot.warn, .zy-tree-base .p-base-dot.warn { background: var(--warn); box-shadow: 0 0 0 2px var(--surface), 0 0 8px 1px var(--warn); }
+  .zy-tree-base .peer-dot.err, .zy-tree-base .adm-peer-dot.err, .zy-tree-base .p-base-dot.err { background: var(--err); box-shadow: 0 0 0 2px var(--surface), 0 0 8px 1px var(--err); }
+  .zy-tree-badge { position: absolute; top: -2px; right: -2px; z-index: 1; display: flex; pointer-events: none; }
+  .p-tree-pill {
+    --pill: var(--muted); display: inline-flex; align-items: center; box-sizing: border-box; height: 16px; padding: 0 5px; border-radius: 999px;
+    font-size: 0.6rem; font-weight: 700; line-height: 1; white-space: nowrap; color: var(--pill);
+    background: linear-gradient(color-mix(in srgb, var(--pill) 14%, transparent), color-mix(in srgb, var(--pill) 14%, transparent)), var(--surface);
+    border: 1px solid color-mix(in srgb, var(--pill) 45%, transparent);
+  }
+  .p-tree-pill.err { --pill: var(--err); }
+  .p-tree-pill.warn { --pill: var(--warn); }
+  .p-tree-pill.info { --pill: var(--info); }
+  /* 钉住按钮：栈与底座的兄弟节点，居中悬于展开栈正上方，始终落在底座所在的同一竖列内 */
+  .zy-tree-pin {
+    appearance: none; display: none; position: absolute; box-sizing: border-box; width: 36px; height: 36px; margin: 0; padding: 0;
+    left: calc((var(--tree-cell) - 36px) / 2);
+    bottom: calc(100% + var(--tree-count, 0) * (var(--tree-cell) + var(--tree-gap)) + 6px);
+    align-items: center; justify-content: center; border-radius: 999px; cursor: pointer; color: var(--muted);
+    background: var(--liquid-sheen), var(--liquid-bg-strong, var(--glass-bg));
+    -webkit-backdrop-filter: blur(var(--liquid-blur, 28px)) saturate(205%) contrast(104%); backdrop-filter: blur(var(--liquid-blur, 28px)) saturate(205%) contrast(104%);
+    border: 1px solid var(--glass-border);
+    box-shadow: inset 0 1.5px 0.5px var(--glass-rim), inset 0 -1px 0 var(--liquid-edge-bottom), var(--shadow-glass);
+    animation: zyTreeFace .2s ease; transition: bottom .2s var(--ease-press, ease), color .2s ease, border-color .2s ease;
+  }
+  .zy-tree-menu.is-open.is-desktop-fine .zy-tree-pin { display: flex; }
+  /* 透明桥接：覆盖钉住钮与栈顶之间的 6px 缝隙（含自身 1px 描边） */
+  .zy-tree-pin::before { content: ""; position: absolute; top: 100%; height: 7px; left: calc((34px - var(--tree-cell)) / 2); width: var(--tree-cell); }
+  .zy-tree-menu .zy-tree-pin svg { width: 16px; height: 16px; }
+  .zy-tree-pin:hover { color: var(--primary-ink); }
+  .zy-tree-pin:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+  .zy-tree-pin[aria-pressed="true"] { color: var(--primary); border-color: var(--primary-border); }
+  .zy-tree-pin[aria-pressed="true"] .zy-tree-pin-fill { fill: currentColor; }
+  .zy-tree-pin[data-pin-yielded="1"] svg { opacity: 0.45; }
+  @media (max-width: 820px) { #admTreeMenu .zy-tree-pin { display: none !important; } }
+  @media (max-width: 859px) { #portalTreeMenu .zy-tree-pin { display: none !important; } }
+  @media (hover: none), (pointer: coarse) { .zy-tree-menu .zy-tree-pin { display: none !important; } }
+  .zy-tree-stack.entering .zy-tree-item { animation: zyTreeIn .34s cubic-bezier(0.22, 1.25, 0.36, 1) backwards; animation-delay: calc(var(--i, 0) * 38ms); }
+  .zy-tree-stack .zy-tree-item.leaving { pointer-events: none; animation: zyTreeOut .15s ease forwards; }
+  .zy-tree-stack .zy-tree-item.picked { z-index: 2; pointer-events: none; animation: zyTreeDrop .24s cubic-bezier(0.3, 0.7, 0.2, 1) forwards; }
+  @keyframes zyTreeFace { from { opacity: 0; } to { opacity: 1; } }
+  @keyframes zyTreeIn { from { opacity: 0; transform: translateY(22px) scale(0.72); } to { opacity: 1; transform: none; } }
+  @keyframes zyTreeOut { to { opacity: 0; transform: scale(0.86); } }
+  @keyframes zyTreeDrop { to { transform: translateY(var(--drop, 0)); } }
+  /* 矮视口（横屏手机）收紧格高，保证整列仍可完整展开 */
+  @media (max-height: 460px) {
+    .zy-tree-menu { --tree-cell: 44px; --tree-gap: 5px; }
+    .zy-tree-base, .zy-tree-item { font-size: 0.62rem; gap: 1px; }
+    .zy-tree-menu svg { width: 16px; height: 16px; }
+    .zy-tree-cat { width: 34px; height: 30px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .zy-tree-menu, .zy-tree-base, .zy-tree-base-glyph, .zy-tree-item, .zy-tree-pin { transition: none; }
+    .zy-tree-face, .zy-tree-pin, .zy-tree-stack .zy-tree-item, .zy-tree-stack.entering .zy-tree-item,
+    .zy-tree-stack .zy-tree-item.leaving, .zy-tree-stack .zy-tree-item.picked { animation: none; }
+  }
