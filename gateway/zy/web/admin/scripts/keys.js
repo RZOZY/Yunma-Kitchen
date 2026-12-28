@@ -138,7 +138,7 @@ function duAvatarHtml(u, cls) {
   const url = ((raw.startsWith('/__zy/admin/avatar/') || raw.startsWith('/api/portal/avatar/')) && !raw.includes('..') && !raw.includes('\\')) ? raw : '';
   const ini = (Array.from(String(name).replace(/^[@#]+/, '').trim())[0] || '未').toUpperCase();
   const fb = `<span class="du-avatar-ini">${duEsc(ini)}</span>`;
-  const img = url ? `<img src="${duEsc(url)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="this.remove()" />` : '';
+  const img = url ? `<img src="${duEsc(url)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" data-zy-avatar-img="1" />` : '';
   return `<span class="du-avatar${cls ? ' ' + cls : ''}" aria-hidden="true">${fb}${img}</span>`;
 }
 function duMemberCell(u) {
@@ -279,6 +279,38 @@ function duManagePick(action) {
   toggleDuManageMenu(null, false);
   duBatch(action);
 }
+/* 用户管理页静态控件的事件委托：只认显式白名单动作，批量操作键取自按钮的 data-du-key。
+   purge_member、分段、分页与表格行由各自的容器监听负责，均不带 data-du-action，避免重复触发 */
+document.addEventListener('click', e => {
+  const btn = e.target && e.target.closest ? e.target.closest('[data-du-action]') : null;
+  if (!btn || btn.disabled) return;
+  switch (btn.dataset.duAction) {
+    case 'roles-open': openPrimaryRolesModal(); break;
+    case 'pre-blacklist-open': openPreBlacklistView(); break;
+    case 'clear-selection': duClearSelection(); break;
+    case 'batch': duBatch(btn.dataset.duKey); break;
+    case 'grant': duGrantDirect(); break;
+    case 'grant-batch': duBatchGrantDirect(); break;
+    case 'manage-toggle': toggleDuManageMenu(e); break;
+    case 'manage-pick': duManagePick(btn.dataset.duKey); break;
+  }
+});
+document.addEventListener('change', e => {
+  const el = e.target && e.target.closest ? e.target.closest('[data-du-change]') : null;
+  if (!el) return;
+  switch (el.dataset.duChange) {
+    case 'role': onDuRoleChange(el.value); break;
+    case 'ticket-filter': onDuFilterChange('ticket_filter', el.value); break;
+    case 'debuff-filter': onDuFilterChange('debuff_filter', el.value); break;
+  }
+});
+document.addEventListener('input', e => {
+  const el = e.target && e.target.closest ? e.target.closest('[data-du-input]') : null;
+  if (!el) return;
+  switch (el.dataset.duInput) {
+    case 'search': onDuSearchInput(el.value); break;
+  }
+});
 document.addEventListener('click', e => {
   const wrap = document.getElementById('duManageWrap');
   if (wrap && e.target && !wrap.contains(e.target)) toggleDuManageMenu(null, false);

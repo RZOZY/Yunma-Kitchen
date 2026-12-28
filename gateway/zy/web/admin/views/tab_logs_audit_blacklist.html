@@ -7,7 +7,7 @@
         <h3><span class="h-title">今日调用日志</span></h3>
         <div class="zy-panel-head-tools is-row">
           <span class="badge b-dim tnum" id="logsTodayMeta">--</span>
-          <button type="button" class="btn btn-ghost btn-sm" id="logsClearTodayBtn" onclick="deleteLogsByDate(LOGS_STATE.todayDate)">清空今日</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="logsClearTodayBtn" data-log-action="today-clear">清空今日</button>
         </div>
       </div>
       <div class="zy-panel-body">
@@ -32,22 +32,22 @@
     <!-- 今日与历史共用的页面级底部控制栏 -->
     <div class="du-action-bar logs-control-bar" id="logsControlBar" role="toolbar" aria-label="日志筛选与操作">
       <div class="du-left">
-        <select id="logsFilterModel" aria-label="模型筛选" onchange="onLogsFilterChange()">
+        <select id="logsFilterModel" aria-label="模型筛选" data-log-change="logs-filter">
           <option value="">全部模型</option>
           <option value="pg-gemini-4-carbon">pg-gemini-4-carbon</option>
           <option value="pg-gemini-4-neon">pg-gemini-4-neon</option>
           <option value="pg-gemini-3.1-pro-preview">pg-gemini-3.1-pro-preview</option>
         </select>
-        <select id="logsFilterStatus" aria-label="状态筛选" onchange="onLogsFilterChange()">
+        <select id="logsFilterStatus" aria-label="状态筛选" data-log-change="logs-filter">
           <option value="all">全部状态</option>
           <option value="ok">成功</option>
           <option value="err">异常</option>
         </select>
-        <input id="logsFilterMember" type="search" aria-label="成员筛选" placeholder="搜索成员昵称 / 用户名 / ID..." oninput="onLogsMemberInput(this.value)" />
+        <input id="logsFilterMember" type="search" aria-label="成员筛选" placeholder="搜索成员昵称 / 用户名 / ID..." data-log-input="logs-member" />
       </div>
       <div class="du-actions">
         <span class="muted tnum" id="logsFilterSummary" style="font-size:0.76rem;"></span>
-        <button type="button" class="btn btn-red btn-sm" onclick="clearAllLogs()">清空全部日志</button>
+        <button type="button" class="btn btn-red btn-sm" data-log-action="all-clear">清空全部日志</button>
       </div>
     </div>
   </section>
@@ -60,9 +60,9 @@
         <h3><span class="h-title">用户审计</span></h3>
         <div class="zy-panel-head-tools is-row">
           <div class="seg-ctrl" role="tablist" aria-label="用户审计视图">
-            <button type="button" class="active" id="auditSegAppeals" role="tab" aria-selected="true" onclick="setAuditView('appeals')">申诉工单</button>
-            <button type="button" id="auditSegPenalty" role="tab" aria-selected="false" onclick="setAuditView('penalty')">违规调控</button>
-            <button type="button" id="auditSegPreBlacklist" role="tab" aria-selected="false" onclick="setAuditView('pre_blacklist')">预设禁入</button>
+            <button type="button" class="active" id="auditSegAppeals" role="tab" aria-selected="true" data-log-action="audit-view" data-log-key="appeals">申诉工单</button>
+            <button type="button" id="auditSegPenalty" role="tab" aria-selected="false" data-log-action="audit-view" data-log-key="penalty">违规调控</button>
+            <button type="button" id="auditSegPreBlacklist" role="tab" aria-selected="false" data-log-action="audit-view" data-log-key="pre_blacklist">预设禁入</button>
           </div>
         </div>
       </div>
@@ -74,16 +74,16 @@
           </h3>
           <div class="du-left audit-filter-bar" role="toolbar" aria-label="申诉筛选">
             <input type="checkbox" id="appealSelectAll" class="du-cb" aria-label="全选待审工单" />
-            <select id="appealFilterSel" aria-label="申诉状态" onchange="onAppealFilterChange()">
+            <select id="appealFilterSel" aria-label="申诉状态" data-log-change="appeal-filter">
               <option value="pending">仅待审核</option>
               <option value="all">全部历史申诉</option>
             </select>
-            <select id="appealTypeSel" aria-label="申诉类型" onchange="onAppealFilterChange()">
+            <select id="appealTypeSel" aria-label="申诉类型" data-log-change="appeal-filter">
               <option value="">全部类型</option>
               <option value="ban">封禁申诉</option>
               <option value="penalty">DEBUFF 申诉</option>
             </select>
-            <input id="appealSearchInput" type="search" aria-label="搜索申诉" placeholder="搜成员 / 理由" oninput="onAppealSearchInput(this.value)" />
+            <input id="appealSearchInput" type="search" aria-label="搜索申诉" placeholder="搜成员 / 理由" data-log-input="appeal-search" />
           </div>
           <div id="secAppealsBox" class="appeal-list"></div>
           <div class="du-pagination" id="appealPager" role="navigation" aria-label="申诉分页"></div>
@@ -95,7 +95,7 @@
           </h3>
           <div class="du-left audit-filter-bar" role="toolbar" aria-label="违规筛选">
             <div class="seg-ctrl" id="penFilterSeg" role="tablist" aria-label="违规状态"></div>
-            <input id="penSearchInput" type="search" aria-label="搜索违规成员" placeholder="搜成员 / @username / 原因" oninput="onPenSearchInput(this.value)" />
+            <input id="penSearchInput" type="search" aria-label="搜索违规成员" placeholder="搜成员 / @username / 原因" data-log-input="penalty-search" />
           </div>
           <div style="overflow-x:auto;"><table id="secPenalizedTable"></table></div>
           <div class="du-pagination" id="penPager" role="navigation" aria-label="违规调控分页"></div>
@@ -107,11 +107,11 @@
             <textarea id="preBlacklistTargetsInput" rows="3" aria-label="禁入目标" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="输入 Discord 永久数字用户 ID（开启 DC 开发者模式 → 右键复制用户 ID，支持逗号/空格/换行批量；站内已有成员亦支持填 @username 自动转数字 ID）"></textarea>
             <div class="pre-bl-form-row">
               <input id="preBlacklistReasonInput" type="text" aria-label="禁入原因" autocomplete="off" placeholder="禁入原因（选填，如：黄牛号 / 恶意滥用）" maxlength="160" />
-              <button type="button" class="btn btn-primary" id="preBlacklistSubmitBtn" onclick="submitPreBlacklist()">添加禁入</button>
+              <button type="button" class="btn btn-primary" id="preBlacklistSubmitBtn" data-log-action="pre-bl-submit">添加禁入</button>
             </div>
           </div>
           <div class="du-left audit-filter-bar" role="toolbar" aria-label="预设禁入筛选">
-            <input id="preBlacklistSearchInput" type="search" aria-label="搜索预设禁入" autocomplete="off" placeholder="搜 @用户名 / 标识 / 原因" oninput="onPreBlacklistSearch(this.value)" />
+            <input id="preBlacklistSearchInput" type="search" aria-label="搜索预设禁入" autocomplete="off" placeholder="搜 @用户名 / 标识 / 原因" data-log-input="pre-bl-search" />
           </div>
           <div style="overflow-x:auto;">
             <table id="preBlacklistTable">
@@ -124,32 +124,32 @@
       <div class="zy-panel-foot">
         <div class="audit-action-bar" id="auditAppealActionBar" role="toolbar" aria-label="申诉工单操作">
           <div class="aab-left">
-            <span id="appealSelText" class="aab-sel hidden"></span><button type="button" id="appealClearBtn" class="du-clear hidden" onclick="appealClearSelection()">清空</button><input id="appealReplyInput" class="hidden" placeholder="审核备注（选填，展示给该成员）" maxlength="200" />
+            <span id="appealSelText" class="aab-sel hidden"></span><button type="button" id="appealClearBtn" class="du-clear hidden" data-log-action="appeal-clear">清空</button><input id="appealReplyInput" class="hidden" placeholder="审核备注（选填，展示给该成员）" maxlength="200" />
           </div>
           <div class="aab-actions">
-            <button type="button" class="btn btn-green btn-sm" data-appeal-act="approve" disabled onclick="batchResolveAppeals('approve')">批量通过</button>
-            <button type="button" class="btn btn-tonal btn-sm" data-appeal-act="reduce" disabled onclick="resolveAppeal('reduce')">减免 1 层</button>
-            <button type="button" class="btn btn-red btn-sm" data-appeal-act="reject" disabled onclick="batchResolveAppeals('reject')">批量驳回</button>
+            <button type="button" class="btn btn-green btn-sm" data-appeal-act="approve" disabled data-log-action="appeal-batch" data-log-key="approve">批量通过</button>
+            <button type="button" class="btn btn-tonal btn-sm" data-appeal-act="reduce" disabled data-log-action="appeal-reduce">减免 1 层</button>
+            <button type="button" class="btn btn-red btn-sm" data-appeal-act="reject" disabled data-log-action="appeal-batch" data-log-key="reject">批量驳回</button>
           </div>
         </div>
         <div class="audit-action-bar hidden" id="auditPenaltyActionBar" role="toolbar" aria-label="违规调控操作">
           <div class="aab-left">
-            <span id="penaltySelText" class="aab-sel hidden"></span><button type="button" id="penClearBtn" class="du-clear hidden" onclick="SEC_PEN.sel.clear(); syncPenaltyActionBar();">清空</button>
+            <span id="penaltySelText" class="aab-sel hidden"></span><button type="button" id="penClearBtn" class="du-clear hidden" data-log-action="penalty-clear">清空</button>
           </div>
           <div class="aab-actions">
-            <button type="button" class="btn btn-green btn-sm" data-pen-act="sub_debuff" disabled onclick="secPenaltyAct('sub_debuff')">-1 层</button>
-            <button type="button" class="btn btn-green btn-sm" data-pen-act="clear_debuff" disabled onclick="secPenaltyAct('clear_debuff')">清 DEBUFF</button>
-            <button type="button" class="btn btn-ghost btn-sm" data-pen-act="add_debuff" disabled onclick="secPenaltyAct('add_debuff')">+1 层</button>
-            <button type="button" class="btn btn-tonal btn-sm" data-pen-act="clear_code_strikes" disabled onclick="secPenaltyAct('clear_code_strikes')">清防码 Strike</button>
-            <button type="button" class="btn btn-tonal btn-sm" data-pen-act="unfreeze" disabled onclick="secPenaltyAct('unfreeze')">解冻</button>
-            <button type="button" class="btn btn-ghost btn-sm" data-pen-act="unban" disabled onclick="secPenaltyAct('unban')">解封</button>
-            <button type="button" class="btn btn-red btn-sm" data-pen-act="ban" data-pen-single disabled onclick="secPenaltyAct('ban')">封禁</button>
+            <button type="button" class="btn btn-green btn-sm" data-pen-act="sub_debuff" disabled data-log-action="penalty-act" data-log-key="sub_debuff">-1 层</button>
+            <button type="button" class="btn btn-green btn-sm" data-pen-act="clear_debuff" disabled data-log-action="penalty-act" data-log-key="clear_debuff">清 DEBUFF</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-pen-act="add_debuff" disabled data-log-action="penalty-act" data-log-key="add_debuff">+1 层</button>
+            <button type="button" class="btn btn-tonal btn-sm" data-pen-act="clear_code_strikes" disabled data-log-action="penalty-act" data-log-key="clear_code_strikes">清防码 Strike</button>
+            <button type="button" class="btn btn-tonal btn-sm" data-pen-act="unfreeze" disabled data-log-action="penalty-act" data-log-key="unfreeze">解冻</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-pen-act="unban" disabled data-log-action="penalty-act" data-log-key="unban">解封</button>
+            <button type="button" class="btn btn-red btn-sm" data-pen-act="ban" data-pen-single disabled data-log-action="penalty-act" data-log-key="ban">封禁</button>
           </div>
         </div>
       </div>
     </div>
     </div></div>
-    <style>
+    <style nonce="__CSP_NONCE__">
       #tab-audit .pre-bl-form {
         display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px; padding: 12px; border-radius: 16px;
         background: var(--liquid-sheen), var(--surface-low); border: 1px solid var(--glass-border);

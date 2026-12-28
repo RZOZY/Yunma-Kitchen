@@ -11,6 +11,11 @@ from fastapi.responses import Response
 from .facade import gw
 from .edge_check import is_public_host
 
+try:
+    from gateway.zy.csp import csp_html_response
+except ModuleNotFoundError:
+    from zy.csp import csp_html_response
+
 __all__ = (
     '_is_literal_ip', '_is_admin_host', '_local_admin', '_is_admin_entry',
     '_is_portal_login_allowed', 'custom_login_page', 'portal_login_page', '_write_private_text',
@@ -118,7 +123,7 @@ def _is_portal_login_allowed(request: Request) -> bool:
 async def custom_login_page(request: Request) -> Response:
     if not gw()._is_admin_entry(request):
         return gw().JSONResponse({"error": "not found"}, status_code=404)
-    return gw().HTMLResponse(gw().LOGIN_HTML, headers={"Cache-Control": "no-store"})
+    return csp_html_response(gw().LOGIN_HTML)
 
 
 async def portal_login_page(request: Request, portal_token: str) -> Response:
@@ -129,7 +134,7 @@ async def portal_login_page(request: Request, portal_token: str) -> Response:
         return gw().JSONResponse({"error": "not found"}, status_code=404)
     if gw()._admin_cookie_ok(request):
         return gw().RedirectResponse(url="/admin", status_code=302)
-    return gw().HTMLResponse(gw().LOGIN_HTML, headers={"Cache-Control": "no-store"})
+    return csp_html_response(gw().LOGIN_HTML)
 
 
 def _write_private_text(path: Path, content: str) -> None:

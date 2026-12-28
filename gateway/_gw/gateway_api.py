@@ -167,10 +167,12 @@ async def native_admin_page(request: Request) -> Response:
         return gw().admin_auth.session_denied(request, html=True)
     try:
         from gateway.zy.admin_zy_ui import ADMIN_ZY_HTML
+        from gateway.zy.csp import csp_html_response
     except ModuleNotFoundError:
         from zy.admin_zy_ui import ADMIN_ZY_HTML
+        from zy.csp import csp_html_response
 
-    return gw().HTMLResponse(ADMIN_ZY_HTML, headers={"Cache-Control": "no-store"})
+    return csp_html_response(ADMIN_ZY_HTML)
 
 
 async def gateway_liveness() -> dict[str, bool]:

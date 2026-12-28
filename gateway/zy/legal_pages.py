@@ -1,15 +1,21 @@
 """Public community terms and privacy notices. No login or remote assets required."""
 
+from .csp import CSP_NONCE_PLACEHOLDER
 from .ui_theme import FAVICON_LINK_HTML, THEME_BOOT_SCRIPT, THEME_SHARED_CSS
 
 
 def _page(title: str, english: str, body: str) -> str:
+    nonce = f'nonce="{CSP_NONCE_PLACEHOLDER}"'
     boot = THEME_BOOT_SCRIPT.strip()
     if not boot.startswith("<script"):
-        boot = f"<script>{boot}</script>"
+        boot = f"<script {nonce}>{boot}</script>"
+    elif boot.startswith("<script>"):
+        boot = boot.replace("<script>", f"<script {nonce}>", 1)
     css = THEME_SHARED_CSS.strip()
     if not css.startswith("<style"):
-        css = f"<style>{css}</style>"
+        css = f"<style {nonce}>{css}</style>"
+    elif css.startswith("<style>"):
+        css = css.replace("<style>", f"<style {nonce}>", 1)
     return f"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -20,7 +26,7 @@ def _page(title: str, english: str, body: str) -> str:
 {FAVICON_LINK_HTML}
 {boot}
 {css}
-<style>
+<style {nonce}>
 body.legal {{ display:block; margin:0; min-height:100vh; height:auto; overflow:auto;
   background:var(--bg, #eef7f4); color:var(--text, #102422);
   font: 0.96rem/1.85 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif; overflow-wrap:anywhere }}

@@ -493,3 +493,26 @@ function syncTicketUnitUi() {
 }
 document.getElementById('tierQuotaEditor').addEventListener('input', syncTicketUnitUi);
 
+/* 账号蓄池页静态控件的事件委托：只认显式白名单动作。
+   调度策略下拉框 #rotatorStrategySel 由 accounts.js 的 accStrategy.onchange 独占处理，此处不得再接，否则会重复提交 */
+document.addEventListener('click', e => {
+  const btn = e.target && e.target.closest ? e.target.closest('[data-acct-action]') : null;
+  if (!btn || btn.disabled) return;
+  switch (btn.dataset.acctAction) {
+    case 'probe-all': probeAllAccountsPong(); break;
+    case 'switch-toggle': btn.setAttribute('aria-checked', btn.getAttribute('aria-checked') === 'true' ? 'false' : 'true'); break;
+    case 'local-bat-download': toast('下载完成，双击 yunma-kitchen-local-login.bat 登录即可'); break;
+    case 'local-guide-open': openModal('modalLocalGuide'); break;
+    case 'import-open': openModal('modalImportAcc'); break;
+    case 'tier-tab': setTierRefTab(btn.dataset.acctTier); break;
+    case 'view-tab': setAccountsView(btn.dataset.acctView); break;
+    case 'unused-toggle': toggleUnusedQuotaModels(); break;
+  }
+});
+document.addEventListener('input', e => {
+  const el = e.target && e.target.closest ? e.target.closest('[data-acct-input]') : null;
+  if (!el) return;
+  switch (el.dataset.acctInput) {
+    case 'ticket-unit': syncTicketUnitUi(); break;
+  }
+});

@@ -383,7 +383,7 @@ function fcSvcListHtml() {
       ? `${region ? `<span class="fc-svc-region">${escAttr(region)}</span>` : ''}${ip ? `<span class="fc-svc-ip" title="${escAttr(ip)}">${escAttr(ip)}</span>` : ''}`
       : '<span>—</span>';
     const tip = `点击重新检测 ${def.label}${sv.node ? ' · 出口节点 ' + sv.node : ''}`;
-    return `<button type="button" class="fc-svc-row" title="${escAttr(tip)}" onclick="probeFcServices(['${id}'])">
+    return `<button type="button" class="fc-svc-row" title="${escAttr(tip)}" data-fl-action="svc-probe" data-fl-id="${id}">
       ${fcSvcLogo(id, st)}
       <span class="fc-svc-mid"><span class="fc-svc-name">${escAttr(def.label)}</span><span class="fc-svc-sub">${sub}</span></span>
       ${fcSvcDelayHtml(id, sv)}
@@ -399,9 +399,9 @@ function fcSvcManageHtml() {
       ${fcSvcLogo(id, '')}
       <span class="fc-svc-mid"><span class="fc-svc-name">${escAttr(fcSvcDef(id).label)}</span></span>
       <span class="fc-svc-mbtns">
-        <button type="button" class="fc-svc-iconbtn" title="上移" aria-label="上移" ${i === 0 ? 'disabled' : ''} onclick="fcSvcMove('${id}', -1)">${FC_SVC_UI.up}</button>
-        <button type="button" class="fc-svc-iconbtn" title="下移" aria-label="下移" ${i === n - 1 ? 'disabled' : ''} onclick="fcSvcMove('${id}', 1)">${FC_SVC_UI.down}</button>
-        <button type="button" class="g-switch" role="switch" aria-checked="${on}" aria-label="启用 ${escAttr(fcSvcDef(id).label)}" onclick="fcSvcToggleEnabled('${id}')"></button>
+        <button type="button" class="fc-svc-iconbtn" title="上移" aria-label="上移" ${i === 0 ? 'disabled' : ''} data-fl-action="svc-move" data-fl-id="${id}" data-fl-dir="-1">${FC_SVC_UI.up}</button>
+        <button type="button" class="fc-svc-iconbtn" title="下移" aria-label="下移" ${i === n - 1 ? 'disabled' : ''} data-fl-action="svc-move" data-fl-id="${id}" data-fl-dir="1">${FC_SVC_UI.down}</button>
+        <button type="button" class="g-switch" role="switch" aria-checked="${on}" aria-label="启用 ${escAttr(fcSvcDef(id).label)}" data-fl-action="svc-toggle" data-fl-id="${id}"></button>
       </span>
     </div>`;
   }).join('')}</div><div class="fc-svc-note">启用状态与排序保存在本机浏览器，仅影响服务状态列表与一键检测范围。</div>`;
@@ -409,12 +409,12 @@ function fcSvcManageHtml() {
 function fcSvcComponentHtml(inSheet) {
   const S = window._FC_SVC;
   let lead = '';
-  if (S.manage) lead = `<button type="button" class="fc-svc-iconbtn" title="返回" aria-label="返回" onclick="fcSvcToggleManage()">${FC_SVC_UI.back}</button>`;
+  if (S.manage) lead = `<button type="button" class="fc-svc-iconbtn" title="返回" aria-label="返回" data-fl-action="svc-manage">${FC_SVC_UI.back}</button>`;
   const head = `<div class="fc-svc-head">
     <span class="fc-svc-title">${lead}<span>${S.manage ? '管理服务项' : '服务状态'}</span></span>
     <span class="fc-svc-actions">
-      <button type="button" class="fc-svc-iconbtn${S.probingAll ? ' spinning' : ''}" title="并发检测全部已启用服务" aria-label="并发检测全部已启用服务" ${S.probingAll ? 'disabled' : ''} onclick="probeFcServices()">${FC_SVC_UI.bolt}</button>
-      <button type="button" class="fc-svc-iconbtn${S.manage ? ' on' : ''}" title="管理服务项" aria-label="管理服务项" aria-pressed="${S.manage}" onclick="fcSvcToggleManage()">${FC_SVC_UI.sliders}</button>
+      <button type="button" class="fc-svc-iconbtn${S.probingAll ? ' spinning' : ''}" title="并发检测全部已启用服务" aria-label="并发检测全部已启用服务" ${S.probingAll ? 'disabled' : ''} data-fl-action="svc-probe-all">${FC_SVC_UI.bolt}</button>
+      <button type="button" class="fc-svc-iconbtn${S.manage ? ' on' : ''}" title="管理服务项" aria-label="管理服务项" aria-pressed="${S.manage}" data-fl-action="svc-manage">${FC_SVC_UI.sliders}</button>
     </span>
   </div>`;
   const note = (!S.manage && S.note) ? `<div class="fc-svc-note${S.noteWarn ? ' warn' : ''}">${escAttr(S.note)}</div>` : '';
@@ -478,11 +478,11 @@ async function loadFcProfiles() {
         ${quotaHtml}
         <div class="muted tnum" style="font-size:0.73rem;">更新 ${escAttr(upTime)}${escAttr(autoTxt)}</div>
         <div class="row-flex fp-actions" style="margin-top:auto;">
-          ${!p.active ? `<button class="btn btn-primary btn-sm fp-activate" data-pid="${escAttr(p.id)}" onclick="activateFcProfile(this.dataset.pid)">启用</button>` : ''}
-          ${p.type === 'url' ? `<button class="btn btn-tonal btn-sm" data-pid="${escAttr(p.id)}" onclick="refreshFcProfile(this.dataset.pid)">更新</button>` : ''}
-          <button class="btn btn-ghost btn-sm" data-pid="${escAttr(p.id)}" data-pname="${escAttr(p.name || p.id)}" onclick="editFcProfileYaml(this.dataset.pid, this.dataset.pname)">编辑 YAML</button>
-          <button class="btn btn-ghost btn-sm" data-pid="${escAttr(p.id)}" onclick="openFcProfileMetaModal(this.dataset.pid)">设置</button>
-          <button class="btn btn-red btn-sm" data-pid="${escAttr(p.id)}" onclick="deleteFcProfile(this.dataset.pid)">删除</button>
+          ${!p.active ? `<button class="btn btn-primary btn-sm fp-activate" data-pid="${escAttr(p.id)}" data-fl-action="profile-activate">启用</button>` : ''}
+          ${p.type === 'url' ? `<button class="btn btn-tonal btn-sm" data-pid="${escAttr(p.id)}" data-fl-action="profile-refresh">更新</button>` : ''}
+          <button class="btn btn-ghost btn-sm" data-pid="${escAttr(p.id)}" data-pname="${escAttr(p.name || p.id)}" data-fl-action="profile-yaml-edit">编辑 YAML</button>
+          <button class="btn btn-ghost btn-sm" data-pid="${escAttr(p.id)}" data-fl-action="profile-meta">设置</button>
+          <button class="btn btn-red btn-sm" data-pid="${escAttr(p.id)}" data-fl-action="profile-delete">删除</button>
         </div>
       </div>`;
     }).join('');
@@ -661,3 +661,31 @@ async function loadMihomoTab(silent = false) {
     if (_FL_ACTIVE_SEQ === seq) _FL_ACTIVE_SEQ = 0;
   }
 }
+
+/* ---------- 页面事件委托 ---------- */
+/* 出口代理页静态控件、服务探测行与配置卡片模板：只认显式白名单动作。
+   closest 取最内层动作，行内排序与开关按钮不会连带触发外层行 */
+document.addEventListener('click', e => {
+  const btn = e.target && e.target.closest ? e.target.closest('[data-fl-action]') : null;
+  if (!btn || btn.disabled) return;
+  const d = btn.dataset;
+  switch (d.flAction) {
+    case 'connections-close': closeAllFcConnections(); break;
+    case 'sticky-auto': toggleFcStickyAuto(); break;
+    case 'sticky-failover': saveFcStickyPolicy(true); break;
+    case 'svc-probe': probeFcServices([d.flId]); break;
+    case 'svc-probe-all': probeFcServices(); break;
+    case 'svc-manage': fcSvcToggleManage(); break;
+    case 'svc-move': fcSvcMove(d.flId, Number(d.flDir)); break;
+    case 'svc-toggle': fcSvcToggleEnabled(d.flId); break;
+    case 'profile-url-add': openFcUrlProfileModal(); break;
+    case 'profile-yaml-import': openFcYamlProfileModal(); break;
+    case 'profiles-refresh': refreshAllFcProfiles(); break;
+    case 'override-open': openFcOverrideModal(); break;
+    case 'profile-activate': activateFcProfile(d.pid); break;
+    case 'profile-refresh': refreshFcProfile(d.pid); break;
+    case 'profile-yaml-edit': editFcProfileYaml(d.pid, d.pname); break;
+    case 'profile-meta': openFcProfileMetaModal(d.pid); break;
+    case 'profile-delete': deleteFcProfile(d.pid); break;
+  }
+});

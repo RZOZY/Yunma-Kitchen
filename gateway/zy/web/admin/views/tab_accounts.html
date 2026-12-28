@@ -17,7 +17,7 @@
       <div class="zy-panel-head">
         <h3><span class="h-title">号池健康与测活</span></h3>
         <div class="zy-panel-head-tools">
-          <button class="btn btn-tonal btn-sm" type="button" id="accProbeAllBtn" onclick="probeAllAccountsPong()">测活</button>
+          <button class="btn btn-tonal btn-sm" type="button" id="accProbeAllBtn" data-acct-action="probe-all">测活</button>
         </div>
       </div>
       <div class="zy-panel-body"><div class="zy-panel-flow">
@@ -86,7 +86,7 @@
             <div class="cap-switch-row">
               <span>Ultra 专号保护</span>
               <button type="button" role="switch" class="g-switch" id="cap_protect_ultra_tier" aria-checked="true"
-                onclick="this.setAttribute('aria-checked', this.getAttribute('aria-checked') === 'true' ? 'false' : 'true')"></button>
+                data-acct-action="switch-toggle"></button>
             </div>
           </div>
         </div>
@@ -114,8 +114,8 @@
               <div class="muted hero-sub">本机浏览器直登 · 支持通行密钥与多号连抓</div>
             </div>
             <div class="row-flex">
-              <a class="btn btn-primary btn-sm" href="/__zy/admin/accounts/local-login-bat" onclick="toast('下载完成，双击 yunma-kitchen-local-login.bat 登录即可')">下载抓号器 (.bat)</a>
-              <button class="btn btn-ghost btn-sm" onclick="openModal('modalLocalGuide')">说明</button>
+              <a class="btn btn-primary btn-sm" href="/__zy/admin/accounts/local-login-bat" data-acct-action="local-bat-download">下载抓号器 (.bat)</a>
+              <button class="btn btn-ghost btn-sm" data-acct-action="local-guide-open">说明</button>
             </div>
           </div>
 
@@ -128,7 +128,7 @@
               <div class="muted hero-sub">手工兜底 · 自动探测多号与档位</div>
             </div>
             <div class="row-flex">
-              <button class="btn btn-tonal btn-sm" onclick="openModal('modalImportAcc')">导入 Cookie</button>
+              <button class="btn btn-tonal btn-sm" data-acct-action="import-open">导入 Cookie</button>
             </div>
           </div>
         </div>
@@ -145,19 +145,19 @@
         <div class="grid-2">
           <div>
             <label class="fld" for="set_carbon_ticket_tokens">Carbon (4C) 单票总 Token 当量 <span class="tip" tabindex="0" data-tip="输入+输出+思考合计，每满一档扣 1 票">?</span></label>
-            <input id="set_carbon_ticket_tokens" type="number" inputmode="numeric" min="10000" step="1" placeholder="80000" oninput="syncTicketUnitUi()" />
+            <input id="set_carbon_ticket_tokens" type="number" inputmode="numeric" min="10000" step="1" placeholder="80000" data-acct-input="ticket-unit" />
           </div>
           <div>
             <label class="fld" for="set_carbon_hard_max">Carbon (4C) 单次输入硬上限 <span class="tip" tabindex="0" data-tip="估算输入超过此值直接拦截，不扣票">?</span></label>
-            <input id="set_carbon_hard_max" type="number" inputmode="numeric" min="10001" max="2147483647" step="1" placeholder="120000" oninput="syncTicketUnitUi()" />
+            <input id="set_carbon_hard_max" type="number" inputmode="numeric" min="10001" max="2147483647" step="1" placeholder="120000" data-acct-input="ticket-unit" />
           </div>
           <div>
             <label class="fld" for="set_neon_pro_ticket_tokens">Neon &amp; Pro 单票总 Token 当量 <span class="tip" tabindex="0" data-tip="输入+输出+思考合计，每满一档扣 1 票">?</span></label>
-            <input id="set_neon_pro_ticket_tokens" type="number" inputmode="numeric" min="10000" step="1" placeholder="100000" oninput="syncTicketUnitUi()" />
+            <input id="set_neon_pro_ticket_tokens" type="number" inputmode="numeric" min="10000" step="1" placeholder="100000" data-acct-input="ticket-unit" />
           </div>
           <div>
             <label class="fld" for="set_neon_pro_hard_max">Neon &amp; Pro 单次输入硬上限 <span class="tip" tabindex="0" data-tip="估算输入超过此值直接拦截，不扣票">?</span></label>
-            <input id="set_neon_pro_hard_max" type="number" inputmode="numeric" min="10001" max="2147483647" step="1" placeholder="200000" oninput="syncTicketUnitUi()" />
+            <input id="set_neon_pro_hard_max" type="number" inputmode="numeric" min="10001" max="2147483647" step="1" placeholder="200000" data-acct-input="ticket-unit" />
           </div>
         </div>
         <div class="muted tnum" id="ticketUnitLadder" style="font-size:0.78rem;line-height:1.7;overflow-wrap:anywhere;" aria-live="polite"></div>
@@ -220,9 +220,9 @@
           </div>
         </details>
         <div class="seg-ctrl tq-seg" role="tablist" aria-label="订阅档位">
-          <button type="button" id="tqSegFree" role="tab" aria-selected="false" onclick="setTierRefTab('free')">Free</button>
-          <button type="button" id="tqSegPro" class="active" role="tab" aria-selected="true" onclick="setTierRefTab('pro')">Pro</button>
-          <button type="button" id="tqSegUltra" role="tab" aria-selected="false" onclick="setTierRefTab('ultra')">Ultra</button>
+          <button type="button" id="tqSegFree" role="tab" aria-selected="false" data-acct-action="tier-tab" data-acct-tier="free">Free</button>
+          <button type="button" id="tqSegPro" class="active" role="tab" aria-selected="true" data-acct-action="tier-tab" data-acct-tier="pro">Pro</button>
+          <button type="button" id="tqSegUltra" role="tab" aria-selected="false" data-acct-action="tier-tab" data-acct-tier="ultra">Ultra</button>
         </div>
         <div class="tq-pool-stat" id="tqPoolStat">当前号池：读取中...</div>
         <div class="tq-sub-head" id="tqSubHead">Pro · 0 个模型</div>
@@ -236,8 +236,8 @@
         <h3><span class="h-title">全池模型额度与账号列表</span></h3>
         <div class="zy-panel-head-tools is-row">
           <div class="seg-ctrl acc-view-seg" role="tablist" aria-label="模型与账号视图">
-            <button type="button" class="active" id="accSegQuota" role="tab" aria-selected="true" onclick="setAccountsView('quota')">模型额度</button>
-            <button type="button" id="accSegList" role="tab" aria-selected="false" onclick="setAccountsView('accounts')">账号</button>
+            <button type="button" class="active" id="accSegQuota" role="tab" aria-selected="true" data-acct-action="view-tab" data-acct-view="quota">模型额度</button>
+            <button type="button" id="accSegList" role="tab" aria-selected="false" data-acct-action="view-tab" data-acct-view="accounts">账号</button>
           </div>
         </div>
       </div>
@@ -245,14 +245,14 @@
         <div id="accountsViewQuota">
           <div class="pq-head-bar">
             <span class="h-title">全池模型额度 <span class="tip" tabindex="0" data-tip="点模型行展开单账号分摊明细">?</span></span>
-            <select id="rotatorStrategySel" class="pq-strat-sel" aria-label="调度策略" onchange="saveStrategy()">
+            <select id="rotatorStrategySel" class="pq-strat-sel" aria-label="调度策略">
               <option value="quota_balanced">比例均衡（推荐）</option>
               <option value="per_model_round_robin">分模型轮询</option>
               <option value="least_used">最少使用</option>
               <option value="sticky">粘性优先</option>
             </select>
           </div>
-          <button type="button" class="pq-unused-bar hidden" id="pqUnusedBar" onclick="toggleUnusedQuotaModels()">
+          <button type="button" class="pq-unused-bar hidden" id="pqUnusedBar" data-acct-action="unused-toggle">
             <span id="pqUnusedLbl">收起未使用的模型</span>
             <span id="pqUnusedArrow">▾</span>
           </button>
@@ -286,7 +286,7 @@
     </div>
     </div></div>
 
-    <style>
+    <style nonce="__CSP_NONCE__">
       .tq-edit-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 12px; }
       @media (max-width: 540px) {
         .tq-edit-grid { grid-template-columns: minmax(0, 1fr); }

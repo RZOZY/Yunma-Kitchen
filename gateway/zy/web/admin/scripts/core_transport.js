@@ -281,16 +281,90 @@ window.addEventListener('focus', checkAdminSessionIfVisible);
 document.addEventListener('visibilitychange', checkAdminSessionIfVisible);
 /* 从往返缓存恢复的页面可能早已锁定，须立即核验 */
 window.addEventListener('pageshow', e => checkAdminSession(e.persisted));
-/* 安全页与二次验证弹窗的按钮统一走事件委托 */
+/* 头像加载失败即移除；error 事件不冒泡，须在捕获阶段监听 */
+document.addEventListener('error', e => { const t = e.target; if (t && t.matches && t.matches('img[data-zy-avatar-img]')) t.remove(); }, true);
+/* ---------- 后台中央事件委托：只认显式白名单动作，未知值一律忽略 ---------- */
+function runAdmAction(btn) {
+  switch (btn.dataset.admAction) {
+    /* 当前会话；portal-bridge 须留在点击的同步调用栈内，前面不得有 await，否则新标签页会被浏览器拦截 */
+    case 'portal-bridge': openPortalBridge(btn); break;
+    case 'lock': lockAdminSession(btn); break;
+    case 'logout': logoutAdmin(); break;
+    /* 管理员 Discord、密码、TOTP 与信任设备 */
+    case 'discord-bind': startAdminDiscordBind(); break;
+    case 'discord-save': saveAdminDiscord(); break;
+    case 'discord-unbind': unbindAdminDiscord(); break;
+    case 'password-change': changeAdminPassword(); break;
+    case 'totp-setup': setupAdminTotp(); break;
+    case 'totp-disable': disableAdminTotp(); break;
+    case 'totp-copy': copyAdminTotpSecret(); break;
+    case 'totp-enable': enableAdminTotp(); break;
+    case 'sessions-revoke': revokeAdminSessions(); break;
+    /* 站点设置 */
+    case 'maint-toggle': toggleMaintClosedSwitch(); break;
+    case 'ann-add': addAnnouncementItem(); break;
+    /* 弹窗 */
+    case 'modal-close': closeModal(btn.dataset.admModal); break;
+    case 'ban-pick': banPickReason(btn); break;
+    case 'ban-confirm': confirmBan(); break;
+    case 'stepup-cancel': cancelStepUp(); break;
+    case 'stepup-totp': submitStepUpTotp(); break;
+    case 'local-bat-download': closeModal('modalLocalGuide'); toast('已下载，双击运行即可'); break;
+    case 'import-paste': pasteImpCookies(); break;
+    case 'import-run': doImportAccounts(); break;
+    case 'pr-add': addPrimaryRoleRow(); break;
+    case 'pr-preview': previewPrimaryRoles(); break;
+    case 'pr-save': savePrimaryRoles(false); break;
+    case 'pr-save-evict': savePrimaryRoles(true); break;
+    case 'bucket-save': saveBucket(); break;
+    case 'grant-submit': submitGrantDirect(); break;
+    case 'reason-cancel': admReasonDone(false); break;
+    case 'reason-confirm': admReasonDone(true); break;
+    case 'fc-url-save': saveFcUrlProfile(); break;
+    case 'fc-yaml-save': saveFcYamlProfile(); break;
+    case 'fc-meta-save': saveFcProfileMeta(); break;
+    case 'fc-rules-insert': insertAnthropicOverrideRule(); break;
+    case 'fc-rules-save': saveFcOverrideRules(); break;
+  }
+}
+/* 在弹窗内按下、拖到遮罩才松开时，浏览器会把 click 派发给遮罩，须按落点排除以免误关 */
+let _admPointerDownEl = null;
+document.addEventListener('pointerdown', e => { _admPointerDownEl = e.target; }, { capture: true, passive: true });
 document.addEventListener('click', e => {
+  const downEl = _admPointerDownEl;
+  _admPointerDownEl = null;
   const btn = e.target && e.target.closest
-    ? e.target.closest('[data-pk-register], [data-stepup-pk-scope], [data-adm-action="lock"], [data-pk-delete]')
+    ? e.target.closest('[data-pk-register], [data-stepup-pk-scope], [data-adm-action], [data-pk-delete], [data-adm-backdrop]')
     : null;
-  if (!btn) return;
-  if (btn.dataset.pkRegister) registerAdminPasskey(btn.dataset.pkRegister, btn);
+  if (!btn || btn.disabled) return;
+  if (btn.dataset.admBackdrop) {
+    if (e.target === btn && (!downEl || downEl === btn)) dismissAdmModal(btn.dataset.admBackdrop);
+  } else if (btn.dataset.pkRegister) registerAdminPasskey(btn.dataset.pkRegister, btn);
   else if (btn.dataset.stepupPkScope) stepUpPasskey(btn.dataset.stepupPkScope, btn);
-  else if (btn.dataset.admAction === 'lock') lockAdminSession(btn);
+  else if (btn.dataset.admAction) runAdmAction(btn);
   else if (btn.dataset.pkDelete) deleteAdminPasskey(btn.dataset.pkDelete);
+});
+document.addEventListener('input', e => {
+  const el = e.target && e.target.closest ? e.target.closest('[data-adm-input]') : null;
+  if (!el) return;
+  switch (el.dataset.admInput) {
+    case 'ban-reason': banSyncPills(); break;
+  }
+});
+document.addEventListener('change', e => {
+  const el = e.target && e.target.closest ? e.target.closest('[data-adm-change]') : null;
+  if (!el) return;
+  switch (el.dataset.admChange) {
+    case 'pr-ranked': onPrRankedToggle(el.checked); break;
+    case 'pr-min-ranked': onPrMinRankedChange(el.value); break;
+  }
+});
+document.addEventListener('keydown', e => {
+  const el = e.target && e.target.closest ? e.target.closest('[data-adm-keydown]') : null;
+  if (!el) return;
+  switch (el.dataset.admKeydown) {
+    case 'reason-enter': if (e.key === 'Enter') admReasonDone(true); break;
+  }
 });
 function toast(msg) {
   const el = document.getElementById('toast');
@@ -322,15 +396,19 @@ function closeModal(id) {
   syncModalScrollLock();
   if (wasOpen) ADM_TREE_CTRL.resetIdle();
 }
+/* 点遮罩与按 Escape 的统一关闭入口：二次验证与填写原因弹窗须走各自的取消流程，以便结束等待中的操作 */
+function dismissAdmModal(id) {
+  if (id === 'modalStepUp') cancelStepUp();
+  else if (id === 'modalAdmReason' && typeof admReasonDone === 'function') admReasonDone(false);
+  else closeModal(id);
+}
 /* 只关闭最上层弹窗；无弹窗时的菜单收起由 createZyTreeMenu 自行处理 */
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') {
     const open = Array.from(document.querySelectorAll('.modal-bg.open'));
     const top = open[open.length - 1];
     if (!top) return;
-    if (top.id === 'modalStepUp') cancelStepUp();
-    else if (top.id === 'modalAdmReason' && typeof admReasonDone === 'function') admReasonDone(false);
-    else closeModal(top.id);
+    dismissAdmModal(top.id);
   }
 });
 function fmtTok(n) {

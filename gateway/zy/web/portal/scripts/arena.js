@@ -123,7 +123,7 @@ function arenaAvatarHtml(item) {
     ? portalSafeAvatar(raw)
     : (((raw.startsWith('/api/portal/avatar/') || raw.startsWith('/__zy/admin/avatar/')) && !raw.includes('..') && !raw.includes('\\')) ? raw : '');
   const iniChar = escHtml(name.replace(/^[@#]+/, '').trim().slice(0, 1).toUpperCase() || '社');
-  return `<span class="arena-ava" aria-hidden="true"><span class="arena-ava-ini">${iniChar}</span>${url ? `<img src="${escHtml(url)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()" />` : ''}</span>`;
+  return `<span class="arena-ava" aria-hidden="true"><span class="arena-ava-ini">${iniChar}</span>${url ? `<img src="${escHtml(url)}" alt="" loading="lazy" referrerpolicy="no-referrer" data-zy-avatar-img="1" />` : ''}</span>`;
 }
 function arenaTitlePill(title) {
   const t = String(title || '').trim();

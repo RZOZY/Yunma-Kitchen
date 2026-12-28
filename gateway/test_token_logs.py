@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import json
+import re
 import secrets
 import os
 import sys
@@ -915,8 +916,22 @@ class TestQuickTunnel(unittest.TestCase):
 
     def test_quick_host_serves_public_portal_and_rejects_admin_paths(self):
         root = self.quick.get("/")
+        portal = self.quick.get("/portal")
         self.assertEqual(root.status_code, 200)
-        self.assertEqual(root.content, self.quick.get("/portal").content)
+        self.assertEqual(portal.status_code, 200)
+        root_match = re.search(r"'nonce-([A-Za-z0-9_-]+)'", root.headers.get("content-security-policy", ""))
+        portal_match = re.search(r"'nonce-([A-Za-z0-9_-]+)'", portal.headers.get("content-security-policy", ""))
+        self.assertIsNotNone(root_match)
+        self.assertIsNotNone(portal_match)
+        root_nonce = root_match.group(1)
+        portal_nonce = portal_match.group(1)
+        self.assertTrue(root_nonce)
+        self.assertTrue(portal_nonce)
+        self.assertNotEqual(root_nonce, portal_nonce)
+        self.assertEqual(
+            root.text.replace(f'nonce="{root_nonce}"', 'nonce="__NONCE__"'),
+            portal.text.replace(f'nonce="{portal_nonce}"', 'nonce="__NONCE__"'),
+        )
         for path in ("/admin", "/admin/zy", "/admin-legacy", "/console", "/console/log", "/login", "/logs",
                      "/quota", "/slug", "/__gateway/logs"):
             r = self.quick.get(path)

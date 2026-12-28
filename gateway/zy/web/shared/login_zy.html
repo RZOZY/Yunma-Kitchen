@@ -10,7 +10,7 @@
 <title>登录控制台 · 雲猫小锅饭</title>
 __FAVICON_LINK_HTML__
 __THEME_BOOT_SCRIPT__
-<style>
+<style nonce="__CSP_NONCE__">
 __THEME_SHARED_CSS__
   body {
     min-height: 100vh; min-height: 100dvh; display: flex; flex-direction: column;
@@ -161,7 +161,7 @@ __THEME_SHARED_CSS__
     __THEME_SWITCHER_HTML__
   </div>
 </div>
-<script>
+<script nonce="__CSP_NONCE__">
 __THEME_WIDGET_JS__
 var OPTS = { has_passkey: false, has_legacy_fallback: false, has_totp: false, has_discord_admin: false, two_fa_enabled: false, discord_login_url: '/auth/discord/admin-login' };
 var f = document.getElementById('f'), pw = document.getElementById('pw'),

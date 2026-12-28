@@ -19,6 +19,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 from . import backup_mgr, discord_auth, mihomo_mgr, vps_monitor
 from .admin_zy_ui import ADMIN_ZY_HTML
 from .buckets import normalize_base_model, resolve_bucket
+from .csp import csp_html_response
 from .db import UNLIMITED, get_store
 from .portal_ui import PORTAL_HTML
 from .legal_pages import PRIVACY_HTML, TERMS_HTML

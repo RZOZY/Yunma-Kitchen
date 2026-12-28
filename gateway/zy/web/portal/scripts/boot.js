@@ -80,6 +80,17 @@ function fmtStandingCountdown(sec) {
   return h > 0 ? `${h} 小时 ${m} 分` : `${m} 分`;
 }
 
+/* 横幅由 render 反复重绘，点击委托仅在脚本顶层单次注册，动作一律走显式白名单 */
+document.addEventListener('click', e => {
+  const btn = e.target instanceof Element ? e.target.closest('[data-boot-action]') : null;
+  if (!btn) return;
+  switch (btn.dataset.bootAction) {
+    case 'standing-appeal': openStandingAppeal(); break;
+    case 'standing-fold': toggleStandingBanner(); break;
+    default: break;
+  }
+});
+
 function openStandingAppeal() {
   switchPortalPage('profile');
   /* 等页面切换完成布局后再定位申诉卡片 */
@@ -177,8 +188,8 @@ function renderStandingNotice(sn) {
       <span class="p-standing-label">信誉与风控</span>
       <div class="p-standing-chips">${chips.join('')}</div>
       <div class="p-standing-actions">
-        <button class="btn btn-tonal btn-sm" type="button" onclick="openStandingAppeal()">信誉申诉</button>
-        <button class="btn btn-ghost btn-sm" type="button" id="standingFoldBtn" aria-expanded="${folded ? 'false' : 'true'}" onclick="toggleStandingBanner()">${folded ? '展开' : '收起'}</button>
+        <button class="btn btn-tonal btn-sm" type="button" data-boot-action="standing-appeal">信誉申诉</button>
+        <button class="btn btn-ghost btn-sm" type="button" id="standingFoldBtn" aria-expanded="${folded ? 'false' : 'true'}" data-boot-action="standing-fold">${folded ? '展开' : '收起'}</button>
       </div>
     </div>
     <div class="p-standing-body">${evHtml}</div>`;

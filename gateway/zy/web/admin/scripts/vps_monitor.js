@@ -64,7 +64,7 @@ function renderDualNodes(d) {
     const tunnelState = n.tunnel_state || ps.tunnel_state || '';
     const roleCtl = isPrimary
       ? '<span class="badge b-primary">当前主站</span>'
-      : `${tunnelState === 'failover' ? '<span class="badge b-warn">应急接管中</span>' : ''}<button type="button" class="btn btn-tonal btn-sm nd-promote" data-node="${escAttr(id)}" onclick="setClusterPrimary(this.dataset.node, this)"${SWITCH_PRIMARY_BUSY ? ' disabled' : ''}>设为主站</button>`;
+      : `${tunnelState === 'failover' ? '<span class="badge b-warn">应急接管中</span>' : ''}<button type="button" class="btn btn-tonal btn-sm nd-promote" data-node="${escAttr(id)}" data-mon-action="set-primary"${SWITCH_PRIMARY_BUSY ? ' disabled' : ''}>设为主站</button>`;
     const st = online
       ? '<span class="dot-st dot-ok">在线</span>'
       : `<span class="dot-st nd-off">离线 · ${escAttr(peerAgo(n.last_seen_at))}</span>`;
@@ -555,3 +555,15 @@ async function resolveAppeal(decision) {
   } catch (e) { toast(e.message); }
   finally { APPEAL.busy = false; syncAppealActionBar(); }
 }
+
+/* ---------- VPS 监控页事件委托 ---------- */
+/* 静态分段按钮与节点卡片模板：只认显式白名单动作，载荷取自 data-vh-range / data-vh-metric / data-node */
+document.addEventListener('click', e => {
+  const btn = e.target && e.target.closest ? e.target.closest('[data-mon-action]') : null;
+  if (!btn || btn.disabled) return;
+  switch (btn.dataset.monAction) {
+    case 'hist-range': setVpsHistRange(btn.dataset.vhRange); break;
+    case 'hist-metric': setVpsHistMetric(btn.dataset.vhMetric); break;
+    case 'set-primary': setClusterPrimary(btn.dataset.node, btn); break;
+  }
+});

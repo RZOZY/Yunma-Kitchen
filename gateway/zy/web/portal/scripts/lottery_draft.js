@@ -200,8 +200,32 @@ document.addEventListener('compositionstart', e => {
 document.addEventListener('compositionend', e => {
   if (e.target === appealComposingEl) appealComposingEl = null;
 });
+/* 休栖厅、饭票、申诉与申报台共用的点击委托：仅在此单次注册，只执行最内层动作，一律走显式白名单 */
 document.addEventListener('click', e => {
-  if (e.target && e.target.closest && e.target.closest('#lotApplyBox [data-lot-action="close"]')) closeApplyModal();
+  const el = e.target instanceof Element ? e.target.closest('[data-lot-action]') : null;
+  if (!el || el.disabled) return;
+  switch (el.dataset.lotAction) {
+    case 'close': closeApplyModal(); break;
+    case 'pool-select': selectLotteryPool(el.dataset.bid, true); break;
+    case 'quota-dec': updateSelectedQuota(STATE.selectedQuota - 1); break;
+    case 'quota-inc': updateSelectedQuota(STATE.selectedQuota + 1); break;
+    case 'apply-submit': submitLotteryApply(); break;
+    case 'apply-cancel': cancelLotteryApply(); break;
+    case 'grant-release': releaseLotteryGrant(); break;
+    case 'appeal-submit': submitAppeal(); break;
+    case 'copy-base-url': copyText(document.getElementById('oaiBaseUrl').textContent, '已复制酒馆接入地址'); break;
+    case 'goto-lottery': switchPortalPage('lottery'); break;
+    default: break;
+  }
+});
+document.addEventListener('input', e => {
+  const t = e.target instanceof Element ? e.target.closest('[data-lot-input]') : null;
+  if (!t) return;
+  switch (t.dataset.lotInput) {
+    case 'quota': updateSelectedQuota(t.value); break;
+    case 'appeal-draft': STATE.appealDraft = t.value; break;
+    default: break;
+  }
 });
 
 /* ---------- 单票当量 / 到点收回 / 提前报名 公共判定（博弈台共用） ---------- */
@@ -519,7 +543,7 @@ function renderLotteryApplyBox(force = false) {
           ${tierRuleText}
         </div>
       </div>
-      <button class="btn btn-ghost btn-sm" type="button" onclick="closeApplyModal()" title="关闭" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+      <button class="btn btn-ghost btn-sm" type="button" data-lot-action="close" title="关闭" aria-label="关闭"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
     </div>
     ${hold.early ? `<div class="lot-early-note">${lotEarlyNoteHtml(my.active_grant.expires_at)}</div>` : ''}
     <div style="margin-bottom:10px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
@@ -527,9 +551,9 @@ function renderLotteryApplyBox(force = false) {
       <span class="muted tnum" style="font-size:0.76rem;">${escHtml(capSummaryTxt)}</span>
     </div>
     <div class="lot-slider-row">
-      <button class="btn btn-ghost btn-sm" type="button" onclick="updateSelectedQuota(STATE.selectedQuota - 1)" ${sliderDisabled ? 'disabled' : ''}>−</button>
-      <input id="lotQuotaRange" data-bid="${escHtml(pool.id)}" class="lot-range" type="range" min="${sliderMin}" max="${sliderMax}" step="1" value="${q}" oninput="updateSelectedQuota(this.value)" ${sliderDisabled ? 'disabled' : ''} />
-      <button class="btn btn-ghost btn-sm" type="button" onclick="updateSelectedQuota(STATE.selectedQuota + 1)" ${sliderDisabled ? 'disabled' : ''}>+</button>
+      <button class="btn btn-ghost btn-sm" type="button" data-lot-action="quota-dec" ${sliderDisabled ? 'disabled' : ''}>−</button>
+      <input id="lotQuotaRange" data-bid="${escHtml(pool.id)}" class="lot-range" type="range" min="${sliderMin}" max="${sliderMax}" step="1" value="${q}" data-lot-input="quota" ${sliderDisabled ? 'disabled' : ''} />
+      <button class="btn btn-ghost btn-sm" type="button" data-lot-action="quota-inc" ${sliderDisabled ? 'disabled' : ''}>+</button>
     </div>
     ${draftNoteHtml}
     <div class="lot-calc-strip">
@@ -550,8 +574,8 @@ function renderLotteryApplyBox(force = false) {
       保底倍率 ×${pityPart.toFixed(2)}${wStreak > 0 ? `（连黑 ${wStreak} 锅）` : ''} × 信誉折减系数 ×${penPart.toFixed(2)}${wStacks > 0 ? `（DEBUFF ${wStacks} 层）` : ''} = 实际综合权重 ×${effMult.toFixed(2)}
     </div>
     <div style="display:flex;align-items:center;justify-content:center;gap:10px;flex-wrap:wrap;">
-      <button class="btn btn-primary" type="button" onclick="submitLotteryApply()" ${disabledReason || STATE.lotApplyBusy ? 'disabled' : ''}>${escHtml(btnText)}</button>
-      ${isEditing && openW ? '<button class="btn btn-danger btn-sm" type="button" onclick="cancelLotteryApply()">撤回本锅申请</button>' : ''}
+      <button class="btn btn-primary" type="button" data-lot-action="apply-submit" ${disabledReason || STATE.lotApplyBusy ? 'disabled' : ''}>${escHtml(btnText)}</button>
+      ${isEditing && openW ? '<button class="btn btn-danger btn-sm" type="button" data-lot-action="apply-cancel">撤回本锅申请</button>' : ''}
     </div>
   `;
   if (range && (held || force) && range.dataset.bid === String(pool.id)) {

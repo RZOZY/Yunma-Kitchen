@@ -51,7 +51,7 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             return routes.JSONResponse({"error": "not found"}, status_code=404)
         if not deps.admin_cookie_ok(request):
             return admin_auth.session_denied(request, html=True)
-        return routes.HTMLResponse(routes.ADMIN_ZY_HTML)
+        return routes.csp_html_response(routes.ADMIN_ZY_HTML)
 
     @router.get("/__zy/admin/csrf")
     async def admin_csrf(request: Request) -> Any:

@@ -74,11 +74,11 @@ def build_admin_html() -> str:
     """Return the full admin console HTML template (theme placeholders not yet substituted)."""
     return (
         _join(HEAD)
-        + "<style>\n"
+        + '<style nonce="__CSP_NONCE__">\n'
         + _join(STYLES)
         + "</style>\n</head>\n<body>\n"
         + _join(VIEWS)
-        + "<script>\n"
+        + '<script nonce="__CSP_NONCE__">\n'
         + _join(SCRIPTS)
         + "</script>\n</body>\n</html>\n"
     )
