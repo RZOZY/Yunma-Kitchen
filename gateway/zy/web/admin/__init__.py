@@ -50,10 +50,13 @@ VIEWS = (
 )
 
 SCRIPTS = (
-    "scripts/core_2fa.js",           # theme widget hook, api/CSRF, routing, mobile shell, peer cluster, 2FA / step-up
+    "scripts/core_transport.js",     # theme widget hook, api/CSRF, stealth 404 guard, session lock, modal / format helpers
+    "scripts/core_nav_tree.js",      # poll timers, refresh / save routing, tabs, tree menu, portal bridge, peer cluster
+    "scripts/core_2fa.js",           # 2FA / Passkey / step-up, security settings, CSRF init, logout
     "scripts/accounts_pool.js",      # 账号蓄池: pool summary, tier quota / ticket unit editor
     "scripts/accounts.js",           # 账号蓄池: account list, import, probe, cards
-    "scripts/keys.js",               # 用户密钥, member action bar, ban modal, 封禁名单
+    "scripts/keys.js",               # 用户密钥: member list, filters, selection bar, batch operations
+    "scripts/keys_roles.js",         # direct grant, ban reason modal, 身份组门禁 config / preview / eviction
     "scripts/models_upstreams.js",   # 模型配额, lottery panel, buckets, upstreams
     "scripts/flclash.js",            # FlClash workbench
     "scripts/vps_monitor.js",        # VPS监控 dual nodes, history chart, monitor dashboard

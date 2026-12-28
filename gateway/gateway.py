@@ -114,12 +114,18 @@ else:
 
 _facade.bind(__name__)
 if __package__:
-    from ._gw import admin_session, config_helpers, edge_check, gateway_api, proxy_keepalive, virtual_models
+    from ._gw import (
+        admin_session, config_helpers, edge_check, gateway_api,
+        proxy_keepalive, quota_token_api, virtual_models,
+    )
 else:
-    from _gw import admin_session, config_helpers, edge_check, gateway_api, proxy_keepalive, virtual_models
+    from _gw import (
+        admin_session, config_helpers, edge_check, gateway_api,
+        proxy_keepalive, quota_token_api, virtual_models,
+    )
 
 # Publish the original API, including private helpers used by integrations.
-for _module in (config_helpers, admin_session, virtual_models, gateway_api, proxy_keepalive):
+for _module in (config_helpers, admin_session, virtual_models, gateway_api, quota_token_api, proxy_keepalive):
     globals().update({name: getattr(_module, name) for name in _module.__all__})
 
 SEGMENTED_PREFIX = "流式扛截断-"

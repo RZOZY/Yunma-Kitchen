@@ -16,9 +16,9 @@ __all__ = (
     '_is_portal_login_allowed', 'custom_login_page', 'portal_login_page', '_write_private_text',
     '_is_trusted_proxy_peer', '_client_ip', '_is_https_request', '_login_blocked',
     '_login_fail', '_login_success', '_admin_password',
-    '_admin_portal_token', 'gateway_login', 'gateway_logout', 'SLUG_ADMIN_HTML',
+    '_admin_portal_token', 'gateway_login', 'gateway_logout',
     '_admin_secret', '_csrf_token_for', '_extract_cookie', '_issue_admin_cookie',
-    '_parse_admin_cookie', '_admin_cookie_ok', 'slug_admin_page', 'slug_get', 'slug_set',
+    '_parse_admin_cookie', '_admin_cookie_ok', 'slug_get', 'slug_set',
     '_resolve_cloudflared_exe', '_terminate_proc', '_stop_quick_tunnels',
     '_next_quick_log_file', '_start_quick_tunnel', '_wait_quick_url', '_finish_quick_cleanup',
     '_rotate_quick_tunnel', 'quick_url_get', 'quick_url_rotate', '_check_admin_csrf',
@@ -314,139 +314,6 @@ async def gateway_logout(request: Request) -> Response:
     return resp
 
 
-SLUG_ADMIN_HTML = """<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>朋友地址管理</title>
-<style>
-*{box-sizing:border-box;margin:0;padding:0}
-body{min-height:100vh;padding:40px 20px;background:#f5f6f8;
-font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;color:#1a1a1a}
-.wrap{max-width:640px;margin:0 auto}
-h1{font-size:24px;font-weight:600;margin-bottom:8px}
-.desc{font-size:14px;color:#6b7280;margin-bottom:28px}
-.card{background:#fff;border-radius:14px;padding:24px;margin-bottom:18px;box-shadow:0 2px 12px rgba(0,0,0,.05)}
-.label{font-size:13px;color:#6b7280;margin-bottom:8px}
-.url{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:15px;word-break:break-all;
-background:#f0f4ff;border:1px solid #dbe4ff;border-radius:9px;padding:14px;color:#1d4ed8}
-.row{display:flex;gap:10px;margin-top:14px;flex-wrap:wrap}
-input{flex:1;min-width:180px;height:44px;padding:0 14px;font-size:15px;border:1px solid #dcdfe6;
-border-radius:10px;outline:none}
-input:focus{border-color:#3b82f6}
-button{height:44px;padding:0 20px;font-size:14px;font-weight:500;border:none;border-radius:10px;
-cursor:pointer;transition:background .2s}
-.b1{background:#3b82f6;color:#fff}
-.b1:hover{background:#2563eb}
-.b2{background:#eef2ff;color:#3b82f6}
-.b2:hover{background:#e0e7ff}
-.b3{background:#f3f4f6;color:#374151}
-.b3:hover{background:#e5e7eb}
-button:disabled{opacity:.6;cursor:default}
-.msg{margin-top:12px;font-size:13px;min-height:18px}
-.ok{color:#10b981}.err{color:#ef4444}
-.hint{font-size:12px;color:#9ca3af;margin-top:14px;line-height:1.7}
-@media (prefers-color-scheme:dark){
-body{background:#141414;color:#e5e5e5}
-.card{background:#1e1e1e;box-shadow:0 2px 12px rgba(0,0,0,.4)}
-.url{background:#1a2233;border-color:#2a3a55;color:#7ea6f0}
-input{background:#262626;border-color:#3a3a3a;color:#e5e5e5}
-.b3{background:#2a2a2a;color:#d1d5db}
-.desc,.label,.hint{color:#8b8f96}
-}
-</style>
-</head>
-<body>
-<div class="wrap">
-  <a href="/dashboard/overview" style="display:inline-block;margin-bottom:14px;font-size:13px;color:#3b82f6;text-decoration:none">&#8592; 返回控制台</a>
-  <h1>朋友地址管理</h1>
-  <p class="desc">朋友入口走 Cloudflare 临时域名；换新后旧地址立即失效。</p>
-
-  <div class="card">
-    <div class="label">当前给朋友用的地址（临时域名·不含原域名）</div>
-    <div class="url" id="cur">加载中...</div>
-    <div class="row">
-      <button class="b1" id="rotateBtn" onclick="rotate()">换一个临时域名</button>
-      <button class="b2" onclick="copyUrl()">复制完整地址</button>
-    </div>
-    <div class="msg" id="msg"></div>
-  </div>
-
-  <div class="card">
-    <div class="label">说明</div>
-    <div class="hint">
-      管理后台固定为 <b>https://admin.example.com</b>，永远不变。<br>
-      朋友的临时域名完全不含 <code>example.com</code>，且只放行 <code>/v1/*</code>。<br>
-      换新地址后，旧临时域名下一次请求即 404。<br>
-      带 <code>-缓存</code> 后缀的模型不消耗调用次数。
-    </div>
-  </div>
-</div>
-<script>
-function apiUrl(u){ return u ? u + '/v1' : ''; }
-function showUrl(u){
-  window.__quickUrl = u || '';
-  document.getElementById('cur').textContent =
-    u ? apiUrl(u) : '未启动（点击下方换一个即可生成）';
-}
-async function load(){
-  try{
-    var r = await fetch('/__gateway/quick-url');
-    if(r.status === 401){ location.href = '/login'; return; }
-    var j = await r.json();
-    showUrl(j.url || '');
-  }catch(e){
-    document.getElementById('cur').textContent = '读取失败';
-  }
-}
-async function rotate(){
-  var btn = document.getElementById('rotateBtn');
-  var m = document.getElementById('msg');
-  var old = btn.textContent;
-  btn.disabled = true;
-  btn.textContent = '正在申请新临时隧道...';
-  m.textContent = ''; m.className = 'msg';
-  try{
-    var r = await fetch('/__gateway/quick-url/rotate', {method: 'POST'});
-    var j = await r.json().catch(function(){ return {}; });
-    if(r.ok && j.success){
-      showUrl(j.url);
-      m.textContent = '已换新地址，旧地址立即失效';
-      m.className = 'msg ok';
-    }else{
-      m.textContent = j.message || ('申请失败（HTTP ' + r.status + '）');
-      m.className = 'msg err';
-    }
-  }catch(e){
-    m.textContent = '网络错误，请重试';
-    m.className = 'msg err';
-  }
-  btn.disabled = false;
-  btn.textContent = old;
-}
-function copyUrl(){
-  var t = document.getElementById('cur').textContent || '';
-  var m = document.getElementById('msg');
-  if(t.indexOf('http') !== 0){
-    m.textContent = '还没有可复制的地址';
-    m.className = 'msg err';
-    return;
-  }
-  navigator.clipboard.writeText(t).then(function(){
-    m.textContent = '已复制: ' + t;
-    m.className = 'msg ok';
-  }).catch(function(){
-    m.textContent = '复制失败，请手动选中';
-    m.className = 'msg err';
-  });
-}
-load();
-</script>
-</body>
-</html>"""
-
-
 def _admin_secret() -> bytes:
     env_sec = (gw().os.getenv("GATEWAY_ADMIN_SECRET") or "").strip()
     if env_sec:
@@ -546,14 +413,6 @@ def _parse_admin_cookie(request: Request) -> tuple[bool, int | None]:
 def _admin_cookie_ok(request: Request) -> bool:
     ok, _ = gw()._parse_admin_cookie(request)
     return ok
-
-
-async def slug_admin_page(request: Request) -> Response:
-    if not gw()._is_admin_entry(request):
-        return gw().JSONResponse({"error": "not found"}, status_code=404)
-    if not gw()._admin_cookie_ok(request):
-        return gw().admin_auth.session_denied(request, html=True)
-    return gw().HTMLResponse(gw().SLUG_ADMIN_HTML, headers={"Cache-Control": "no-store"})
 
 
 async def slug_get(request: Request) -> Response:

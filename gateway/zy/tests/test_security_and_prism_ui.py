@@ -1098,3 +1098,20 @@ def test_gggateway_portal_user_records_and_lottery_window_actions(
         res_settle = store.admin_window_action(pending_win["window_idx"], "settle_now")
         assert res_settle["ok"] is True
 
+
+def test_gateway_production_source_files_stay_under_1000_lines() -> None:
+    """V2.9.1 modular slimming invariant: every non-test production source file under gateway/ stays < 1000 lines."""
+    skip_dirs = {"tests", "__pycache__", "cache", ".pytest_cache"}
+    oversized: list[tuple[str, int]] = []
+    for path in sorted(_GATEWAY_DIR.rglob("*")):
+        if not path.is_file() or path.suffix not in {".py", ".js", ".css", ".html"}:
+            continue
+        rel = path.relative_to(_GATEWAY_DIR)
+        if any(part in skip_dirs for part in rel.parts) or path.name.startswith("test_"):
+            continue
+        line_count = len(path.read_bytes().splitlines())
+        if line_count >= 1000:
+            oversized.append((rel.as_posix(), line_count))
+    assert not oversized, f"Production files exceeding 999 lines: {oversized}"
+
+
