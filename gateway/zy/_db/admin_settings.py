@@ -11,6 +11,27 @@ from .schema import DEFAULT_GATE_RULES, DEFAULT_MAINTENANCE_MESSAGE
 
 _WEBP_PREFIX = "data:image/webp;base64,"
 _MAX_WEBP_BYTES = 65536
+ADMIN_IDLE_LOCK_SECONDS = 1800
+
+
+class Last2FAProtected(ValueError):
+    code = "last_2fa_protected"
+    message = "不可移除最后一种二步验证方式，请先添加备用验证方式后再移除。"
+
+    def __init__(self):
+        super().__init__(self.message)
+
+
+def _passkey_metadata(key, ticket):
+    ticket = ticket or {}
+    rp_id = ticket.get("rp_id") or key.get("rp_id", "")
+    if key.get("rp_id") and key["rp_id"] != rp_id:
+        raise ValueError("credential RP mismatch")
+    attachment = key.get("attachment") or ticket.get("attachment", "")
+    # Older registration options also offered "any" and "platform_compat".
+    if attachment not in ("platform", "cross-platform"):
+        attachment = ""
+    return rp_id, attachment
 
 
 def _validate_webp(value: str) -> None:
@@ -124,7 +145,8 @@ class AdminSettingsMixin:
 
     def list_admin_passkeys(self) -> list[dict[str, Any]]:
         with db.closing(self._connect()) as conn:
-            rows = conn.execute("SELECT id,name,alg,sign_count,transports_json,created_at,last_used_at,updated_at "
+            rows = conn.execute("SELECT id,name,alg,sign_count,transports_json,rp_id,attachment,"
+                                "created_at,last_used_at,updated_at "
                                 "FROM admin_passkeys ORDER BY created_at")
             result = [dict(row) for row in rows]
             for key in result:
@@ -146,6 +168,18 @@ class AdminSettingsMixin:
             if int(state.get("admin_sessions_ver", "1")) != ver:
                 raise ValueError("session changed")
             changes = dict(updates or {})
+            if "admin_sessions_ver" in changes:
+                raise ValueError("use bump to invalidate sessions")
+            had_totp = bool(state.get("admin_totp_secret_enc", "").strip())
+            has_totp = bool(changes.get("admin_totp_secret_enc", state.get("admin_totp_secret_enc", "")).strip())
+            disabling_totp = had_totp and not has_totp
+            protect_last = disabling_totp or (remove_key and conn.execute(
+                "SELECT 1 FROM admin_passkeys LIMIT 1"
+            ).fetchone() is not None)
+            invalidate = bump or disabling_totp or bool(remove_key) or any(
+                k in changes and changes[k] != state.get(k, "")
+                for k in ("admin_password_hash", "admin_discord_id")
+            )
             if ticket or pre_ticket:
                 conn.execute("DELETE FROM admin_auth_nonces WHERE expires_at<=?", (now,))
             for proof in (ticket, pre_ticket):
@@ -163,31 +197,138 @@ class AdminSettingsMixin:
                     raise ValueError("invalid or reused TOTP")
                 changes["admin_totp_last_step"] = str(max(previous, step))
             if add_key:
+                rp_id, attachment = _passkey_metadata(add_key, ticket)
                 if conn.execute("SELECT 1 FROM peer_tombstones WHERE entity_type='admin_passkey' AND entity_key=?",
                                 (add_key["id"],)).fetchone() or not conn.execute("""
                     INSERT OR IGNORE INTO admin_passkeys
-                    (id,name,public_key_b64,alg,sign_count,transports_json,created_at,updated_at)
-                    VALUES(:id,:name,:public_key_b64,:alg,:sign_count,:transports_json,:now,:now)
-                    """, {**add_key, "now": now}).rowcount:
+                    (id,name,public_key_b64,alg,sign_count,transports_json,rp_id,attachment,created_at,updated_at)
+                    VALUES(:id,:name,:public_key_b64,:alg,:sign_count,:transports_json,:rp_id,:attachment,:now,:now)
+                    """, {**add_key, "rp_id": rp_id, "attachment": attachment, "now": now}).rowcount:
                     raise ValueError("duplicate credential")
             if remove_key:
                 if not conn.execute("DELETE FROM admin_passkeys WHERE id=?", (remove_key,)).rowcount:
                     raise ValueError("unknown credential")
                 self.peer.tombstone(conn, "admin_passkey", remove_key, now)
+            if protect_last and not has_totp and not conn.execute(
+                "SELECT 1 FROM admin_passkeys LIMIT 1"
+            ).fetchone():
+                raise Last2FAProtected()
             if assertion:
                 key, count = assertion
+                rp_id, attachment = _passkey_metadata(key, ticket)
                 if not conn.execute("""UPDATE admin_passkeys SET sign_count=MAX(sign_count,?),
+                        rp_id=CASE WHEN rp_id='' THEN ? ELSE rp_id END,
+                        attachment=CASE WHEN attachment='' THEN ? ELSE attachment END,
                         last_used_at=?,updated_at=? WHERE id=? AND public_key_b64=?
+                        AND (rp_id='' OR rp_id=?) AND (attachment='' OR attachment=? OR ?='')
                         AND (sign_count=0 OR sign_count<?)""",
-                        (count, now, now, key["id"], key["public_key_b64"], count)).rowcount:
+                        (count, rp_id, attachment, now, now, key["id"], key["public_key_b64"],
+                         rp_id, attachment, attachment, count)).rowcount:
                     raise ValueError("stale credential counter")
-            if bump:
+            if invalidate:
                 ver += 1
                 changes["admin_sessions_ver"] = str(ver)
+                conn.execute("""UPDATE admin_unlock_leases SET revoked_at=?, revoked_reason='admin_change',
+                    updated_at=? WHERE admin_ver<? AND revoked_at=0 AND expires_at>?""", (now, now, ver, now))
             conn.executemany("""INSERT INTO system_settings(key,value,updated_at) VALUES(?,?,?)
                 ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at""",
                 [(k, v, now) for k, v in changes.items()])
             return ver
+
+    def create_admin_unlock_lease(self, admin_ver: int, *, discord_id="", portal_session_ver=0,
+                                  browser_bind_hash="", source="", ttl=ADMIN_IDLE_LOCK_SECONDS) -> dict:
+        with self._lock, db.closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            now = db.time.time()
+            if not 0 < ttl <= ADMIN_IDLE_LOCK_SECONDS:
+                raise ValueError("invalid lease lifetime")
+            if admin_ver != int(conn.execute(
+                "SELECT value FROM system_settings WHERE key='admin_sessions_ver'"
+            ).fetchone()[0]):
+                raise ValueError("session changed")
+            self._prune_admin_unlock_leases_locked(conn, now)
+            row = conn.execute("""INSERT INTO admin_unlock_leases
+                (lease_id,admin_ver,write_epoch,discord_id,portal_session_ver,browser_bind_hash,
+                 source,created_at,last_active_at,expires_at,origin_node,updated_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *""",
+                (db.secrets.token_urlsafe(32), admin_ver, self.peer.current_write_epoch, discord_id,
+                 portal_session_ver, browser_bind_hash, source, now, now, now + ttl,
+                 self.peer.config.node_id, now)).fetchone()
+            return dict(row)
+
+    def get_admin_unlock_lease(self, lease_id: str) -> dict | None:
+        with db.closing(self._connect()) as conn:
+            row = conn.execute("SELECT * FROM admin_unlock_leases WHERE lease_id=?", (lease_id,)).fetchone()
+            return dict(row) if row else None
+
+    def verify_admin_unlock_lease(self, lease_id: str, admin_ver: int, write_epoch: int, *,
+                                  allow_promoted: bool = False) -> dict | None:
+        return self._active_admin_lease(lease_id, admin_ver, write_epoch, allow_promoted=allow_promoted)
+
+    def touch_admin_unlock_lease(self, lease_id: str, admin_ver: int, write_epoch: int, *,
+                                 ttl=ADMIN_IDLE_LOCK_SECONDS, allow_promoted: bool = False) -> dict | None:
+        if not 0 < ttl <= ADMIN_IDLE_LOCK_SECONDS:
+            raise ValueError("invalid lease lifetime")
+        return self._active_admin_lease(lease_id, admin_ver, write_epoch, ttl=ttl, allow_promoted=allow_promoted)
+
+    def _active_admin_lease(self, lease_id, admin_ver, write_epoch, *, ttl=None, allow_promoted=False):
+        with self._lock, db.closing(self._connect()) as conn, conn:
+            current_epoch = self.peer.current_write_epoch
+            if allow_promoted:
+                if not (0 <= write_epoch <= current_epoch):
+                    return None
+            elif write_epoch != current_epoch:
+                return None
+            if ttl is not None:
+                conn.execute("BEGIN IMMEDIATE")
+            now = db.time.time()
+            active = """WHERE lease_id=? AND admin_ver=? AND write_epoch=? AND revoked_at=0 AND expires_at>?
+                AND admin_ver=CAST((SELECT value FROM system_settings WHERE key='admin_sessions_ver') AS INTEGER)"""
+            args = (lease_id, admin_ver, current_epoch, now)
+            if ttl is None:
+                row = conn.execute("SELECT * FROM admin_unlock_leases " + active, args).fetchone()
+            else:
+                row = conn.execute("UPDATE admin_unlock_leases SET last_active_at=?,expires_at=?,updated_at=? "
+                                   + active + " RETURNING *", (now, now + ttl, now, *args)).fetchone()
+            return dict(row) if row else None
+
+    def revoke_admin_unlock_leases(self, lease_id="", *, browser_bind_hash="", admin_ver=None,
+                                   reason="manual_lock") -> int:
+        # Lock both the presented session and any others bound to this browser.
+        selectors = {}
+        if lease_id:
+            selectors["lease_id"] = lease_id
+        if browser_bind_hash:
+            selectors["browser_bind_hash"] = browser_bind_hash
+        if admin_ver is not None:
+            selectors["admin_ver"] = admin_ver
+        if not selectors:
+            return 0
+        where = " OR ".join(f"{field}=?" for field in selectors)
+        with self._lock, db.closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            now = db.time.time()
+            return conn.execute(f"""UPDATE admin_unlock_leases SET revoked_at=?,revoked_reason=?,updated_at=?
+                WHERE revoked_at=0 AND expires_at>? AND ({where})""",
+                (now, reason, now, now, *selectors.values())).rowcount
+
+    @staticmethod
+    def advance_active_leases_epoch(conn, old_epoch, new_epoch, now):
+        """Run inside the same write transaction as the fenced epoch change."""
+        if new_epoch <= old_epoch:
+            raise ValueError("stale lease epoch")
+        return conn.execute("""UPDATE admin_unlock_leases SET write_epoch=?,updated_at=?
+            WHERE write_epoch=? AND revoked_at=0 AND expires_at>?
+            AND admin_ver=CAST((SELECT value FROM system_settings WHERE key='admin_sessions_ver') AS INTEGER)""",
+            (new_epoch, now, old_epoch, now)).rowcount
+
+    @staticmethod
+    def _prune_admin_unlock_leases_locked(conn, now):
+        return conn.execute("DELETE FROM admin_unlock_leases WHERE expires_at<?", (now - 86400 * 7,)).rowcount
+
+    def prune_admin_unlock_leases(self) -> int:
+        with self._lock, db.closing(self._connect()) as conn, conn:
+            return self._prune_admin_unlock_leases_locked(conn, db.time.time())
 
     def get_setting(self, key: str, default: str = "") -> str:
         with self._lock:

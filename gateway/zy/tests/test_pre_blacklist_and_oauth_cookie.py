@@ -2,11 +2,13 @@
 import asyncio
 import hashlib
 import re
+import secrets
 import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from threading import Barrier
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from urllib.parse import parse_qs, urlsplit
 
@@ -16,7 +18,7 @@ from fastapi import APIRouter, FastAPI
 from fastapi.responses import Response
 from fastapi.testclient import TestClient
 
-from zy import discord_auth as auth, routes
+from zy import admin_auth, db, discord_auth as auth, routes
 from zy._db.standing import PreBlacklistError
 from zy._routes import admin_core, portal
 from zy._routes.context import RouteContext
@@ -326,6 +328,7 @@ def test_peer_lock_beats_newer_pending_and_replayed_keys(store, tmp_path):
 @pytest.fixture
 def browser(store, monkeypatch):
     monkeypatch.setattr(routes, "get_store", lambda: store)
+    monkeypatch.setattr(db, "_GLOBAL_STORE", store)
     limiter = Mock()
     limiter.check_and_hit.return_value = (True, 10, 0)
     monkeypatch.setattr(auth, "LOGIN_IP_LIMITER", limiter)
@@ -339,8 +342,13 @@ def browser(store, monkeypatch):
     portal.register_routes(router, deps)
     admin_core.register_routes(router, deps)
     app = FastAPI()
+    admin_auth.AdminAuth(SimpleNamespace(
+        app=app, _admin_secret=lambda: b"test-admin-secret", _host_of=lambda req: req.url.hostname,
+        _is_https_request=deps.is_https_request,
+    ))
     app.include_router(router)
     with TestClient(app, base_url="http://localhost", follow_redirects=False) as client:
+        client.cookies.set("zy_browser_id", secrets.token_urlsafe(32), domain="localhost.local")
         yield client, deps
 
 
@@ -410,7 +418,27 @@ def test_login_prefetch_rate_limit_config_and_logout(browser, store):
     settings(store, discord_client_id="")
     resp = client.get(LOGIN)
     assert "reason=discord_not_configured" in resp.headers["location"] and cookie_deleted(resp)
-    assert cookie_deleted(client.get("/auth/discord/logout", headers={"origin": "http://localhost"}))
+
+    path = "/auth/discord/logout"
+    for name in (SESSION, "zy_portal_admin_lease"):
+        client.cookies.set(name, "existing", domain="localhost.local")
+    for method, origin, status in (("GET", "http://localhost", 405), ("POST", "https://other.test", 403)):
+        response = client.request(method, path, headers={"origin": origin})
+        assert response.status_code == status
+        assert not response.headers.get_list("set-cookie")
+        assert client.cookies[SESSION] == client.cookies["zy_portal_admin_lease"] == "existing"
+    response = client.post(path, headers={"origin": "http://localhost", "accept": "application/json"})
+    assert response.status_code == 200 and response.json()["ok"]
+    for name in (SESSION, "zy_portal_admin_lease"):
+        assert cookie_deleted(response, name) and name not in client.cookies
+
+
+def bridge_ticket(store, browser_id):
+    lease = store.create_admin_unlock_lease(
+        int(store.get_setting("admin_sessions_ver")), discord_id=DID,
+        browser_bind_hash=admin_auth.token_hash(browser_id), source="test",
+    )
+    return auth.issue_portal_bridge_ticket(DID, direction="admin_to_portal", lease=lease, target="lottery")
 
 
 def login(client):
@@ -446,7 +474,7 @@ def test_oauth_metadata_is_signed_and_scoped_to_browser(store, monkeypatch):
     session = auth.issue_portal_session(DID, session_ver=8)
     assert auth.parse_portal_session_full(session) == (DID, 8)
     assert auth.parse_portal_session_iat(session) == issued
-    for invalid in (None, session + "x", first, auth.issue_portal_bridge_ticket(DID),
+    for invalid in (None, session + "x", first, bridge_ticket(store, secrets.token_urlsafe(32)),
                     auth.issue_portal_session(DID, ttl_seconds=-1)):
         assert auth.parse_portal_session_iat(invalid) == 0
 
@@ -701,8 +729,9 @@ def test_existing_rule_does_not_lock_out_new_admin(browser, store, monkeypatch):
     assert outcome.ok
     assert store.check_non_gen_key_access(outcome.key_row)[0]
     assert store.rotate_discord_key(DID)
-    ticket = auth.issue_portal_bridge_ticket(DID)
-    assert client.get("/auth/portal-bridge", params={"ticket": ticket}).status_code == 302
+    ticket = bridge_ticket(store, client.cookies["zy_browser_id"])
+    response = client.get("/auth/portal-bridge", params={"ticket": ticket})
+    assert response.status_code == 302 and response.headers["location"] == "/portal#lottery"
     monkeypatch.setattr(store, "has_complete_upstream_caps", lambda: True)
     assert client.get("/api/portal/me").json()["user"]["is_admin"]
     assert store.list_pre_blacklist()[0]["hit_count"] == 0

@@ -465,11 +465,76 @@ def test_shared_tree_menu_isolated_from_login() -> None:
     for marker in (
         "createZyTreeMenu", "resolveZyCenterOwner", "zy-tree-menu",
         "zy-tree-pin", "zyTreePinnedOpen", "data-zy-tree-pinned-open",
+        "buildPortalTreeNodes", "buildAdminTreeNodes", "portalAdminUnlock", "admin_terminal",
+        "/api/portal/", "/__zy/admin/portal-bridge", "/__zy/admin/auth/bridge-redeem",
+        "/__zy/admin/auth/touch", "/__zy/admin/auth/lock", "data-zy-layout-reset",
     ):
         assert marker not in ui_theme.LOGIN_ZY_HTML
     assert re.search(r"\.zy-tree-pin(?![\w-])", css)
     assert re.search(r"(?<![\w-])zy-tree-pin(?![\w-])", js)
     assert "zyTreePinnedOpen" in js or "data-zy-tree-pinned-open" in js
+
+
+def test_cross_subdomain_appearance_cookie_boot_and_resync() -> None:
+    boot, widget = ui_theme.THEME_BOOT_SCRIPT, ui_theme.THEME_WIDGET_JS
+    for html in (portal_ui.PORTAL_HTML, admin_zy_ui.ADMIN_ZY_HTML, ui_theme.LOGIN_ZY_HTML):
+        assert boot in html.split("</head>", 1)[0] and widget in html
+        assert "prefers-color-scheme" not in html
+    for script in (boot, widget):
+        assert "['mint', 'ocean', 'indigo', 'emerald', 'amber', 'sakura']" in script
+        assert "v[0] === 'light' || v[0] === 'dark'" in script
+        assert "VALID_ACCENTS.indexOf(v[1]) >= 0" in script
+        assert "appearCookieDomain(location.hostname)" in script
+        assert "'localhost'" in script and "indexOf(':')" in script and r"/^\d+(?:\.\d+){3}$/" in script
+        # admin.charity.example.org should share only with charity.example.org.
+        assert r"replace(/^(?:admin|www)\./, '')" in script
+        assert "var base = 'zy_appear=' + mode + '.' + accent" in script
+        assert "Path=/; Max-Age=31536000; SameSite=Lax" in script
+        assert "document.cookie = base + (domain ? '; Domain=' + domain : '')" in script
+        assert "location.protocol === 'https:' ? '; Secure' : ''" in script
+    assert re.search(r"look = readAppearCookie\(\);\s*if \(!look\) \{\s*look = readStoredAppear\(\);"
+                     r"\s*if \(look\) writeAppearCookie\(look.mode, look.accent\)", boot)
+    assert "writeAppearCookie(clean, currentAccent())" in widget
+    assert "writeAppearCookie(currentMode(), clean)" in widget
+    assert "readAppearCookie() || readStoredAppear()" in widget
+    for event in ("focus", "pageshow", "storage", "visibilitychange"):
+        assert re.search(rf"addEventListener\('{event}',[^}}]*\bsyncAppear\b", widget)
+    assert "syncThemeButtons(currentMode())" in widget and "syncAccentButtons(currentAccent())" in widget
+
+
+def test_passkey_guidance_and_delegated_controls() -> None:
+    portal, admin, login = portal_ui.PORTAL_HTML, admin_zy_ui.ADMIN_ZY_HTML, ui_theme.LOGIN_ZY_HTML
+    for html in (portal, admin, login):
+        assert not re.search(r"刷脸|面容|face\s*id|设备\s*PIN", html, re.IGNORECASE)
+        assert all(text in html for text in ("指纹", "硬件密钥", "6 位", "challenge_ticket"))
+        controls = re.findall(r'<button\b[^>]*\bdata-(?:admin-unlock-action|pk-register|stepup-pk-scope|'
+                              r'adm-action|login-action|pk-scope)="[^"]+"[^>]*>', html)
+        assert controls and not any(re.search(r"\son\w+\s*=", tag, re.I) for tag in controls)
+    for action in ("totp", "passkey"):
+        assert f'data-admin-unlock-action="{action}"' in portal
+    for attachment in ("platform", "cross-platform"):
+        assert f'data-pk-register="{attachment}"' in admin
+    for html in (login, admin):
+        assert "rp_scope" in html and "admin_host" in html and "改用旧管理域密钥验证" in html
+    assert "/__zy/admin/auth/public-options" in login and "/__zy/admin/auth/passkey/login/verify" in login
+
+
+def test_management_navigation_and_idle_activity() -> None:
+    portal, admin = portal_ui.PORTAL_HTML, admin_zy_ui.ADMIN_ZY_HTML
+    for route in ("unlock/totp", "unlock/passkey/options", "unlock/passkey/verify", "bridge", "lock"):
+        assert f"/api/portal/admin/{route}" in portal
+    assert "data-portal-admin-lock" in portal and "STATE.adminTerminal.unlocked = false" in portal
+    assert "portalAdminUnlocked() !== wasUnlocked" in portal and "PORTAL_TREE_CTRL.syncActive()" in portal
+    assert "portalHasUnsavedChanges() && !confirm(" in portal
+    assert "['appealReasonInput', 'banAppealInput']" in portal
+    assert "admHasUnsavedChanges() && !confirm(" in admin
+    assert "target_tab: targetTab" in portal and "target_page: targetPage" in admin
+    assert re.search(r"fetch\('/auth/discord/logout',\s*\{\s*method: 'POST'", portal)
+    assert "ADM_TOUCH_GAP_MS = 60000" in admin and "!e.isTrusted" in admin
+    assert re.search(r"\['pointerdown', 'keydown', 'submit'\]\.forEach\([^;]*touchAdminSession", admin)
+    assert admin.count("/__zy/admin/auth/touch") == 1 and "/__zy/admin/auth/session" in admin
+    assert "admin_locked" in admin and 'data-adm-action="lock"' in admin
+    assert 'data-zy-layout-reset="admin"' in admin
 
 
 def test_shared_panel_deck_injection_and_login_isolation() -> None:
@@ -683,7 +748,7 @@ def test_personal_panel_deck(
             assert card in panel.iter(), f"Expected #{card_id} in {panel_id}"
 
 
-def _mobile_tree_schema(html: str, prefix: str, schema_name: str) -> str:
+def _mobile_tree_schema(html: str, prefix: str, builder: str) -> str:
     for suffix in ("TreeMenu", "TreeBaseBtn", "TreeStack"):
         assert html.count(f'id="{prefix}{suffix}"') == 1
     mount = re.search(r"window\.createZyTreeMenu\(\{(.*?)\}\);", html, re.DOTALL)
@@ -691,10 +756,26 @@ def _mobile_tree_schema(html: str, prefix: str, schema_name: str) -> str:
     assert f"menu: '{prefix}TreeMenu'" in mount[1]
     assert f"base: '{prefix}TreeBaseBtn'" in mount[1]
     assert f"stack: '{prefix}TreeStack'" in mount[1]
-    assert f"nodes: {schema_name}" in mount[1]
-    schema = re.search(rf"\b{schema_name}\s*=\s*\[(.*?)\]\s*;", html, re.DOTALL)
-    assert schema, f"Missing {schema_name}"
-    return schema[1]
+    assert re.search(rf"\bnodes:\s*{builder}\s*,", mount[1])
+    assert "typeof opts.nodes === 'function' ? opts.nodes()" in ui_theme.TREE_MENU_SHARED_JS
+    assert "filter(n => n.enabled !== false)" in ui_theme.TREE_MENU_SHARED_JS
+    schema = re.search(rf"function {builder}\(\) \{{.*?^\}}", html, re.DOTALL | re.MULTILINE)
+    assert schema, f"Missing {builder}"
+    return schema[0]
+
+
+_ADMIN_GROUPS = [
+    ("核心", [("号池", "accounts"), ("用户", "keys"), ("配额", "quotas")]),
+    ("网络", [("FLC", "mihomo"), ("VPS", "monitor")]),
+    ("记录", [("日志", "logs"), ("审计", "audit")]),
+    ("站点", [("站点", "settings")]),
+]
+_MERGED_CENTER = _PORTAL_PAGES[2:] + [("安全", "admin-security")]
+
+
+def _tree_leaves(children: str) -> list[tuple[str, str]]:
+    return re.findall(r"id:\s*'leaf-[^']+'[^{}]*?label:\s*'([^']+)'[^{}]*?"
+                      r"(?:tab|targetTab|targetPage):\s*'([^']+)'", children)
 
 
 def _tree_groups(schema: str) -> list[tuple[str, list[tuple[str, str]]]]:
@@ -702,46 +783,66 @@ def _tree_groups(schema: str) -> list[tuple[str, list[tuple[str, str]]]]:
     groups = re.findall(
         r"id:\s*'grp-[^']+'[^{}]*?label:\s*'([^']+)'[^{}]*?children:\s*\[([^\]]*)\]", schema
     )
-    leaf = re.compile(r"id:\s*'leaf-[^']+'[^{}]*?label:\s*'([^']+)'[^{}]*?tab:\s*'([^']+)'")
-    return [(label, leaf.findall(children)) for label, children in groups]
+    return [(label, _tree_leaves(children)) for label, children in groups]
 
 
 def _assert_tree_icons(schema: str, tab_icons: str = "") -> None:
     # The group assertions establish the full tab list. Only inspect each leaf's own
     # icon or its entry in the static admin map, never a sibling or parent icon.
     clean_icons = re.sub(r"/\*.*?\*/", "", tab_icons, flags=re.DOTALL)
-    for _, leaves in _tree_groups(schema):
-        for _, tab in leaves:
-            leaf = re.search(rf"\{{[^{{}}]*\btab:\s*'{tab}'[^{{}}]*\}}", schema)
-            assert leaf, tab
-            icon = re.search(r"""\bicon:\s*(['"`])(.*?)\1""", leaf[0], re.DOTALL)
-            if not icon:
-                icon = re.search(
-                    rf"""(?:^|[,;\n])\s*['"]?{re.escape(tab)}['"]?\s*:\s*(['"`])(.*?)\1""",
-                    clean_icons,
-                    re.DOTALL,
-                )
-            assert icon and icon[2].strip(), f"Missing SVG icon for {tab}"
-            svg = fromstring(f"<svg>{icon[2]}</svg>")
-            assert any(
-                (el.tag == "path" and el.get("d", "").strip())
-                or el.tag in {"circle", "ellipse", "rect", "line", "polyline", "polygon"}
-                for el in svg.iter()
-            ), f"Empty SVG icon for {tab}"
-            for el in svg.iter():
-                for attr in ("fill", "stroke", "color"):
-                    assert el.get(attr) in (None, "none", "currentColor"), (tab, el.attrib)
+    for _, tab in _tree_leaves(schema):
+        leaf = re.search(rf"\{{[^{{}}]*\b(?:tab|targetTab|targetPage):\s*'{tab}'[^{{}}]*\}}", schema)
+        assert leaf, tab
+        icon = re.search(r"""\bicon:\s*(['"`])(.*?)\1""", leaf[0], re.DOTALL)
+        if not icon:
+            icon = re.search(
+                rf"""(?:^|[,;\n])\s*['"]?{re.escape(tab)}['"]?\s*:\s*(['"`])(.*?)\1""",
+                clean_icons,
+                re.DOTALL,
+            )
+        assert icon and icon[2].strip(), f"Missing SVG icon for {tab}"
+        svg = fromstring(f"<svg>{icon[2]}</svg>")
+        assert any(
+            (el.tag == "path" and el.get("d", "").strip())
+            or el.tag in {"circle", "ellipse", "rect", "line", "polyline", "polygon"}
+            for el in svg.iter()
+        ), f"Empty SVG icon for {tab}"
+        for el in svg.iter():
+            for attr in ("fill", "stroke", "color"):
+                assert el.get(attr) in (None, "none", "currentColor"), (tab, el.attrib)
 
 
 def test_portal_mobile_tree_menu() -> None:
     html = portal_ui.PORTAL_HTML
-    schema = _mobile_tree_schema(html, "portal", "PORTAL_TREE_SCHEMA")
+    schema = _mobile_tree_schema(html, "portal", "buildPortalTreeNodes")
     assert "resolveZyCenterOwner(['user']) === 'user'" in schema
-    assert _tree_groups(schema) == [
+    assert "STATE.lastUser?.is_admin === true && STATE.adminTerminal" in schema
+    assert "const unlocked = isAdmin && portalAdminUnlocked()" in schema
+    assert "const centerInUser = !unlocked &&" in schema
+    assert "children: [PORTAL_HALL_GROUP, portalCenterGroup(centerInUser, PORTAL_CENTER_LEAVES)]" in schema
+    assert "if (unlocked)" in schema and "else if (isAdmin)" in schema
+    assert "action: 'admin-unlock'" in schema and "return openPortalAdminUnlock()" in html
+    assert "resolveZyCenterOwner(['user', 'admin']) === 'admin'" in schema
+    assert ("PORTAL_ADMIN_GROUPS.concat(portalCenterGroup(centerInAdmin, "
+            "PORTAL_CENTER_LEAVES.concat(PORTAL_SECURITY_LEAF)))") in schema
+    assert "return bridgePortalToAdmin(node.targetTab)" in html
+    # The portal reuses the same three leaves in both ownership states.
+    declarations = html[html.index("const PORTAL_HALL_GROUP"):html.index(schema)]
+    hall, rest = declarations.split("const PORTAL_CENTER_LEAVES")
+    personal, rest = rest.split("const PORTAL_ADMIN_GROUPS")
+    management, rest = rest.split("const PORTAL_SECURITY_LEAF")
+    security, center = rest.split("function portalCenterGroup")
+    assert "enabled, children" in center
+    group = re.search(r"id:\s*'grp-center',\s*label:\s*'([^']+)'", center)
+    assert group
+    assert _tree_groups(hall) + [(group[1], _tree_leaves(personal))] == [
         ("大厅", _PORTAL_PAGES[:2]),
         ("中心", _PORTAL_PAGES[2:]),
     ]
-    _assert_tree_icons(schema)
+    assert _tree_groups(management) == _ADMIN_GROUPS
+    assert _tree_leaves(personal + security) == _MERGED_CENTER
+    assert (management + security).count("action: 'admin-bridge'") == 9
+    _assert_tree_icons(declarations)
     base = re.search(r'<button\b[^>]*id="portalTreeBaseBtn"[^>]*>(.*?)</button>', html, re.DOTALL)
     assert base and 'id="portalTreeDot"' in base[1]
     assert html.count('id="portalTreeDot"') == 1
@@ -749,7 +850,7 @@ def test_portal_mobile_tree_menu() -> None:
 
 def test_admin_mobile_tree_menu() -> None:
     html = admin_zy_ui.ADMIN_ZY_HTML
-    schema = _mobile_tree_schema(html, "adm", "ADM_TREE_SCHEMA")
+    schema = _mobile_tree_schema(html, "adm", "buildAdminTreeNodes")
     assert "scaleX(-1)" in html
     assert "is-peeking" in html
     # The desktop toggle also uses this path. Check the shared mobile actions icon.
@@ -763,12 +864,22 @@ def test_admin_mobile_tree_menu() -> None:
     assert terminals == ["用户", "贡献", "管理"]
     assert "resolveZyCenterOwner(['user', 'admin']) === 'admin'" in schema
     assert _tree_groups(schema) == [
-        ("核心", [("号池", "accounts"), ("用户", "keys"), ("配额", "quotas")]),
-        ("网络", [("FLC", "mihomo"), ("VPS", "monitor")]),
-        ("记录", [("日志", "logs"), ("审计", "audit")]),
-        ("站点", [("站点", "settings")]),
-        ("中心", [("个人", "admin-security")]),
+        ("大厅", _PORTAL_PAGES[:2]),
+        *_ADMIN_GROUPS,
+        ("中心", _MERGED_CENTER),
     ]
+    assert "navigateAdminToPortalPage(n.targetPage" in html
+    assert "syncAdmDiscordBound(data.discord_bound)" in html and "ADM_TREE_CTRL.render()" in html
+    assert re.search(r"id: 'term-user'[^{}]*enabled: ADM_DISCORD_BOUND", schema)
+    assert re.search(r"id: 'term-contrib'[^{}]*enabled: false", schema)
+    assert "resolveZyCenterOwner(['admin']) === 'admin'" in schema
+    # In emergency mode the management terminal must retain only Security in Center.
+    center = schema.split("id: 'grp-center'", 1)[1]
+    assert "enabled: ADM_DISCORD_BOUND" in center
+    for _, page in _PORTAL_PAGES[2:]:
+        assert re.search(rf"action: 'portal-page', targetPage: '{page}', enabled: ADM_DISCORD_BOUND", center)
+    security = re.search(r"\{[^{}]*tab: 'admin-security'[^{}]*\}", center)
+    assert security and "enabled:" not in security[0]
     assert not re.search(r"""\b(?:querySelector(?:All)?|getElementById)\s*\(\s*['"`]#?nav-""", html)
     icons = re.search(r"\bADM_TAB_ICONS\s*=\s*(?:Object\.freeze\(\s*)?\{([^{}]*)\}", html)
     _assert_tree_icons(schema, icons[1] if icons else "")

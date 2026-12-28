@@ -32,6 +32,7 @@ _TABLES = {
     "system_settings": ("key",),
     "admin_passkeys": ("id",),
     "admin_auth_nonces": ("nonce",),
+    "admin_unlock_leases": ("lease_id",),
     "quota_tiers": ("id",),
     "model_buckets": ("id",),
     "user_standing_ledger": ("discord_id",),
@@ -321,11 +322,22 @@ class PeerSync(LeaseRPC):
         self._notify_task = None
         self._notify_pending = False
 
+    def explicit_auth_primary(self) -> str:
+        return (self.store.get_setting("cluster_primary_node", "").strip()
+                or os.getenv("GATEWAY_DEFAULT_PRIMARY", "").strip())
+
+    def is_auth_primary(self) -> bool:
+        if not self.enabled:
+            return True
+        if self.is_fenced:
+            return False
+        explicit = self.explicit_auth_primary()
+        return explicit == self.config.node_id if explicit else self.config.role == "primary"
+
     def designated_primary(self) -> str:
         if not self.enabled:
             return self.config.node_id
-        configured = (self.store.get_setting("cluster_primary_node", "").strip()
-                      or os.getenv("GATEWAY_DEFAULT_PRIMARY", "").strip())
+        configured = self.explicit_auth_primary()
         if configured:
             return configured
         if self.config.role == "primary":
@@ -555,11 +567,87 @@ class PeerSync(LeaseRPC):
             def rows(query):
                 return [dict(r) for r in conn.execute(query)]
             return {
+                "node_id": self.config.node_id,
                 "system_settings": rows("SELECT * FROM system_settings WHERE key GLOB 'admin_*'"),
                 "admin_passkeys": rows("SELECT * FROM admin_passkeys"),
                 "admin_auth_nonces": rows("SELECT * FROM admin_auth_nonces WHERE expires_at>unixepoch()"),
+                "admin_unlock_leases": rows("SELECT * FROM admin_unlock_leases"),
                 "peer_tombstones": rows("SELECT * FROM peer_tombstones WHERE entity_type='admin_passkey'"),
             }
+
+    def _admin_auth_operation(self, op, payload):
+        if op == "get_state":
+            return {"state": self.store.admin_state()}
+        if op == "create_lease":
+            return {"lease": self.store.create_admin_unlock_lease(**payload)}
+        if op in ("verify_lease", "touch_lease"):
+            check = (self.store.verify_admin_unlock_lease if op == "verify_lease"
+                     else self.store.touch_admin_unlock_lease)
+            lease = check(**payload)
+            if lease is None:
+                return {"ok": False, "status": 401, "code": "admin_locked"}
+            return {"lease": lease}
+        if op == "revoke_lease":
+            return {"revoked": self.store.revoke_admin_unlock_leases(**payload)}
+        if op == "consume_nonce":
+            ticket = payload.get("ticket") or payload
+            ver = payload.get("admin_ver", payload.get("ver", ticket.get("ver")))
+            if ver is None:
+                ver = int(self.store.get_setting("admin_sessions_ver", "1"))
+            proof = {"nonce": ticket["nonce"], "exp": ticket.get("exp", ticket.get("expires_at"))}
+            if not proof["nonce"] or not math.isfinite(proof["exp"]):
+                raise ValueError("invalid nonce")
+            return {"ver": self.store.admin_change(ver, ticket=proof)}
+        if op == "admin_change":
+            updates = payload.get("updates") or {}
+            if not isinstance(updates, dict) or any(not key.startswith("admin_") for key in updates):
+                raise ValueError("invalid admin settings")
+            return {"ver": self.store.admin_change(**payload)}
+        return {"ok": False, "status": 400, "code": "invalid_auth_op"}
+
+    def _execute_admin_auth(self, op, payload, target=None):
+        from ._db.admin_settings import Last2FAProtected
+
+        # Serialize the authority check, operation and response with fence-epoch.
+        # The route must never recursively forward a peer's request.
+        with self.store._lock:
+            if not self.is_auth_primary() or (target is not None and target != self.config.node_id):
+                return {"ok": False, "code": "not_auth_primary"}
+            try:
+                if not isinstance(payload, dict):
+                    raise TypeError("invalid payload")
+                result = self._admin_auth_operation(op, payload)
+            except Last2FAProtected as exc:
+                result = {"ok": False, "status": 409, "code": exc.code, "message": str(exc)}
+            except ValueError as exc:
+                result = {"ok": False, "status": 409, "code": "admin_auth_rejected", "message": str(exc)}
+            except (KeyError, TypeError, AttributeError, OverflowError, sqlite3.IntegrityError):
+                result = {"ok": False, "status": 400, "code": "invalid_auth_payload"}
+            return {"ok": True, "status": 200, **result, "write_epoch": self.current_write_epoch,
+                    "snapshot": self.admin_snapshot()}
+
+    async def admin_auth_rpc(self, op, payload):
+        """Return a primary decision and its HTTP status. Never authorize from a standby cache."""
+        unavailable = {"ok": False, "status": 503, "code": "cluster_auth_unavailable"}
+        try:
+            if self.is_auth_primary():
+                result = await asyncio.to_thread(self._execute_admin_auth, op, payload)
+                return unavailable if result.get("code") == "not_auth_primary" else result
+            target = self.explicit_auth_primary() or self.last_peer_node_id
+            if not target or target == self.config.node_id:
+                return unavailable
+            async with asyncio.timeout(5):
+                result = await self._post_peer("admin-auth-rpc", {"target": target, "op": op, "payload": payload})
+            if (result.get("code") == "not_auth_primary" or result["snapshot"]["node_id"] != target
+                    or type(result["ok"]) is not bool or result["write_epoch"] < self.current_write_epoch
+                    or self.is_auth_primary() or target != (self.explicit_auth_primary() or self.last_peer_node_id)):
+                return unavailable
+            await asyncio.to_thread(self.merge, result["snapshot"])
+            return result
+        except (httpx.HTTPError, OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError,
+                sqlite3.Error) as exc:
+            self.last_pull_error = "admin auth " + type(exc).__name__
+            return unavailable
 
     def snapshot(self, since=0.0, *, metrics_since=None):
         from . import vps_monitor
@@ -621,7 +709,7 @@ class PeerSync(LeaseRPC):
         for did in affected.intersection(r[0] for r in locked):
             self.store._evict_for_pre_blacklist_locked(conn, did, ts, newly_blocked=did not in invalidated)
 
-    def merge(self, snapshot):
+    def merge(self, snapshot, *, fenced_epoch=None):
         source = snapshot.get("node_id")
         accept_accounts = not self.is_draw_primary() and source == self.designated_primary()
         dirty = set()
@@ -764,8 +852,31 @@ class PeerSync(LeaseRPC):
                         if current:
                             if current["public_key_b64"] != row["public_key_b64"]:
                                 raise ValueError("peer credential conflict")
+                            if current["rp_id"] and row.get("rp_id") and current["rp_id"] != row["rp_id"]:
+                                raise ValueError("peer credential RP conflict")
+                            for col in ("rp_id", "attachment"):
+                                row[col] = current[col] or row.get(col) or ""
                             for col in ("sign_count", "last_used_at", "updated_at"):
                                 row[col] = max(current[col], row[col])
+                    elif table == "admin_unlock_leases" and current:
+                        # Revocation crosses epoch boundaries. Ordinary replication cannot
+                        # change a lease's identity, version or epoch, even with a newer clock.
+                        if current["revoked_at"] > 0:
+                            continue
+                        if row["revoked_at"] > 0:
+                            row = dict(current, revoked_at=row["revoked_at"], revoked_reason=row["revoked_reason"],
+                                       updated_at=max(current["updated_at"], row["updated_at"]))
+                        elif current["admin_ver"] != row["admin_ver"]:
+                            continue
+                        elif current["write_epoch"] != row["write_epoch"]:
+                            # Only the old writer's final, fenced snapshot can transfer a lease.
+                            if row["write_epoch"] != fenced_epoch or current["write_epoch"] >= fenced_epoch:
+                                continue
+                        else:
+                            row = {col: max(current[col], row[col])
+                                   for col in ("last_active_at", "expires_at", "updated_at")}
+                            if all(current[col] == value for col, value in row.items()):
+                                continue
                     elif table == "system_settings" and values[0] in ("admin_sessions_ver", "admin_totp_last_step"):
                         if current and int(current["value"]) >= int(row["value"]):
                             continue
@@ -828,6 +939,7 @@ class PeerSync(LeaseRPC):
                     else:
                         conn.execute(f"INSERT INTO {table} ({','.join(row)}) VALUES ({','.join('?' for _ in row)})",
                                      tuple(row.values()))
+            self.store._prune_admin_unlock_leases_locked(conn, time.time())
             for target in layout_targets:
                 conn.execute("""DELETE FROM ui_layout_prefs WHERE rowid IN (
                     SELECT rowid FROM ui_layout_prefs WHERE subject_key=? AND surface=?
@@ -902,12 +1014,16 @@ class PeerSync(LeaseRPC):
             headers["Content-Type"] = "application/json"
         response = await client.request(method, self.config.url + path, headers=headers,
                                         content=body, follow_redirects=False)
-        response.raise_for_status()
+        # Auth denials carry signed state (including newly revoked leases).
+        if path != "/__zy/peer/admin-auth-rpc" or response.status_code not in (400, 401, 409):
+            response.raise_for_status()
         node = response.headers.get("X-Egg-Peer-Node", "")
         mac = _response_mac(self.config, headers["X-Egg-Peer-Nonce"], node, response.content)
         if (not _NODE.fullmatch(node) or node == self.config.node_id
                 or not hmac.compare_digest(response.headers.get("X-Egg-Peer-Sig", ""), mac)):
             raise ValueError("Unverified peer response")
+        if path == "/__zy/peer/admin-auth-rpc" and node != json.loads(body)["target"]:
+            raise ValueError("Unexpected auth authority")
         return response
 
     def schedule_mihomo_action(self, action):
@@ -1142,7 +1258,14 @@ def register_peer_routes(router: APIRouter, get_store):
             return missing()
         try:
             endpoint_name = path.split("/")[-1]
-            if endpoint_name in ("fence-epoch", "replicate-lease", "settle-lease", "reserve-lease", "promote"):
+            if endpoint_name == "admin-auth-rpc":
+                data = await request.json()
+                if not isinstance(data, dict):
+                    return missing()
+                result = await asyncio.to_thread(peer._execute_admin_auth, data.get("op"), data.get("payload", {}),
+                                                 data.get("target"))
+                response = JSONResponse(result, status_code=result.get("status", 409))
+            elif endpoint_name in ("fence-epoch", "replicate-lease", "settle-lease", "reserve-lease", "promote"):
                 try:
                     response = JSONResponse(await peer.lease_rpc(endpoint_name, await request.json(), request.headers.get("X-Egg-Peer-Node", "")))
                 except PermissionError as exc:
@@ -1184,6 +1307,7 @@ def register_peer_routes(router: APIRouter, get_store):
     for endpoint in (
         "cluster-changed",
         "admin-changed",
+        "admin-auth-rpc",
         "mihomo-action",
         "fence-epoch",
         "replicate-lease",

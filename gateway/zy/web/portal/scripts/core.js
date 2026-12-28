@@ -34,6 +34,13 @@ const STATE = {
   appealDraft: '',
   banInfo: null,
   banRemSec: 0,
+  /* 管理终端解锁态：仅未封禁管理员由 /api/portal/me 下发，其余身份恒为 null */
+  adminTerminal: null,
+  adminTerminalCheckedAt: 0,
+  /* 管理终端代际与已落地序号：任意 /me 请求与本地锁定/解锁共用单调序号，旧响应绝不覆盖新状态 */
+  adminTerminalSeq: 0,
+  adminTerminalAppliedSeq: 0,
+  logoutBusy: false,
 };
 
 const REASON_MESSAGES = Object.assign(Object.create(null), {
@@ -247,6 +254,17 @@ function clearPortalAppealDrafts() {
   if (ba) { ba.value = ''; ba.defaultValue = ''; }
 }
 
+/* 离开门户文档前的草稿检查：打开中的报名弹窗，或非空的申诉理由 */
+function portalHasUnsavedChanges() {
+  const apply = document.getElementById('lotApplyModal');
+  if (apply && apply.classList.contains('open')) return true;
+  return ['appealReasonInput', 'banAppealInput'].some(id => {
+    const el = document.getElementById(id);
+    return Boolean(el && String(el.value || '').trim());
+  });
+}
+window.portalHasUnsavedChanges = portalHasUnsavedChanges;
+
 function switchView(view) {
   STATE.view = view;
   /* gate、banned、boot 均不保留申诉草稿，并立即收起树菜单、清空计时器与钉住标记 */
@@ -315,6 +333,8 @@ function renderGateRules(rules) {
 
 /* 清空上一账号的摇号草稿、博弈缓存、调用筛选与残留业务节点；序号类字段只增不减 */
 function clearPortalSessionData() {
+  STATE.adminTerminal = null;
+  STATE.adminTerminalCheckedAt = 0;
   STATE.lotStateEpoch++;
   STATE.lottery = null;
   STATE.selectedBucketId = '';
@@ -361,6 +381,7 @@ function clearPortalSessionData() {
 /* 会话切换统一收尾：作废在途响应、停止轮询、复位树菜单、关闭弹窗并释放滚动锁 */
 function resetPortalSession() {
   STATE.sessionSeq++;
+  STATE.adminTerminalAppliedSeq = ++STATE.adminTerminalSeq;
   /* 须早于清空身份：未送出的面板布局变更不得带入下个会话 */
   if (window.ZyLayoutPrefs) window.ZyLayoutPrefs.abortPending('portal');
   stopLotteryPoll();
@@ -492,6 +513,7 @@ window.portalSameAccount = portalSameAccount;
 async function refreshTicketPage(isLive) {
   /* 先核验身份：封禁或失效时不再请求其余接口 */
   const keyBefore = STATE.rawKey;
+  const adminReqSeq = ++STATE.adminTerminalSeq;
   const me = await portalRefreshFetch('/api/portal/me', isLive);
   if (!me) return;
   if (me.user_state === 'banned') { showBannedSession(me); return; }
@@ -502,10 +524,11 @@ async function refreshTicketPage(isLive) {
   STATE.lastUser = me.user;
   const nextSubj = window.ZyLayoutPrefs ? window.ZyLayoutPrefs.subjectKey('portal') : '';
   const identityChanged = !portalSameAccount(prevUser, prevSubj, me.user, nextSubj);
-  /* 同一账号刷新期间 Key 被重新生成或销毁时，不用旧快照覆盖新 Key */
+  /* 同一账号刷新期间 Key 被重新生成或销毁时，不用旧快照覆盖新 Key；管理终端解锁态统一受单调序号保护 */
   if (identityChanged || (!KEY_OP_BUSY && STATE.rawKey === keyBefore)) {
-    renderConnectInfo(me);
+    renderConnectInfo(me, { adminReqSeq });
   } else {
+    syncAdminTerminal(me, adminReqSeq);
     if (window.ZyLayoutPrefs && me.layout_prefs) window.ZyLayoutPrefs.applySnapshot('portal', me.layout_prefs);
     if (window.PORTAL_TREE_CTRL && typeof window.PORTAL_TREE_CTRL.syncIdentity === 'function') window.PORTAL_TREE_CTRL.syncIdentity();
   }

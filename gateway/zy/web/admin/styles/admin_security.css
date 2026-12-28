@@ -17,6 +17,8 @@
   .aas-sec .badge { font-size: 0.7rem; }
   .aas-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
   .aas-row input { flex: 1; min-width: 150px; }
+  /* 当前会话共四个操作：两两成行，窄屏不挤压文字 */
+  #tab-admin-security #adminAppearSessionCard .aas-row > .btn { flex: 1 1 40%; }
   #tab-admin-security #aasDiscordId { flex: 1 1 100%; }
   .aas-note { font-size: 0.75rem; color: var(--muted); line-height: 1.5; }
   .aas-setup { display: flex; gap: 12px; flex-wrap: wrap; align-items: flex-start; padding-top: 4px; }
@@ -40,6 +42,15 @@
   .aas-pk-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
   .aas-pk-name { font-size: 0.84rem; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .aas-pk-meta { font-size: 0.72rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+  /* 名称与 RP 归属 / 类型徽章同行，放不下时徽章整组换行；超长名称省略，超长徽章在组内截断 */
+  .aas-pk-title-row { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; min-width: 0; max-width: 100%; }
+  .aas-pk-title-row > .aas-pk-name { flex: 0 1 auto; min-width: 0; max-width: 100%; }
+  .aas-pk-badges { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px; min-width: 0; max-width: 100%; }
+  .aas-pk-main .badge {
+    display: inline-block; min-width: 0; max-width: 100%; padding: 1px 7px; font-size: 0.68rem; line-height: 1.5;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .aas-pk-row > .btn { flex-shrink: 0; }
   .su-box { display: flex; flex-direction: column; gap: 10px; }
   .su-or { display: flex; align-items: center; gap: 10px; font-size: 0.74rem; color: var(--muted); }
   .su-or::before, .su-or::after { content: ""; flex: 1; height: 1px; background: var(--border); }
@@ -47,5 +58,5 @@
   .su-msg.err { color: var(--err); }
   .su-msg.ok { color: var(--ok); }
   #modalStepUp .modal { max-width: 420px; }
-  #modalStepUp .btn { width: 100%; min-height: 44px; }
+  #modalStepUp .btn, #modalStepUp #stepUpLegacyPkBtn { width: 100%; min-height: 44px; }
 

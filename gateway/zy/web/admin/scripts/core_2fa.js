@@ -16,6 +16,22 @@ function isCsrfFailure(status, data) {
   const t = typeof data === 'string' ? data : JSON.stringify(data || {});
   return /csrf/i.test(t);
 }
+/* 闲置锁屏与高危二次验证是两回事：各传输层须先判定锁屏，再判定 step-up */
+function isAdminLockedResponse(status, data) {
+  if (status !== 401 || !data || typeof data !== 'object') return false;
+  return data.code === 'admin_locked' || data.error === 'admin_locked' || data.detail === 'admin_locked';
+}
+/* 附带 HTTP 状态与后端错误码，供调用方区分 409 last_2fa_protected 等业务拒绝 */
+function admHttpError(message, status, data) {
+  const err = new Error(message || `HTTP ${status}`);
+  const d = data && typeof data === 'object' ? data : {};
+  err.status = status;
+  err.code = [d.code, d.error, d.error && d.error.code, d.detail].find(v => typeof v === 'string' && /^\w+$/.test(v)) || '';
+  return err;
+}
+function admLockedError(data) {
+  return admHttpError((data && data.message) || '管理会话已闲置超时锁定，请重新验证', 401, { code: 'admin_locked' });
+}
 function isStepUpRequired(status, data) {
   if (status === 428) return true;
   if (status !== 403 || !data || typeof data !== 'object') return false;
@@ -28,6 +44,10 @@ async function api(url, opts = {}, _stepUpRetried = false, _csrfRetried = false)
   const r = await fetch(url, opts);
   const ct = r.headers.get('content-type') || '';
   const data = ct.includes('application/json') ? await r.json() : await r.text();
+  if (isAdminLockedResponse(r.status, data)) {
+    handleAdminLocked({ manual: false });
+    throw admLockedError(data);
+  }
   if (!_csrfRetried && isCsrfFailure(r.status, data)) {
     await initCsrf();
     return api(url, opts, _stepUpRetried, true);
@@ -38,9 +58,7 @@ async function api(url, opts = {}, _stepUpRetried = false, _csrfRetried = false)
     throw new Error('已取消高危操作二次验证');
   }
   if (!r.ok) {
-    const err = new Error((data && (data.detail || data.message || (data.error && data.error.message) || data.error)) || `HTTP ${r.status}`);
-    err.status = r.status;
-    throw err;
+    throw admHttpError(data && (data.detail || data.message || (data.error && data.error.message) || data.error), r.status, data);
   }
   return data;
 }
@@ -51,6 +69,10 @@ async function admLayoutTransport(url, init, _csrfRetried = false) {
   if (tok) headers['X-CSRF-Token'] = tok;
   const r = await fetch(url, Object.assign({}, init, { headers }));
   /* 读取副本判断失败原因，保证返回的响应体仍可由调用方解析 */
+  if (r.status === 401 && isAdminLockedResponse(r.status, await r.clone().json().catch(() => null))) {
+    handleAdminLocked({ manual: false });
+    return r;
+  }
   if (!_csrfRetried && r.status === 403 && isCsrfFailure(r.status, await r.clone().text())) {
     await initCsrf();
     return admLayoutTransport(url, init, true);
@@ -68,6 +90,148 @@ function pullAdminLayoutIfVisible() {
 }
 window.addEventListener('focus', pullAdminLayoutIfVisible);
 document.addEventListener('visibilitychange', pullAdminLayoutIfVisible);
+
+/* ---------- 管理会话：绑定态同步、闲置锁屏与真实交互续期 ---------- */
+/* 是否已绑定管理员 Discord，决定树菜单拓扑；读取到会话状态前按未绑定的应急形态展示 */
+let ADM_DISCORD_BOUND = false;
+let ADM_PORTAL_URL = '';
+/* 绑定态每次采纳后递增，用于丢弃更早发出、迟到返回的会话查询结果 */
+let _admBoundSeq = 0;
+let ADM_LOCKED = false;
+let _admLockBusy = false;
+let _admLockDeferred = false;
+const ADM_LOOPBACK_RE = /^(?:localhost|127(?:\.\d+){3}|\[?::1\]?)$/i;
+function isAdmLoopback(host) {
+  return ADM_LOOPBACK_RE.test(String(host || '').replace(/\.+$/, ''));
+}
+function admBaseHost(host) {
+  return host.replace(/\.+$/, '').replace(/^(?:admin|www)\./, '');
+}
+/* 仅允许站内绝对路径，或同源、已配置门户域、同一父域主机的 http(s) 地址；回环地址仅限同源；
+   反斜杠与控制字符会被浏览器规范化为其他地址，一并拒绝 */
+function admSafeNavUrl(raw) {
+  if (typeof raw !== 'string' || /[\\\u0000-\u001f\u007f]/.test(raw)) return '';
+  if (/^\/(?!\/)/.test(raw)) return raw;
+  if (!/^https?:\/\/[^/]/i.test(raw)) return '';
+  try {
+    const here = window.location;
+    const url = new URL(raw);
+    if (url.username || url.password) return '';
+    if (url.origin === here.origin) return raw;
+    if (isAdmLoopback(here.hostname) || isAdmLoopback(url.hostname)) return '';
+    const secure = url.protocol === 'https:';
+    if (!secure && url.protocol !== here.protocol) return '';
+    if (ADM_PORTAL_URL && new URL(ADM_PORTAL_URL, here.origin).origin === url.origin) return raw;
+    /* 管理域可使用 admin 以外的前缀，故直接上级主机同样视为门户父域 */
+    const parent = here.hostname.replace(/^[^.]+\./, '');
+    const related = admBaseHost(url.hostname) === admBaseHost(here.hostname)
+      || (parent.includes('.') && !/^[\d.]+$/.test(parent) && url.hostname === parent);
+    return secure && (!url.port || url.port === here.port) && related ? raw : '';
+  } catch {
+    return '';
+  }
+}
+function syncAdmDiscordBound(bound) {
+  _admBoundSeq++;
+  if (bound === ADM_DISCORD_BOUND) return;
+  ADM_DISCORD_BOUND = bound;
+  ADM_TREE_CTRL.render();
+}
+const ADM_LOCK_CLEAR_INPUTS = 'input[type="password"], #aasTotpCode, #stepUpCode, .modal-bg textarea, .modal-bg input:not([type="checkbox"]):not([type="radio"])';
+/* 锁屏收敛只执行一次；清场任一步出错都不得阻断跳转 */
+function handleAdminLocked({ manual = false, redirectUrl = '' } = {}) {
+  if (ADM_LOCKED) return;
+  /* 主动锁定的请求在途时，其他接口可能先收到 401；留给 lockAdminSession 按其结果收敛 */
+  if (_admLockBusy && !manual) { _admLockDeferred = true; return; }
+  ADM_LOCKED = true;
+  [
+    stopFlPoll,
+    stopMonitorPoll,
+    () => { if (window.ZyLayoutPrefs) window.ZyLayoutPrefs.abortPending('admin'); },
+    () => {
+      admClearDrafts(ADM_SENSITIVE_DRAFT_IDS);
+      document.querySelectorAll(ADM_LOCK_CLEAR_INPUTS).forEach(el => { el.value = ''; });
+      ADMIN_TOTP_SECRET = '';
+      ['aasTotpSecret', 'aasTotpQr'].forEach(id => { const el = document.getElementById(id); if (el) el.textContent = ''; });
+      const uri = document.getElementById('aasTotpUri');
+      if (uri) uri.href = '#';
+    },
+    cancelStepUp,
+    () => { if (typeof admReasonDone === 'function') admReasonDone(false); },
+    () => document.querySelectorAll('.modal-bg.open').forEach(bg => closeModal(bg.id)),
+  ].forEach(step => { try { step(); } catch (e) { console.error(e); } });
+  STEPUP_UNTIL = 0;
+  const safeRedirect = manual && ADM_DISCORD_BOUND === true ? admSafeNavUrl(redirectUrl) : '';
+  window.location.replace(safeRedirect || '/login?locked=1');
+}
+async function lockAdminSession(btn) {
+  if (ADM_LOCKED || _admLockBusy) return;
+  _admLockBusy = true;
+  if (btn) btn.disabled = true;
+  try {
+    const j = await zyRawPost('/__zy/admin/auth/lock', {});
+    handleAdminLocked({ manual: true, redirectUrl: admSafeNavUrl(j.portal_url) || ADM_PORTAL_URL });
+  } catch (e) {
+    /* 会话已先行超时锁定：错误提示让位于锁屏跳转 */
+    if (!_admLockDeferred) toast((e && e.message) || '锁定失败，请重试');
+  } finally {
+    _admLockBusy = false;
+    if (btn) btn.disabled = false;
+    if (_admLockDeferred) handleAdminLocked({ manual: false });
+  }
+}
+/* 仅真实用户交互可续期 30 分钟闲置锁屏；轮询与窗口焦点事件绝不能走到这里 */
+const ADM_TOUCH_GAP_MS = 60000;
+let _admTouchAt = 0;
+function touchAdminSession(e) {
+  if (!e.isTrusted || ADM_LOCKED || _admLockBusy) return;
+  const now = Date.now();
+  if (Math.abs(now - _admTouchAt) < ADM_TOUCH_GAP_MS) return;
+  _admTouchAt = now;
+  /* 锁屏由 zyRawPost 统一收敛，其余失败静默，等待下一次交互 */
+  zyRawPost('/__zy/admin/auth/touch', {}).catch(() => {});
+}
+['pointerdown', 'keydown', 'submit'].forEach(type => document.addEventListener(type, touchAdminSession, { capture: true, passive: true }));
+/* 只读核验会话，不续期；切回窗口时多个事件接连触发，由单飞与短节流合并，force 跳过节流 */
+const ADM_SESSION_GAP_MS = 1000;
+let _admSessionAt = 0;
+let _admSessionFlight = null;
+function checkAdminSession(force) {
+  if (_admSessionFlight) return _admSessionFlight;
+  if (ADM_LOCKED) return Promise.resolve();
+  const now = Date.now();
+  if (!force && Math.abs(now - _admSessionAt) < ADM_SESSION_GAP_MS) return Promise.resolve();
+  _admSessionAt = now;
+  _admSessionFlight = readAdminSession().catch(() => {}).finally(() => { _admSessionFlight = null; });
+  return _admSessionFlight;
+}
+async function readAdminSession() {
+  const seq = _admBoundSeq;
+  const r = await fetch('/__zy/admin/auth/session', { credentials: 'same-origin', cache: 'no-store' });
+  const data = await r.json();
+  if (isAdminLockedResponse(r.status, data)) { handleAdminLocked({ manual: false }); return; }
+  if (!r.ok || !data || typeof data !== 'object') return;
+  if (typeof data.portal_url === 'string') ADM_PORTAL_URL = admSafeNavUrl(data.portal_url);
+  if (typeof data.discord_bound === 'boolean' && seq === _admBoundSeq) syncAdmDiscordBound(data.discord_bound);
+}
+function checkAdminSessionIfVisible() {
+  if (!document.hidden) checkAdminSession(false);
+}
+window.addEventListener('focus', checkAdminSessionIfVisible);
+document.addEventListener('visibilitychange', checkAdminSessionIfVisible);
+/* 从往返缓存恢复的页面可能早已锁定，须立即核验 */
+window.addEventListener('pageshow', e => checkAdminSession(e.persisted));
+/* 安全页与二次验证弹窗的按钮统一走事件委托 */
+document.addEventListener('click', e => {
+  const btn = e.target && e.target.closest
+    ? e.target.closest('[data-pk-register], [data-stepup-pk-scope], [data-adm-action="lock"], [data-pk-delete]')
+    : null;
+  if (!btn) return;
+  if (btn.dataset.pkRegister) registerAdminPasskey(btn.dataset.pkRegister, btn);
+  else if (btn.dataset.stepupPkScope) stepUpPasskey(btn.dataset.stepupPkScope, btn);
+  else if (btn.dataset.admAction === 'lock') lockAdminSession(btn);
+  else if (btn.dataset.pkDelete) deleteAdminPasskey(btn.dataset.pkDelete);
+});
 function toast(msg) {
   const el = document.getElementById('toast');
   const clean = typeof admScrubText === 'function' ? admScrubText(msg) : String(msg ?? '').replace(/(^|[^\d])\d{15,22}(?!\d)/g, '$1***');
@@ -428,56 +592,75 @@ const ADM_TAB_ICONS = {
 function admNavIcon(tab) {
   return ADM_TAB_ICONS[tab] || '<circle cx="12" cy="12" r="8"/>';
 }
-/* 可插拔 N 级树：children 继续下钻，tab 为页面叶节点，action 为终端动作，enabled: false 的节点不渲染 */
-const ADM_TREE_SCHEMA = [
-  {
-    id: 'term-user', label: '用户', kind: 'terminal', action: 'portal-bridge',
-    icon: '<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
-  },
-  {
-    id: 'term-contrib', label: '贡献', kind: 'terminal', enabled: false,
-    icon: '<path d="M12 20s-8-4.8-8-10.4A4.4 4.4 0 0 1 12 7a4.4 4.4 0 0 1 8 2.6C20 15.2 12 20 12 20z"/>',
-  },
-  {
-    id: 'term-admin', label: '管理', kind: 'terminal',
-    icon: '<path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="3"/><circle cx="8" cy="17" r="3"/>',
-    children: [
-      {
-        id: 'grp-core', label: '核心', icon: '<path d="m12 3 9 5-9 5-9-5z"/><path d="m3 13 9 5 9-5"/>',
-        children: [
-          { id: 'leaf-accounts', label: '号池', tab: 'accounts' },
-          { id: 'leaf-keys', label: '用户', tab: 'keys' },
-          { id: 'leaf-quotas', label: '配额', tab: 'quotas' },
-        ],
-      },
-      {
-        id: 'grp-net', label: '网络',
-        icon: '<circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="19" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="M12 7.5V13M12 13l-5.4 3.9M12 13l5.4 3.9"/>',
-        children: [
-          { id: 'leaf-mihomo', label: 'FLC', tab: 'mihomo' },
-          { id: 'leaf-monitor', label: 'VPS', tab: 'monitor' },
-        ],
-      },
-      {
-        id: 'grp-record', label: '记录', icon: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/>',
-        children: [
-          { id: 'leaf-logs', label: '日志', tab: 'logs' },
-          { id: 'leaf-audit', label: '审计', tab: 'audit' },
-        ],
-      },
-      {
-        id: 'grp-site', label: '站点', icon: '<path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M10 21v-6h4v6"/>',
-        children: [{ id: 'leaf-settings', label: '站点', tab: 'settings' }],
-      },
-      {
-        id: 'grp-center', label: '中心', icon: '<rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="11" r="2"/><path d="M6 16a3 3 0 0 1 6 0M15 10h3M15 14h3"/>',
-        // 『中心』全局唯一，仅挂载在已解锁的最高权限终端下
-        enabled: window.resolveZyCenterOwner(['user', 'admin']) === 'admin',
-        children: [{ id: 'leaf-admin-security', label: '个人', tab: 'admin-security' }],
-      },
-    ],
-  },
-];
+/* 可插拔 N 级树：children 继续下钻，tab 为页面叶节点，action 为跨文档动作，enabled: false 的节点不渲染。
+   分组与图标须与门户 buildPortalTreeNodes 保持同构；未绑定管理员 Discord 时无法桥接门户，只保留管理终端与『安全』 */
+function buildAdminTreeNodes() {
+  return [
+    {
+      id: 'term-user', label: '用户', kind: 'terminal', enabled: ADM_DISCORD_BOUND,
+      icon: '<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
+      children: [
+        {
+          id: 'grp-hall', label: '大厅', icon: '<path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M10 21v-6h4v6"/>',
+          children: [
+            { id: 'leaf-lottery', label: '休栖', action: 'portal-page', targetPage: 'lottery', icon: '<path d="M4 11h16v3a6 6 0 0 1-6 6h-4a6 6 0 0 1-6-6z"/><path d="M2 11h20M9 7c0-1 1-1 1-2M14 7c0-1 1-1 1-2"/>' },
+            { id: 'leaf-arena', label: '博弈', action: 'portal-page', targetPage: 'arena', icon: '<path d="M3 12h4l3-7 4 14 3-7h4"/>' },
+          ],
+        },
+      ],
+    },
+    {
+      id: 'term-contrib', label: '贡献', kind: 'terminal', enabled: false,
+      icon: '<path d="M12 20s-8-4.8-8-10.4A4.4 4.4 0 0 1 12 7a4.4 4.4 0 0 1 8 2.6C20 15.2 12 20 12 20z"/>',
+    },
+    {
+      id: 'term-admin', label: '管理', kind: 'terminal',
+      icon: '<path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="3"/><circle cx="8" cy="17" r="3"/>',
+      children: [
+        {
+          id: 'grp-core', label: '核心', icon: '<path d="m12 3 9 5-9 5-9-5z"/><path d="m3 13 9 5 9-5"/>',
+          children: [
+            { id: 'leaf-accounts', label: '号池', tab: 'accounts' },
+            { id: 'leaf-keys', label: '用户', tab: 'keys' },
+            { id: 'leaf-quotas', label: '配额', tab: 'quotas' },
+          ],
+        },
+        {
+          id: 'grp-net', label: '网络',
+          icon: '<circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="19" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="M12 7.5V13M12 13l-5.4 3.9M12 13l5.4 3.9"/>',
+          children: [
+            { id: 'leaf-mihomo', label: 'FLC', tab: 'mihomo' },
+            { id: 'leaf-monitor', label: 'VPS', tab: 'monitor' },
+          ],
+        },
+        {
+          id: 'grp-record', label: '记录', icon: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/>',
+          children: [
+            { id: 'leaf-logs', label: '日志', tab: 'logs' },
+            { id: 'leaf-audit', label: '审计', tab: 'audit' },
+          ],
+        },
+        {
+          id: 'grp-site', label: '站点', icon: '<path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M10 21v-6h4v6"/>',
+          children: [{ id: 'leaf-settings', label: '站点', tab: 'settings' }],
+        },
+        {
+          id: 'grp-center', label: '中心', icon: '<rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="11" r="2"/><path d="M6 16a3 3 0 0 1 6 0M15 10h3M15 14h3"/>',
+          // 『中心』全局唯一，仅挂载在已解锁的最高权限终端下
+          enabled: ADM_DISCORD_BOUND
+            ? window.resolveZyCenterOwner(['user', 'admin']) === 'admin'
+            : window.resolveZyCenterOwner(['admin']) === 'admin',
+          children: [
+            { id: 'leaf-ticket', label: '凭证', action: 'portal-page', targetPage: 'ticket', enabled: ADM_DISCORD_BOUND, icon: '<path d="M3 8a2 2 0 0 0 2-2h14a2 2 0 0 0 2 2v2a2 2 0 0 0 0 4v2a2 2 0 0 0-2 2H5a2 2 0 0 0-2-2v-2a2 2 0 0 0 0-4z"/><path d="M13 6v12"/>' },
+            { id: 'leaf-records', label: '调用', action: 'portal-page', targetPage: 'records', enabled: ADM_DISCORD_BOUND, icon: '<path d="M9 6h12M9 12h12M9 18h12M4 6h.01M4 12h.01M4 18h.01"/>' },
+            { id: 'leaf-profile', label: '个人', action: 'portal-page', targetPage: 'profile', enabled: ADM_DISCORD_BOUND, icon: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="10" r="3"/><path d="M6.5 19a6 6 0 0 1 11 0"/>' },
+            { id: 'leaf-admin-security', label: '安全', tab: 'admin-security' },
+          ],
+        },
+      ],
+    },
+  ];
+}
 const ADM_TREE_ICONS = {
   ops: '<path d="M4 6h16M4 12h16M4 18h16"/>',
   refresh: '<path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/>',
@@ -500,12 +683,50 @@ function admHasUnsavedChanges() {
 }
 /* 桥接票据为一次性短时凭证：请求进行中忽略重复触发 */
 let ADM_PORTAL_BRIDGING = false;
+function setPortalBridging(btn, on) {
+  ADM_PORTAL_BRIDGING = on;
+  if (!btn) return;
+  btn.classList.toggle('is-busy', on);
+  if (on) btn.setAttribute('aria-busy', 'true');
+  else btn.removeAttribute('aria-busy');
+}
+async function fetchPortalBridgeUrl(opts) {
+  const r = await api('/__zy/admin/portal-bridge', Object.assign({ method: 'POST' }, opts));
+  const bridgeUrl = admSafeNavUrl(r && r.bridge_url);
+  if (!bridgeUrl) throw new Error('打开门户失败');
+  return bridgeUrl;
+}
+function portalBridgeFailed(e) {
+  if (e && (e.status === 400 || /绑定/.test(e.message || ''))) {
+    toast(e.message || '请先在「安全」页面绑定管理员 Discord 账号');
+    showTab('admin-security');
+    checkAdminSession(true);
+  } else {
+    toast((e && e.message) || '打开门户失败');
+  }
+}
+/* 树菜单中的门户叶节点：本标签页直达目标页 */
+async function navigateAdminToPortalPage(targetPage, btn) {
+  if (ADM_PORTAL_BRIDGING) return;
+  if (admHasUnsavedChanges() && !confirm('当前页面有未保存的配置修改，确认继续前往小锅饭门户吗？')) return;
+  setPortalBridging(btn, true);
+  try {
+    const bridgeUrl = await fetchPortalBridgeUrl({
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ target_page: targetPage })
+    });
+    window.location.assign(bridgeUrl);
+  } catch (e) {
+    portalBridgeFailed(e);
+  } finally {
+    setPortalBridging(btn, false);
+  }
+}
 window.openPortalBridge = async function openPortalBridge(btn) {
   if (ADM_PORTAL_BRIDGING) return;
   if (admHasUnsavedChanges()) {
     if (!confirm('当前页面有未保存的配置修改，确认继续打开小锅饭门户吗？')) return;
   }
-  ADM_PORTAL_BRIDGING = true;
+  setPortalBridging(btn, true);
   // 新标签页须在点击的同步调用栈内预开，等票据返回后再开会被浏览器拦截
   let win = null;
   if (window.innerWidth > 820) {
@@ -514,45 +735,28 @@ window.openPortalBridge = async function openPortalBridge(btn) {
       if (win) win.opener = null;
     } catch {}
   }
-  if (btn) {
-    btn.classList.add('is-busy');
-    btn.setAttribute('aria-busy', 'true');
-  }
   try {
-    const r = await api('/__zy/admin/portal-bridge', { method: 'POST' });
-    const bridgeUrl = String((r && r.bridge_url) || '');
-    if (!bridgeUrl || /[\\\u0000-\u001f]/.test(bridgeUrl) || !/^(\/(?!\/)|https?:\/\/)/.test(bridgeUrl)) {
-      throw new Error('打开门户失败');
-    }
+    const bridgeUrl = await fetchPortalBridgeUrl();
     if (win && !win.closed) win.location.replace(bridgeUrl);
     else window.location.href = bridgeUrl;
   } catch (e) {
     if (win && !win.closed) try { win.close(); } catch {}
-    if (e && (e.status === 400 || /绑定/.test(e.message || ''))) {
-      toast(e.message || '请先在「个人」页面绑定管理员 Discord 账号');
-      showTab('admin-security');
-    } else {
-      toast((e && e.message) || '打开门户失败');
-    }
+    portalBridgeFailed(e);
   } finally {
-    ADM_PORTAL_BRIDGING = false;
-    if (btn) {
-      btn.classList.remove('is-busy');
-      btn.removeAttribute('aria-busy');
-    }
+    setPortalBridging(btn, false);
   }
 };
 const ADM_TREE_CTRL = window.createZyTreeMenu({
   menu: 'admTreeMenu',
   stack: 'admTreeStack',
   base: 'admTreeBaseBtn',
-  nodes: ADM_TREE_SCHEMA,
+  nodes: buildAdminTreeNodes,
   surface: 'admin',
   surfaceBreakpoint: 820,
   pinScope: () => 'admin:global',
   getActiveTab: () => ADM_ACTIVE_TAB,
   onSelect: n => admMobGo(n.tab),
-  onAction: (n, btn) => n.action === 'portal-bridge' ? openPortalBridge(btn) : null,
+  onAction: (n, btn) => n.action === 'portal-page' ? navigateAdminToPortalPage(n.targetPage, btn) : null,
   onRefresh: () => admGlobalRefresh(),
   onSave: () => admGlobalSave(),
   canSave: () => typeof (ADM_GLOBAL_ACTIONS[ADM_ACTIVE_TAB] || {}).save === 'function',
@@ -692,11 +896,15 @@ async function zyRawPost(url, body, _csrfRetried = false) {
   if (tok) headers['X-CSRF-Token'] = tok;
   const r = await fetch(url, { method: 'POST', headers, credentials: 'same-origin', body: JSON.stringify(body || {}) });
   const j = await r.json().catch(() => ({}));
+  if (isAdminLockedResponse(r.status, j)) {
+    handleAdminLocked({ manual: false });
+    throw admLockedError(j);
+  }
   if (!_csrfRetried && isCsrfFailure(r.status, j)) {
     await initCsrf();
     return zyRawPost(url, body, true);
   }
-  if (!r.ok || j.success === false) throw new Error(j.message || j.detail || (j.error && (j.error.message || j.error)) || `HTTP ${r.status}`);
+  if (!r.ok || j.success === false) throw admHttpError(j.message || j.detail || (j.error && (j.error.message || j.error)), r.status, j);
   return j;
 }
 function zyTs(ts) {
@@ -720,6 +928,7 @@ function setStepUpMsg(text, cls) {
   if (el) { el.textContent = text || ''; el.className = 'su-msg' + (cls ? ' ' + cls : ''); }
 }
 function ensureStepUp(methods, force) {
+  if (ADM_LOCKED) return Promise.resolve(false);
   if (!force && stepUpActive()) return Promise.resolve(true);
   if (_stepUpPending) return _stepUpPending.promise;
   const list = (Array.isArray(methods) && methods.length) ? methods : ['totp', 'passkey'];
@@ -727,9 +936,13 @@ function ensureStepUp(methods, force) {
   const hasPk = list.includes('passkey') && Boolean(window.PublicKeyCredential);
   document.getElementById('stepUpTotpBox').classList.toggle('hidden', !hasTotp);
   document.getElementById('stepUpPkBtn').classList.toggle('hidden', !hasPk);
+  /* 仅当同时存在父域与旧管理域密钥时展示旧管理域回退入口 */
+  const showLegacy = Boolean(hasPk && ADMIN_AUTH && ADMIN_AUTH.has_parent_passkey && ADMIN_AUTH.has_legacy_passkey);
+  document.getElementById('stepUpLegacyPkBtn').classList.toggle('hidden', !showLegacy);
   document.getElementById('stepUpOr').classList.toggle('hidden', !(hasTotp && hasPk));
   document.getElementById('stepUpCode').value = '';
-  ['stepUpTotpBtn', 'stepUpPkBtn'].forEach(id => { const b = document.getElementById(id); if (b) b.disabled = false; });
+  document.getElementById('stepUpTotpBtn').disabled = false;
+  setStepUpPkDisabled(false);
   setStepUpMsg(hasTotp || hasPk ? '' : '当前浏览器不支持可用的验证方式', hasTotp || hasPk ? '' : 'err');
   let resolveFn;
   const promise = new Promise(res => { resolveFn = res; });
@@ -775,24 +988,33 @@ async function submitStepUpTotp() {
     if (_stepUpPending === pending) btn.disabled = false;
   }
 }
-async function stepUpPasskey() {
+/* 两个 Passkey 入口共用同一次验证流程，须同时禁用与恢复 */
+function setStepUpPkDisabled(off) {
+  ['stepUpPkBtn', 'stepUpLegacyPkBtn'].forEach(id => { const b = document.getElementById(id); if (b) b.disabled = off; });
+}
+async function stepUpPasskey(rpScope, btnEl) {
   const pending = _stepUpPending;
   if (!pending) return;
   if (!window.PublicKeyCredential || !navigator.credentials) { setStepUpMsg('当前浏览器不支持 Passkey', 'err'); return; }
   if (_stepUpPkOwner === pending) return;
   _stepUpPkOwner = pending;
-  const btn = document.getElementById('stepUpPkBtn');
-  btn.disabled = true;
-  setStepUpMsg('请在设备上完成刷脸 / 指纹验证...');
+  setStepUpPkDisabled(true);
+  if (btnEl) btnEl.setAttribute('aria-busy', 'true');
+  setStepUpMsg('请在设备上完成指纹或硬件密钥验证...');
   try {
-    const o = zyPkOptions(await zyRawPost('/__zy/admin/auth/stepup/passkey/options', {}));
+    const optBody = rpScope === 'admin_host' ? { rp_scope: 'admin_host' } : {};
+    const res = await zyRawPost('/__zy/admin/auth/stepup/passkey/options', optBody);
     if (_stepUpPending !== pending) return;
+    if (res.has_legacy_fallback === true) document.getElementById('stepUpLegacyPkBtn').classList.remove('hidden');
+    const o = zyPkOptions(res);
     const publicKey = Object.assign({}, o, { challenge: zyB64uToBuf(o.challenge) });
     if (Array.isArray(o.allowCredentials)) publicKey.allowCredentials = o.allowCredentials.map(c => Object.assign({}, c, { id: zyB64uToBuf(c.id) }));
     const cred = await navigator.credentials.get({ publicKey });
     if (_stepUpPending !== pending) return;
     if (!cred) throw new Error('未获取到 Passkey 凭据');
-    const j = await zyRawPost('/__zy/admin/auth/stepup/passkey/verify', { credential: zyAssertionJson(cred) });
+    const payload = { credential: zyAssertionJson(cred) };
+    if (res.challenge_ticket) payload.challenge_ticket = res.challenge_ticket;
+    const j = await zyRawPost('/__zy/admin/auth/stepup/passkey/verify', payload);
     if (_stepUpPending !== pending) return;
     setStepUpMsg('验证通过', 'ok');
     finishStepUp(true, j.stepup_valid_until || j.valid_until, pending);
@@ -800,8 +1022,11 @@ async function stepUpPasskey() {
     if (_stepUpPending !== pending) return;
     setStepUpMsg(e && e.name === 'NotAllowedError' ? '已取消 Passkey 验证或操作超时' : (e.message || 'Passkey 验证失败'), 'err');
   } finally {
-    if (_stepUpPkOwner === pending) _stepUpPkOwner = null;
-    if (_stepUpPending === pending) btn.disabled = false;
+    if (_stepUpPkOwner === pending) {
+      _stepUpPkOwner = null;
+      if (btnEl) btnEl.removeAttribute('aria-busy');
+    }
+    if (_stepUpPending === pending) setStepUpPkDisabled(false);
   }
 }
 document.addEventListener('input', e => {
@@ -839,8 +1064,34 @@ async function loadAdminAuthConfig() {
   }
   renderAdminAuth(ADMIN_AUTH);
 }
+/* 共享父域密钥可通用于门户提权与后台登录；归属为空或仅限管理域的旧密钥只能在后台使用 */
+function isParentScopePasskey(pk, cfg) {
+  const norm = v => String(v || '').trim().toLowerCase().replace(/:\d+$/, '');
+  const rp = norm(pk.rp_id);
+  if (!rp) return false;
+  const parent = norm(cfg.parent_rp_id);
+  if (parent) return rp === parent;
+  /* 未下发父域时按管理域推断；本地回环只有单一主机，视为通用 */
+  const host = norm(cfg.admin_host);
+  return host.endsWith('.' + rp) || (rp === host && /^(localhost|127\.0\.0\.1)$/.test(rp));
+}
+const PK_ATTACHMENT_LABELS = { platform: '本机指纹', 'cross-platform': '硬件密钥' };
+function pkBadgesHtml(pk, cfg) {
+  const kind = PK_ATTACHMENT_LABELS[pk.attachment];
+  const legacy = '旧管理域专属' + (pk.rp_id ? ` · ${pk.rp_id}` : '');
+  return (kind ? `<span class="badge b-dim">${kind}</span>` : '')
+    + (isParentScopePasskey(pk, cfg)
+      ? `<span class="badge b-ok" title="${escAttr(pk.rp_id)}">父域通用</span>`
+      : `<span class="badge b-warn" title="${escAttr(legacy)}">${escAttr(legacy)}</span>`);
+}
+let _admBoundCfg = null;
 function renderAdminAuth(cfg) {
   cfg = cfg || {};
+  /* 二次验证后会用旧配置就地重绘，同一份配置只采纳一次绑定态；读取失败的空配置不含该字段，保持现状 */
+  if (cfg !== _admBoundCfg && 'admin_discord_id' in cfg) {
+    _admBoundCfg = cfg;
+    syncAdmDiscordBound(Boolean(cfg.admin_discord_id));
+  }
   noteStepUpUntil(cfg.stepup_valid_until);
   const badges = [];
   const twoFa = Boolean(cfg.two_fa_active || cfg.totp_enabled || (cfg.passkeys || []).length);
@@ -886,11 +1137,14 @@ function renderAdminAuth(cfg) {
   if (list) {
     list.innerHTML = pks.length ? pks.map(pk => `<div class="aas-pk-row">
         <div class="aas-pk-main">
-          <span class="aas-pk-name" title="${escAttr(pk.name || pk.id)}">${escAttr(pk.name || '未命名 Passkey')}</span>
+          <div class="aas-pk-title-row">
+            <span class="aas-pk-name" title="${escAttr(pk.name || pk.id)}">${escAttr(pk.name || '未命名 Passkey')}</span>
+            <span class="aas-pk-badges">${pkBadgesHtml(pk, cfg)}</span>
+          </div>
           <span class="aas-pk-meta">添加于 ${zyTs(pk.created_at)} · 最近使用 ${zyTs(pk.last_used_at)}</span>
         </div>
-        <button class="btn btn-red btn-sm" type="button" data-cid="${escAttr(pk.id)}" onclick="deleteAdminPasskey(this.dataset.cid)">删除</button>
-      </div>`).join('') : '<div class="aas-note">暂无已注册的 Passkey，添加后可在登录页刷脸 / 指纹一键进入。</div>';
+        <button class="btn btn-red btn-sm" type="button" data-pk-delete="${escAttr(pk.id)}">删除</button>
+      </div>`).join('') : '<div class="aas-note">暂无已注册的 Passkey，添加后可在登录页使用指纹或硬件密钥一键进入。</div>';
   }
   const nameIn = document.getElementById('aasPkName');
   if (nameIn && !nameIn.value) nameIn.value = guessDeviceName();
@@ -1021,6 +1275,12 @@ async function enableAdminTotp() {
   } catch (e) { toast(e.message); }
   finally { btn.disabled = false; }
 }
+/* 移除验证方式失败的统一提示：后端拒绝移除最后一种二步验证时给出可读原因 */
+function toastRemove2faError(e) {
+  if (e.status !== 409 && e.code !== 'last_2fa_protected') { toast(e.message); return; }
+  if (/^(HTTP 409|last_2fa_protected)$/.test(e.message)) e.message = '';
+  toast(e.message || '不可移除最后一种二步验证方式，请先添加备用验证方式后再移除。');
+}
 async function disableAdminTotp() {
   if (!confirm('确认停用 TOTP 动态验证码？')) return;
   try {
@@ -1029,7 +1289,7 @@ async function disableAdminTotp() {
     });
     toast('TOTP 已停用');
     loadAdminAuthConfig();
-  } catch (e) { toast(e.message); }
+  } catch (e) { toastRemove2faError(e); }
 }
 
 function zyPkCreate(o) {
@@ -1039,17 +1299,13 @@ function zyPkCreate(o) {
   if (Array.isArray(o.excludeCredentials)) publicKey.excludeCredentials = o.excludeCredentials.map(c => Object.assign({}, c, { id: zyB64uToBuf(c.id) }));
   return navigator.credentials.create({ publicKey });
 }
-function zyPkNeedsCompat(e) {
-  const name = e && e.name;
-  return name === 'UnknownError' || name === 'NotSupportedError' || /credential manager/i.test(String((e && e.message) || ''));
-}
 function zyPkErrZh(e) {
   const name = (e && e.name) || '';
   const msg = String((e && e.message) || '');
   if (name === 'NotAllowedError') return '已取消 Passkey 操作或等待超时，请重试';
   if (name === 'InvalidStateError') return '本设备已注册过 Passkey，无需重复添加';
   if (name === 'NotSupportedError' || name === 'UnknownError' || /credential manager/i.test(msg)) {
-    return '当前设备系统凭据管理器不支持本机指纹，可尝试点击「硬件密钥 / 扫码」、更换浏览器，或使用动态验证码';
+    return '当前设备系统凭据管理器不支持本机指纹，可尝试点击「硬件密钥」、更换浏览器，或使用动态验证码';
   }
   if (name === 'SecurityError') return '当前连接不满足 Passkey 安全要求（需 HTTPS 且域名与后台一致）';
   if (name === 'AbortError') return 'Passkey 操作已中断，请重试';
@@ -1061,36 +1317,28 @@ async function registerAdminPasskey(attachment = 'platform', btnEl = null) {
   const name = String(document.getElementById('aasPkName').value || '').trim() || guessDeviceName();
   const btn = btnEl || document.getElementById('aasPkAddBtn');
   btn.disabled = true;
-  const fetchRegOptions = att => api('/__zy/admin/auth/passkey/register/options', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, attachment: att })
-  }).then(zyPkOptions);
   try {
-    let cred;
-    try {
-      cred = await zyPkCreate(await fetchRegOptions(attachment));
-    } catch (e1) {
-      if (attachment === 'platform' && zyPkNeedsCompat(e1)) {
-        toast('本机凭据管理器不兼容，正在以兼容模式重试...');
-        cred = await zyPkCreate(await fetchRegOptions('platform_compat'));
-      } else {
-        throw e1;
-      }
-    }
+    const rawOpt = await api('/__zy/admin/auth/passkey/register/options', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, attachment })
+    });
+    const cred = await zyPkCreate(zyPkOptions(rawOpt));
     if (!cred) throw new Error('未创建 Passkey 凭据');
     const transports = (cred.response && typeof cred.response.getTransports === 'function') ? cred.response.getTransports() : [];
+    const payload = {
+      name,
+      credential: {
+        id: cred.id, rawId: zyBufToB64u(cred.rawId), type: cred.type,
+        response: {
+          attestationObject: zyBufToB64u(cred.response.attestationObject),
+          clientDataJSON: zyBufToB64u(cred.response.clientDataJSON),
+          transports,
+        },
+      },
+    };
+    if (rawOpt && rawOpt.challenge_ticket) payload.challenge_ticket = rawOpt.challenge_ticket;
     await api('/__zy/admin/auth/passkey/register/verify', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        name,
-        credential: {
-          id: cred.id, rawId: zyBufToB64u(cred.rawId), type: cred.type,
-          response: {
-            attestationObject: zyBufToB64u(cred.response.attestationObject),
-            clientDataJSON: zyBufToB64u(cred.response.clientDataJSON),
-            transports,
-          },
-        },
-      })
+      body: JSON.stringify(payload)
     });
     toast(`已添加 Passkey：${name}`);
     loadAdminAuthConfig();
@@ -1104,7 +1352,7 @@ async function deleteAdminPasskey(credId) {
     await api(`/__zy/admin/auth/passkey/${encodeURIComponent(credId)}`, { method: 'DELETE' });
     toast('Passkey 已删除');
     loadAdminAuthConfig();
-  } catch (e) { toast(e.message); }
+  } catch (e) { toastRemove2faError(e); }
 }
 async function revokeAdminSessions() {
   if (!confirm('确认注销所有已信任的手机和电脑？这些设备下次登录需重新完成二步验证。')) return;

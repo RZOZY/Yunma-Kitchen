@@ -1,11 +1,29 @@
+/* 服务端确认登出后才清理本地会话；失败时保留现场，不伪造已远程撤权的假象 */
 async function logoutPortal() {
-  if (window.ZyLayoutPrefs) window.ZyLayoutPrefs.abortPending('portal');
-  resetPortalSession();
+  if (STATE.logoutBusy) return;
+  STATE.logoutBusy = true;
   try {
-    await fetch('/auth/discord/logout', { method: 'POST', headers: { 'Accept': 'application/json' } });
-  } catch {}
-  showToast('已退出登录');
-  await loadPortal();
+    let done = false;
+    try {
+      const r = await fetch('/auth/discord/logout', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Accept': 'application/json' },
+      });
+      const j = await r.json().catch(() => null);
+      done = r.ok && Boolean(j) && (j.ok === true || j.success === true);
+    } catch {}
+    if (!done) {
+      showToast('退出登录失败，请重试');
+      return;
+    }
+    if (window.ZyLayoutPrefs) window.ZyLayoutPrefs.abortPending('portal');
+    resetPortalSession();
+    showToast('已退出登录');
+    await loadPortal();
+  } finally {
+    STATE.logoutBusy = false;
+  }
 }
 
 function syncCountdownText() {
@@ -186,6 +204,7 @@ function showBannedSession(meRes) {
   if (window.ZyLayoutPrefs) window.ZyLayoutPrefs.abortPending('portal');
   resetPortalSession();
   clearPortalAppealDrafts();
+  STATE.adminTerminal = null;
   STATE.lastUser = meRes.user;
   if (typeof window.syncZyPanelDeck === 'function') window.syncZyPanelDeck({ surface: 'portal', closeMenus: true, clearTemp: true });
   STATE.rawKey = '';
@@ -198,9 +217,27 @@ function showBannedSession(meRes) {
   switchView('banned');
 }
 
-function renderConnectInfo(meRes) {
+/* 管理终端状态只认服务端下发；单调序号确保旧 /me 响应绝不覆盖更新的核验或锁定/解锁结果 */
+function syncAdminTerminal(meRes, reqSeq) {
+  if (typeof reqSeq === 'number' && reqSeq < STATE.adminTerminalAppliedSeq) return;
+  STATE.adminTerminalAppliedSeq = typeof reqSeq === 'number' ? reqSeq : ++STATE.adminTerminalSeq;
+  const wasUnlocked = portalAdminUnlocked();
+  STATE.adminTerminal = meRes.user && meRes.user.is_admin === true && !meRes.user.is_banned
+    && meRes.admin_terminal && typeof meRes.admin_terminal === 'object'
+    ? meRes.admin_terminal : null;
+  STATE.adminTerminalCheckedAt = Date.now();
+  if (!STATE.adminTerminal) closePortalAdminUnlock();
+  syncPortalAdminLockBtn();
+  if (STATE.view !== 'portal' || !window.PORTAL_TREE_CTRL) return;
+  /* 解锁态翻转时『中心』归属改变，菜单须回到当前页所在层级；否则就地重绘，保留浏览位置 */
+  if (portalAdminUnlocked() !== wasUnlocked) window.PORTAL_TREE_CTRL.syncActive();
+  else window.PORTAL_TREE_CTRL.render();
+}
+
+function renderConnectInfo(meRes, opts) {
   // Populate authenticated user, key, activation, and personal quota.
   STATE.lastUser = meRes.user;
+  syncAdminTerminal(meRes, opts ? opts.adminReqSeq : undefined);
   /* 仅正常登录会走到这里；旧节点不下发 layout_prefs 时保留本地布局 */
   if (window.ZyLayoutPrefs && meRes.layout_prefs) window.ZyLayoutPrefs.applySnapshot('portal', meRes.layout_prefs);
   STATE.lastQuota = meRes.quota || {};
@@ -247,6 +284,7 @@ async function loadPortal(preferredPage) {
   const loginOk = urlParams.get('login') === 'success';
 
   // 1) Strict Gate Handshake: only call /api/portal/me first.
+  const adminReqSeq = ++STATE.adminTerminalSeq;
   let meStatus = 0;
   let meRes = {};
   try {
@@ -295,7 +333,7 @@ async function loadPortal(preferredPage) {
     if (loginOk) showToast('欢迎回来！饭票已为你刷新');
   }
 
-  renderConnectInfo(meRes);
+  renderConnectInfo(meRes, { adminReqSeq });
   renderQuotaBoxes('myQuotaGrid', meRes.quota);
   renderStandingNotice(meRes.standing_notice || (meRes.lottery && meRes.lottery.my_status && meRes.lottery.my_status.standing_notice) || null);
   renderLotterySnapshot(meRes.lottery || null);
@@ -436,6 +474,8 @@ async function submitBanAppeal() {
 }
 window.submitBanAppeal = submitBanAppeal;
 
+/* 已触发过到期核验的租约时点：同一到期时间只核验一次，避免本机时钟偏快时每秒重复请求 */
+let ADMIN_EXPIRY_CHECKED = 0;
 setInterval(() => {
   if (STATE.resetSec > 0) STATE.resetSec -= 1;
   syncCountdownText();
@@ -449,6 +489,20 @@ setInterval(() => {
     }
     renderLotteryClockOnly();
     syncTicketExpiryClock();
+  }
+  /* 管理解锁到期：『中心』立即回到「用户」终端，并核验一次租约是否已在管理端续期 */
+  if (STATE.view === 'portal' && STATE.adminTerminal && STATE.adminTerminal.unlocked
+    && Number(STATE.adminTerminal.unlock_expires_at || 0) > 0
+    && Date.now() / 1000 >= Number(STATE.adminTerminal.unlock_expires_at)) {
+    const expiredAt = Number(STATE.adminTerminal.unlock_expires_at);
+    STATE.adminTerminal.unlocked = false;
+    syncPortalAdminLockBtn();
+    if (window.PORTAL_TREE_CTRL) window.PORTAL_TREE_CTRL.syncActive();
+    /* 后台标签页不发请求，也不占用本次核验额度；切回时由 visibilitychange 补查 */
+    if (!document.hidden && ADMIN_EXPIRY_CHECKED !== expiredAt) {
+      ADMIN_EXPIRY_CHECKED = expiredAt;
+      recheckPortalAdminTerminal(true);
+    }
   }
   if (STATE.view === 'banned' && STATE.banInfo && STATE.banRemSec > 0) {
     STATE.banRemSec -= 1;

@@ -18,7 +18,7 @@ from fastapi.testclient import TestClient
 
 from gateway.zy.tests.matrix_samples import sample_capacity
 from gateway import gateway as gw
-from gateway.zy import db, discord_auth, peer_sync, time_utils
+from gateway.zy import admin_auth, db, discord_auth, peer_sync, time_utils
 from gateway.zy._db import admin_settings
 from gateway.zy._db.users_keys import is_destroyed_key_value
 from gateway.zy._routes import context
@@ -171,6 +171,11 @@ def test_tier_reference_nonblocking_swr_and_forced_fallback(admin, monkeypatch):
     asyncio.run(run())
 
 
+def share_browser(admin, portal):
+    # Only the parent-domain browser identifier may cross hosts.
+    portal.cookies.set("zy_browser_id", admin.cookies["zy_browser_id"], domain=".kitchen.test")
+
+
 def test_clean_slate_bridge_single_use_and_prefetch(store, admin, portal):
     path = ADMIN + "portal-bridge"
     assert admin.get(path).status_code == 400
@@ -189,22 +194,34 @@ def test_clean_slate_bridge_single_use_and_prefetch(store, admin, portal):
     ticket = parse_qs(urlsplit(target).query)["ticket"][0]
     payload, signature = ticket.split(".")
     assert signature == hmac.new(SECRET.encode(), payload.encode(), hashlib.sha256).hexdigest()
-    valid, did, nonce, expiry = discord_auth.verify_portal_bridge_ticket(ticket)
-    assert valid and did == ADMIN_ID and nonce and before + 60 <= expiry <= time.time() + 60
+    proof = discord_auth.verify_portal_bridge_ticket(ticket, "admin_to_portal")
+    assert not discord_auth.verify_portal_bridge_ticket(ticket, "portal_to_admin")
+    assert proof["direction"] == "admin_to_portal" and proof["target_page"] == "lottery"
+    assert proof["did"] == ADMIN_ID and proof["nonce"] and before + 30 <= proof["exp"] <= time.time() + 30
+    session = admin_auth.read_token(gw._admin_secret(), admin.cookies["gw_admin"], "session")
+    lease = store.get_admin_unlock_lease(session["lease_id"])
+    for field in ("lease_id", "admin_ver", "write_epoch", "browser_bind_hash"):
+        assert proof[field] == lease[field]
+    assert proof["browser_bind_hash"] == admin_auth.token_hash(admin.cookies["zy_browser_id"])
     assert discord_auth.parse_portal_session_full(ticket) == (None, None)
     assert not discord_auth.consume_oauth_state(ticket, store=store)[0]
+    assert portal.get(target).status_code == 403  # wrong browser cannot consume it
+    share_browser(admin, portal)
     assert portal.get(target + "x").status_code == 403
     for header in ("Purpose", "Sec-Purpose"):
         assert portal.get(target, headers={header: "prefetch"}).status_code == 204
     assert store.keys_overview()["counts"]["all"] == 0
     assert store.get_discord_user(ADMIN_ID) is None and store.get_discord_key(ADMIN_ID) is None
-    assert not store.is_nonce_consumed("portal_bridge", nonce)
     login = portal.get(target)
-    assert login.status_code == 302 and login.headers["location"] == "/portal?login=success"
+    assert login.status_code == 302 and login.headers["location"] == "/portal#lottery"
+    assert login.headers["referrer-policy"] == "no-referrer"
+    assert "zy_portal_admin_lease" in login.cookies
+    assert all("Domain=" not in header for header in login.headers.get_list("set-cookie"))
     assert discord_auth.parse_portal_session_full(login.cookies[discord_auth.PORTAL_COOKIE_NAME])[0] == ADMIN_ID
     assert store.get_discord_user(ADMIN_ID)["discord_id"] == ADMIN_ID
     assert store.get_discord_key(ADMIN_ID)["key_value"].startswith("sk-egg-")
-    assert store.is_nonce_consumed("portal_bridge", nonce)
+    with closing(store._connect()) as conn:
+        assert conn.execute("SELECT 1 FROM admin_auth_nonces WHERE nonce=?", (proof["nonce"],)).fetchone()
     assert portal.get(target).status_code == 403
     me = portal.get("/api/portal/me")
     assert me.status_code == 200 and me.json()["user"]["is_admin"] and me.json()["key"]["enabled"]
@@ -217,18 +234,59 @@ def test_clean_slate_bridge_single_use_and_prefetch(store, admin, portal):
 
 def test_bridge_expiry_and_changed_admin(store, admin, portal, monkeypatch):
     store.set_settings({"admin_discord_id": ADMIN_ID, "site_maintenance_closed": "1", "public_base_url": PUBLIC})
+    share_browser(admin, portal)
+    assert admin.post(ADMIN + "portal-bridge", json={"target_page": "../admin"}).status_code == 400
     response = admin.post(ADMIN + "portal-bridge")
     assert response.status_code == 200
     issued = response.json()
-    assert issued["ok"] and issued["expires_in"] == 60
+    assert issued["ok"] and issued["expires_in"] == 30
     target = issued["bridge_url"]
     assert target.startswith(PUBLIC + "/auth/portal-bridge?ticket=")
+    # Use separate nonces so a rejected redemption cannot mask the expiry check.
+    expiring = admin.post(ADMIN + "portal-bridge").json()["bridge_url"]
     store.set_settings({"admin_discord_id": "99"})
     assert portal.get(target).status_code == 403
     store.set_settings({"admin_discord_id": ADMIN_ID})
-    future = time.time() + 61
+    future = time.time() + 31
     monkeypatch.setattr(discord_auth, "time", SimpleNamespace(time=lambda: future))
-    assert portal.get(target).status_code == 403
+    assert portal.get(expiring).status_code == 403
+    assert store.get_discord_user(ADMIN_ID) is None
+
+
+@pytest.mark.parametrize("page", ["lottery", "arena", "ticket", "records", "profile"])
+def test_bridge_same_account_preserves_session_key_and_activation(store, admin, portal, page):
+    store.set_settings({"admin_discord_id": ADMIN_ID, "public_base_url": PUBLIC})
+    share_browser(admin, portal)
+    user, key = store.issue_or_get_discord_key(discord_id=ADMIN_ID, username="admin")
+    session = discord_auth.issue_portal_session(ADMIN_ID, session_ver=user["session_ver"])
+    portal.cookies.set(discord_auth.PORTAL_COOKIE_NAME, session, domain="kitchen.test")
+    issued = admin.post(ADMIN + "portal-bridge", json={"target_page": page}).json()
+    ticket = parse_qs(urlsplit(issued["bridge_url"]).query)["ticket"][0]
+    proof = discord_auth.verify_portal_bridge_ticket(ticket, "admin_to_portal")
+    assert proof["target_page"] == page
+    response = portal.get(issued["bridge_url"])
+    assert response.status_code == 302 and response.headers["location"] == "/portal#" + page
+    assert response.headers["referrer-policy"] == "no-referrer"
+    assert not any(h.startswith("zy_portal_session=") for h in response.headers.get_list("set-cookie"))
+    assert portal.cookies[discord_auth.PORTAL_COOKIE_NAME] == session
+    claims = admin_auth.read_token(gw._admin_secret(), response.cookies["zy_portal_admin_lease"], "portal_lease")
+    assert claims["lease_id"] == proof["lease_id"]
+    after = store.get_discord_user(ADMIN_ID)
+    for field in ("session_ver", "activated_at", "activated_until"):
+        assert after[field] == user[field]
+    assert store.get_discord_key(ADMIN_ID)["key_value"] == key["key_value"]
+
+
+def test_bridge_never_overwrites_another_portal_account(store, admin, portal):
+    store.set_settings({"admin_discord_id": ADMIN_ID, "public_base_url": PUBLIC})
+    share_browser(admin, portal)
+    sign_in(store, portal)
+    session = portal.cookies[discord_auth.PORTAL_COOKIE_NAME]
+    target = admin.get(ADMIN + "portal-bridge", params={"target_page": "profile"}).headers["location"]
+    response = portal.get(target)
+    assert response.status_code == 409 and response.json()["code"] == "account_mismatch"
+    assert not response.headers.get_list("set-cookie")
+    assert portal.cookies[discord_auth.PORTAL_COOKIE_NAME] == session
     assert store.get_discord_user(ADMIN_ID) is None
 
 

@@ -2,10 +2,11 @@ from __future__ import annotations
 
 from typing import Any
 
+from cryptography.exceptions import InvalidSignature
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, Response
 
-from .. import routes
+from .. import admin_auth, routes
 from .._db.layout_prefs import portal_prefs_subject, valid_subject
 from .._db.lottery_ops import WindowChangedError
 from .._db.standing import PreBlacklistError
@@ -136,14 +137,144 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             "buckets": out_buckets,
         }
 
+    def _portal_claims(request):
+        return request.app.state.admin_auth.read(request, admin_auth.PORTAL_LEASE, "portal_lease")
+
+    def _set_portal_lease(request, resp, user, lease):
+        ttl = 7 * 86400
+        token = admin_auth.sign(request.app.state.admin_auth.gw._admin_secret(), "portal_lease",
+                                int(routes.time.time()) + ttl, did=user["discord_id"],
+                                sv=int(user.get("session_ver", 1)), browser_bind_hash=lease["browser_bind_hash"],
+                                **admin_auth.lease_fields(lease))
+        admin_auth.cookie(resp, admin_auth.PORTAL_LEASE, token, ttl, deps.is_https_request(request))
+
+    async def _portal_lease(request, user, state, *, touch=False):
+        claims = _portal_claims(request)
+        if (claims.get("did") != user["discord_id"] or claims.get("sv") != int(user.get("session_ver", 1))
+                or claims.get("admin_ver") != int(state["admin_sessions_ver"])
+                or claims.get("browser_bind_hash") != request.state.browser_bind_hash):
+            return None
+        lease = await admin_auth.active_lease(request, claims, touch=touch)
+        if (lease and lease["discord_id"] in ("", user["discord_id"])
+                and lease["portal_session_ver"] in (0, claims["sv"])):
+            return lease
+        return None
+
+    def _terminal(request, state, lease=None):
+        auth = request.app.state.admin_auth
+        parent, legacy = auth.key_groups(request, routes.get_store().list_admin_passkeys())
+        available = admin_auth.methods(state)
+        return dict(eligible=True, unlocked=bool(lease), unlock_expires_at=lease["expires_at"] if lease else 0.0,
+                    two_fa_configured=bool(available), has_legacy_only_passkey=bool(legacy and not parent),
+                    methods=[m for m in available if m != "passkey" or parent],
+                    admin_login_url=auth.domains(request)[3] + "/login")
+
+    @router.post("/api/portal/admin/unlock/totp")
+    @router.post("/api/portal/admin/unlock/passkey/options")
+    @router.post("/api/portal/admin/unlock/passkey/verify")
+    @router.post("/api/portal/admin/bridge")
+    @router.post("/api/portal/admin/lock")
+    async def portal_admin(request: Request) -> Response:
+        user, deny = await deps.require_portal_user(request)
+        if deny is not None:
+            return deny
+        auth = request.app.state.admin_auth
+        gw = auth.gw
+        _, _, public, admin_origin = auth.domains(request)
+        store = routes.get_store()
+        did = user["discord_id"]
+        if (user["is_banned"] or not user["is_admin"] or not deps.same_origin_write(request)
+                or not public or auth.origin(request) != public):
+            return admin_auth.failure("拒绝访问", 403)
+        rate = gw._client_ip(request) + ":admin-mfa"
+        if gw._login_blocked(rate):
+            return admin_auth.failure("验证次数过多，请稍后重试", 429)
+        state = await admin_auth.auth_state(store)
+        if not store.is_admin_discord(did) or state["admin_discord_id"].strip() != did:
+            return admin_auth.failure("拒绝访问", 403)
+        op = request.url.path.rsplit("/", 1)[-1]
+        if op == "lock":
+            await admin_auth.revoke(request, _portal_claims(request).get("lease_id", ""))
+            resp = admin_auth.success(ok=True)
+            resp.delete_cookie(admin_auth.PORTAL_LEASE, httponly=True, secure=deps.is_https_request(request))
+            return resp
+        try:
+            body = await request.json() if await request.body() else {}
+            target = body.get("target_tab", "accounts" if op == "bridge" else None)
+            if target not in routes.discord_auth.ADMIN_TABS and (target is not None or op == "bridge"):
+                raise ValueError()
+        except (ValueError, AttributeError, RecursionError):
+            return admin_auth.failure("无效的请求或管理页面", 400)
+
+        if op == "bridge":
+            lease = await _portal_lease(request, user, state, touch=True)
+            if not lease:
+                return admin_auth.locked()
+        else:
+            terminal = _terminal(request, state)
+            if not terminal["two_fa_configured"]:
+                return routes.JSONResponse({"ok": False, "code": "two_fa_setup_required",
+                                            "admin_login_url": terminal["admin_login_url"]}, 403, headers=_PRIVATE)
+            if terminal["has_legacy_only_passkey"] and "totp" not in terminal["methods"]:
+                return routes.JSONResponse({"ok": False, "code": "legacy_passkey_admin_host_only",
+                                            "admin_login_url": terminal["admin_login_url"]}, 409, headers=_PRIVATE)
+            ver = int(state["admin_sessions_ver"])
+            binding = admin_auth.token_hash(request.cookies[routes.discord_auth.PORTAL_COOKIE_NAME])
+            if op == "options":
+                if gw._login_blocked(rate + ":options"):
+                    return admin_auth.failure("请求次数过多，请稍后重试", 429)
+                gw._login_fail(rate + ":options")
+                return auth.passkey_options(request, body, store, ver, "wa_portal", binding)
+            try:
+                if op == "totp":
+                    encrypted = state["admin_totp_secret_enc"]
+                    if not encrypted:
+                        raise ValueError()
+                    secret = admin_auth.token_crypto.decrypt_secret(encrypted, aad=admin_auth.TOTP_AAD)
+                    step = admin_auth.verify_totp(secret, body.get("code"))
+                    await admin_auth.change(store, ver, otp=("admin_totp_secret_enc", encrypted, step))
+                else:
+                    ticket = auth.challenge(request, body, ver, "wa_portal", binding)
+                    assertion = admin_auth.assertion(store, body["credential"], ticket)
+                    await admin_auth.change(store, ver, ticket=ticket, assertion=assertion)
+            except (ValueError, KeyError, TypeError, AttributeError, InvalidSignature, OverflowError, RecursionError):
+                gw._login_fail(rate)
+                return admin_auth.failure()
+            gw._login_success(rate)
+            gw._login_success(rate + ":options")
+            lease = await admin_auth.create_lease(request, ver, "portal_" + ("totp" if op == "totp" else "passkey"),
+                                                   discord_id=did, portal_session_ver=int(user.get("session_ver", 1)))
+
+        result = dict(ok=True, unlocked=True, unlock_expires_at=lease["expires_at"])
+        if target:
+            ticket = routes.discord_auth.issue_portal_bridge_ticket(did, direction="portal_to_admin",
+                                                                    lease=lease, target=target)
+            result.update(bridge_url=f"{admin_origin}/__zy/admin/auth/bridge-redeem?ticket={routes.quote(ticket)}",
+                          expires_in=30)
+        resp = admin_auth.success(**result)
+        if op != "bridge":
+            _set_portal_lease(request, resp, user, lease)
+        if op == "verify":
+            resp.delete_cookie("gw_wa_chal", httponly=True, secure=deps.is_https_request(request))
+        return resp
+
     @router.get("/api/portal/me")
     async def portal_me(request: Request) -> Any:
         user, deny = await deps.require_portal_user(request)
         if deny is not None:
             deny.headers.update(_PRIVATE)
+            if deny.status_code == 401 and admin_auth.PORTAL_LEASE in request.cookies:
+                deny.delete_cookie(admin_auth.PORTAL_LEASE, httponly=True, secure=deps.is_https_request(request))
             return deny
         store = routes.get_store()
         did = user["discord_id"]
+        terminal = {}
+        if user["is_admin"] and not user["is_banned"]:
+            state = await admin_auth.auth_state(store)
+            user["is_admin"] = state["admin_discord_id"].strip() == did and store.is_admin_discord(did)
+            if user["is_admin"]:
+                lease = await _portal_lease(request, user, state)
+                terminal["admin_terminal"] = _terminal(request, state, lease)
         identity = {k: user[k] for k in ("discord_id", "username", "global_name", "avatar", "is_admin",
                                           "user_state", "is_banned", "penalty_stacks")}
         identity["prefs_subject"] = portal_prefs_subject(did)
@@ -156,8 +287,11 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         notice = store.standing_notice(did)
         identity.update({k: notice[k] for k in ("application_frozen", "penalty_stacks", "code_strike_count") if k in notice})
         if user["is_banned"]:
-            return routes.JSONResponse({"logged_in": True, "user_state": "banned", "standing_notice": notice,
+            resp = routes.JSONResponse({"logged_in": True, "user_state": "banned", "standing_notice": notice,
                                         "user": identity, "ban_info": user["ban_info"]}, headers=_PRIVATE)
+            if admin_auth.PORTAL_LEASE in request.cookies:
+                resp.delete_cookie(admin_auth.PORTAL_LEASE, httponly=True, secure=deps.is_https_request(request))
+            return resp
         key_row = store.get_discord_key(did)
         if not key_row:
             try:
@@ -180,7 +314,8 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             if valid_subject("user:" + did, "portal")
             else {"surface": "portal", "prefs_subject": identity["prefs_subject"], "subject_gen": 1, "reset_epoch": 0, "items": []}
         )
-        return routes.JSONResponse({
+        resp = routes.JSONResponse({
+            **terminal,
             "layout_prefs": layout_prefs,
             "standing_notice": notice,
             "logged_in": True,
@@ -203,6 +338,10 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             "quota": store.get_quota_snapshot_for_key(key_row),
             "lottery": lottery,
         }, headers=_PRIVATE)
+
+        if admin_auth.PORTAL_LEASE in request.cookies and not terminal.get("admin_terminal", {}).get("unlocked"):
+            resp.delete_cookie(admin_auth.PORTAL_LEASE, httponly=True, secure=deps.is_https_request(request))
+        return resp
 
     @router.get("/api/portal/layout-prefs")
     @router.put("/api/portal/layout-prefs")
@@ -397,24 +536,43 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
     async def portal_bridge(request: Request, ticket: str = "") -> Response:
         if routes.discord_auth.is_oauth_prefetch(request.headers):
             return routes.Response(status_code=204, headers={"Cache-Control": "no-store"})
-        valid, did, nonce, exp = routes.discord_auth.verify_portal_bridge_ticket(ticket)
+        auth = request.app.state.admin_auth
+        if auth.origin(request) != auth.domains(request)[2]:
+            return admin_auth.missing()
+        proof, lease = await admin_auth.redeem_bridge(request, ticket, "admin_to_portal")
         store = routes.get_store()
-        if (not valid or not store.is_admin_discord(did)
-                or not store.consume_once_nonce("portal_bridge", nonce, exp)):
-            return routes.JSONResponse(
-                {"ok": False, "error": "invalid_bridge_ticket", "detail": "直通票据无效、已过期或已被使用"},
-                status_code=403, headers={"Cache-Control": "no-store"},
-            )
-        user = store.get_discord_user(did)
-        if not user or not store.get_discord_key(did):
-            user, _ = store.issue_or_get_discord_key(
-                discord_id=did, username=user["username"] if user else f"admin_{did[-4:]}",
-                global_name=user["global_name"] if user else "管理员",
-                avatar=user["avatar"] if user else "", guild_id=user["guild_id"] if user else "",
-                activate_lease=True,
-            )
-        store.peer.schedule_notify()
-        return _portal_login_response(request, user, "/portal")
+        did = proof["did"]
+        current, sv = routes.discord_auth.parse_portal_session_full(
+            request.cookies.get(routes.discord_auth.PORTAL_COOKIE_NAME))
+        existing = store.get_discord_user(current) if current else None
+        if current and store.peer.enabled and (not existing or (sv and sv > int(existing["session_ver"]))):
+            await store.peer.pull(quick=True)
+            existing = store.get_discord_user(current)
+        valid = existing and (sv is None or sv == int(existing["session_ver"]))
+        if valid and current != did:
+            return routes.JSONResponse({"ok": False, "code": "account_mismatch"}, 409, headers=admin_auth.BRIDGE_HEADERS)
+        user = existing if valid else store.get_discord_user(did)
+        if user and user["is_banned"]:
+            return routes.JSONResponse({"ok": False, "code": "account_banned"}, 403, headers=admin_auth.BRIDGE_HEADERS)
+        if lease["portal_session_ver"] and (not user or lease["portal_session_ver"] != int(user["session_ver"])):
+            return admin_auth.locked()
+        if not valid and (not user or not store.get_discord_key(did)):
+            try:
+                user, _ = store.issue_or_get_discord_key(
+                    discord_id=did, username=user["username"] if user else f"admin_{did[-4:]}",
+                    global_name=user["global_name"] if user else "管理员",
+                    avatar=user["avatar"] if user else "", guild_id=user["guild_id"] if user else "",
+                    activate_lease=True,
+                )
+            except PreBlacklistError:
+                return deps.pre_blacklist_gate(store)
+            store.peer.schedule_notify()
+        resp = routes.RedirectResponse("/portal#" + proof["target_page"], 302, headers=admin_auth.BRIDGE_HEADERS)
+        if not valid:
+            session = routes.discord_auth.issue_portal_session(did, session_ver=int(user.get("session_ver", 1)))
+            admin_auth.cookie(resp, routes.discord_auth.PORTAL_COOKIE_NAME, session, 7 * 86400, deps.is_https_request(request))
+        _set_portal_lease(request, resp, user, lease)
+        return resp
 
     @router.get("/auth/discord/login")
     async def discord_login(request: Request, return_to: str = "/portal") -> Response:
@@ -536,14 +694,19 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         return resp
 
     @router.get("/auth/discord/logout")
+    async def discord_logout_get() -> Response:
+        return Response(status_code=405, headers={"Allow": "POST"})
+
     @router.post("/auth/discord/logout")
     async def discord_logout(request: Request) -> Response:
         if not deps.same_origin_write(request):
             return routes.JSONResponse({"detail": "拒绝跨源请求"}, status_code=403)
+        await admin_auth.revoke(request, _portal_claims(request).get("lease_id", ""), reason="portal_logout")
         accept = (request.headers.get("accept") or "").lower()
         if "application/json" in accept:
             resp: Response = routes.JSONResponse({"ok": True})
         else:
             resp = routes.RedirectResponse(url="/portal", status_code=302)
         resp.delete_cookie(routes.discord_auth.PORTAL_COOKIE_NAME, path="/")
+        resp.delete_cookie(admin_auth.PORTAL_LEASE, httponly=True, secure=deps.is_https_request(request))
         return resp

@@ -131,6 +131,7 @@
           <div class="aas-row">
             <button class="btn btn-tonal btn-sm" type="button" onclick="openPortalBridge(this)">打开小锅饭门户</button>
             <button class="btn btn-tonal btn-sm" type="button" data-zy-layout-reset="admin">恢复默认布局</button>
+            <button class="btn btn-ghost btn-sm" type="button" data-adm-action="lock">锁定管理</button>
             <button class="btn btn-red btn-sm" type="button" onclick="logoutAdmin()">退出登录</button>
           </div>
         </div>
@@ -187,7 +188,7 @@
           <div class="aas-setup hidden" id="aasTotpSetup">
             <div class="aas-qr" id="aasTotpQr"></div>
             <div class="aas-setup-side">
-              <div class="aas-note">用密码 App 扫码，或手动输入以下密钥：</div>
+              <div class="aas-note">用身份验证器扫描二维码，或手动输入以下密钥：</div>
               <div class="aas-secret" id="aasTotpSecret"></div>
               <div class="aas-row">
                 <button class="btn btn-ghost btn-sm" type="button" onclick="copyAdminTotpSecret()">复制密钥</button>
@@ -200,12 +201,12 @@
         </div>
 
         <div class="aas-sec">
-          <h4><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>通行密钥 <span class="tip" tabindex="0" data-tip="FaceID、指纹或 YubiKey 多设备">?</span></h4>
+          <h4><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>通行密钥 <span class="tip" tabindex="0" data-tip="本机指纹或外置硬件密钥（如 YubiKey）">?</span></h4>
           <div class="aas-pk-list" id="aasPkList"><div class="aas-note">暂无已注册的 Passkey</div></div>
           <div class="aas-row">
             <input id="aasPkName" placeholder="设备名称" maxlength="40" />
-            <button class="btn btn-primary btn-sm" type="button" id="aasPkAddBtn" onclick="registerAdminPasskey('platform', this)">本机指纹 / FaceID</button>
-            <button class="btn btn-ghost btn-sm" type="button" id="aasPkAddXBtn" onclick="registerAdminPasskey('cross-platform', this)">硬件密钥 / 扫码</button>
+            <button class="btn btn-primary btn-sm" type="button" id="aasPkAddBtn" data-pk-register="platform">本机指纹</button>
+            <button class="btn btn-ghost btn-sm" type="button" id="aasPkAddXBtn" data-pk-register="cross-platform">硬件密钥</button>
           </div>
         </div>
 

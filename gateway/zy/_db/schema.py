@@ -130,11 +130,27 @@ class SchemaMixin:
                         public_key_b64 TEXT NOT NULL, alg INTEGER NOT NULL DEFAULT -7,
                         sign_count INTEGER NOT NULL DEFAULT 0, transports_json TEXT NOT NULL DEFAULT '[]',
                         created_at REAL NOT NULL DEFAULT 0, last_used_at REAL NOT NULL DEFAULT 0,
-                        updated_at REAL NOT NULL DEFAULT 0
+                        updated_at REAL NOT NULL DEFAULT 0,
+                        rp_id TEXT NOT NULL DEFAULT '', attachment TEXT NOT NULL DEFAULT ''
                     );
                     CREATE TABLE IF NOT EXISTS admin_auth_nonces (
                         nonce TEXT PRIMARY KEY, expires_at REAL NOT NULL, updated_at REAL NOT NULL
                     );
+                    CREATE TABLE IF NOT EXISTS admin_unlock_leases (
+                        lease_id TEXT PRIMARY KEY, admin_ver INTEGER NOT NULL,
+                        write_epoch INTEGER NOT NULL DEFAULT 0, discord_id TEXT NOT NULL DEFAULT '',
+                        portal_session_ver INTEGER NOT NULL DEFAULT 0, browser_bind_hash TEXT NOT NULL DEFAULT '',
+                        source TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL,
+                        last_active_at REAL NOT NULL, expires_at REAL NOT NULL,
+                        revoked_at REAL NOT NULL DEFAULT 0, revoked_reason TEXT NOT NULL DEFAULT '',
+                        origin_node TEXT NOT NULL DEFAULT '', updated_at REAL NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_admin_unlock_browser
+                        ON admin_unlock_leases(browser_bind_hash) WHERE revoked_at=0;
+                    CREATE INDEX IF NOT EXISTS idx_admin_unlock_version
+                        ON admin_unlock_leases(admin_ver,write_epoch) WHERE revoked_at=0;
+                    CREATE INDEX IF NOT EXISTS idx_admin_unlock_expiry ON admin_unlock_leases(expires_at);
+                    CREATE INDEX IF NOT EXISTS idx_admin_unlock_updated ON admin_unlock_leases(updated_at);
                     CREATE TABLE IF NOT EXISTS pre_blacklist_events (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         entry_uid TEXT NOT NULL,
@@ -428,6 +444,11 @@ class SchemaMixin:
                 # Keep ALTER TABLE and the one-time backfill in the same transaction.
                 conn.execute("BEGIN IMMEDIATE")
                 self._migrate_pre_blacklist_locked(conn)
+                self._ensure_columns(conn, "admin_passkeys", [
+                    ("rp_id", "TEXT NOT NULL DEFAULT ''"),
+                    ("attachment", "TEXT NOT NULL DEFAULT ''"),
+                ])
+                self._prune_admin_unlock_leases_locked(conn, now)
                 self._ensure_columns(conn, "penalty_appeals", [
                     ("appeal_type", "TEXT DEFAULT 'penalty'"),
                     ("ban_reason_snapshot", "TEXT DEFAULT ''"),
