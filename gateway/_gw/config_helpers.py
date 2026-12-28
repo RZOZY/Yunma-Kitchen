@@ -268,7 +268,7 @@ def _quick_guard(
     if normalized.startswith("portal-"):
         return None
     _pub_allowed = (
-        normalized in ("", "portal", "my", "__gateway/my-quota", "__zy/admin/accounts/sync-by-token")
+        normalized in ("", "portal", "my", "v1/my-quota", "__zy/admin/accounts/sync-by-token")
         or normalized.startswith(("v1/", "v1beta/", "auth/discord/", "api/portal/"))
         or normalized in ("v1", "v1beta")
     )

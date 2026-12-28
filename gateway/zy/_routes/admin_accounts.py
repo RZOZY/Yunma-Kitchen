@@ -5,7 +5,7 @@ from typing import Any
 from fastapi import APIRouter, Request, UploadFile, WebSocket
 from fastapi.responses import Response
 
-from .. import routes
+from .. import admin_auth, routes
 from ..token_estimator import THRESHOLDS
 from .context import RouteContext
 
@@ -378,6 +378,10 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         proto = "https" if deps.is_https_request(request) else request.url.scheme
         host = request.headers.get("host") or request.url.netloc
         gw_url = f"{proto}://{host}".rstrip("/")
+        auth = request.app.state.admin_auth
+        _, admin_host, public, admin_origin = auth.domains(request)
+        if admin_origin and admin_origin != public and admin_host not in admin_auth.LOOPBACK:
+            gw_url = admin_origin
         bat_content = local_login_script.render_windows_bat(
             gateway_url=gw_url,
             sync_token=tok_info["token"],

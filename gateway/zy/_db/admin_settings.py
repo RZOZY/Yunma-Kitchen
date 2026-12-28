@@ -12,6 +12,7 @@ from .schema import DEFAULT_GATE_RULES, DEFAULT_MAINTENANCE_MESSAGE
 _WEBP_PREFIX = "data:image/webp;base64,"
 _MAX_WEBP_BYTES = 65536
 ADMIN_IDLE_LOCK_SECONDS = 1800
+PORTAL_SOURCES = ("portal_totp", "portal_passkey", "portal_refresh")
 
 
 class Last2FAProtected(ValueError):
@@ -134,10 +135,14 @@ class AdminSettingsMixin:
         return {"id": "legacy", "text": legacy, "mood_type": "none", "mood_value": "",
                 "image_webp": "", "enabled": True}
 
+    @staticmethod
+    def _admin_state_locked(conn):
+        return dict(conn.execute("SELECT key,value FROM system_settings WHERE key GLOB 'admin_*' "
+                                 "UNION ALL SELECT 'has_passkey', CAST(EXISTS(SELECT 1 FROM admin_passkeys) AS TEXT)"))
+
     def admin_state(self) -> dict[str, str]:
         with db.closing(self._connect()) as conn:
-            return dict(conn.execute("SELECT key,value FROM system_settings WHERE key GLOB 'admin_*' "
-                                     "UNION ALL SELECT 'has_passkey', CAST(EXISTS(SELECT 1 FROM admin_passkeys) AS TEXT)"))
+            return self._admin_state_locked(conn)
 
     def is_admin_2fa_active(self) -> bool:
         state = self.admin_state()
@@ -159,7 +164,8 @@ class AdminSettingsMixin:
             return dict(row) if row else None
 
     def admin_change(self, ver: int, updates: dict[str, str] | None = None, *, bump=False,
-                     ticket=None, pre_ticket=None, otp=None, add_key=None, remove_key=None, assertion=None) -> int:
+                     ticket=None, pre_ticket=None, otp=None, add_key=None, remove_key=None, assertion=None,
+                     portal_refresh=None) -> int | dict:
         """Commit a verified operation with its replay guards under the same writer lock."""
         with self._lock, db.closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -167,6 +173,10 @@ class AdminSettingsMixin:
             state = dict(conn.execute("SELECT key,value FROM system_settings WHERE key GLOB 'admin_*'"))
             if int(state.get("admin_sessions_ver", "1")) != ver:
                 raise ValueError("session changed")
+            if portal_refresh is not None:
+                current = self._verify_portal_locked(conn, now, admin_ver=ver, **portal_refresh)
+                if not current:
+                    raise ValueError("portal session changed")
             changes = dict(updates or {})
             if "admin_sessions_ver" in changes:
                 raise ValueError("use bump to invalidate sessions")
@@ -233,28 +243,87 @@ class AdminSettingsMixin:
             conn.executemany("""INSERT INTO system_settings(key,value,updated_at) VALUES(?,?,?)
                 ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at""",
                 [(k, v, now) for k, v in changes.items()])
-            return ver
+            if portal_refresh is None:
+                return ver
+
+            # The old lease was checked before the bump. Re-read the new identity
+            # in this transaction so an unbind commits without creating a session.
+            identity = {k: portal_refresh[k] for k in ("did", "sv", "browser_bind_hash", "portal_tok_hash")}
+            lease = None
+            if self._portal_state_locked(conn, now, ver, **identity):
+                conn.execute("""UPDATE admin_unlock_leases SET revoked_at=?,revoked_reason='portal_refresh',
+                             updated_at=? WHERE lease_id=? AND revoked_at=0""",
+                             (now, now, portal_refresh["lease_id"]))
+                lease = self._insert_lease_locked(conn, now, ver, identity["did"], identity["sv"],
+                                                  identity["browser_bind_hash"], "portal_refresh")
+            return {"ver": ver, "lease": lease}
+
+    def _insert_lease_locked(self, conn, now, admin_ver, discord_id, portal_session_ver,
+                             browser_bind_hash, source, ttl=ADMIN_IDLE_LOCK_SECONDS):
+        self._prune_admin_unlock_leases_locked(conn, now)
+        row = conn.execute("""INSERT INTO admin_unlock_leases
+            (lease_id,admin_ver,write_epoch,discord_id,portal_session_ver,browser_bind_hash,
+             source,created_at,last_active_at,expires_at,origin_node,updated_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *""",
+            (db.secrets.token_urlsafe(32), admin_ver, self.peer.current_write_epoch, discord_id,
+             portal_session_ver, browser_bind_hash, source, now, now, now + ttl,
+             self.peer.config.node_id, now)).fetchone()
+        return dict(row)
 
     def create_admin_unlock_lease(self, admin_ver: int, *, discord_id="", portal_session_ver=0,
                                   browser_bind_hash="", source="", ttl=ADMIN_IDLE_LOCK_SECONDS) -> dict:
         with self._lock, db.closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
-            now = db.time.time()
             if not 0 < ttl <= ADMIN_IDLE_LOCK_SECONDS:
                 raise ValueError("invalid lease lifetime")
             if admin_ver != int(conn.execute(
                 "SELECT value FROM system_settings WHERE key='admin_sessions_ver'"
             ).fetchone()[0]):
                 raise ValueError("session changed")
-            self._prune_admin_unlock_leases_locked(conn, now)
-            row = conn.execute("""INSERT INTO admin_unlock_leases
-                (lease_id,admin_ver,write_epoch,discord_id,portal_session_ver,browser_bind_hash,
-                 source,created_at,last_active_at,expires_at,origin_node,updated_at)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *""",
-                (db.secrets.token_urlsafe(32), admin_ver, self.peer.current_write_epoch, discord_id,
-                 portal_session_ver, browser_bind_hash, source, now, now, now + ttl,
-                 self.peer.config.node_id, now)).fetchone()
-            return dict(row)
+            return self._insert_lease_locked(conn, db.time.time(), admin_ver, discord_id,
+                                             portal_session_ver, browser_bind_hash, source, ttl)
+
+    def _portal_state_locked(self, conn, now, admin_ver, did, sv, browser_bind_hash, portal_tok_hash):
+        state = self._admin_state_locked(conn)
+        if (not did or did != state.get("admin_discord_id", "").strip() or type(sv) is not int or sv < 1
+                or not browser_bind_hash or not portal_tok_hash or int(state["admin_sessions_ver"]) != admin_ver
+                or not (state.get("admin_totp_secret_enc", "").strip() or state["has_passkey"] == "1")):
+            return None
+        user = conn.execute("SELECT is_banned,session_ver FROM discord_users WHERE discord_id=?", (did,)).fetchone()
+        if not user or user["is_banned"] or int(user["session_ver"]) != sv:
+            return None
+        if conn.execute("SELECT 1 FROM admin_auth_nonces WHERE nonce=? AND expires_at>?",
+                        ("logout_fence:" + portal_tok_hash, now)).fetchone():
+            return None
+        return state
+
+    def create_portal_admin_lease(self, *, admin_ver, did, sv, browser_bind_hash, portal_tok_hash, source):
+        with self._lock, db.closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            now = db.time.time()
+            if source not in ("portal_totp", "portal_passkey") or not self._portal_state_locked(
+                    conn, now, admin_ver, did, sv, browser_bind_hash, portal_tok_hash):
+                return None
+            return self._insert_lease_locked(conn, now, admin_ver, did, sv, browser_bind_hash, source)
+
+    def _verify_portal_locked(self, conn, now, *, admin_ver, did, sv, browser_bind_hash, portal_tok_hash,
+                              lease_id, write_epoch, touch=False):
+        state = self._portal_state_locked(conn, now, admin_ver, did, sv, browser_bind_hash, portal_tok_hash)
+        if not state:
+            return None
+        lease = self._active_lease_locked(conn, now, lease_id, admin_ver, write_epoch, allow_promoted=True)
+        if (not lease or lease["source"] not in PORTAL_SOURCES or lease["discord_id"] != did
+                or lease["portal_session_ver"] != sv or lease["browser_bind_hash"] != browser_bind_hash):
+            return None
+        if touch:
+            lease = self._active_lease_locked(conn, now, lease_id, admin_ver, write_epoch,
+                                              ttl=ADMIN_IDLE_LOCK_SECONDS, allow_promoted=True)
+        return {"lease": lease, "state": state}
+
+    def verify_portal_admin(self, **fields):
+        with self._lock, db.closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            return self._verify_portal_locked(conn, db.time.time(), **fields)
 
     def get_admin_unlock_lease(self, lease_id: str) -> dict | None:
         with db.closing(self._connect()) as conn:
@@ -273,27 +342,30 @@ class AdminSettingsMixin:
 
     def _active_admin_lease(self, lease_id, admin_ver, write_epoch, *, ttl=None, allow_promoted=False):
         with self._lock, db.closing(self._connect()) as conn, conn:
-            current_epoch = self.peer.current_write_epoch
-            if allow_promoted:
-                if not (0 <= write_epoch <= current_epoch):
-                    return None
-            elif write_epoch != current_epoch:
-                return None
             if ttl is not None:
                 conn.execute("BEGIN IMMEDIATE")
-            now = db.time.time()
-            active = """WHERE lease_id=? AND admin_ver=? AND write_epoch=? AND revoked_at=0 AND expires_at>?
-                AND admin_ver=CAST((SELECT value FROM system_settings WHERE key='admin_sessions_ver') AS INTEGER)"""
-            args = (lease_id, admin_ver, current_epoch, now)
-            if ttl is None:
-                row = conn.execute("SELECT * FROM admin_unlock_leases " + active, args).fetchone()
-            else:
-                row = conn.execute("UPDATE admin_unlock_leases SET last_active_at=?,expires_at=?,updated_at=? "
-                                   + active + " RETURNING *", (now, now + ttl, now, *args)).fetchone()
-            return dict(row) if row else None
+            return self._active_lease_locked(conn, db.time.time(), lease_id, admin_ver, write_epoch,
+                                             ttl=ttl, allow_promoted=allow_promoted)
+
+    def _active_lease_locked(self, conn, now, lease_id, admin_ver, write_epoch, *, ttl=None, allow_promoted=False):
+        current_epoch = self.peer.current_write_epoch
+        if allow_promoted:
+            if not (0 <= write_epoch <= current_epoch):
+                return None
+        elif write_epoch != current_epoch:
+            return None
+        active = """WHERE lease_id=? AND admin_ver=? AND write_epoch=? AND revoked_at=0 AND expires_at>?
+            AND admin_ver=CAST((SELECT value FROM system_settings WHERE key='admin_sessions_ver') AS INTEGER)"""
+        args = (lease_id, admin_ver, current_epoch, now)
+        if ttl is None:
+            row = conn.execute("SELECT * FROM admin_unlock_leases " + active, args).fetchone()
+        else:
+            row = conn.execute("UPDATE admin_unlock_leases SET last_active_at=?,expires_at=?,updated_at=? "
+                               + active + " RETURNING *", (now, now + ttl, now, *args)).fetchone()
+        return dict(row) if row else None
 
     def revoke_admin_unlock_leases(self, lease_id="", *, browser_bind_hash="", admin_ver=None,
-                                   reason="manual_lock") -> int:
+                                   reason="manual_lock", portal_tok_hash="") -> int:
         # Lock both the presented session and any others bound to this browser.
         selectors = {}
         if lease_id:
@@ -302,12 +374,17 @@ class AdminSettingsMixin:
             selectors["browser_bind_hash"] = browser_bind_hash
         if admin_ver is not None:
             selectors["admin_ver"] = admin_ver
-        if not selectors:
+        if not selectors and not portal_tok_hash:
             return 0
-        where = " OR ".join(f"{field}=?" for field in selectors)
+        where = " OR ".join(f"{field}=?" for field in selectors) or "0"
         with self._lock, db.closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             now = db.time.time()
+            if portal_tok_hash:
+                conn.execute("""INSERT INTO admin_auth_nonces(nonce,expires_at,updated_at) VALUES(?,?,?)
+                    ON CONFLICT(nonce) DO UPDATE SET expires_at=excluded.expires_at,updated_at=excluded.updated_at
+                    WHERE admin_auth_nonces.expires_at<=excluded.updated_at""",
+                    ("logout_fence:" + portal_tok_hash, now + 600, now))
             return conn.execute(f"""UPDATE admin_unlock_leases SET revoked_at=?,revoked_reason=?,updated_at=?
                 WHERE revoked_at=0 AND expires_at>? AND ({where})""",
                 (now, reason, now, now, *selectors.values())).rowcount
@@ -418,6 +495,8 @@ class AdminSettingsMixin:
                             (now,),
                         )
                 conn.commit()
+                if updates.get("public_base_url") is not None:
+                    self.public_base_url = str(updates["public_base_url"])
             finally:
                 conn.close()
         return self.get_all_settings()

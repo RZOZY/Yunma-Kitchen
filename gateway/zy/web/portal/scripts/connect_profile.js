@@ -151,7 +151,7 @@ function syncNavBadges() {
 /* ---------- 管理终端：解锁态、跨端桥接与二次验证弹窗 ---------- */
 function portalAdminUnlocked() {
   const t = STATE.adminTerminal;
-  if (!t || t.unlocked !== true) return false;
+  if (!t || t.unlocked !== true || t.auth_unavailable === true) return false;
   const exp = Number(t.unlock_expires_at || 0);
   return !(exp > 0) || Date.now() / 1000 < exp;
 }
@@ -231,6 +231,23 @@ function portalAdminGate(res) {
   showGateView(res.data.gate || STATE.lastGate, res.data.reason || 'unauthenticated', res.message || '登录态已失效，请重新登录。');
 }
 
+/* 认证主站失联只影响管理终端：绝不转登录门禁，门户浏览照常 */
+const PORTAL_ADMIN_UNAVAILABLE_TEXT = '管理认证主站暂不可用，请稍后重试或使用应急管理域';
+function isPortalAdminUnavailable(res) {
+  return res.status === 503 || res.codes.includes('cluster_auth_unavailable');
+}
+/* 推进单调序号并换用新对象，使失联前发出的身份与核验响应自动作废 */
+function markPortalAdminUnavailable(data) {
+  STATE.adminTerminalAppliedSeq = ++STATE.adminTerminalSeq;
+  clearAdminTerminalTimer();
+  const next = Object.assign({}, STATE.adminTerminal, { unlocked: false, unlock_expires_at: 0, auth_unavailable: true });
+  if (portalSafeNavUrl(data.admin_login_url)) next.admin_login_url = data.admin_login_url;
+  STATE.adminTerminal = next;
+  STATE.adminTerminalCheckedAt = Date.now();
+  syncPortalAdminLockBtn();
+  window.PORTAL_TREE_CTRL.syncActive();
+}
+
 let PORTAL_ADMIN_BRIDGING = false;
 async function bridgePortalToAdmin(targetTab) {
   if (PORTAL_ADMIN_BRIDGING || !STATE.adminTerminal) return;
@@ -240,6 +257,12 @@ async function bridgePortalToAdmin(targetTab) {
   try {
     const res = await portalAdminPost('/api/portal/admin/bridge', { target_tab: targetTab });
     if (isStale()) return;
+    if (isPortalAdminUnavailable(res)) {
+      markPortalAdminUnavailable(res.data);
+      showToast(PORTAL_ADMIN_UNAVAILABLE_TEXT);
+      openPortalAdminUnlock(targetTab);
+      return;
+    }
     if (res.status === 401) {
       if (res.codes.includes('admin_locked')) {
         STATE.adminTerminalAppliedSeq = ++STATE.adminTerminalSeq;
@@ -258,7 +281,8 @@ async function bridgePortalToAdmin(targetTab) {
       await loadPortal();
       return;
     }
-    const url = res.ok ? portalSafeNavUrl(res.data.bridge_url) : '';
+    /* 优先同源管理地址，旧服务端仅下发跨子域 bridge_url */
+    const url = res.ok ? portalSafeNavUrl(res.data.admin_url || res.data.bridge_url) : '';
     if (!url) {
       showToast(res.message || '打开管理终端失败，请稍后重试');
       return;
@@ -283,6 +307,12 @@ async function lockPortalAdminTerminal() {
   try {
     const res = await portalAdminPost('/api/portal/admin/lock', {});
     if (isStale()) return;
+    if (isPortalAdminUnavailable(res)) {
+      markPortalAdminUnavailable(res.data);
+      showToast(PORTAL_ADMIN_UNAVAILABLE_TEXT);
+      openPortalAdminUnlock();
+      return;
+    }
     if (!res.ok && !(res.status === 401 && res.codes.includes('admin_locked'))) {
       showToast('锁定管理失败，请重试');
       return;
@@ -327,12 +357,13 @@ function setPortalAdminUnlockBusy(flow, busy) {
 }
 function renderPortalAdminUnlock() {
   const t = STATE.adminTerminal || {};
+  const unavailable = t.auth_unavailable === true;
   const configured = t.two_fa_configured !== false;
   const legacyOnly = t.has_legacy_only_passkey === true;
   /* 旧管理域密钥可能是唯一方式，此时空列表即「无可用方式」；其余缺省情形两种都展示，由服务端裁决 */
   const methods = Array.isArray(t.methods) && (t.methods.length || legacyOnly) ? t.methods : ['totp', 'passkey'];
-  const hasTotp = configured && methods.includes('totp');
-  const hasPk = configured && !legacyOnly && methods.includes('passkey')
+  const hasTotp = !unavailable && configured && methods.includes('totp');
+  const hasPk = !unavailable && configured && !legacyOnly && methods.includes('passkey')
     && Boolean(window.PublicKeyCredential && navigator.credentials);
   const show = (id, on) => {
     const el = document.getElementById(id);
@@ -343,7 +374,8 @@ function renderPortalAdminUnlock() {
   show('portalAdminUnlockOr', hasTotp && hasPk);
 
   let notice = '';
-  if (!configured) notice = '尚未配置二步验证，请先前往管理域完成首次 2FA 初始化';
+  if (unavailable) notice = PORTAL_ADMIN_UNAVAILABLE_TEXT;
+  else if (!configured) notice = '尚未配置二步验证，请先前往管理域完成首次 2FA 初始化';
   else if (legacyOnly) notice = '当前仅存旧管理域 Passkey，请使用 6 位动态验证码解锁，或前往管理域登录后补录父域通行密钥';
   const noticeText = document.getElementById('portalAdminUnlockNoticeText');
   if (noticeText) noticeText.textContent = notice;
@@ -357,6 +389,16 @@ function renderPortalAdminUnlock() {
   }
   if (!hasTotp && !hasPk && !notice) setPortalAdminUnlockMsg('当前浏览器不支持可用的验证方式', 'err');
   return { hasTotp, hasPk };
+}
+/* 弹窗打开期间收到新的管理终端状态：就地重绘；主站恢复且租约仍有效时无需再次验证，直接关闭 */
+function refreshPortalAdminUnlock(wasUnavailable) {
+  const flow = ADMIN_UNLOCK_FLOW;
+  if (!flow || !STATE.adminTerminal) return;
+  if (!flow.busy && wasUnavailable !== (STATE.adminTerminal.auth_unavailable === true)) {
+    if (portalAdminUnlocked()) { closePortalAdminUnlock(); return; }
+    setPortalAdminUnlockMsg('');
+  }
+  renderPortalAdminUnlock();
 }
 function openPortalAdminUnlock(pendingTargetTab) {
   const modal = document.getElementById('portalAdminUnlockModal');
@@ -395,13 +437,14 @@ function finishPortalAdminUnlock(flow, data) {
   clearAdminTerminalTimer();
   STATE.adminTerminal = Object.assign({}, STATE.adminTerminal);
   STATE.adminTerminal.unlocked = true;
+  STATE.adminTerminal.auth_unavailable = false;
   STATE.adminTerminal.unlock_expires_at = exp > 0 ? exp : Date.now() / 1000 + 1800;
   STATE.adminTerminalCheckedAt = Date.now();
   closePortalAdminUnlock();
   syncPortalAdminLockBtn();
   window.PORTAL_TREE_CTRL.syncActive();
   /* 验证途中已关闭弹窗的，只同步解锁态，不再跳转或展开菜单 */
-  const url = current && flow.pendingTargetTab ? portalSafeNavUrl(data.bridge_url) : '';
+  const url = current && flow.pendingTargetTab ? portalSafeNavUrl(data.admin_url || data.bridge_url) : '';
   if (url) {
     window.location.assign(url);
     return;
@@ -411,6 +454,14 @@ function finishPortalAdminUnlock(flow, data) {
 }
 /* 解锁失败的统一处理：会话失效转门禁，缺少可用二盾时引导至管理域，其余就地提示 */
 async function rejectPortalAdminUnlock(flow, res, fallback) {
+  if (isPortalAdminUnavailable(res)) {
+    /* 已关闭或被取代的旧流程不得覆盖更新的解锁结果 */
+    if (ADMIN_UNLOCK_FLOW !== flow) return;
+    markPortalAdminUnavailable(res.data);
+    setPortalAdminUnlockMsg('');
+    renderPortalAdminUnlock();
+    return;
+  }
   /* 验证码错误同样可能返回 401，仅带门禁标识的响应才视为门户登录失效 */
   if (res.status === 401 && (res.data.logged_in === false || res.data.gate || res.data.reason)) {
     portalAdminGate(res);
@@ -705,7 +756,12 @@ window.PORTAL_TREE_CTRL = window.createZyTreeMenu({
     window.scrollTo(0, 0);
   },
   onAction: node => {
-    if (node.action === 'admin-unlock') return openPortalAdminUnlock();
+    if (node.action === 'admin-unlock') {
+      openPortalAdminUnlock();
+      /* 上次判定为主站失联时，再次点击即重新核验（只读，不续期），恢复后弹窗自动重绘 */
+      if (STATE.adminTerminal?.auth_unavailable === true) recheckPortalAdminTerminal(true);
+      return null;
+    }
     if (node.action === 'admin-bridge') return bridgePortalToAdmin(node.targetTab);
     return null;
   },
