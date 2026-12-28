@@ -2,9 +2,9 @@
 
 雲猫小锅饭是面向技术与创作社区的开源 Google AI Studio 共享网关，仅供非商业公益使用。
 
-[用户门户](docs/USER_GUIDE.md)位于 `/portal`，用户在这里完成社区验证、领取饭票并查看额度。[管理控制台](docs/DEPLOY_AND_ADMIN_GUIDE.md)位于 `/admin/zy`，管理员在这里管理账号池、模型和配额。两个页面均由 `gateway` 提供。
+[用户门户](docs/USER_GUIDE.md)位于 `/portal`，用户在这里完成社区验证、领取饭票并查看额度。[管理控制台](docs/DEPLOY_AND_ADMIN_GUIDE.md)位于 `/admin/zy`，管理员在这里管理账号池、模型和配额。两个页面均由 `gateway` 提供，并统一采用全视口单点树状菜单与 14 页 42 面板等高 Panel Deck（支持跨设备云端布局偏好同步）。
 
-客户端使用网关的 `/v1` 地址和个人密钥，从 `GET /v1/models` 返回的 `pg-*` 目录中选择模型。`aistudio-api` 是内部无头引擎，仅通过 API 为网关提供推理、账号调度和状态查询服务。
+客户端使用网关的 `/v1` 地址和个人密钥，从 `GET /v1/models` 返回的 `pg-*` 目录中选择模型。`aistudio-api` 是内部无头引擎，仅通过 API 为网关提供推理、账号调度和状态查询服务。站点同时在 `/terms`（服务条款）与 `/privacy`（隐私政策）提供公开非商业公益声明页。
 
 ---
 
@@ -33,11 +33,13 @@ Discord 登录使用 `identify` 和 `guilds.members.read` 核验成员资格，�
 - 网关默认等待上游首响应 `60s`（`GATEWAY_GRACE`），进入流式转发后，空闲时每 `10s`（`GATEWAY_INTERVAL`）发送一次 SSE 心跳。环境变量以秒为单位，填写 `GATEWAY_GRACE=60` 和 `GATEWAY_INTERVAL=10`。
 - 引擎用 `HTTP/2 PING` 维持上游连接。流式生成总期限默认 `600s`（`AISTUDIO_STREAM_TIMEOUT_SEC=600`），心跳不会延长这一期限。
 
-## 网络与热备
+## 网络、安全边界与热备
 
-「FLClash」管理本机 Mihomo 出口（`127.0.0.1:7890`）。通过 Cloudflare Tunnel 将成员域名和管理域名分开，管理员可绑定 Passkey 或 TOTP。
+「FLClash」管理本机 Mihomo 出口（`127.0.0.1:7890`）。通过 Cloudflare Tunnel 将主域与专用管理域隔离接入网关：
 
-双机通过私有隧道同步账本、摇号状态和账号目录。备机按 `10s` 间隔探活时，连续 `3` 次失败约 `30s` 后触发接管。公网恢复还需等待隧道建连。若只有同步链路中断，先隔离异常节点再对账。
+- **主域四态隐身门禁与同源管理端**：未登录或普通成员请求主域管理路径（`/login`、`/admin`、`/admin/zy`、`/__zy/admin/*`）严格返回无特征 `404`（无 CSP、无 `Set-Cookie`）。默认 `GATEWAY_PUBLIC_SAME_ORIGIN_ADMIN=1` 时，已在 `/portal` 登录的管理员可通过左上角单点树菜单完成 2FA（TOTP 或父域 Passkey）解锁并同源进入 `/admin/zy`（支持手动锁定与 30 分钟闲置自动锁屏）；`GATEWAY_ADMIN_HOST` 专用管理域永久保留为独立应急登录入口，兼容父域与旧管理域双 RP Passkey。
+- **零内联与严格 Nonce CSP**：全站清零 HTML 内联 `on*=` 事件属性，全部有效 HTML 页面按逐响应密码学随机 `nonce` 下发严格 CSP 与 `Cache-Control: no-store`。
+- **双机热备同步**：双机通过私有隧道同步账本、摇号状态、账号目录与墓碑。`PeerConfig` 源码默认同步间隔 `15s`（循环休眠 `min(10, max(3, interval))`），`.env.example` 推荐设为 `10s`；连续 `3` 次探活失败约 `30s` 触发热备接管。公网恢复还需等待隧道建连；若仅同步链路中断，先隔离异常节点再对账。
 
 ---
 
@@ -47,14 +49,24 @@ Discord 登录使用 `identify` 和 `guilds.members.read` 核验成员资格，�
 Yunma-Kitchen/
 ├── gateway/                  # 公益门户、管理控制台、四锅摇号博弈、Discord 门禁、主备同步与 /v1 网关
 │   ├── gateway.py            # FastAPI 入口，流式保活（GATEWAY_INTERVAL=10s，GATEWAY_GRACE=60s）
-│   └── zy/                   # SQLite 账本、门户与管理界面、FLClash、2FA、主备同步
+│   ├── _gw/                  # 网关入口会话、主域隐身门禁、配额令牌与上游转发子模块
+│   └── zy/                   # 核心业务子包
+│       ├── _db/              # SQLite 账本、摇号、布局偏好与管理员设置
+│       ├── _routes/          # 门户与管理 API 路由（含摇号审计与批量成员操作）
+│       ├── _auth/            # WebAuthn / TOTP 加密原语与 Discord 身份组提供者
+│       ├── _peer/            # 主备签名文件同步与状态合并规则
+│       ├── web/              # 模块化门户（portal/）、管理台（admin/）与共享组件（shared/）
+│       └── csp.py            # 逐响应密码学随机 Nonce 严格 CSP 与 no-store 响应头
 ├── aistudio-api/             # 内部无头引擎，流式生成期限默认 600s，HTTP/2 PING 保活
 ├── scripts/linux/            # 免 Docker 原生 Linux 一键安装、5 秒级进程守护 watchdog 与热备份迁移脚本
 ├── docs/
-│   ├── AGENT_BUILD_AND_OPS_GUIDE.md  # Agent 建站与双机运维指南
+│   ├── AGENT_BUILD_AND_OPS_GUIDE.md  # AI Agent 自动化建站与双机运维指南
+│   ├── AI_DEPLOY_SPEC.md             # 部署规格、拓扑与自动化验收清单
+│   ├── DEPLOY_AND_ADMIN_GUIDE.md     # 原生/Compose/分机部署与日常管理手册
 │   ├── DEPLOYMENT_GUIDE_ZY.md        # 人工命令行/网页配置与跨机无损迁移实操手册
-│   └── PORTAL_AUTH_CONTRACT.md       # 门户门禁、身份核验与防贩子安全审计接口契约
-├── docker-compose.yml        # Docker Compose 一键编排模板（含可选 tunnel / peer profile）
+│   ├── PORTAL_AUTH_CONTRACT.md       # 门户会话、布局同步、身份核验与成员删档接口契约
+│   └── USER_GUIDE.md                 # 社区成员门户使用与客户端接入指南
+├── docker-compose.yml        # Docker Compose 共享回环编排模板（含可选 tunnel / peer profile）
 └── .env.example              # 零敏感占位环境变量配置模板
 ```
 

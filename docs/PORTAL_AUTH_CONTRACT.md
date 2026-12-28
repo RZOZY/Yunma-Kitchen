@@ -6,11 +6,14 @@
 
 | 模块 | 职责 |
 |---|---|
-| `gateway/zy/_routes/*` | `portal.py` 处理门户与 OAuth 回调，`context.py` 校验会话，`admin_core.py` 处理管理接口 |
-| `gateway/zy/_db/*` | `users_keys.py` 管理身份组和密钥，`standing.py` 处理预设禁入，`leases.py` 结算在途请求 |
+| `gateway/zy/_routes/*` | `portal.py` 处理门户、布局同步与第四态解锁，`context.py` 校验会话，`admin_core.py` 处理核心管理接口，`admin_lottery_audit.py` 处理摇号审计与批量成员操作 |
+| `gateway/zy/_db/*` | `users_keys.py` 管理身份组和密钥，`standing.py` 处理预设禁入，`leases.py` 结算在途请求，`layout_prefs.py` 管理云端面板布局，`admin_settings.py` 管理 2FA 与解锁租约 |
+| `gateway/zy/_auth/*` | `crypto_webauthn.py` 提供密码/TOTP/WebAuthn 多 RP 加密原语，`guild_providers.py` 封装 Discord 群组成员核验与角色提供者 |
+| `gateway/zy/_peer/*` | `crypto_files.py` 负责主备签名与文件同步，`merge_rules.py` 负责账本、摇号、布局与墓碑合并 |
+| `gateway/zy/csp.py` | 为全站有效 HTML 响应生成逐响应密码学随机 Nonce 严格 CSP 与 `Cache-Control: no-store` |
 | `gateway/zy/discord_auth.py`、`gateway/zy/identity.py` | Discord 授权、成员复核、浏览器 JSON 脱敏与头像代理 |
-| `gateway/zy/web/portal/`、`gateway/zy/web/admin/` | 用户门户与管理控制台 |
-| `gateway/zy/peer_sync.py` | 节点间同步规则、账本与删除墓碑 |
+| `gateway/zy/web/portal/`、`gateway/zy/web/admin/`、`gateway/zy/web/shared/` | 用户门户、管理控制台及跨端共享外观、Panel Deck、单点树菜单与登录视图 |
+| `gateway/zy/peer_sync.py` | 节点间同步调度、权威认证 RPC 与故障切换 |
 
 `identity.py` 中的 `BrowserRoute` 按路由处理 JSON。两端响应均不得暴露成员的明文数字 `discord_id`。此约束也适用于嵌套列表、错误提示和审计记录。
 
@@ -25,10 +28,15 @@
   "user": {
     "display_name": "小禾",
     "avatar_url": "/api/portal/avatar/abcdef0123456789abcdef0123456789",
-    "is_banned": false
+    "is_banned": false,
+    "is_admin": false,
+    "prefs_subject": "u_0123456789abcdef"
   }
 }
 ```
+
+- `user.prefs_subject`（`u_<16hex>`）由门户密钥对成员身份做不可逆 HMAC 派生，仅用于跨设备云端面板布局偏好隔离，不暴露原始 `discord_id`。
+- 仅当当前未封禁成员匹配 `admin_discord_id` 时，`user.is_admin` 为 `true`，且顶层附带 `admin_terminal`（包含 `eligible`、`unlocked`、`unlock_expires_at` 及主站失联时的 `auth_unavailable` 等字段）；普通成员与被封禁账号绝不下发 `admin_terminal`。
 
 管理端成员示例
 
@@ -87,6 +95,16 @@
 4. **完成登录** 当前有效回调成功后写入 `zy_portal_session`，清除本次绑定 Cookie，以 `HTTP 302` 跳转至带 `login=success` 的 `return_to`。有效回调取消或核验失败时，清除旧会话和本次绑定 Cookie，跳转到 `/portal?reason=...&error=...`。
 
 常见失败原因包括 `oauth_cancelled`、`rate_limited`、`discord_token_exchange_failed`、`discord_api_error`、`not_in_guild`、`guild_pending`、`guild_muted`、`role_required`、`role_blocked` 和 `user_blacklisted`。
+
+### 2.3 跨端面板布局同步与主域第四态管理解锁
+
+| 接口 | 行为 |
+|---|---|
+| `GET /api/portal/layout-prefs`、`PUT /api/portal/layout-prefs`、`POST /api/portal/layout-prefs/reset` | 按 `prefs_subject` 读写或重置门户 14 页 42 面板等高 Panel Deck 布局偏好（管理端对应 `GET/PUT /__zy/admin/layout-prefs` 与 `POST /__zy/admin/layout-prefs/reset`） |
+| `POST /api/portal/admin/unlock/totp` | 已登录未封禁管理员在主域 `/portal` 提交 TOTP 验证码解锁第四态；默认 `GATEWAY_PUBLIC_SAME_ORIGIN_ADMIN=1` 下签发同源 Host-Only 租约与 `gw_admin`/`gw_csrf`，返回 `/admin/zy?tab=...` |
+| `POST /api/portal/admin/unlock/passkey/options`、`POST /api/portal/admin/unlock/passkey/verify` | 主域父域 RP Passkey 第四态解锁起签与校验，流程与 TOTP 解锁共用单租约语义 |
+| `POST /api/portal/admin/bridge`、`POST /api/portal/admin/lock` | `bridge` 核验当前活跃第四态租约并滑动续期 30 分钟返回目标管理页（主站失联返回 `HTTP 503 cluster_auth_unavailable`）；`lock` 立即撤销当前浏览器租约并清除主域管理 Cookie |
+| `GET /__zy/admin/auth/bridge-redeem`、`POST /__zy/admin/auth/touch`、`POST /__zy/admin/auth/lock`、`GET /__zy/admin/auth/session` | 管理端桥票兑付（仅限管理域）、活跃租约续期、手动锁屏与会话状态查询 |
 
 ## 3. 管理端身份组与等级线
 
@@ -161,6 +179,7 @@
 | `GET /__zy/admin/keys-overview` | 查看成员资格、租约和近期客户端记录 |
 | `PATCH /__zy/admin/discord-users/{discord_id}` | 更新成员状态，支持 `clear_ua_flags=true` 清除告警 |
 | `POST /__zy/admin/discord-users/{discord_id}/reverify` | 用服务端保存的 OAuth 凭据实时复核，读取 `verified`、`active`、`reason_code` 和 `message` |
+| `POST /__zy/admin/discord-users/batch` | 批量成员操作（`ban`、`unban`、`add_debuff`、`clear_flags`、`revoke_lease` 及彻底删档 `purge_member`） |
 | `GET /__zy/admin/model-security` | 查看 `/v1` 客户端 `User-Agent` 观测与告警 |
 | `POST /__zy/admin/model-security/policy` | 设置 `mode`、`denylist_patterns` 和 `allowlist_patterns`。`off` 关闭检查，`audit` 只告警，`denylist` 和 `allowlist` 按规则拦截 |
 | `POST /__zy/admin/model-security/quick-rule` | 提交 `pattern` 和 `action`，可选 `allow`、`deny`、`remove_allow`、`remove_deny` |
@@ -168,3 +187,11 @@
 | `GET /__zy/admin/logs` | 核对请求记录中的 `client_ua`、`client_ip` 与 `ua_flagged` |
 
 客户端规则按请求匹配。普通封禁、身份组清退和预设禁入分别使用各自的会话处理流程。
+
+### 5.1 批量彻底删档（`POST /__zy/admin/discord-users/batch` · `action="purge_member"`）
+
+系统不提供单成员 `DELETE` 路由，彻底删档统一通过批量接口 `POST /__zy/admin/discord-users/batch` 执行：
+
+- **目标与上限**：`targets` 仅接受稳定 `m_<12hex>` 或数字 Discord ID（不接受模糊 `@username`），单批上限 `200` 人，严禁删除当前 `admin_discord_id`。
+- **安全与双机门禁**：强制要求管理员已启用 TOTP/Passkey 2FA、通过 Step-Up 二次验证，且启用主备同步时对端满足 `_peer_supports_purge`（V2.8.2+）就绪校验。
+- **逐人提交与部分成功**：服务端在 `asyncio.Semaphore(6)` 限流下逐人独立提交删档事务（清除档案、密钥、未结算报名、偏好及 OAuth 凭据并写入双机同步墓碑），响应返回逐项 `results` 数组，整批可能部分成功，调用方须逐项核对结果。

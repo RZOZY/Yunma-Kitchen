@@ -304,7 +304,7 @@ H2 心跳       installed=true, interval=30s, pings_sent=14
 | `scripts/verify_rotation.py` | 轮换验证 |
 | `scripts/revive_accounts.py` | 清失效标记 |
 | `src/aistudio_api/application/model_alias.py` | 模型名前缀解析 |
-| `src/aistudio_api/application/anti_truncation.py` | 三种抗截断模式 |
+| `src/aistudio_api/application/output_policy.py` | 抗截断与输出长度策略（配合 `openai_compat.py`） |
 | `src/aistudio_api/application/transport_tool.py` | 工具包裹实现 |
 | `src/aistudio_api/application/account_rotator.py` | 多账号轮换 + 配额日 |
 | `src/aistudio_api/application/request_log.py` | 请求历史（落盘 + 错误提取） |

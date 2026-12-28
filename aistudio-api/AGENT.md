@@ -178,6 +178,7 @@ aistudio-api/
 │   │   ├── app.py                 # 应用生命周期、路由注册与请求日志
 │   │   ├── dependencies.py        # API Key 与 Token 鉴权注入
 │   │   ├── routes_gemini.py       # /v1beta/models/*:generateContent 路由
+│   │   ├── routes_openai.py       # /v1/chat/completions 与 /v1/models OpenAI 兼容路由
 │   │   ├── routes_models.py       # /v1beta/models 模型发现路由
 │   │   ├── routes_accounts.py     # 账号管理与探活路由
 │   │   ├── routes_system.py       # 监控指标、日志配置与 config.yaml 热重载路由
@@ -190,14 +191,23 @@ aistudio-api/
 │   │   ├── account_service.py     # 账号存储与激活上下文协调
 │   │   ├── api_service_gemini.py  # Gemini 请求生命周期与流式处理
 │   │   ├── account_orchestrator.py# _switch_lock 切号互斥与故障转移编排
-│   │   └── chat_service.py        # 消息规范化与多模态数据处理
+│   │   ├── chat_service.py        # 消息规范化与多模态数据处理
+│   │   ├── moon_upstream.py       # 独立上游最长前缀路由与并发信号量隔离
+│   │   ├── openai_compat.py       # OpenAI 请求/流式转换
+│   │   ├── model_alias.py         # 模型别名与抗截断前缀解析
+│   │   ├── output_policy.py       # 输出长度与抗截断策略
+│   │   ├── transport_tool.py      # 工具包裹抗截断协议 (传输层)
+│   │   ├── reply_tool.py          # 工具包裹抗截断协议 (回复解包)
+│   │   ├── request_log.py         # 请求历史落盘与错误提取
+│   │   ├── response_cache.py      # 按模型响应缓存
+│   │   └── gggateway_catalog.py   # pg-* 模型目录映射
 │   ├── domain/                    # 领域模型与异常定义
 │   │   ├── errors.py              # 业务异常定义 (AuthError, UsageLimitExceeded, TransportError 等)
 │   │   └── models.py              # 领域数据结构 (Candidate, ModelOutput 等)
 │   ├── infrastructure/            # 基础设施层
 │   │   ├── account/               # Cookie 解析、SAPISIDHASH 计算与凭据存储 (account_store, cookie_parser)
 │   │   ├── waa/                   # 本地 WAA IPC 证明客户端 (signer) 与子进程生命周期管理 (daemon)
-│   │   └── gateway/               # 会话管理 (session)、请求头大小写合并 (headers)、HTTP/2 传输层 (transport)、模型发现与默认规则 (model_discovery, model_defaults)、Wire 编解码与流式管道 (wire_spec, wire_types, wire_codec, wire_parser, stream_parser, streaming)
+│   │   └── gateway/               # 会话管理 (session)、请求头大小写合并 (headers)、HTTP/2 传输层与心跳保活 (transport, h2_heartbeat)、模型发现与默认规则 (model_discovery, model_defaults)、Wire 编解码与流式管道 (wire_spec, wire_types, wire_codec, wire_parser, stream_parser, streaming)
 ├── waa-signer/                    # 本地 Go WAA IPC 签名器 (SpiderMonkey 152 + Firefox 152 DOM)
 │   ├── build.sh / build.bat / build.ps1 # 跨平台一键自动下载依赖与静态构建/测试脚本
 │   ├── cmd/waa-signer/main.go     # stdio NDJSON IPC 入口 (health, proof.mint, shutdown)
@@ -209,6 +219,7 @@ aistudio-api/
 │   ├── setup-env.ps1              # Windows PowerShell 环境初始化与依赖检查脚本
 │   ├── install.ps1                # Windows 统一安装编排脚本
 │   └── waa_vm_inspector.js        # WAA 虚拟机 AST 规格提取、五阶段符号反汇编与 Proof 解码 CLI 工具
+├── docs/
 │   ├── ARCHITECTURE.md            # 系统整体分层架构与并发控制设计
 │   ├── BOTGUARD_VERIFICATION_CHAIN.md # BotGuard 验证交互链路规范
 │   ├── WAA_VM_ARCHITECTURE.md     # WAA 字节码虚拟机 ISA、密钥派生、打分蜜罐与 TLV 签名协议规范

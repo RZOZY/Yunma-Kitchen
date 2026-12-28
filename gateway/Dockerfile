@@ -33,6 +33,6 @@ WORKDIR /app/gateway
 EXPOSE 3001
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
-    CMD curl -sf "http://127.0.0.1:${GATEWAY_PORT:-3001}/__gateway/health" || exit 1
+    CMD curl -sf "http://127.0.0.1:${GATEWAY_PORT:-3001}/healthz" || exit 1
 
 CMD ["python", "gateway.py"]

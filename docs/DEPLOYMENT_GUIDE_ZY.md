@@ -32,6 +32,7 @@ AISTUDIO_PROXY=http://127.0.0.1:7890
 MIHOMO_API_URL=http://127.0.0.1:9090
 PUBLIC_BASE_URL=https://charity.example.org
 GATEWAY_ADMIN_HOST=admin.charity.example.org
+GATEWAY_PUBLIC_SAME_ORIGIN_ADMIN=1
 GATEWAY_PUBLIC_REQUIRE_PORTAL=1
 AUTO_QUICK_TUNNEL=0
 GATEWAY_QUICK_ALLOW_ADMIN=0
@@ -66,32 +67,34 @@ ss -lnt
 
 将该隧道连接器令牌私下写入 `CLOUDFLARE_TUNNEL_TOKEN`。对 `/login`、`/admin` 及子路径、`/auth/*`、`/__zy/*`、`/__gateway/*`、`/api/*`、`/v1/*` 设置缓存绕过。执行 `bash scripts/linux/run_stack.sh restart`。单机公网隧道指标监听 `127.0.0.1:20241`。
 
-先限制管理域访问来源，在管理域登录「管理员后台」，修改强密码、绑定本人 Discord、注册手机或 YubiKey Passkey、验证 TOTP。Passkey 与注册域名绑定。保留现有会话，用新浏览器验证第二因素和恢复方式后再退出。
+先限制管理域访问来源，在管理域 `admin.charity.example.org` 登录「中心 ▸ 安全」，修改强密码、绑定本人 Discord、注册父域 Passkey（手机或 YubiKey）并验证 TOTP。专用管理域保留为独立应急登录入口，同时兼容父域与旧管理域双 RP Passkey 回退。默认 `GATEWAY_PUBLIC_SAME_ORIGIN_ADMIN=1` 时，已在主域 `/portal` 登录的管理员可通过单点树菜单完成 2FA 解锁进入第四态同源 `/admin/zy`（设 `0` 可关闭主域同源管理端）。全部有效 HTML 页面均启用逐响应密码学随机 Nonce 严格 CSP 与 `Cache-Control: no-store`。保留现有会话，用新浏览器验证第二因素和恢复方式后再退出。
 
 从站外以无 Cookie 请求验收，检查原始响应，不跟随重定向。
 
 ```bash
-for path in /portal /api/portal/me /login /admin; do
+for path in /portal /api/portal/me /login /admin /admin/zy; do
   curl -sS -o /dev/null -w "%{http_code} $path\n" "https://charity.example.org$path"
 done
 curl -sS -o /dev/null -w '%{http_code}\n' https://admin.charity.example.org/login
 ```
 
-主域依次应为 `200 / 401 / 404 / 404`，管理域登录页应为 `200`。若额外配置了边缘访问控制，先通过该层认证。再验证成员能授权、非成员无法领取密钥。域名迁移后核对「站点设置」中已保存的固定地址，旧值可能仍然生效。
+主域依次应为 `200 / 401 / 404 / 404 / 404`（未授权访问 `/login`、`/admin`、`/admin/zy` 严格返回无 CSP、无 `Set-Cookie` 的原始 `404`），管理域登录页应为 `200`。若额外配置了边缘访问控制，先通过该层认证。再验证成员能授权、非成员无法领取密钥。域名迁移后核对「站点设置」中已保存的固定地址，旧值可能仍然生效。
 
-## 4. 管理后台的九项主侧栏
+## 4. 管理后台单点树状菜单与等高面板工作台
 
-| 入口 | 日常操作 |
+全站已移除桌面固定侧栏，统一通过左上角**全视口单点树状菜单**切换 `用户 / 贡献 / 管理` 三终端，并呈现 **14 页 42 面板等高 Panel Deck**（支持跨设备云端布局偏好同步）。门户端包含 `大厅 [休栖, 博弈]`、`中心 [凭证, 调用, 个人]`；管理端分组与日常操作如下：
+
+| 树菜单路径 | 日常操作 |
 | --- | --- |
-| 账号蓄池 | 在「模型额度」查看各模型余量，在「账号」录入、停用、核对档位 |
-| 用户管理 | 核对成员与密钥状态，打开「身份组」弹窗设置等级线及四种状态（`ranked`、`whitelist`、`cosmetic`、`blocked`） |
-| 模型配额 | 设置 `Free`、`Pro`、`Ultra` 配额上限，调整四锅池量、申请范围和摇号窗口 |
-| 站点设置 | 核对公告和公开地址，在「用户站点登录页面展示内容」配置登录大门页 |
-| FLClash | 管理出站订阅、策略组、全节点测速和服务探测 |
-| VPS监控 | 查看七天趋势、组件日志、主备状态，执行「设为主站」 |
-| 调用日志 | 按时间、模型、状态码和耗时定位异常 |
-| 用户审计 | 「申诉工单」处理申诉，「违规调控」复核处罚或解封，「预设禁入」按数字 Discord ID 添加或移除禁入记录 |
-| 管理员后台 | 管理密码、Discord 绑定、Passkey、TOTP 和会话 |
+| 核心 ▸ 号池 | 在「模型额度」查看各模型余量，在「账号」录入、停用、核对档位 |
+| 核心 ▸ 用户 | 核对成员与密钥状态，打开「身份组」弹窗设置等级线及四种状态（`ranked`、`whitelist`、`cosmetic`、`blocked`），执行批量删档或状态调整 |
+| 核心 ▸ 配额 | 设置 `Free`、`Pro`、`Ultra` 配额上限，调整四锅池量、申请范围和摇号窗口 |
+| 网络 ▸ FLC | 管理出站订阅、策略组、全节点测速和服务探测 |
+| 网络 ▸ VPS | 查看七天趋势、组件日志、主备状态，执行「设为主站」 |
+| 记录 ▸ 日志 | 按时间、模型、状态码和耗时定位调用异常 |
+| 记录 ▸ 审计 | 「申诉工单」处理申诉，「违规调控」复核处罚或解封，「预设禁入」按数字 Discord ID 添加或移除禁入记录 |
+| 站点 ▸ 站点 | 核对公告和公开地址，在「用户站点登录页面展示内容」配置登录大门页 |
+| 中心 ▸ 凭证 / 调用 / 个人 / 安全 | 查看管理员自身凭证、调用与个人资料；在「安全」管理密码、Discord 绑定、Passkey、TOTP、信任设备会话与手动锁屏 |
 
 ## 5. 首次开锅与日常维护
 
