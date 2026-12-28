@@ -14,12 +14,7 @@ function syncCountdownText() {
 }
 
 function renderStatus(stRes) {
-  if (stRes.site_title) {
-    document.getElementById('siteTitle').textContent = stRes.site_title;
-    const mobTitle = document.getElementById('siteTitleMob');
-    if (mobTitle) mobTitle.textContent = stRes.site_title;
-    document.title = stRes.site_title;
-  }
+  if (stRes.site_title) document.title = stRes.site_title;
   const maintClosed = Boolean(stRes.maintenance_closed);
   const maintMsg = String(stRes.maintenance_message || '').trim() || '雲猫小锅饭当前处于技术性闭站维护与号池调优中，期间暂停摇号与社区调用（已中签未用额度自动豁免违规审计），整备完成后重新开锅！';
   STATE.maintenanceClosed = maintClosed;
@@ -232,14 +227,14 @@ function renderConnectInfo(meRes) {
   document.getElementById('gemBaseUrl').textContent = STATE.baseOrigin;
   renderHeroEndpoint(STATE.baseOrigin);
 
-  // 顶栏身份与个人名片随最新会话同步，切换账号后刷新接入页即时生效。
+  // 个人名片随最新会话同步，切换账号后刷新接入页即时生效。
   const safeAvatar = portalSafeAvatar(meRes.user.avatar_url);
   renderProfileCard(uname, tierName, safeAvatar);
 
-  const iniChar = escHtml(String(uname).replace(/^[@#]+/, '').trim().slice(0, 1).toUpperCase() || '社');
-  const avatarEl = `<span class="user-avatar" aria-hidden="true"><span class="user-avatar-ini">${iniChar}</span>${safeAvatar ? `<img src="${escHtml(safeAvatar)}" alt="" referrerpolicy="no-referrer" onerror="this.remove()" />` : ''}</span>`;
-  document.getElementById('headerActions').innerHTML = `
-    <span class="user-chip" title="${escHtml(uname)}">${avatarEl}<span class="user-chip-name">${escHtml(uname)}</span></span>${adminBadgeHtml}`;
+  // 饭票页原地刷新可能换了账号：立即切换树菜单的身份、钉住偏好与安全道；首次加载由 loadPortal 在切换视图后同步。
+  if (STATE.view === 'portal' && window.PORTAL_TREE_CTRL && typeof window.PORTAL_TREE_CTRL.syncIdentity === 'function') {
+    window.PORTAL_TREE_CTRL.syncIdentity();
+  }
 }
 
 async function loadPortal(preferredPage) {
@@ -306,6 +301,8 @@ async function loadPortal(preferredPage) {
   renderLotterySnapshot(meRes.lottery || null);
   switchView('portal');
   switchPortalPage(initPage || 'lottery', Boolean(initPage));
+  /* 视图与身份均就绪后，再按当前成员恢复树菜单钉住偏好 */
+  if (window.PORTAL_TREE_CTRL && typeof window.PORTAL_TREE_CTRL.syncIdentity === 'function') window.PORTAL_TREE_CTRL.syncIdentity();
   startLotteryPoll();
 
   // 4) Fetch gated /api/portal/status after authentication succeeds.

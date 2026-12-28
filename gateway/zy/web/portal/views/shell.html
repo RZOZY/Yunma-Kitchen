@@ -1,62 +1,15 @@
 <!-- ==================== 2. 已登录正式门户（HTTP 200 · 5 页面 App Shell） ==================== -->
 <div id="portalView" class="portal-shell hidden">
-  <!-- 移动端左下角树状菜单（内容由 createZyTreeMenu 渲染） -->
-  <nav class="zy-tree-menu portal-tree-menu" id="portalTreeMenu" aria-label="移动端导航">
+  <!-- 全视口左下角树状菜单（内容由 createZyTreeMenu 渲染） -->
+  <nav class="zy-tree-menu portal-tree-menu" id="portalTreeMenu" aria-label="门户导航菜单">
     <div class="zy-tree-stack" id="portalTreeStack" role="menu" aria-hidden="true"></div>
     <button type="button" class="zy-tree-base" id="portalTreeBaseBtn" aria-label="打开导航菜单" aria-expanded="false" aria-controls="portalTreeStack">
       <span class="zy-tree-base-glyph" aria-hidden="true"></span>
+      <span class="peer-dot p-base-dot hidden" id="portalTreeDot" aria-hidden="true"></span>
     </button>
   </nav>
 
-  <!-- 桌面端左侧导航栏 -->
-  <nav class="p-side" aria-label="门户导航">
-    <div class="p-side-brand">
-      __BRAND_CAT_HTML__
-      <div style="min-width:0;max-width:100%;">
-        <div class="p-side-brand-row">
-          <h1 id="siteTitle">雲猫小锅饭</h1>
-          <span class="dot-st dot-ok" id="serviceDot" style="font-size:0.72rem;">运行中</span>
-        </div>
-      </div>
-    </div>
-
-    <div class="p-nav-list">
-      <button type="button" class="p-nav-btn active" data-ppage="lottery" aria-label="休栖" onclick="switchPortalPage('lottery')">
-        <span class="p-nav-label">休栖</span>
-      </button>
-      <button type="button" class="p-nav-btn" data-ppage="arena" aria-label="博弈" onclick="switchPortalPage('arena')">
-        <span class="p-nav-label">博弈</span>
-      </button>
-      <button type="button" class="p-nav-btn" data-ppage="ticket" aria-label="凭证" onclick="switchPortalPage('ticket')">
-        <span class="p-nav-label">凭证</span>
-        <span id="navBadgeTicket"></span>
-      </button>
-      <button type="button" class="p-nav-btn" data-ppage="records" aria-label="调用" onclick="switchPortalPage('records')">
-        <span class="p-nav-label">调用</span>
-      </button>
-      <button type="button" class="p-nav-btn" data-ppage="profile" aria-label="个人" onclick="switchPortalPage('profile')">
-        <span class="p-nav-label">个人</span>
-        <span id="navBadgeProfile"></span>
-      </button>
-    </div>
-
-    <div class="p-side-foot">
-      <div id="headerActions"></div>
-      <button type="button" class="p-refresh" id="portalGlobalRefreshBtn" onclick="portalGlobalRefresh()" aria-label="刷新" title="刷新"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg></button>
-      <div class="p-side-appear">
-        __THEME_SWITCHER_HTML__
-        __ACCENT_PICKER_HTML__
-      </div>
-      <div class="p-side-legal">
-        <a href="/terms" target="_blank" rel="noopener">服务条款</a>
-        <span aria-hidden="true">·</span>
-        <a href="/privacy" target="_blank" rel="noopener">隐私政策</a>
-      </div>
-      <button type="button" class="p-logout" onclick="logoutPortal()" aria-label="退出登录" title="退出登录"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
-    </div>
-  </nav>
-
-  <!-- 右侧宽屏主舞台 -->
+  <!-- 主舞台 -->
   <main class="p-main">
     <div class="p-stage">
       <div id="standingNoticeBanner" class="p-standing-banner hidden" role="region" aria-label="信誉与风控提示"></div>

@@ -10,7 +10,7 @@ import sys
 import tarfile
 from html.parser import HTMLParser
 from pathlib import Path
-from xml.etree.ElementTree import Element, SubElement
+from xml.etree.ElementTree import Element, SubElement, fromstring
 
 import httpx
 import pytest
@@ -314,20 +314,14 @@ _PORTAL_PAGES = [
 ]
 
 
+def _assert_sidebar_free(html: str) -> None:
+    for removed in ('<nav class="p-side"', '<nav class="sidebar"', 'class="mobile-top"'):
+        assert removed not in html
+
+
 def test_portal_desktop_sidebar() -> None:
-    html = portal_ui.PORTAL_HTML
-    sidebar = html.split('<nav class="p-side"', 1)[1].split("</nav>", 1)[0]
-    buttons = re.compile(
-        r'<button\b([^>]*class="[^"]*\bp-nav-btn\b[^"]*"[^>]*)>(.*?)</button>', re.DOTALL
-    )
-    nav_btns = buttons.findall(sidebar)
-    assert len(nav_btns) == 5
-    assert buttons.findall(html) == nav_btns
-    assert 'data-ppage="connect"' not in html
-    for (attrs, inner), (label, page) in zip(nav_btns, _PORTAL_PAGES, strict=True):
-        assert re.findall(r'data-ppage="([^"]+)"', attrs) == [page]
-        assert re.findall(r'<span class="p-nav-label">([^<]+)</span>', inner) == [label]
-        assert "<svg" not in inner.lower(), f"Unexpected icon in portal nav item: {label}"
+    assert 'data-ppage="connect"' not in portal_ui.PORTAL_HTML
+    _assert_sidebar_free(portal_ui.PORTAL_HTML)
 
 
 def test_prism_ui_design_tokens_zero_emoji_and_admin_no_header_overlap() -> None:
@@ -357,7 +351,7 @@ def test_prism_ui_design_tokens_zero_emoji_and_admin_no_header_overlap() -> None
         assert removed not in admin_zy_ui.ADMIN_ZY_HTML
         assert removed not in portal_ui.PORTAL_HTML
 
-    # 4. Admin 9-item sidebar order, user management, and removal of legacy UI elements
+    # 4. Admin user management and removal of legacy UI elements
     assert "addAccountSection" in admin_zy_ui.ADMIN_ZY_HTML
     assert "用户管理" in admin_zy_ui.ADMIN_ZY_HTML
     assert "/__zy/admin/primary-roles" in admin_zy_ui.ADMIN_ZY_HTML
@@ -371,16 +365,9 @@ def test_prism_ui_design_tokens_zero_emoji_and_admin_no_header_overlap() -> None
     assert "<h2" not in main_html
     for removed_label in ("日常管理", "监控与运维", "一键无痛迁机包", "modalFcServices"):
         assert removed_label not in admin_zy_ui.ADMIN_ZY_HTML, f"Obsolete UI element still present: {removed_label}"
-    expected_nav_order = [
-        "账号蓄池", "用户管理", "模型配额", "站点设置", "FLClash",
-        "VPS监控", "调用日志", "用户审计", "管理员后台",
-    ]
-    sidebar_html = admin_zy_ui.ADMIN_ZY_HTML.split('<nav class="sidebar"', 1)[1].split("</nav>", 1)[0]
-    nav_main = sidebar_html.split('<div class="nav-main">', 1)[1].split("</div>", 1)[0]
-    assert re.findall(r"<span>([^<]+)</span>", nav_main) == expected_nav_order
 
     # 5. FlClash dashboard, dual-VPS history, batch user actions, and Portal 6-color accent
-    assert 'data-ppage="records"' in portal_ui.PORTAL_HTML
+    assert 'id="p-page-records"' in portal_ui.PORTAL_HTML
     assert "/api/portal/records" in portal_ui.PORTAL_HTML
     assert "accent-dot" in portal_ui.PORTAL_HTML
     assert "/terms" in portal_ui.PORTAL_HTML and "/privacy" in portal_ui.PORTAL_HTML
@@ -429,6 +416,7 @@ def test_prism_ui_design_tokens_zero_emoji_and_admin_no_header_overlap() -> None
     assert "-EncodedCommand" not in bat
     assert "::B64:" in bat
     assert max(len(line) for line in bat.splitlines()) <= 200
+    _assert_sidebar_free(admin_zy_ui.ADMIN_ZY_HTML)
 
 
 @pytest.mark.parametrize(
@@ -450,6 +438,21 @@ def test_center_personal_panel_controls(html: str, panel_id: str, logout: str) -
     assert re.search(rf'<button\b[^>]*onclick="{logout}\(\)"[^>]*>\s*退出登录\s*</button>', panel[1])
 
 
+def test_shared_tree_menu_all_viewports() -> None:
+    css = re.sub(r"/\*.*?\*/", "", ui_theme.TREE_MENU_SHARED_CSS, flags=re.DOTALL)
+    # Separate media blocks from unconditional rules, including multi-rule breakpoints.
+    media = re.compile(r"@media\s*([^{}]+)\{((?:[^{}]|\{[^{}]*\})*)\}")
+    defaults = media.sub("", css)
+    rules = re.findall(r"(?:^|\})\s*\.zy-tree-menu\s*\{([^{}]*)", defaults)
+    assert any(re.search(r"\bdisplay\s*:\s*block\b", rule) for rule in rules)
+    assert not any(re.search(r"\bdisplay\s*:\s*none\b", rule) for rule in rules)
+    for condition, body in media.findall(css):
+        if re.search(r"\bmax-width\s*:", condition):
+            for selectors, declarations in re.findall(r"([^{}]+)\{([^{}]*)\}", body):
+                if {"#admTreeMenu", "#portalTreeMenu"} & set(map(str.strip, selectors.split(","))):
+                    assert not re.search(r"\bdisplay\s*:\s*block\b", declarations), selectors
+
+
 def test_shared_tree_menu_isolated_from_login() -> None:
     js, css = ui_theme.TREE_MENU_SHARED_JS, ui_theme.TREE_MENU_SHARED_CSS
     assert "window.createZyTreeMenu" in js
@@ -458,8 +461,15 @@ def test_shared_tree_menu_isolated_from_login() -> None:
     for html in (admin_zy_ui.ADMIN_ZY_HTML, portal_ui.PORTAL_HTML):
         assert js in html
         assert css in html
-    for marker in ("createZyTreeMenu", "resolveZyCenterOwner", "zy-tree-menu"):
+        assert "data-zy-tree-pinned-open" in html
+    for marker in (
+        "createZyTreeMenu", "resolveZyCenterOwner", "zy-tree-menu",
+        "zy-tree-pin", "zyTreePinnedOpen", "data-zy-tree-pinned-open",
+    ):
         assert marker not in ui_theme.LOGIN_ZY_HTML
+    assert re.search(r"\.zy-tree-pin(?![\w-])", css)
+    assert re.search(r"(?<![\w-])zy-tree-pin(?![\w-])", js)
+    assert "zyTreePinnedOpen" in js or "data-zy-tree-pinned-open" in js
 
 
 def test_shared_panel_deck_injection_and_login_isolation() -> None:
@@ -696,13 +706,45 @@ def _tree_groups(schema: str) -> list[tuple[str, list[tuple[str, str]]]]:
     return [(label, leaf.findall(children)) for label, children in groups]
 
 
+def _assert_tree_icons(schema: str, tab_icons: str = "") -> None:
+    # The group assertions establish the full tab list. Only inspect each leaf's own
+    # icon or its entry in the static admin map, never a sibling or parent icon.
+    clean_icons = re.sub(r"/\*.*?\*/", "", tab_icons, flags=re.DOTALL)
+    for _, leaves in _tree_groups(schema):
+        for _, tab in leaves:
+            leaf = re.search(rf"\{{[^{{}}]*\btab:\s*'{tab}'[^{{}}]*\}}", schema)
+            assert leaf, tab
+            icon = re.search(r"""\bicon:\s*(['"`])(.*?)\1""", leaf[0], re.DOTALL)
+            if not icon:
+                icon = re.search(
+                    rf"""(?:^|[,;\n])\s*['"]?{re.escape(tab)}['"]?\s*:\s*(['"`])(.*?)\1""",
+                    clean_icons,
+                    re.DOTALL,
+                )
+            assert icon and icon[2].strip(), f"Missing SVG icon for {tab}"
+            svg = fromstring(f"<svg>{icon[2]}</svg>")
+            assert any(
+                (el.tag == "path" and el.get("d", "").strip())
+                or el.tag in {"circle", "ellipse", "rect", "line", "polyline", "polygon"}
+                for el in svg.iter()
+            ), f"Empty SVG icon for {tab}"
+            for el in svg.iter():
+                for attr in ("fill", "stroke", "color"):
+                    assert el.get(attr) in (None, "none", "currentColor"), (tab, el.attrib)
+
+
 def test_portal_mobile_tree_menu() -> None:
-    schema = _mobile_tree_schema(portal_ui.PORTAL_HTML, "portal", "PORTAL_TREE_SCHEMA")
+    html = portal_ui.PORTAL_HTML
+    schema = _mobile_tree_schema(html, "portal", "PORTAL_TREE_SCHEMA")
     assert "resolveZyCenterOwner(['user']) === 'user'" in schema
     assert _tree_groups(schema) == [
         ("大厅", _PORTAL_PAGES[:2]),
         ("中心", _PORTAL_PAGES[2:]),
     ]
+    _assert_tree_icons(schema)
+    base = re.search(r'<button\b[^>]*id="portalTreeBaseBtn"[^>]*>(.*?)</button>', html, re.DOTALL)
+    assert base and 'id="portalTreeDot"' in base[1]
+    assert html.count('id="portalTreeDot"') == 1
 
 
 def test_admin_mobile_tree_menu() -> None:
@@ -727,6 +769,9 @@ def test_admin_mobile_tree_menu() -> None:
         ("站点", [("站点", "settings")]),
         ("中心", [("个人", "admin-security")]),
     ]
+    assert not re.search(r"""\b(?:querySelector(?:All)?|getElementById)\s*\(\s*['"`]#?nav-""", html)
+    icons = re.search(r"\bADM_TAB_ICONS\s*=\s*(?:Object\.freeze\(\s*)?\{([^{}]*)\}", html)
+    _assert_tree_icons(schema, icons[1] if icons else "")
 
 
 def test_admin_vps_kpis_only_show_hardware() -> None:

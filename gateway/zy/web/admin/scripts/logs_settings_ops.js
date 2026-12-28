@@ -114,6 +114,9 @@ let SETTINGS_LOAD_SEQ = 0;
 /* 自动持久化：单飞锁 + 合并重放；ANN_EDIT_VER 为本地编辑版本戳，用于判断请求在途期间是否有新改动 */
 const ANN_PERSIST = { busy: false, pending: null, waiters: [] };
 let ANN_EDIT_VER = 0;
+/* 未保存检测基线：常规设置与登录页规则的原始值快照，以及最近一次已落库的公告版本戳 */
+let _SETTINGS_CLEAN_SNAP = null;
+let _ANN_CLEAN_VER = 0;
 function annHasIcon(key) { return Object.prototype.hasOwnProperty.call(ANN_SVG_ICONS, key); }
 function annMoodSvgHtml(key) { return ANN_SVG_ICONS[annHasIcon(key) ? key : 'sparkle'].svg; }
 function annNormItem(raw) {
@@ -243,6 +246,7 @@ async function annPersistOnce(toastMsg) {
       else if (!v.src.id && sv.id) v.src.id = sv.id;
     });
     ANN_LEGACY_SEEDED = false;
+    if (fresh) _ANN_CLEAN_VER = ver;
     annRenderKeepFocus();
     if (toastMsg && !ANN_PERSIST.pending) toast(toastMsg);
     return true;
@@ -338,6 +342,8 @@ function annFileInput() {
       const { url, bytes } = await annCompressToWebp(file);
       if (ANN_ITEMS.indexOf(target) < 0) return;
       target.image_webp = url;
+      /* 先记本地改动再尝试落库：设置未加载时 persist 会拒绝写入，未保存提醒仍须生效 */
+      ANN_EDIT_VER++;
       renderAnnouncementsEditor();
       await persistAnnouncementsNow(`配图已上传并保存（WebP · ${annFmtKb(bytes)}）`);
     } catch (err) { toast(err.message); }
@@ -369,7 +375,11 @@ function pickAnnImage(idx) {
     if (!t || !t.hasAttribute || !t.hasAttribute('data-ann-text')) return;
     const it = ANN_ITEMS[Number(t.getAttribute('data-ann-text'))];
     if (!it) return;
-    it.text = String(t.value || '').slice(0, ANN_MAX_TEXT);
+    const nextText = String(t.value || '').slice(0, ANN_MAX_TEXT);
+    if (nextText !== it.text) {
+      it.text = nextText;
+      ANN_EDIT_VER++;
+    }
     /* 失焦提交：清空已落库公告的文字也需同步（纯空项由 persist 过滤，不提交） */
     persistAnnouncementsNow('公告已自动保存');
   });
@@ -399,6 +409,7 @@ function pickAnnImage(idx) {
     } else if (act === 'clear-img') {
       it.image_webp = '';
     } else return;
+    ANN_EDIT_VER++;
     renderAnnouncementsEditor();
     persistAnnouncementsNow('公告已自动保存');
   });
@@ -422,6 +433,26 @@ function toggleMaintClosedSwitch() {
   inp.value = String(inp.value) === '1' ? '0' : '1';
   syncMaintSwitchUi();
 }
+/* 直接读取控件原始值，不做校验：未填完的规则草稿同样算未保存修改 */
+function settingsSnapshot() {
+  return JSON.stringify([
+    SETTINGS_KEYS.map(k => document.getElementById('set_' + k)?.value ?? null),
+    Array.from(gateRulesList.children, row => [
+      row.querySelector('select').value,
+      row.querySelector('textarea').value,
+      row.querySelector('[role="switch"]').getAttribute('aria-checked') === 'true',
+    ]),
+  ]);
+}
+/* 不看 SETTINGS_LOADED：刷新在途或失败时控件仍保留草稿，须继续与上次成功加载的基线比较 */
+window.settingsHasUnsavedChanges = function settingsHasUnsavedChanges() {
+  if (!_SETTINGS_CLEAN_SNAP) return false;
+  return ANN_PERSIST.busy
+    || Boolean(ANN_PERSIST.pending)
+    || ANN_EDIT_VER !== _ANN_CLEAN_VER
+    || Boolean(document.getElementById('set_discord_client_secret')?.value.trim())
+    || settingsSnapshot() !== _SETTINGS_CLEAN_SNAP;
+};
 async function loadSettingsTab() {
   const seq = ++SETTINGS_LOAD_SEQ;
   SETTINGS_LOADED = false;
@@ -448,6 +479,8 @@ async function loadSettingsTab() {
     if (ANN_LEGACY_SEEDED) ANN_ITEMS.push(annNormItem({ text: legacy, enabled: true }));
     renderAnnouncementsEditor();
     syncMaintSwitchUi();
+    _SETTINGS_CLEAN_SNAP = settingsSnapshot();
+    _ANN_CLEAN_VER = ANN_EDIT_VER;
     SETTINGS_LOADED = true;
   } catch (e) { if (seq === SETTINGS_LOAD_SEQ) toast(e.message); }
 }
@@ -474,6 +507,8 @@ async function saveSettings() {
   const secEl = document.getElementById('set_discord_client_secret');
   const sec = secEl ? secEl.value.trim() : '';
   if (sec) payload.discord_client_secret = sec;
+  /* 与提交内容同一时刻取样，保存在途期间的新修改仍算未保存 */
+  const submitted = settingsSnapshot();
   /* 先经单飞队列落公告（校验与空草稿过滤规则与自动保存完全一致），成功后再写常规设置 */
   const annOk = await persistAnnouncementsNow('');
   if (!annOk) return;
@@ -482,6 +517,7 @@ async function saveSettings() {
       method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload)
     });
     ANN_LEGACY_SEEDED = false;
+    _SETTINGS_CLEAN_SNAP = submitted;
     if (secEl) secEl.value = '';
     toast('设置与公告已保存');
   } catch (e) { toast('保存失败: ' + e.message); }
@@ -500,6 +536,10 @@ initCsrf().then(() => {
   if (bound || target === 'admin-security') target = 'admin-security';
   if (target && target !== 'accounts' && ADM_TABS.includes(target) && document.getElementById('tab-' + target)) showTab(target);
   else loadAccountsTab();
+  if (typeof ADM_TREE_CTRL !== 'undefined' && ADM_TREE_CTRL) {
+    if (typeof ADM_TREE_CTRL.syncIdentity === 'function') ADM_TREE_CTRL.syncIdentity();
+    if (typeof ADM_TREE_CTRL.syncActive === 'function') ADM_TREE_CTRL.syncActive();
+  }
   if (bound) toast('管理员 Discord 已成功绑定');
   else if (err) toast('操作未完成：' + err);
 });
