@@ -15,14 +15,14 @@
                                            Google AI Studio
 ```
 
-两个域名的隧道均指向网关。网关负责用户验证、密钥、配额、日志和双端页面。`aistudio-api` 是无头内部引擎，负责账号调度、模型调用和内部管理 API，不提供网页。单机部署优先使用回环地址。若网关与引擎分处两台主机，按第 3 节配置私网连接，仅允许网关节点访问引擎。
+两个域名的隧道均指向网关。网关负责用户验证、密钥、配额、日志和双端页面。`aistudio-api` 是无头内部引擎，负责账号调度、模型调用和内部管理 API，不提供网页。原生单机部署与 Docker Compose（`mihomo` 作为共享网络命名空间宿主，各业务容器统一 `network_mode: "service:mihomo"`）均在 `127.0.0.1:7890/9090/8080/3001` 互通，宿主机仅绑定 `127.0.0.1` 的网关/引擎端口（不暴露 `7890`/`9090`），启动前核对 `.env` 密钥与回环绑定即可。若网关与引擎分处两台主机，按第 3 节配置私网连接，仅允许网关节点访问引擎。
 
 ## 2. 接口与凭据
 
 | 调用方 | 目标 | 验收要点 |
 |---|---|---|
 | 用户浏览器 | 用户域名 `/portal` | 登录、饭票和个人额度均在用户门户处理 |
-| 管理员浏览器 | 管理域名 `/admin/zy` | 通过网关身份验证后管理站点、账号池和模型 |
+| 管理员浏览器 | 管理域名 `/admin/zy`（应急）或主域 `/admin/zy`（第四态） | 可从管理域名独立登录，或在 `GATEWAY_PUBLIC_SAME_ORIGIN_ADMIN=1` 时从主域 `/portal` 经 2FA 解锁同源进入 |
 | 推理客户端 | 网关 `/v1/models`、`/v1/chat/completions` | 携带个人密钥，模型 ID 取自网关返回的 `pg-*` 目录 |
 | 网关推理服务 | 引擎 `/v1/*`、`/v1beta/*` | 使用 `GATEWAY_UPSTREAM_API_KEY`，与管理凭据分开配置 |
 | 网关管理服务 | 引擎 `/auth/check`、`/stats`、`/rotation/*`、`/api/accounts*` 等 | `GATEWAY_UPSTREAM_ADMIN_PASSWORD` 与引擎的 `AISTUDIO_WEB_PASSWORD` 对应 |
@@ -143,11 +143,15 @@ GATEWAY_HOST=127.0.0.1
 GATEWAY_PORT=3001
 GATEWAY_UPSTREAM=http://<HOME_TS_IP>:8080
 GATEWAY_ADMIN_HOST=admin.<YOUR_DOMAIN>
+GATEWAY_PUBLIC_SAME_ORIGIN_ADMIN=1
+GATEWAY_DEFAULT_PRIMARY=node-primary
 GATEWAY_PUBLIC_REQUIRE_PORTAL=1
 PUBLIC_BASE_URL=https://<YOUR_DOMAIN>
 DISCORD_REDIRECT_URI=https://<YOUR_DOMAIN>/auth/discord/callback
 AUTO_QUICK_TUNNEL=0
 ```
+
+> 说明：`GATEWAY_PUBLIC_SAME_ORIGIN_ADMIN` 默认 `1`（设 `0` 可关闭主域同源第四态管理端）；`GATEWAY_DEFAULT_PRIMARY` 用于双机热备默认主站声明（数据库已保存切主记录优先）；Discord、身份组、租约、UA 与摇号类环境变量仅作空库首次初始化引导默认值，落库后以 SQLite `system_settings` 后台已保存配置优先。
 
 ### 4.3 配置固定隧道
 
@@ -183,6 +187,6 @@ ingress:
 2. **退役路径** 在对应主机带 `Accept: text/html` 逐项发送 `GET`，不跟随重定向。以下五处均须直接返回 `HTTP 404`。
    - 引擎 `http://127.0.0.1:8080/`、`http://127.0.0.1:8080/requests`、`http://127.0.0.1:8080/static/index.html`
    - 网关 `http://127.0.0.1:3001/upstream`、`http://127.0.0.1:3001/upstream/`
-3. **门户隔离** 用户域名的 `/portal` 应能打开。未登录访问该域名的 `/login`、`/admin/zy` 应返回 `HTTP 404`。通过管理域名登录后，应能访问 `/admin/zy`。
+3. **门户隔离** 用户域名的 `/portal` 应能打开。未登录或普通成员访问主域的 `/login`、`/admin`、`/admin/zy` 必须返回无特征隐身 `HTTP 404`。管理员可通过专用管理域名 `/login` 独立登录访问 `/admin/zy`，或在默认 `GATEWAY_PUBLIC_SAME_ORIGIN_ADMIN=1` 时从主域 `/portal` 完成 2FA 解锁同源进入 `/admin/zy`。
 4. **引擎状态** 携带有效管理员会话请求 `GET /__gateway/upstream/status`，检查 `reachable` 是否为 `true`，并核对账号总数、可用账号数和鉴权结果。仅收到 `HTTP 200` 不能证明引擎可用。
 5. **推理** 使用有额度的测试密钥请求网关 `GET /v1/models`。选择返回的 `pg-*` 模型，向 `POST /v1/chat/completions` 发送短消息，核对正文、调用记录和额度变化。启用独立上游时，另核对请求归属和 `max_concurrency` 限制。

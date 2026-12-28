@@ -14,12 +14,12 @@
 | --- | --- | --- |
 | 主控代码架构 | 审查依赖、接口和数据迁移，合并发布 | 发布版本、兼容范围、回退条件 |
 | 双机 SSH 运维总控 | 安装、备份、同步、切主与恢复 | 两端探针、同步时间、当前承流节点 |
-| UI 定制 | 门户文案、后台九项主侧栏与移动端验收 | 按[门户接口契约](PORTAL_AUTH_CONTRACT.md)核对的脱敏截图 |
+| UI 定制 | 门户文案、全视口单点树状菜单、14 页 42 面板等高工作台与双视口验收 | 按[门户接口契约](PORTAL_AUTH_CONTRACT.md)核对的脱敏截图 |
 | 域名与 Cloudflare / Discord 平台控制 | 域名、隧道、缓存、OAuth 回调 | 主机名与路径映射、外部访问结果 |
 
 网关提供成员门户 `/portal` 和管理控制台 `/admin/zy`。原生部署中，公网隧道与私有同步隧道都回源到网关。`aistudio-api` 是内部无头引擎，仅提供 API，无独立管理网页或交互式 `/docs`，不接入公网隧道。
 
-按顺序验收九项主侧栏。「账号蓄池」「用户管理」「模型配额」「站点设置」「FLClash」「VPS监控」「调用日志」「用户审计」「管理员后台」的操作见[人工手册第 4 节](DEPLOYMENT_GUIDE_ZY.md#4-管理后台的九项主侧栏)。
+全站已移除桌面固定侧栏，统一采用**全视口单点树状菜单与 14 页 42 面板等高工作台**（`用户 / 贡献 / 管理` 三终端层级）。门户端包含 `大厅 [休栖, 博弈]`、`中心 [凭证, 调用, 个人]`；管理端包含 `核心 [号池, 用户, 配额]`、`网络 [FLC, VPS]`、`记录 [日志, 审计]`、`站点 [站点]`、`中心 [凭证, 调用, 个人, 安全]`。具体模块操作见[人工手册第 4 节](DEPLOYMENT_GUIDE_ZY.md#4-管理后台单点树状菜单与等高面板工作台)。
 
 | 本机监听 | 进程与用途 |
 | --- | --- |
@@ -105,8 +105,8 @@ peer-b.charity.example.org，只放行同步路径。每台的 GATEWAY_PEER_URL 
 
 ## 4. 核心安全加固规范
 
-1. **分离入口。** 主域 `charity.example.org` 的 `/login`、`/admin` 均须返回 `404`。管理域 `admin.charity.example.org` 单独登录。公网入口封锁 `/__zy/peer/*`，专用隧道只允许这一组路径，其他路径拒绝。
-2. **验证管理员。** 设置独立强密码，绑定本人 Discord 并在 Discord 账号开启 2FA。注册 WebAuthn Passkey（手机指纹或 YubiKey）及 TOTP。密码或 Discord 首步通过后用已配置的第二因素验证，Passkey 也可直接登录。保留另一台受信设备测试恢复，再注销旧会话。
+1. **分离入口与主域四态隐身门禁。** 未登录或普通成员访问主域 `charity.example.org` 的 `/login`、`/admin`、`/admin/zy` 及 `/__zy/admin/*` 均须严格返回无 CSP、无 `Set-Cookie` 的原始 `404`。默认 `GATEWAY_PUBLIC_SAME_ORIGIN_ADMIN=1` 时，已在主域 `/portal` 登录的管理员可通过单点树菜单完成 2FA（TOTP 或父域 Passkey）解锁进入第四态同源 `/admin/zy`（设 `0` 可关闭主域同源管理端）。专用管理域 `admin.charity.example.org` 保留为独立应急登录入口，兼容父域与旧管理域双 RP Passkey 回退。公网入口封锁 `/__zy/peer/*`，专用隧道只允许这一组路径，其他路径拒绝。
+2. **验证管理员与严格 CSP 加固。** 设置独立强密码，绑定本人 Discord 并在 Discord 账号开启 2FA，注册 WebAuthn Passkey（手机指纹或 YubiKey）及 TOTP。密码或 Discord 首步通过后用已配置的第二因素验证，Passkey 也可直接登录；保留另一台受信设备测试恢复，再注销旧会话。全部有效 HTML 页面均已清零内联 `on*=` 事件属性，并下发逐响应密码学随机 Nonce 严格 CSP 与 `Cache-Control: no-store`。
 3. **禁用动态缓存。** Cloudflare 对 `/login`、`/admin` 及子路径、`/auth/*`、`/__zy/*`、`/__gateway/*`、`/api/*`、`/v1/*` 和带会话的请求绕过边缘缓存。用两个隔离浏览器确认身份与额度互不串用。
 4. **分离密钥。** 新站分别为 `GATEWAY_ADMIN_SECRET`、`GATEWAY_PORTAL_SECRET`、`GATEWAY_PEER_SECRET` 生成独立的 `32` 字节安全随机值。双机按用途一一相同。各网关与对应引擎另用一致的 `EGG_INTERNAL_RELAY_SECRET`。旧站保留原门户密钥与文件，否则已有密文可能无法解密。
 
