@@ -37,11 +37,42 @@ function isStepUpRequired(status, data) {
   if (status !== 403 || !data || typeof data !== 'object') return false;
   return data.error === 'stepup_required' || data.detail === 'stepup_required' || data.code === 'stepup_required';
 }
+/* 主域同源后台失权后，受保护路径一律以 404 隐身。会话与令牌等基础接口的 404 即代表失权；
+   业务接口的 404 可能只是目标不存在，须经只读会话探针确认后才锁屏，否则放行给调用方按原错误处理 */
+const ADM_STEALTH_DIRECT_RE = /^\/__zy\/admin\/(?:auth\/(?:session|touch)|csrf)(?:[?#]|$)/;
+async function guardPublicStealth404(url, status) {
+  if (status !== 404 || !isAdmPublicSameOrigin()) return;
+  if (ADM_STEALTH_DIRECT_RE.test(url)) handleAdminLocked({ manual: false });
+  else if (!(await verifyPublicSessionOn404())) return;
+  throw admLockedError();
+}
+/* 单飞只读探针，不续期；返回 true 表示已确认失权并锁屏，网络异常按会话仍有效处理 */
+let _adm404Flight = null;
+function verifyPublicSessionOn404() {
+  if (ADM_LOCKED) return Promise.resolve(true);
+  if (_adm404Flight) return _adm404Flight;
+  _adm404Flight = (async () => {
+    const r = await fetch('/__zy/admin/auth/session', { cache: 'no-store', credentials: 'same-origin' });
+    const locked = r.status === 404
+      || (r.status === 401 && isAdminLockedResponse(r.status, await r.json().catch(() => null)));
+    if (locked) handleAdminLocked({ manual: false });
+    return locked;
+  })().catch(() => false).finally(() => { _adm404Flight = null; });
+  return _adm404Flight;
+}
+/* 操作本身成功但导致当前身份失权（如解绑或换绑管理员 Discord）：立即退出后台 */
+function settleAdminLockedOk(data) {
+  handleAdminLocked({
+    manual: true,
+    redirectUrl: (typeof data.redirect_url === 'string' && data.redirect_url) || (isAdmPublicSameOrigin() ? '/portal' : '/login?locked=1'),
+  });
+}
 async function api(url, opts = {}, _stepUpRetried = false, _csrfRetried = false) {
   opts.headers = Object.assign({}, opts.headers || {});
   const tok = readCsrfCookie() || CSRF;
   if (tok) opts.headers['X-CSRF-Token'] = tok;
   const r = await fetch(url, opts);
+  await guardPublicStealth404(url, r.status);
   const ct = r.headers.get('content-type') || '';
   const data = ct.includes('application/json') ? await r.json() : await r.text();
   if (isAdminLockedResponse(r.status, data)) {
@@ -50,6 +81,7 @@ async function api(url, opts = {}, _stepUpRetried = false, _csrfRetried = false)
   }
   if (!_csrfRetried && isCsrfFailure(r.status, data)) {
     await initCsrf();
+    if (ADM_LOCKED) throw admLockedError();
     return api(url, opts, _stepUpRetried, true);
   }
   if (!_stepUpRetried && isStepUpRequired(r.status, data)) {
@@ -60,6 +92,7 @@ async function api(url, opts = {}, _stepUpRetried = false, _csrfRetried = false)
   if (!r.ok) {
     throw admHttpError(data && (data.detail || data.message || (data.error && data.error.message) || data.error), r.status, data);
   }
+  if (data && data.admin_locked === true) settleAdminLockedOk(data);
   return data;
 }
 /* 面板布局同步专用传输：只附带并按需刷新 CSRF，原样返回 Response；后台静默请求绝不唤起二次验证弹窗 */
@@ -68,6 +101,10 @@ async function admLayoutTransport(url, init, _csrfRetried = false) {
   const tok = readCsrfCookie() || CSRF;
   if (tok) headers['X-CSRF-Token'] = tok;
   const r = await fetch(url, Object.assign({}, init, { headers }));
+  if (r.status === 404 && isAdmPublicSameOrigin()) {
+    handleAdminLocked({ manual: false });
+    return r;
+  }
   /* 读取副本判断失败原因，保证返回的响应体仍可由调用方解析 */
   if (r.status === 401 && isAdminLockedResponse(r.status, await r.clone().json().catch(() => null))) {
     handleAdminLocked({ manual: false });
@@ -75,6 +112,7 @@ async function admLayoutTransport(url, init, _csrfRetried = false) {
   }
   if (!_csrfRetried && r.status === 403 && isCsrfFailure(r.status, await r.clone().text())) {
     await initCsrf();
+    if (ADM_LOCKED) return r;
     return admLayoutTransport(url, init, true);
   }
   return r;
@@ -95,6 +133,8 @@ document.addEventListener('visibilitychange', pullAdminLayoutIfVisible);
 /* 是否已绑定管理员 Discord，决定树菜单拓扑；读取到会话状态前按未绑定的应急形态展示 */
 let ADM_DISCORD_BOUND = false;
 let ADM_PORTAL_URL = '';
+/* 后端下发的『当前主机与门户同源』裁决；未下发前为 null，按主机名推断 */
+let ADM_SAME_ORIGIN_PORTAL = null;
 /* 绑定态每次采纳后递增，用于丢弃更早发出、迟到返回的会话查询结果 */
 let _admBoundSeq = 0;
 let ADM_LOCKED = false;
@@ -106,6 +146,17 @@ function isAdmLoopback(host) {
 }
 function admBaseHost(host) {
   return host.replace(/\.+$/, '').replace(/^(?:admin|www)\./, '');
+}
+/* 当前是否为主域同源后台（与门户同一主机）；管理子域、www 与本地回环均不属于 */
+function isAdmPublicSameOrigin() {
+  const host = String(window.location.hostname || '').replace(/\.+$/, '').toLowerCase();
+  if (!host || isAdmLoopback(host)) return false;
+  if (typeof ADM_SAME_ORIGIN_PORTAL === 'boolean') return ADM_SAME_ORIGIN_PORTAL;
+  if (/^\d+(?:\.\d+){3}$/.test(host) || host.includes(':') || !host.includes('.')) return false;
+  return host === admBaseHost(host);
+}
+function syncAdmSameOriginPortal(data) {
+  if (typeof data.same_origin_portal === 'boolean') ADM_SAME_ORIGIN_PORTAL = data.same_origin_portal;
 }
 /* 仅允许站内绝对路径，或同源、已配置门户域、同一父域主机的 http(s) 地址；回环地址仅限同源；
    反斜杠与控制字符会被浏览器规范化为其他地址，一并拒绝 */
@@ -137,12 +188,18 @@ function syncAdmDiscordBound(bound) {
   ADM_DISCORD_BOUND = bound;
   ADM_TREE_CTRL.render();
 }
+/* 锁屏后的去向：主域的 /login 恒为 404，锁屏或身份清退一律退回 /portal；管理子域与本地回环回到登录页 */
+function admLockTarget(manual, redirectUrl) {
+  if (isAdmPublicSameOrigin()) return '/portal';
+  return (manual && ADM_DISCORD_BOUND === true ? admSafeNavUrl(redirectUrl) : '') || '/login?locked=1';
+}
 const ADM_LOCK_CLEAR_INPUTS = 'input[type="password"], #aasTotpCode, #stepUpCode, .modal-bg textarea, .modal-bg input:not([type="checkbox"]):not([type="radio"])';
 /* 锁屏收敛只执行一次；清场任一步出错都不得阻断跳转 */
 function handleAdminLocked({ manual = false, redirectUrl = '' } = {}) {
   if (ADM_LOCKED) return;
-  /* 主动锁定的请求在途时，其他接口可能先收到 401；留给 lockAdminSession 按其结果收敛 */
-  if (_admLockBusy && !manual) { _admLockDeferred = true; return; }
+  /* 管理子域主动锁定在途时，其他接口先收到 401 须让位于主动锁定以保留 portal_url；
+     主域同源锁屏统一退回 /portal，已确认失权时立即收敛，不等待可能卡住的锁屏请求 */
+  if (_admLockBusy && !manual && !isAdmPublicSameOrigin()) { _admLockDeferred = true; return; }
   ADM_LOCKED = true;
   [
     stopFlPoll,
@@ -161,8 +218,7 @@ function handleAdminLocked({ manual = false, redirectUrl = '' } = {}) {
     () => document.querySelectorAll('.modal-bg.open').forEach(bg => closeModal(bg.id)),
   ].forEach(step => { try { step(); } catch (e) { console.error(e); } });
   STEPUP_UNTIL = 0;
-  const safeRedirect = manual && ADM_DISCORD_BOUND === true ? admSafeNavUrl(redirectUrl) : '';
-  window.location.replace(safeRedirect || '/login?locked=1');
+  window.location.replace(admLockTarget(manual, redirectUrl));
 }
 async function lockAdminSession(btn) {
   if (ADM_LOCKED || _admLockBusy) return;
@@ -170,10 +226,11 @@ async function lockAdminSession(btn) {
   if (btn) btn.disabled = true;
   try {
     const j = await zyRawPost('/__zy/admin/auth/lock', {});
-    handleAdminLocked({ manual: true, redirectUrl: admSafeNavUrl(j.portal_url) || ADM_PORTAL_URL });
+    const publicRedirect = isAdmPublicSameOrigin() ? admSafeNavUrl(j.redirect_url) : '';
+    handleAdminLocked({ manual: true, redirectUrl: publicRedirect || admSafeNavUrl(j.portal_url) || ADM_PORTAL_URL });
   } catch (e) {
-    /* 会话已先行超时锁定：错误提示让位于锁屏跳转 */
-    if (!_admLockDeferred) toast((e && e.message) || '锁定失败，请重试');
+    /* 会话已先行超时或隐身 404 锁定：错误提示让位于锁屏跳转 */
+    if (!ADM_LOCKED && !_admLockDeferred) toast((e && e.message) || '锁定失败，请重试');
   } finally {
     _admLockBusy = false;
     if (btn) btn.disabled = false;
@@ -208,9 +265,12 @@ function checkAdminSession(force) {
 async function readAdminSession() {
   const seq = _admBoundSeq;
   const r = await fetch('/__zy/admin/auth/session', { credentials: 'same-origin', cache: 'no-store' });
+  /* 隐身 404 的响应体不保证为 JSON，须先于解析判定 */
+  if (r.status === 404 && isAdmPublicSameOrigin()) { handleAdminLocked({ manual: false }); return; }
   const data = await r.json();
   if (isAdminLockedResponse(r.status, data)) { handleAdminLocked({ manual: false }); return; }
   if (!r.ok || !data || typeof data !== 'object') return;
+  syncAdmSameOriginPortal(data);
   if (typeof data.portal_url === 'string') ADM_PORTAL_URL = admSafeNavUrl(data.portal_url);
   if (typeof data.discord_bound === 'boolean' && seq === _admBoundSeq) syncAdmDiscordBound(data.discord_bound);
 }
@@ -709,6 +769,11 @@ function portalBridgeFailed(e) {
 async function navigateAdminToPortalPage(targetPage, btn) {
   if (ADM_PORTAL_BRIDGING) return;
   if (admHasUnsavedChanges() && !confirm('当前页面有未保存的配置修改，确认继续前往小锅饭门户吗？')) return;
+  /* 主域后台与门户同源，无需桥接票据 */
+  if (isAdmPublicSameOrigin()) {
+    window.location.assign('/portal#' + encodeURIComponent(targetPage || 'lottery'));
+    return;
+  }
   setPortalBridging(btn, true);
   try {
     const bridgeUrl = await fetchPortalBridgeUrl({
@@ -725,6 +790,17 @@ window.openPortalBridge = async function openPortalBridge(btn) {
   if (ADM_PORTAL_BRIDGING) return;
   if (admHasUnsavedChanges()) {
     if (!confirm('当前页面有未保存的配置修改，确认继续打开小锅饭门户吗？')) return;
+  }
+  if (isAdmPublicSameOrigin()) {
+    let portalWin = null;
+    if (window.innerWidth > 820) {
+      try {
+        portalWin = window.open('/portal', '_blank');
+        if (portalWin) portalWin.opener = null;
+      } catch {}
+    }
+    if (!portalWin) window.location.assign('/portal');
+    return;
   }
   setPortalBridging(btn, true);
   // 新标签页须在点击的同步调用栈内预开，等票据返回后再开会被浏览器拦截
@@ -895,6 +971,7 @@ async function zyRawPost(url, body, _csrfRetried = false) {
   const tok = readCsrfCookie() || CSRF;
   if (tok) headers['X-CSRF-Token'] = tok;
   const r = await fetch(url, { method: 'POST', headers, credentials: 'same-origin', body: JSON.stringify(body || {}) });
+  await guardPublicStealth404(url, r.status);
   const j = await r.json().catch(() => ({}));
   if (isAdminLockedResponse(r.status, j)) {
     handleAdminLocked({ manual: false });
@@ -902,7 +979,13 @@ async function zyRawPost(url, body, _csrfRetried = false) {
   }
   if (!_csrfRetried && isCsrfFailure(r.status, j)) {
     await initCsrf();
+    if (ADM_LOCKED) throw admLockedError();
     return zyRawPost(url, body, true);
+  }
+  /* 主动锁定的回包由 lockAdminSession 自行收敛，以保留其门户回跳地址 */
+  if (r.ok && j && j.admin_locked === true && url !== '/__zy/admin/auth/lock') {
+    settleAdminLockedOk(j);
+    return j;
   }
   if (!r.ok || j.success === false) throw admHttpError(j.message || j.detail || (j.error && (j.error.message || j.error)), r.status, j);
   return j;
@@ -936,8 +1019,8 @@ function ensureStepUp(methods, force) {
   const hasPk = list.includes('passkey') && Boolean(window.PublicKeyCredential);
   document.getElementById('stepUpTotpBox').classList.toggle('hidden', !hasTotp);
   document.getElementById('stepUpPkBtn').classList.toggle('hidden', !hasPk);
-  /* 仅当同时存在父域与旧管理域密钥时展示旧管理域回退入口 */
-  const showLegacy = Boolean(hasPk && ADMIN_AUTH && ADMIN_AUTH.has_parent_passkey && ADMIN_AUTH.has_legacy_passkey);
+  /* 仅当同时存在父域与旧管理域密钥时展示旧管理域回退入口；主域无法使用旧管理域密钥，始终隐藏 */
+  const showLegacy = !isAdmPublicSameOrigin() && Boolean(hasPk && ADMIN_AUTH && ADMIN_AUTH.has_parent_passkey && ADMIN_AUTH.has_legacy_passkey);
   document.getElementById('stepUpLegacyPkBtn').classList.toggle('hidden', !showLegacy);
   document.getElementById('stepUpOr').classList.toggle('hidden', !(hasTotp && hasPk));
   document.getElementById('stepUpCode').value = '';
@@ -1002,10 +1085,10 @@ async function stepUpPasskey(rpScope, btnEl) {
   if (btnEl) btnEl.setAttribute('aria-busy', 'true');
   setStepUpMsg('请在设备上完成指纹或硬件密钥验证...');
   try {
-    const optBody = rpScope === 'admin_host' ? { rp_scope: 'admin_host' } : {};
+    const optBody = rpScope === 'admin_host' && !isAdmPublicSameOrigin() ? { rp_scope: 'admin_host' } : {};
     const res = await zyRawPost('/__zy/admin/auth/stepup/passkey/options', optBody);
     if (_stepUpPending !== pending) return;
-    if (res.has_legacy_fallback === true) document.getElementById('stepUpLegacyPkBtn').classList.remove('hidden');
+    if (res.has_legacy_fallback === true && !isAdmPublicSameOrigin()) document.getElementById('stepUpLegacyPkBtn').classList.remove('hidden');
     const o = zyPkOptions(res);
     const publicKey = Object.assign({}, o, { challenge: zyB64uToBuf(o.challenge) });
     if (Array.isArray(o.allowCredentials)) publicKey.allowCredentials = o.allowCredentials.map(c => Object.assign({}, c, { id: zyB64uToBuf(c.id) }));
@@ -1053,12 +1136,15 @@ function guessDeviceName() {
   return '当前设备';
 }
 async function loadAdminAuthConfig() {
+  if (ADM_LOCKED) return;
   const note = document.getElementById('aasFallbackNote');
   try {
     const cfg = await api('/__zy/admin/auth/config');
+    if (ADM_LOCKED) return;
     ADMIN_AUTH = (cfg && typeof cfg === 'object') ? cfg : {};
     if (note) note.classList.add('hidden');
   } catch (e) {
+    if (ADM_LOCKED) return;
     ADMIN_AUTH = ADMIN_AUTH || {};
     if (note) note.classList.remove('hidden');
   }
@@ -1087,6 +1173,7 @@ function pkBadgesHtml(pk, cfg) {
 let _admBoundCfg = null;
 function renderAdminAuth(cfg) {
   cfg = cfg || {};
+  syncAdmSameOriginPortal(cfg);
   /* 二次验证后会用旧配置就地重绘，同一份配置只采纳一次绑定态；读取失败的空配置不含该字段，保持现状 */
   if (cfg !== _admBoundCfg && 'admin_discord_id' in cfg) {
     _admBoundCfg = cfg;
@@ -1175,6 +1262,7 @@ async function changeAdminPassword() {
 async function startAdminDiscordBind() {
   try {
     if (!ADMIN_AUTH) await loadAdminAuthConfig();
+    if (ADM_LOCKED) return;
     const cfg = ADMIN_AUTH || {};
     if (cfg.two_fa_active && !stepUpActive()) {
       const methods = [];
@@ -1192,6 +1280,7 @@ async function postAdminDiscord(id, okMsg) {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ admin_discord_id: id })
     });
+    if (ADM_LOCKED) return;
     toast(okMsg);
     loadAdminAuthConfig();
   } catch (e) { toast(e.message); }
@@ -1367,13 +1456,29 @@ async function revokeAdminSessions() {
 
 async function initCsrf() {
   try {
-    const z = await fetch('/__zy/admin/csrf', { credentials: 'same-origin', cache: 'no-store' }).then(r => r.json());
+    const r = await fetch('/__zy/admin/csrf', { credentials: 'same-origin', cache: 'no-store' });
+    if (r.status === 404 && isAdmPublicSameOrigin()) { handleAdminLocked({ manual: false }); return; }
+    const z = await r.json();
+    if (isAdminLockedResponse(r.status, z)) { handleAdminLocked({ manual: false }); return; }
     if (z && z.csrf) CSRF = z.csrf;
   } catch {}
   readCsrfCookie();
 }
 async function logoutAdmin() {
+  if (ADM_LOCKED) return;
   if (window.ZyLayoutPrefs) window.ZyLayoutPrefs.abortPending('admin');
-  await api('/__gateway/logout', { method: 'POST' });
-  window.location.href = '/login';
+  stopFlPoll();
+  stopMonitorPoll();
+  try {
+    await api('/__gateway/logout', { method: 'POST' });
+  } catch (e) {
+    /* 会话已先行失权：跳转由锁屏流程负责；其余失败留在原页，不伪造已退出 */
+    if (ADM_LOCKED) return;
+    if (ADM_ACTIVE_TAB === 'mihomo') startFlPoll();
+    if (ADM_ACTIVE_TAB === 'monitor') startMonitorPoll();
+    toast(e.message);
+    return;
+  }
+  if (ADM_LOCKED) return;
+  window.location.href = isAdmPublicSameOrigin() ? '/portal' : '/login';
 }

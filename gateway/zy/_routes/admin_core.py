@@ -207,6 +207,11 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         except (ValueError, AttributeError, RecursionError):
             return admin_auth.failure("无效的门户页面", 400)
         auth = request.app.state.admin_auth
+        if getattr(request.state, "public_state4_ok", False):
+            target = "/portal#" + page
+            if navigate:
+                return routes.RedirectResponse(target, 302, headers=admin_auth.BRIDGE_HEADERS)
+            return routes.JSONResponse({"ok": True, "bridge_url": target}, headers=admin_auth.BRIDGE_HEADERS)
         parent, _, public, admin_origin = auth.domains(request)
         if not parent or auth.origin(request) != admin_origin:
             return admin_auth.missing()

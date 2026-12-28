@@ -1183,13 +1183,16 @@ async def api_token_delete(request: Request, token_id: int) -> Any:
 
 
 async def my_quota_api(request: Request) -> Response:
+    if request.url.path == "/__gateway/my-quota" and not (
+            gw()._is_admin_host(request) or gw()._local_admin(request)):
+        return gw().admin_auth.missing()
     host = gw()._host_of(request)
     slug = gw()._slug_of(host)
     if slug and slug != gw().ADMIN_SLUG:
         allowed = gw()._allowed_slug()
         if allowed and slug != allowed:
             return gw()._slug_reject("该地址已失效，请向管理员获取最新地址。")
-    reject = gw()._quick_guard(host, "POST", "__gateway/my-quota", request)
+    reject = gw()._quick_guard(host, "POST", "v1/my-quota", request)
     if reject is not None:
         return reject
     try:
@@ -1219,6 +1222,8 @@ async def my_quota_api(request: Request) -> Response:
 
 async def zy_admin_ssh_sso(request: Request, t: str = "") -> Response:
     """Single-use short-lived SSH-minted ticket -> issues gw_admin cookie & redirects to /admin."""
+    if gw().edge_check.is_public_host(request):
+        return gw().admin_auth.missing()
     direct_admin = gw()._is_admin_entry(request, check_cookie=False)
     if not direct_admin and not gw().GATEWAY_ADMIN_HOST and not gw()._is_portal_login_allowed(request):
         return gw().JSONResponse({"error": "not found"}, status_code=404)

@@ -821,7 +821,7 @@ def test_portal_mobile_tree_menu() -> None:
     assert "const centerInUser = !unlocked &&" in schema
     assert "children: [PORTAL_HALL_GROUP, portalCenterGroup(centerInUser, PORTAL_CENTER_LEAVES)]" in schema
     assert "if (unlocked)" in schema and "else if (isAdmin)" in schema
-    assert "action: 'admin-unlock'" in schema and "return openPortalAdminUnlock()" in html
+    assert "action: 'admin-unlock'" in schema and "openPortalAdminUnlock()" in html
     assert "resolveZyCenterOwner(['user', 'admin']) === 'admin'" in schema
     assert ("PORTAL_ADMIN_GROUPS.concat(portalCenterGroup(centerInAdmin, "
             "PORTAL_CENTER_LEAVES.concat(PORTAL_SECURITY_LEAF)))") in schema

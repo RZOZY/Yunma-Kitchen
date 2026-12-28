@@ -147,6 +147,7 @@ DOMAIN_SUFFIX = _normalize_domain_suffix(
 # 管理后台子域名，不受 slug 限制
 ADMIN_SLUG = os.getenv("GATEWAY_ADMIN_SLUG", "admin").lower()
 GATEWAY_ADMIN_HOST = (os.getenv("GATEWAY_ADMIN_HOST") or "").strip().lower()
+GATEWAY_PUBLIC_SAME_ORIGIN_ADMIN = os.getenv("GATEWAY_PUBLIC_SAME_ORIGIN_ADMIN", "1").strip() != "0"
 PUBLIC_REQUIRE_PORTAL = os.getenv("GATEWAY_PUBLIC_REQUIRE_PORTAL", "").strip().lower() in {
     "1", "true", "yes", "on",
 }
@@ -178,7 +179,7 @@ _HOP = {
     "content-encoding",
 }
 
-app = FastAPI(title="relay-keepalive-gateway")
+app = FastAPI(title="relay-keepalive-gateway", openapi_url=None, docs_url=None, redoc_url=None)
 app.add_middleware(edge_check.PublicDomainGuard)
 run_edge_check = edge_check.run_edge_check
 app.get("/__zy/admin/edge-check")(edge_check.admin_edge_check)
@@ -307,6 +308,7 @@ app.post("/api/token/")(api_token_create)
 app.post("/api/token/{token_id}/toggle")(api_token_toggle)
 app.post("/api/token/{token_id}/toggle-search")(api_token_toggle_search)
 app.delete("/api/token/{token_id}")(api_token_delete)
+app.post("/v1/my-quota")(my_quota_api)
 app.post("/__gateway/my-quota")(my_quota_api)
 app.get("/__zy/admin/ssh-sso")(zy_admin_ssh_sso)
 
@@ -317,6 +319,7 @@ except ModuleNotFoundError:
     from zy.routes import build_zy_router as _build_zy_router
 
 _admin_auth = admin_auth.AdminAuth(sys.modules[__name__])
+app.on_event("startup")(_admin_auth.warm_public_guard)
 require_stepup = _admin_auth.require_stepup
 
 app.include_router(

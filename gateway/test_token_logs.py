@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import json
+import secrets
 import os
 import sys
 import tempfile
@@ -45,6 +46,7 @@ os.environ["GATEWAY_LOG_FILE"] = str(_tmp_path("logs.json"))
 os.environ["GATEWAY_NEWAPI_DB"] = str(_tmp_path("one-api.db"))
 os.environ["GATEWAY_QUOTA"] = "0"  # 测试不关心配额
 
+from fastapi import Request  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 import cache_store  # noqa: E402
@@ -53,6 +55,22 @@ import log_store  # noqa: E402
 
 ADMIN_HOST = "http://admin.example.com"
 MODEL = "pg-gemini-4-carbon"
+
+
+def _lease_login(client, uid=1):
+    """Issue the same browser-bound session and CSRF pair as the login endpoint."""
+    browser = secrets.token_urlsafe(32)
+    request = Request({"type": "http", "headers": []})
+    request.state.browser_bind_hash = gateway.admin_auth.token_hash(browser)
+    response = gateway.JSONResponse({})
+    asyncio.run(gateway._issue_admin_cookie(response, uid=uid, request=request,
+                                            secure=client.base_url.scheme == "https", mfa=True))
+    host = client.base_url.host
+    client.cookies.set("zy_browser_id", browser, domain=host)
+    for header in response.headers.getlist("set-cookie"):
+        name, value = header.split(";", 1)[0].split("=", 1)
+        client.cookies.set(name, value, domain=host)
+    client.headers["X-CSRF-Token"] = client.cookies["gw_csrf"]
 
 
 def _admin_key(case, name):
@@ -543,9 +561,7 @@ class TestGatewayApi(unittest.TestCase):
             return await orig_finish(res, commit, *args, **kwargs)
 
         store.peer.finish_request = record_finish
-        gateway._ADMIN_SESSIONS["ut-session"] = time.time() + 3600
-        # 直接塞一个会话 cookie，绕过密码登录
-        self.client.cookies.set("gw_admin", "ut-session", domain="admin.example.com")
+        _lease_login(self.client)
 
     def tearDown(self):
         gateway._client = self._orig_client
@@ -553,7 +569,7 @@ class TestGatewayApi(unittest.TestCase):
         gateway._token_index_cached = self._orig_index
         store = gateway.zy_db.get_store()
         store.peer.finish_request = self._orig_finish
-        gateway._ADMIN_SESSIONS.pop("ut-session", None)
+
 
     def _post_chat(self, stream: bool, **extra):
         payload = {"model": MODEL, "stream": stream, "messages": [{"role": "user", "content": "hi"}]}
@@ -876,14 +892,13 @@ class TestQuickTunnel(unittest.TestCase):
             "https://new-abc.trycloudflare.com/\n", encoding="utf-8"
         )
         gateway._client = _FakeClient({"data": [{"id": MODEL}]})
-        gateway._ADMIN_SESSIONS["ut-session"] = time.time() + 3600
-        self.admin.cookies.set("gw_admin", "ut-session", domain="admin.example.com")
+        _lease_login(self.admin)
 
     def tearDown(self):
         gateway.QUICK_URL_FILE = self._orig_url_file
         gateway._client = self._orig_client
         gateway._token_index_cached = self._orig_index
-        gateway._ADMIN_SESSIONS.pop("ut-session", None)
+
 
     def test_read_quick_url_normalizes_and_limits(self):
         self.assertEqual(gateway._read_quick_url(), "https://new-abc.trycloudflare.com")
@@ -947,22 +962,18 @@ class TestNativeAdminUi(unittest.TestCase):
         self.assertFalse(hasattr(gateway, "reply_tool"))
 
     def test_admin_requires_login_and_serves_html(self):
-        client = TestClient(gateway.app)
-        unauth = client.get(f"{ADMIN_HOST}/admin", follow_redirects=False)
+        client = TestClient(gateway.app, base_url=ADMIN_HOST)
+        unauth = client.get("/admin", follow_redirects=False)
         self.assertEqual(unauth.status_code, 302)
-        gateway._ADMIN_SESSIONS["adm-native"] = time.time() + 3600
-        try:
-            domain = "admin.example.com" if "example.com" in ADMIN_HOST else "admin.example.com"
-            client.cookies.set("gw_admin", "adm-native", domain=domain)
-            ok = client.get(f"{ADMIN_HOST}/admin")
-            self.assertEqual(ok.status_code, 200)
-            self.assertIn("/__zy/admin/accounts", ok.text)
-            self.assertNotIn("/__zy/admin/upstreams", ok.text)
-            console = client.get(f"{ADMIN_HOST}/admin/zy")
-            self.assertEqual(console.status_code, 200)
-            self.assertIn("/__zy/admin/accounts", console.text)
-        finally:
-            gateway._ADMIN_SESSIONS.pop("adm-native", None)
+        _lease_login(client)
+        ok = client.get("/admin")
+        self.assertEqual(ok.status_code, 200)
+        self.assertIn("/__zy/admin/accounts", ok.text)
+        self.assertNotIn("/__zy/admin/upstreams", ok.text)
+        console = client.get("/admin/zy")
+        self.assertEqual(console.status_code, 200)
+        self.assertIn("/__zy/admin/accounts", console.text)
+
 
 class TestDeletedKeysFiltered(unittest.TestCase):
     """已被删除（软删除或硬删除）的密钥不应出现在 /__gateway/quota/keys。"""
@@ -993,10 +1004,8 @@ class TestDeletedKeysFiltered(unittest.TestCase):
             gateway.quota_store.consume("sk-harddead000", "gemini-4-argon")
 
             os.environ["GATEWAY_NEWAPI_DB"] = str(db_path)
-            client = TestClient(gateway.app)
-            token = "unit-test-token-" + uuid.uuid4().hex[:6]
-            gateway._ADMIN_SESSIONS[token] = time.time() + 600
-            client.cookies.set(gateway._ADMIN_COOKIE, token)
+            client = TestClient(gateway.app, base_url=ADMIN_HOST)
+            _lease_login(client)
 
             r = client.get(
                 "/__gateway/quota/keys",
@@ -1053,19 +1062,22 @@ class TestDeletedKeysFiltered(unittest.TestCase):
             if db_path.exists():
                 db_path.unlink()
 
-    def test_signed_cookie_survives_session_clear_and_parses_uid(self):
-        resp = gateway.JSONResponse({"success": True})
-        gateway._issue_admin_cookie(resp, uid=7)
-        cookie_hdr = "; ".join(c.split(";", 1)[0] for c in resp.headers.getlist("set-cookie"))
-        # 模拟重启清空内存会话表
-        gateway._ADMIN_SESSIONS.clear()
-
-        class _Req:
-            headers = {"cookie": cookie_hdr}
-
-        ok, uid = gateway._parse_admin_cookie(_Req())
-        self.assertTrue(ok)
-        self.assertEqual(uid, 7)
+    def test_signed_cookie_survives_store_reopen_and_parses_uid(self):
+        db = gateway.zy_db
+        self.addCleanup(setattr, db, "_GLOBAL_STORE", db._GLOBAL_STORE)
+        path = _tmp_path(f"{uuid.uuid4().hex}.db")
+        db.reset_store_for_test(path)
+        client = TestClient(gateway.app, base_url=ADMIN_HOST)
+        _lease_login(client, uid=7)
+        db.reset_store_for_test(path)
+        headers = client.build_request("GET", "/admin").headers.raw
+        request = Request({"type": "http", "headers": [(k.lower(), v) for k, v in headers]})
+        auth = gateway.admin_auth
+        request.state.browser_bind_hash = auth.token_hash(request.cookies["zy_browser_id"])
+        claims = auth.read_token(gateway._admin_secret(), request.cookies["gw_admin"], "session")
+        self.assertEqual(gateway._parse_admin_cookie(request), (False, None))
+        asyncio.run(auth.check_session(request, claims))
+        self.assertEqual(gateway._parse_admin_cookie(request), (True, 7))
 
     def test_cache_list_single_char_name_and_delete_by_key_id(self):
         import sqlite3
@@ -1088,10 +1100,8 @@ class TestDeletedKeysFiltered(unittest.TestCase):
             os.environ["GATEWAY_NEWAPI_DB"] = str(db_path)
             gateway.cache_store.save("sk-singlechar123", "gemini-3.8-flash", "cached-body")
 
-            client = TestClient(gateway.app)
-            token = "unit-cache-" + uuid.uuid4().hex[:6]
-            gateway._ADMIN_SESSIONS[token] = time.time() + 600
-            client.cookies.set(gateway._ADMIN_COOKIE, token)
+            client = TestClient(gateway.app, base_url=ADMIN_HOST)
+            _lease_login(client)
 
             r_list = client.get("/__gateway/cache", headers={"host": "admin.example.com"})
             self.assertEqual(r_list.status_code, 200)
@@ -1118,10 +1128,8 @@ class TestDeletedKeysFiltered(unittest.TestCase):
                 db_path.unlink()
 
     def test_admin_api_contracts_match_ui(self):
-        client = TestClient(gateway.app)
-        token = "unit-contract-" + uuid.uuid4().hex[:6]
-        gateway._ADMIN_SESSIONS[token] = time.time() + 600
-        client.cookies.set(gateway._ADMIN_COOKIE, token)
+        client = TestClient(gateway.app, base_url=ADMIN_HOST)
+        _lease_login(client)
         h = client.get("/__gateway/health", headers={"host": "admin.example.com"}).json()
         self.assertIn("requests", h["stats"])
         l = client.get("/__gateway/logs?limit=5", headers={"host": "admin.example.com"}).json()
@@ -1176,6 +1184,32 @@ class TestDeletedKeysFiltered(unittest.TestCase):
         self.assertEqual(d_resp.status_code, 200)
         self.assertEqual(len(gateway.token_store.list_all()), 0)
 
+    def test_my_quota_public_route_and_legacy_host_boundary(self):
+        from unittest import mock
+
+        legacy = gateway.token_store.create("quota-friend")
+        self.addCleanup(gateway.token_store.delete, legacy["id"])
+        body = {"key": "sk-" + legacy["key"]}
+        public = "https://yunmaomao.org"
+        with (mock.patch.object(gateway, "GATEWAY_ADMIN_HOST", "admin.yunmaomao.org"),
+              mock.patch.object(gateway, "_fetch_known_models", return_value=[MODEL])):
+            for origin in (public, "https://admin.yunmaomao.org", "http://127.0.0.1:3001"):
+                client = TestClient(gateway.app, base_url=origin, follow_redirects=False)
+                for path in ("/v1/my-quota", "/__gateway/my-quota"):
+                    with self.subTest(origin=origin, path=path):
+                        bad = client.post(path, json={"key": "sk-invalid"})
+                        good = client.post(path, json=body)
+                        if origin == public and path == "/__gateway/my-quota":
+                            for response in (bad, good):
+                                self.assertEqual(response.status_code, 404)
+                                self.assertEqual(response.json(), {"error": "not found"})
+                                self.assertNotIn("set-cookie", response.headers)
+                        else:
+                            self.assertEqual(bad.status_code, 401)
+                            self.assertEqual(good.status_code, 200)
+                            self.assertTrue(good.json()["success"])
+                            self.assertEqual(good.json()["name"], "quota-friend")
+
     def test_model_consecutive_errors_do_not_block_later_requests(self):
         self.assertFalse(hasattr(gateway, "_MODEL_CIRCUIT"))
         self.key = _admin_key(self, "cd-friend")
@@ -1199,16 +1233,6 @@ class TestDeletedKeysFiltered(unittest.TestCase):
 
             my_page = client.get("/my")
             self.assertEqual(my_page.status_code, 404)
-            my_bad = client.post("/__gateway/my-quota", json={"key": "sk-invalid"})
-            self.assertEqual(my_bad.status_code, 401)
-            # The standalone quota page still verifies legacy tokens.
-            legacy = gateway.token_store.create("cd-friend")
-            self.addCleanup(gateway.token_store.delete, legacy["id"])
-            my_ok = client.post("/__gateway/my-quota", json={"key": "sk-" + legacy["key"]})
-            self.assertEqual(my_ok.status_code, 200)
-            my_json = my_ok.json()
-            self.assertTrue(my_json["success"])
-            self.assertEqual(my_json["name"], "cd-friend")
 
             # 客户端直接选择虚拟模型「查询额度」发消息也能返回自己的额度
             gateway._client = _FakeClient({"data": [{"id": MODEL}]})
@@ -1262,10 +1286,10 @@ class TestOpenSourceOutOfBox(unittest.TestCase):
     def test_quick_tunnel_missing_binary_returns_503_json(self):
         orig_exe = gateway.CLOUDFLARED_EXE
         gateway.CLOUDFLARED_EXE = Path("/nonexistent-dir/cloudflared-missing")
-        gateway._ADMIN_SESSIONS["ut-oss"] = time.time() + 3600
+
         try:
             client = TestClient(gateway.app, base_url=ADMIN_HOST)
-            client.cookies.set("gw_admin", "ut-oss", domain="admin.example.com")
+            _lease_login(client)
             r = client.post("/__gateway/quick-url/rotate")
             self.assertEqual(r.status_code, 503)
             body = r.json()
@@ -1273,7 +1297,7 @@ class TestOpenSourceOutOfBox(unittest.TestCase):
             self.assertIn("cloudflared", body["message"])
         finally:
             gateway.CLOUDFLARED_EXE = orig_exe
-            gateway._ADMIN_SESSIONS.pop("ut-oss", None)
+
 
     def test_upstream_headers_override_client_auth_headers(self):
         orig = gateway.UPSTREAM_API_KEY
@@ -1318,9 +1342,9 @@ class TestOpenSourceOutOfBox(unittest.TestCase):
         local = TestClient(gateway.app, base_url="http://127.0.0.1:3001")
         friend = TestClient(gateway.app, base_url="https://friend.example.com")
         admin = TestClient(gateway.app, base_url=ADMIN_HOST)
-        admin.cookies.set("gw_admin", "ut-up", domain="admin.example.com")
+        _lease_login(admin)
         with (
-            mock.patch.dict(gateway._ADMIN_SESSIONS, {"ut-up": time.time() + 3600}),
+
             mock.patch.object(gateway, "_client", new_callable=mock.AsyncMock) as engine,
         ):
             for client in (local, friend, admin):
@@ -1340,9 +1364,9 @@ class TestOpenSourceOutOfBox(unittest.TestCase):
 
         admin = TestClient(gateway.app, base_url=ADMIN_HOST)
         self.assertEqual(admin.get("/__gateway/upstream/status", follow_redirects=False).status_code, 401)
-        admin.cookies.set("gw_admin", "ut-status", domain="admin.example.com")
+        _lease_login(admin)
         with (
-            mock.patch.dict(gateway._ADMIN_SESSIONS, {"ut-status": time.time() + 3600}),
+
             mock.patch.object(gateway, "_client", new_callable=mock.AsyncMock) as engine,
         ):
             engine.get.return_value = httpx.Response(200, json={"status": "ok"})
@@ -1411,6 +1435,8 @@ class TestOpenSourceOutOfBox(unittest.TestCase):
             # 4. 即使携带有效管理员 cookie，旧的/未登记 trycloudflare 域名仍返回 404
             old_client = TestClient(gateway.app, base_url="https://old-expired.trycloudflare.com")
             old_client.cookies.set("gw_admin", cookie_val, domain="old-expired.trycloudflare.com")
+            old_client.cookies.set("zy_browser_id", quick_client.cookies["zy_browser_id"],
+                                   domain="old-expired.trycloudflare.com")
             self.assertEqual(old_client.get("/admin").status_code, 404)
             self.assertEqual(old_client.get(f"/portal-{portal_token}").status_code, 404)
         finally:
@@ -1464,11 +1490,11 @@ class TestOpenSourceOutOfBox(unittest.TestCase):
         gateway.QUICK_URL_FILE = _tmp_path("rot-quick-url.txt")
         gateway.QUICK_URL_FILE.write_text("https://old-abc.trycloudflare.com\n", encoding="utf-8")
         os.environ["GATEWAY_ADMIN_PORTAL_TOKEN"] = "1122334455667788"
-        gateway._ADMIN_SESSIONS["ut-rot"] = time.time() + 3600
+
         try:
             # 1. HTTP 入口层：在旧临时域名内点击切换，会传入 delay_stop=5.0 并返回新 portal_url
             quick_adm = TestClient(gateway.app, base_url="https://old-abc.trycloudflare.com")
-            quick_adm.cookies.set("gw_admin", "ut-rot", domain="old-abc.trycloudflare.com")
+            _lease_login(quick_adm)
             with mock.patch.object(
                 gateway,
                 "_rotate_quick_tunnel",
@@ -1540,7 +1566,7 @@ class TestOpenSourceOutOfBox(unittest.TestCase):
             gateway.QUICK_URL_FILE = orig_url_file
             gateway._QUICK_PROC = orig_proc
             gateway._ACTIVE_QUICK_LOG = orig_log
-            gateway._ADMIN_SESSIONS.pop("ut-rot", None)
+
             if orig_portal_env is None:
                 os.environ.pop("GATEWAY_ADMIN_PORTAL_TOKEN", None)
             else:
@@ -1556,10 +1582,9 @@ class TestOpenSourceOutOfBox(unittest.TestCase):
             # 1. 朋友子域名即使带私密口令或有效 cookie 仍一律 404
             friend = TestClient(gateway.app, base_url="https://friend.custom.dev")
             self.assertEqual(friend.get("/portal-feedface87654321").status_code, 404)
-            gateway._ADMIN_SESSIONS["ut-friend"] = time.time() + 3600
-            friend.cookies.set("gw_admin", "ut-friend", domain="friend.custom.dev")
+            _lease_login(friend)
             self.assertEqual(friend.get("/admin").status_code, 404)
-            gateway._ADMIN_SESSIONS.pop("ut-friend", None)
+
 
             # 2. 自定义域名下，预览域名的普通 /login 保持关闭，但 /portal-<令牌>（无论是否带 cf 头）可正常登录并进 /admin
             preview = TestClient(gateway.app, base_url="https://3001-box.instabox.sh")

@@ -730,8 +730,14 @@ def test_existing_rule_does_not_lock_out_new_admin(browser, store, monkeypatch):
     assert store.check_non_gen_key_access(outcome.key_row)[0]
     assert store.rotate_discord_key(DID)
     ticket = bridge_ticket(store, client.cookies["zy_browser_id"])
+    unauth = client.get("/auth/portal-bridge", params={"ticket": ticket})
+    assert unauth.status_code == 302 and unauth.headers["location"] == "/portal"
+    assert SESSION not in client.cookies and not unauth.headers.get_list("set-cookie")
+    client.cookies.set(SESSION, auth.issue_portal_session(DID, session_ver=int(outcome.user["session_ver"])),
+                       domain="localhost.local")
     response = client.get("/auth/portal-bridge", params={"ticket": ticket})
     assert response.status_code == 302 and response.headers["location"] == "/portal#lottery"
+    assert not response.headers.get_list("set-cookie")
     monkeypatch.setattr(store, "has_complete_upstream_caps", lambda: True)
     assert client.get("/api/portal/me").json()["user"]["is_admin"]
     assert store.list_pre_blacklist()[0]["hit_count"] == 0

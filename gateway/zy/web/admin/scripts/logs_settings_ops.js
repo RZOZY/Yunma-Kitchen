@@ -523,6 +523,8 @@ async function saveSettings() {
   } catch (e) { toast('保存失败: ' + e.message); }
 }
 initCsrf().then(() => {
+  /* 取令牌时已判定失权并开始跳转，不再发起任何首屏请求 */
+  if (ADM_LOCKED) return;
   /* 尽早取得绑定态与锁屏状态，使首屏树菜单拓扑立即收敛 */
   if (typeof checkAdminSession === 'function') checkAdminSession(true);
   /* 默认的账号页不经过 showTab，首屏须在此主动对齐一次云端布局 */

@@ -25,6 +25,8 @@ __all__ = (
 
 async def proxy(request: Request, path: str) -> Response:
     # Registered gateway routes run first. Unmatched internal paths never need an upstream.
+    if path.lstrip("/").startswith("upstream") and gw().edge_check.is_public_host(request):
+        return gw().admin_auth.missing()
     if path.strip("/") in {"admin-legacy", "my", "quota", "logs", "slug"} or path.startswith("__zy/") or (
         path.startswith(("admin/", "upstream/")) and not gw()._is_admin_entry(request)
     ):
@@ -52,7 +54,7 @@ async def proxy(request: Request, path: str) -> Response:
         if allowed and slug != allowed:
             return gw()._slug_reject("该地址已失效，请向管理员获取最新地址。")
         _slug_ok = (
-            normalized in ("", "portal", "my", "__gateway/my-quota")
+            normalized in ("", "portal", "my", "v1/my-quota")
             or normalized.startswith(("v1/", "v1beta/", "auth/discord/", "api/portal/"))
             or normalized in ("v1", "v1beta")
         )

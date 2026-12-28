@@ -322,6 +322,11 @@ class PeerSync(LeaseRPC):
         self._notify_task = None
         self._notify_pending = False
 
+    def load_epoch(self):
+        super().load_epoch()
+        # Warm the host policy once after schema initialization, before requests.
+        self.store.public_base_url = self.store.get_setting("public_base_url", "")
+
     def explicit_auth_primary(self) -> str:
         return (self.store.get_setting("cluster_primary_node", "").strip()
                 or os.getenv("GATEWAY_DEFAULT_PRIMARY", "").strip())
@@ -578,6 +583,13 @@ class PeerSync(LeaseRPC):
     def _admin_auth_operation(self, op, payload):
         if op == "get_state":
             return {"state": self.store.admin_state()}
+        if op in ("verify_portal_admin", "create_portal_lease"):
+            if op == "verify_portal_admin":
+                result = self.store.verify_portal_admin(**payload)
+            else:
+                lease = self.store.create_portal_admin_lease(**payload)
+                result = {"lease": lease} if lease else None
+            return result or {"ok": False, "status": 401, "code": "admin_locked"}
         if op == "create_lease":
             return {"lease": self.store.create_admin_unlock_lease(**payload)}
         if op in ("verify_lease", "touch_lease"):
@@ -602,7 +614,8 @@ class PeerSync(LeaseRPC):
             updates = payload.get("updates") or {}
             if not isinstance(updates, dict) or any(not key.startswith("admin_") for key in updates):
                 raise ValueError("invalid admin settings")
-            return {"ver": self.store.admin_change(**payload)}
+            result = self.store.admin_change(**payload)
+            return result if isinstance(result, dict) else {"ver": result}
         return {"ok": False, "status": 400, "code": "invalid_auth_op"}
 
     def _execute_admin_auth(self, op, payload, target=None):
@@ -623,6 +636,8 @@ class PeerSync(LeaseRPC):
                 result = {"ok": False, "status": 409, "code": "admin_auth_rejected", "message": str(exc)}
             except (KeyError, TypeError, AttributeError, OverflowError, sqlite3.IntegrityError):
                 result = {"ok": False, "status": 400, "code": "invalid_auth_payload"}
+            if op == "verify_portal_admin" and target is None:
+                return {"ok": True, "status": 200, **result, "write_epoch": self.current_write_epoch}
             return {"ok": True, "status": 200, **result, "write_epoch": self.current_write_epoch,
                     "snapshot": self.admin_snapshot()}
 
@@ -978,6 +993,10 @@ class PeerSync(LeaseRPC):
             for kind, natural in dirty:
                 _materialize(conn, kind, natural)
             self._enforce_pre_blacklist_locked(conn, snapshot, invalidated)
+            if any(row["key"] == "public_base_url" for row in snapshot.get("system_settings", ())):
+                public = conn.execute("SELECT value FROM system_settings WHERE key='public_base_url'").fetchone()
+                conn.commit()
+                self.store.public_base_url = public[0] if public else ""
         # Freeze in the store's own transaction, after the imported reservations are visible.
         boot_seq = snapshot.get("node_boot_seq")
         if (isinstance(source, str) and _NODE.fullmatch(source) and source != self.config.node_id

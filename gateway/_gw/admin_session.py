@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import subprocess
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -8,7 +9,7 @@ from fastapi import Request
 from fastapi.responses import Response
 
 from .facade import gw
-from .edge_check import PUBLIC_HOSTS
+from .edge_check import is_public_host
 
 __all__ = (
     '_is_literal_ip', '_is_admin_host', '_local_admin', '_is_admin_entry',
@@ -38,7 +39,7 @@ def _is_literal_ip(host: str) -> bool:
 
 def _is_admin_host(request: Request) -> bool:
     host = gw()._host_of(request)
-    if host.rstrip(".") in PUBLIC_HOSTS:
+    if is_public_host(request):
         return False
     if host == "admin.yunmaomao.org":
         return True
@@ -53,8 +54,8 @@ def _local_admin(request: Request) -> bool:
 
 def _is_admin_entry(request: Request, *, check_cookie: bool = True) -> bool:
     host = gw()._host_of(request)
-    if host.rstrip(".") in PUBLIC_HOSTS:
-        return False
+    if is_public_host(request):
+        return bool(getattr(request.state, "public_state4_ok", False))
     if host == "admin.yunmaomao.org":
         return True
     if gw().GATEWAY_ADMIN_HOST:
@@ -100,6 +101,8 @@ def _is_admin_entry(request: Request, *, check_cookie: bool = True) -> bool:
 
 
 def _is_portal_login_allowed(request: Request) -> bool:
+    if is_public_host(request):
+        return False
     if gw().GATEWAY_ADMIN_HOST:
         return gw()._is_admin_host(request) or gw()._local_admin(request)
     host = gw()._host_of(request)
@@ -305,10 +308,9 @@ async def gateway_logout(request: Request) -> Response:
         await gw().admin_auth.revoke(request, session["lease_id"])
     secure = gw()._is_https_request(request)
     resp = gw().JSONResponse({"success": True})
-    for name in ("gw_stepup", "gw_pre2fa", "gw_wa_chal", "zy_portal_admin_lease"):
+    for name in ("gw_pre2fa", "gw_wa_chal"):
         resp.delete_cookie(name, secure=secure, httponly=True)
-    resp.delete_cookie(gw()._ADMIN_COOKIE, path="/", secure=secure, httponly=True, samesite="lax")
-    resp.delete_cookie(gw()._ADMIN_CSRF_COOKIE, path="/", secure=secure, httponly=False, samesite="lax")
+    gw().admin_auth.clear_admin_cookies(resp, secure)
     return resp
 
 
@@ -449,7 +451,12 @@ def _admin_secret() -> bytes:
     env_sec = (gw().os.getenv("GATEWAY_ADMIN_SECRET") or "").strip()
     if env_sec:
         return env_sec.encode("utf-8")
-    sec_file = gw().cache_store.storage_path().parent / ".admin_secret"
+    return _file_admin_secret(str(gw().cache_store.storage_path().parent))
+
+
+@lru_cache(maxsize=1)
+def _file_admin_secret(cache_dir: str) -> bytes:
+    sec_file = gw().Path(cache_dir) / ".admin_secret"
     try:
         if sec_file.is_file():
             raw = sec_file.read_text(encoding="utf-8").strip()
@@ -482,13 +489,20 @@ def _extract_cookie(request: Request, name: str) -> str:
 
 async def _issue_admin_cookie(resp: Response, uid: int = 1, *, request: Request, secure=False, mfa=False,
                               trust_device=False, ver=None, stepup=False, stepup_exp=None,
-                              source="login", existing_lease_id: str | None = None) -> None:
+                              source="login", existing_lease_id: str | None = None,
+                              existing_lease: dict | None = None) -> None:
     ttl = 30 * 86400 if trust_device else gw()._ADMIN_TTL
     auth = gw().admin_auth
+    if existing_lease is not None and ver is None:
+        ver = existing_lease["admin_ver"]
     if ver is None:
         state = await auth.auth_state(gw().zy_db.get_store())
         ver = int(state["admin_sessions_ver"])
-    if existing_lease_id is None:
+    if existing_lease is not None:
+        lease = existing_lease
+        if lease["admin_ver"] != ver or lease["browser_bind_hash"] != request.state.browser_bind_hash:
+            raise auth.AuthDenied(auth.locked())
+    elif existing_lease_id is None:
         lease = await auth.create_lease(request, ver, source)
     else:
         lease = request.state.redeemed_lease
@@ -508,6 +522,12 @@ async def _issue_admin_cookie(resp: Response, uid: int = 1, *, request: Request,
 
 def _parse_admin_cookie(request: Request) -> tuple[bool, int | None]:
     token = request.cookies.get(gw()._ADMIN_COOKIE, "")
+    if is_public_host(request):
+        lease = getattr(request.state, "admin_lease", None)
+        if (getattr(request.state, "public_state4_ok", False) and lease and not lease["revoked_at"]
+                and lease["expires_at"] > gw().time.time()):
+            return True, request.state.admin_session["uid"]
+        return False, None
     if not token or (gw().GATEWAY_ADMIN_HOST and not (gw()._is_admin_host(request) or gw()._local_admin(request))):
         return False, None
     auth = gw().admin_auth

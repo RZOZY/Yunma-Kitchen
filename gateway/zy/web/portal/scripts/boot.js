@@ -222,11 +222,16 @@ function syncAdminTerminal(meRes, reqSeq) {
   if (typeof reqSeq === 'number' && reqSeq < STATE.adminTerminalAppliedSeq) return;
   STATE.adminTerminalAppliedSeq = typeof reqSeq === 'number' ? reqSeq : ++STATE.adminTerminalSeq;
   const wasUnlocked = portalAdminUnlocked();
-  STATE.adminTerminal = meRes.user && meRes.user.is_admin === true && !meRes.user.is_banned
+  const wasUnavailable = STATE.adminTerminal?.auth_unavailable === true;
+  const terminal = meRes.user && meRes.user.is_admin === true && !meRes.user.is_banned
     && meRes.admin_terminal && typeof meRes.admin_terminal === 'object'
     ? meRes.admin_terminal : null;
+  /* 认证主站失联时无法核验租约，一律按未解锁处理 */
+  STATE.adminTerminal = terminal && terminal.auth_unavailable === true
+    ? Object.assign({}, terminal, { unlocked: false, unlock_expires_at: 0 }) : terminal;
   STATE.adminTerminalCheckedAt = Date.now();
   if (!STATE.adminTerminal) closePortalAdminUnlock();
+  else if (typeof refreshPortalAdminUnlock === 'function') refreshPortalAdminUnlock(wasUnavailable);
   syncPortalAdminLockBtn();
   if (STATE.view !== 'portal' || !window.PORTAL_TREE_CTRL) return;
   /* 解锁态翻转时『中心』归属改变，菜单须回到当前页所在层级；否则就地重绘，保留浏览位置 */
