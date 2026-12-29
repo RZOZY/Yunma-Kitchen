@@ -6,7 +6,14 @@ usage() {
   echo "Default: status. Install/rollback require root. Use a trusted checkout."
 }
 root=$(cd "$(dirname "$0")/../.." && pwd -P)
-high=${AISTUDIO_MEMORY_HIGH:-520M}
+declare -A memory_high=(
+  [aistudio]=${AISTUDIO_MEMORY_HIGH:-520M}
+  [gateway]=${GATEWAY_MEMORY_HIGH:-256M}
+  [mihomo]=${MIHOMO_MEMORY_HIGH:-160M}
+  [cloudflared]=${CLOUDFLARED_MEMORY_HIGH:-160M}
+  [cloudflared_peer]=${CLOUDFLARED_PEER_MEMORY_HIGH:-128M}
+  [watchdog]=${WATCHDOG_MEMORY_HIGH:-32M}
+)
 action='' dry=0 launch=1
 while (($#)); do
   case $1 in
@@ -16,7 +23,7 @@ while (($#)); do
       action=$1 ;;
     --dry-run) dry=1 ;;
     --no-start) launch=0 ;;
-    --memory-high) high=${2:?missing value}; shift ;;
+    --memory-high) memory_high[aistudio]=${2:?missing value}; shift ;;
     --root-dir) root=${2:?missing directory}; shift ;;
     *) die "Unknown option: $1" ;;
   esac
@@ -37,8 +44,11 @@ if [[ $action == --status ]]; then
     for unit in "$target" "${units[@]}"; do
       echo "$unit"
       systemctl show "$unit" -p LoadState -p UnitFileState -p ActiveState -p MainPID || :
+      case "$unit" in
+        yunma-aistudio.service|yunma-gateway.service|yunma-watchdog.service)
+          systemctl show "$unit" -p MemoryCurrent -p MemoryHigh -p MemorySwapCurrent || : ;;
+      esac
     done
-    systemctl show yunma-aistudio.service -p MemoryCurrent -p MemoryHigh -p MemorySwapCurrent || :
   else
     echo "No systemd runtime (container/native mode)"
   fi
@@ -97,7 +107,10 @@ if [[ $action == --rollback ]]; then
 fi
 [[ -f /sys/fs/cgroup/cgroup.controllers ]] && grep -qw memory /sys/fs/cgroup/cgroup.controllers ||
   die "cgroup v2 memory controller required"
-[[ $high =~ ^([1-9][0-9]*[KMGT]?|[1-9][0-9]?%|100%|infinity)$ ]] || die "Invalid MemoryHigh"
+for name in "${names[@]}"; do
+  [[ ${memory_high[$name]} =~ ^([1-9][0-9]*[KMGT]?|[1-9][0-9]?%|100%|infinity)$ ]] ||
+    die "Invalid MemoryHigh for $name"
+done
 if [[ $owner != root ]]; then
   if (( !dry )); then
     command -v visudo >/dev/null && command -v sudo >/dev/null && [[ -x /usr/bin/systemctl && -d /etc/sudoers.d ]] ||
@@ -130,15 +143,13 @@ WantedBy=multi-user.target
 EOF
 for i in "${!names[@]}"; do
   name=${names[i]}
-  after=network.target delay=2 timeout=20 restart=always extra=''
+  after=network.target delay=2 timeout=20 restart=always
   case $name in
-    aistudio)
-      after=yunma-mihomo.service timeout=25
-      extra="MemoryAccounting=yes
-MemoryHigh=$high" ;;
-    gateway) after=yunma-aistudio.service ;;
+    aistudio) after=yunma-mihomo.service timeout=25 ;;
+    gateway) after="yunma-aistudio.service yunma-cloudflared-peer.service" timeout=75 ;;
     cloudflared) after=yunma-gateway.service restart=on-failure ;;
-    cloudflared_peer|watchdog) after=yunma-gateway.service delay=3 ;;
+    cloudflared_peer) after=network.target delay=3 ;;
+    watchdog) after=yunma-gateway.service delay=3 ;;
   esac
   write_config "$dir/${units[i]}" 0644 <<EOF
 [Unit]
@@ -158,7 +169,8 @@ Restart=$restart
 RestartSec=$delay
 KillMode=control-group
 TimeoutStopSec=$timeout
-$extra
+MemoryAccounting=yes
+MemoryHigh=${memory_high[$name]}
 EOF
 done
 # Match native first-start ownership even when deferring launch to boot.

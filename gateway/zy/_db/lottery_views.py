@@ -65,9 +65,11 @@ class LotteryViewsMixin:
                     - fields.get("reclaimed_quota", 0) - fields.get("orphaned_locked_quota", 0))
         used = row["used_valid"]
         rem = max(0, total - used)
-        deadline = row["created_at"] + 10800
-        ok = rem > 0 and (cur_ts <= deadline or used * 5 >= total or has_pending)
-        hint = (f"退回剩余 {rem} 次额度将 100% 免除浪费审计。" if ok else
+        compensation = fields.get("window_idx", 0) < 0
+        deadline = fields.get("expires_at", 0) if compensation else row["created_at"] + 10800
+        ok = rem > 0 and (compensation or cur_ts <= deadline or used * 5 >= total or has_pending)
+        hint = ("系统退票补偿免除浪费审计。" if compensation else
+                f"退回剩余 {rem} 次额度将 100% 免除浪费审计。" if ok else
                 f"领票已超过 3 小时，请有效使用至 20%（至少 {(total+4)//5} 次）后再退票。")
         return dict(can_release=ok, is_exempt=ok, used_pct=used*100//max(total, 1),
                     free_deadline_ts=int(deadline), refundable_quota=rem if ok else 0, hint=hint)
@@ -223,6 +225,7 @@ class LotteryViewsMixin:
                         can_apply = any(pool["can_apply"] for pool in pools_out)
                         can_apply_early = bool(usable and can_apply)
                         paused_grants = [dict(id=g["id"], bucket_id=g["bucket_id"], expires_at=g["expires_at"],
+                                              label_bjt=self._grant_label(g["window_idx"]),
                                               remaining=self.eff_limit(g)-g["used_valid"])
                                          for g in grants if g["bucket_id"] in paused]
                         active_grant = None
@@ -239,6 +242,7 @@ class LotteryViewsMixin:
                                     "is_manual": int(g_row["window_idx"]) == 0,
                                     "id": int(g_row["id"]),
                                     "window_idx": int(g_row["window_idx"]),
+                                    "label_bjt": self._grant_label(g_row["window_idx"]),
                                     "bucket_id": g_row["bucket_id"],
                                     "display_name": b_name_map.get(g_row["bucket_id"], g_row["bucket_id"]),
                                     "granted_quota": eff_g,
@@ -255,12 +259,14 @@ class LotteryViewsMixin:
                                    g.status, g.audit_status, g.expires_at, g.created_at, w.label_bjt, w.settled_at
                             FROM quota_grants g LEFT JOIN lottery_windows w
                               ON w.pt_date=g.pt_date AND w.window_idx=g.window_idx
-                            WHERE g.discord_id=? AND (g.pt_date=? OR (g.status='active' AND g.expires_at>?)
+                            WHERE g.discord_id=? AND (g.pt_date=? OR (g.window_idx<0 AND g.pt_date=?)
+                                OR (g.status='active' AND g.expires_at>?)
                                 OR (g.status IN ('expired_upstream_exhausted','expired_reclaimed') AND g.updated_at>=?))
                               AND g.status IN ('active','exhausted','returned','expired_upstream_exhausted','expired_reclaimed')
                               AND g.audit_status != 'exempt_retired'
                             ORDER BY g.created_at DESC, g.id DESC LIMIT 1
-                        """, (did, pt_today, ts, _lottery.db.next_pt_midnight_ts(ts-86400))).fetchone()
+                        """, (did, pt_today, _lottery.db.pt_date_key(ts), ts,
+                              _lottery.db.next_pt_midnight_ts(ts-86400))).fetchone()
                         latest_win_notice = None
                         if win:
                             bid = win["bucket_id"]
@@ -268,7 +274,7 @@ class LotteryViewsMixin:
                                 status=win["status"], audit_status=win["audit_status"],
                                 window_idx=win["window_idx"],
                                 expires_at=float(win["expires_at"] or 0), is_manual=int(win["window_idx"]) == 0,
-                                label_bjt=win["label_bjt"] or ("管理员直发" if win["window_idx"] == 0 else ""),
+                                label_bjt=self._grant_label(win["window_idx"], win["label_bjt"]),
                                 bucket_id=bid, display_name=b_name_map.get(bid, bid),
                                 granted_quota=win["granted_quota"], easter_egg_quota=win["easter_egg_quota"] or 0,
                                 settled_at=win["settled_at"] or win["created_at"],
@@ -518,7 +524,7 @@ class LotteryViewsMixin:
                     FROM quota_grants g
                     LEFT JOIN discord_users u ON u.discord_id = g.discord_id
                     WHERE g.pt_date = ? OR (g.status='active' AND g.expires_at > ?)
-                       OR (g.window_idx=0 AND g.pt_date=?)
+                       OR (g.window_idx<=0 AND g.pt_date=?)
                     ORDER BY g.id DESC
                     LIMIT 150
                     """,
@@ -553,6 +559,7 @@ class LotteryViewsMixin:
                     "id": int(r["id"]),
                     "expires_at": float(r["expires_at"] or 0),
                     "is_manual": int(r["window_idx"]) == 0,
+                    "label_bjt": self._grant_label(r["window_idx"]),
                     "window_idx": int(r["window_idx"]),
                     "discord_id": r["discord_id"],
                     "username": r["username"] or "",

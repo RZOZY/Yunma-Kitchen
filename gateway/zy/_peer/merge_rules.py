@@ -1,11 +1,16 @@
 """Replication rules. All SQL runs on the caller's locked connection."""
 from __future__ import annotations
 
+import math
 import re
 import sqlite3
 import time
 
 
+RETENTION_SEC = 30 * 86400
+_ARCHIVE_KEY = "shard_archive_cutoff_pt"
+_LEASE_CUTOFF_KEY = "lease_retention_cutoff_ts"
+_GRANT_COUNTERS = ("used_valid", "calls_valid", "junk_strikes")
 _LOCAL_SETTINGS = ("tunnel_mode", "tunnel_token")
 _TABLES = {
     "system_settings": ("key",),
@@ -19,8 +24,9 @@ _TABLES = {
     "api_keys": ("key_id",),
     "lottery_windows": ("pt_date", "window_idx"),
     "lottery_applications": ("pt_date", "window_idx", "discord_id"),
-    "quota_grants": ("pt_date", "window_idx", "discord_id", "bucket_id"),
     "quota_grant_leases": ("lease_id",),
+    "quota_lease_refunds": ("lease_id",),
+    "quota_grants": ("pt_date", "window_idx", "discord_id", "bucket_id"),
     "penalty_events": ("uid",),
     "penalty_appeals": ("uid",),
     "discord_pre_blacklist": ("entry_uid",),
@@ -104,6 +110,43 @@ def _grant_status_rank(status):
     return {"active": 0, "exhausted": 1, "expired": 2}.get(status, 3)
 
 
+def _archive_cutoff(conn):
+    row = conn.execute("SELECT value FROM system_settings WHERE key=?", (_ARCHIVE_KEY,)).fetchone()
+    return row[0] if row else ""
+
+
+def _archive_shards(conn, cutoff_pt, now):
+    """Finalize counters before publishing the boundary, in the caller's write transaction."""
+    previous = _archive_cutoff(conn)
+    cutoff_pt = max(previous, cutoff_pt)
+    natural = "||'|'||".join("g." + key for key in _TABLES["quota_grants"])
+    # Revisit older grants that still had a reservation or were active on a prior sweep.
+    grants = conn.execute(f"""
+        SELECT {natural} FROM quota_grants g
+        WHERE g.pt_date<? AND g.status!='active'
+          AND NOT EXISTS (SELECT 1 FROM quota_grant_leases l
+                          WHERE l.natural_key={natural} AND l.state='reserved')
+          AND (g.pt_date>=? OR EXISTS (SELECT 1 FROM peer_usage_shards u
+                  WHERE u.shard_kind='quota_grant' AND u.natural_key={natural})
+               OR EXISTS (SELECT 1 FROM peer_grant_call_shards c WHERE c.natural_key={natural}))
+        """, (cutoff_pt, previous)).fetchall()
+    for (key,) in grants:
+        _materialize(conn, "quota_grant", key, cutoff_pt=cutoff_pt)
+    if cutoff_pt > previous:
+        conn.execute("""INSERT INTO system_settings(key,value,updated_at) VALUES(?,?,?)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at""",
+                     (_ARCHIVE_KEY, cutoff_pt, now))
+    conn.execute("DELETE FROM daily_usage WHERE pt_date<?", (cutoff_pt,))
+    conn.execute("""DELETE FROM peer_usage_shards WHERE shard_kind='daily_usage'
+        AND substr(natural_key,instr(natural_key,'|')+1,10)<?""", (cutoff_pt,))
+    _discard_grant_shards(conn, grants)
+
+
+def _discard_grant_shards(conn, grants):
+    conn.executemany("DELETE FROM peer_usage_shards WHERE shard_kind='quota_grant' AND natural_key=?", grants)
+    conn.executemany("DELETE FROM peer_grant_call_shards WHERE natural_key=?", grants)
+
+
 def _seed(conn, node):
     from .. import peer_sync
 
@@ -111,16 +154,18 @@ def _seed(conn, node):
     conn.execute("""UPDATE daily_usage SET subject_id='key:'||(
         SELECT key_id FROM api_keys WHERE subject_id='key:'||api_keys.id)
         WHERE EXISTS(SELECT 1 FROM api_keys WHERE subject_id='key:'||api_keys.id)""")
+    cutoff_pt = _archive_cutoff(conn)
     for kind, (table, keys, a, b) in peer_sync._COUNTERS.items():
         natural = "||'|'||".join("t." + k for k in keys)
+        date_filter = "" if kind == "api_key_used" else "t.pt_date>=:cutoff AND"
         conn.execute(f"""INSERT INTO peer_usage_shards
-            SELECT ?, ?, {natural}, SUM({a}), SUM({b or '0'}), MAX(t.updated_at)
-            FROM {table} t WHERE NOT EXISTS (
-                SELECT 1 FROM peer_usage_shards WHERE shard_kind=? AND natural_key={natural})
-            GROUP BY {natural}""", (node, kind, kind))
+            SELECT :node, :kind, {natural}, SUM({a}), SUM({b or '0'}), MAX(t.updated_at)
+            FROM {table} t WHERE {date_filter} NOT EXISTS (
+                SELECT 1 FROM peer_usage_shards WHERE shard_kind=:kind AND natural_key={natural})
+            GROUP BY {natural}""", {"node": node, "kind": kind, "cutoff": cutoff_pt})
 
 
-def _materialize(conn, kind, natural):
+def _materialize(conn, kind, natural, *, cutoff_pt=None):
     from .. import peer_sync
 
     table, keys, a, b = peer_sync._COUNTERS[kind]
@@ -128,25 +173,45 @@ def _materialize(conn, kind, natural):
     if len(values) != len(keys):
         raise ValueError("Bad counter key")
     if kind == "quota_grant":
+        from ..db import pt_date_key
+
         # Subtract two-ticket costs per origin, leaving legacy usage at one call per ticket.
         used, calls, junk = conn.execute("""
-            SELECT COALESCE(SUM(u.count_a),0),
+            SELECT SUM(u.count_a),
                    COALESCE(SUM(MAX(0, u.count_a - COALESCE(c.v24_cost,0)) + COALESCE(c.v24_calls,0)),0),
                    COALESCE(SUM(u.count_b),0)
             FROM peer_usage_shards u LEFT JOIN peer_grant_call_shards c
               ON c.origin_node=u.origin_node AND c.natural_key=u.natural_key
             WHERE u.shard_kind='quota_grant' AND u.natural_key=?""", (natural,)).fetchone()
+        used = used or 0
+        if cutoff_pt is None:
+            cutoff_pt = _archive_cutoff(conn)
+        if values[0] < cutoff_pt:
+            # A standby may still have only a prefix of the archived shards.
+            # The row already includes the authoritative summary, if supplied.
+            totals = conn.execute(f"""SELECT used_valid,calls_valid,junk_strikes
+                FROM quota_grants WHERE {peer_sync._where(keys)}""", values).fetchone()
+            if totals is None:
+                return
+            used, calls, junk = map(max, totals, (used, calls, junk))
         # A grant can be frozen before its first successful call.
         locked = conn.execute("""SELECT COALESCE(SUM(cost),0) FROM quota_grant_leases
             WHERE natural_key=? AND state='orphaned_locked'""", (natural,)).fetchone()[0]
+        now = time.time()
         # A late debit or lock can reduce a refund, never turn a reclaim into one.
         conn.execute(f"""UPDATE quota_grants SET used_valid=?, calls_valid=?, junk_strikes=?,
             orphaned_locked_quota=?,
             returned_quota=MIN(returned_quota,MAX(0,granted_quota-reclaimed_quota-?)),
             returned_eligible=MIN(returned_eligible,returned_quota,MAX(0,granted_quota-reclaimed_quota-?)),
-            status=CASE WHEN status='active' AND ?>=MAX(0,granted_quota-returned_quota-reclaimed_quota-?)
-                        THEN 'exhausted' ELSE status END
-            WHERE {peer_sync._where(keys)}""", (used, calls, junk, locked, used+locked, used+locked, used, locked, *values))
+            status=CASE WHEN status='active' AND ?>=granted_quota-returned_quota-reclaimed_quota
+                        THEN 'exhausted'
+                        WHEN status='exhausted' AND orphaned_locked_quota>?
+                          AND ?<granted_quota-returned_quota-reclaimed_quota
+                          AND (expires_at>? OR (expires_at<=0 AND pt_date=?))
+                        THEN 'active' ELSE status END
+            WHERE {peer_sync._where(keys)}""",
+            (used, calls, junk, locked, used+locked, used+locked, used+locked,
+             locked, used+locked, now, pt_date_key(now), *values))
         return
     x, y, stamp = conn.execute("""SELECT SUM(count_a),SUM(count_b),MAX(updated_at)
         FROM peer_usage_shards WHERE shard_kind=? AND natural_key=?""", (kind, natural)).fetchone()
@@ -233,7 +298,14 @@ def _apply_tombstones(store, conn, gone):
     return invalidated
 
 
-def _prepare_grant(row, current):
+def _archived_grant_updates(row, current):
+    """A final summary can advance without advancing the grant's metadata clock."""
+    if current is None or int(row.get("grant_gen") or 1) < int(current["grant_gen"] or 1):
+        return {}
+    return {key: row[key] for key in _GRANT_COUNTERS if row.get(key, 0) > current[key]}
+
+
+def _prepare_grant(row, current, cutoff_pt, *, authoritative_archive=False):
     """Keep the winning grant generation and leave usage to the shards."""
     from .. import peer_sync
 
@@ -243,8 +315,19 @@ def _prepare_grant(row, current):
         if inc_gen < cur_gen:
             return False
         if inc_gen == cur_gen:
+            from ..db import pt_date_key
+
+            # A real debit or new lock will exhaust the grant during materialization.
+            limit = row["granted_quota"] - row["returned_quota"] - row.get("reclaimed_quota", 0)
+            if (not authoritative_archive and current["status"] == "active" and row["status"] == "exhausted"
+                    and current["used_valid"] + current["orphaned_locked_quota"] < limit):
+                return False
+            now = time.time()
+            restored = (current["status"] == "exhausted" and row["status"] == "active"
+                        and current["orphaned_locked_quota"] > row.get("orphaned_locked_quota", 0)
+                        and (row["expires_at"] > now if row["expires_at"] > 0 else row["pt_date"] == pt_date_key(now)))
             # Reclaim and terminal lease replay can share one clock tick.
-            if (peer_sync._grant_status_rank(row["status"]), row["updated_at"],
+            if not restored and (peer_sync._grant_status_rank(row["status"]), row["updated_at"],
                     row["audit_status"] != "pending", row.get("reclaimed_quota", 0)) <= (
                     peer_sync._grant_status_rank(current["status"]), current["updated_at"],
                     current["audit_status"] != "pending", current["reclaimed_quota"]):
@@ -256,8 +339,10 @@ def _prepare_grant(row, current):
                     current["expires_at"], row["expires_at"])
             if current["audit_status"] == "exempt_upstream_exhausted":
                 row["audit_status"] = "exempt_upstream_exhausted"
-    for field in ("used_valid", "calls_valid", "junk_strikes", "orphaned_locked_quota"):
-        row.pop(field, None)
+    row.pop("orphaned_locked_quota", None)
+    if current or row["pt_date"] >= cutoff_pt:
+        for field in _GRANT_COUNTERS:
+            row.pop(field, None)
     return True
 
 
@@ -327,6 +412,14 @@ def _incoming_rows(conn, table, keys, snapshot, gone):
     if "id" not in keys:
         table_cols.discard("id")
     incoming_rows = snapshot.get(table, [])
+    if table == "quota_grant_leases" and incoming_rows:
+        cutoff_ts = time.time() - RETENTION_SEC
+        # system_settings merges first, including a higher boundary in this very snapshot.
+        setting = conn.execute("SELECT value FROM system_settings WHERE key=?", (_LEASE_CUTOFF_KEY,)).fetchone()
+        effective_lease_cutoff_ts = float(setting[0]) if setting else 0.0
+        # The historical refund ledger is bounded. Read it once per batch of leases.
+        refunded = {r[0] for r in conn.execute("SELECT lease_id FROM quota_lease_refunds")}
+        incoming_refunds = {r["lease_id"] for r in snapshot.get("quota_lease_refunds", ())}
     layout = table in ("ui_layout_subjects", "ui_layout_prefs")
     if layout and not isinstance(incoming_rows, (list, tuple)):
         return
@@ -338,6 +431,18 @@ def _incoming_rows(conn, table, keys, snapshot, gone):
                     or not peer_sync._valid_layout_row(table, incoming)):
                 continue
         row = {k: v for k, v in incoming.items() if k in table_cols}
+        if table == "quota_grant_leases":
+            if row["created_at"] < effective_lease_cutoff_ts and row["updated_at"] < effective_lease_cutoff_ts:
+                continue
+            if (row["lease_id"] in refunded or row["lease_id"] in incoming_refunds) and row["state"] != "released":
+                continue
+            if (row["state"] in ("committed", "released") and row["updated_at"] < cutoff_ts
+                    and row["created_at"] < cutoff_ts):
+                # Before confirmation, a long-offline standby still needs the final
+                # decision for its local reservation. Never import expired history.
+                if not conn.execute("""SELECT 1 FROM quota_grant_leases
+                        WHERE lease_id=? AND state='reserved'""", (row["lease_id"],)).fetchone():
+                    continue
         if table in peer_sync._PURGE_CLOCKS:
             purge_ts = gone.get(("member_purge", row.get("discord_id")), -1)
             if max(row[field] for field in peer_sync._PURGE_CLOCKS[table]) <= purge_ts:
@@ -375,11 +480,21 @@ def _incoming_rows(conn, table, keys, snapshot, gone):
         yield row, values
 
 
-def _merge_tables(peer, conn, snapshot, gone, invalidated, dirty, *, fenced_epoch):
+def _incoming_archive(snapshot):
+    row = next((r for r in snapshot.get("system_settings", ()) if r.get("key") == _ARCHIVE_KEY), None)
+    if not row or not row.get("value"):
+        return "", 0.0
+    return str(row["value"]), float(row.get("updated_at") or 0.0)
+
+
+def _merge_tables(peer, conn, snapshot, gone, invalidated, dirty, *, fenced_epoch, effective_cutoff="",
+                  from_primary=False, settled_leases=None):
     from .. import peer_sync
 
     layout_targets = set()
     for table, keys in peer_sync._TABLES.items():
+        if table == "quota_grants":
+            cutoff_pt = max(_archive_cutoff(conn), effective_cutoff)
         for row, values in _incoming_rows(conn, table, keys, snapshot, gone):
             current = conn.execute(f"SELECT * FROM {table} WHERE {peer_sync._where(keys)} ORDER BY rowid DESC LIMIT 1",
                                    values).fetchone()
@@ -395,15 +510,41 @@ def _merge_tables(peer, conn, snapshot, gone, invalidated, dirty, *, fenced_epoc
             elif table == "quota_grant_leases":
                 if row["state"] not in ("reserved", "committed", "released", "orphaned_locked"):
                     raise ValueError("Invalid peer lease state")
-                # Only reserved -> terminal is legal, regardless of clock skew.
-                if current and (current["state"] != "reserved" or row["state"] == "reserved"):
+                refund = current and current["state"] == "orphaned_locked" and row["state"] == "released"
+                if current and not refund and (current["state"] != "reserved" or row["state"] == "reserved"):
                     continue
-                if row["natural_key"] and (not current or row["state"] == "orphaned_locked"):
+                if refund:
+                    row = dict(current, state="released", actual_cost=0, cost=0, updated_at=row["updated_at"])
+                    # Undo carried credit even for a lease-only delta or a tied grant clock.
+                    if current["natural_key"]:
+                        locked = peer.store._remaining_orphan_cost(conn, current)
+                        peer.store._remove_carried_lock(conn, current, locked, row["updated_at"])
+                if row["natural_key"] and (not current or refund or row["state"] == "orphaned_locked"):
                     dirty.add(("quota_grant", row["natural_key"]))
+                if settled_leases is not None and row["state"] != "reserved":
+                    settled_leases.append((row["lease_id"], {
+                        "state": row["state"],
+                        "actual_cost": int(row.get("actual_cost") or 0),
+                    }))
             elif table == "quota_grants":
-                if not _prepare_grant(row, current):
+                natural = peer_sync._key(row, keys)
+                if (current and row.get("grant_gen") == current["grant_gen"]
+                        and row["granted_quota"] != current["granted_quota"]
+                        and row.get("orphaned_locked_quota", 0) != current["orphaned_locked_quota"]):
+                    # A split snapshot may precede or replay the actual lease transition.
+                    locked = conn.execute("""SELECT COALESCE(SUM(cost),0) FROM quota_grant_leases
+                        WHERE natural_key=? AND state='orphaned_locked'""", (natural,)).fetchone()[0]
+                    if locked != row.get("orphaned_locked_quota", 0):
+                        row["granted_quota"] = current["granted_quota"]
+                archived = from_primary and row["pt_date"] < cutoff_pt
+                totals = _archived_grant_updates(row, current) if archived else {}
+                if _prepare_grant(row, current, cutoff_pt, authoritative_archive=archived):
+                    row.update(totals)
+                elif totals:
+                    row = totals
+                else:
                     continue
-                dirty.add(("quota_grant", peer_sync._key(row, keys)))
+                dirty.add(("quota_grant", natural))
             elif table == "discord_pre_blacklist":
                 peer._merge_pre_blacklist_locked(conn, row, current, gone)
                 continue
@@ -413,6 +554,19 @@ def _merge_tables(peer, conn, snapshot, gone, invalidated, dirty, *, fenced_epoc
             elif table == "admin_unlock_leases" and current:
                 row = _merge_unlock_lease(row, current, fenced_epoch)
                 if row is None:
+                    continue
+            elif table == "system_settings" and values[0] == _ARCHIVE_KEY:
+                # Stage the archive watermark until grants, leases, and incoming shards are materialized.
+                continue
+            elif table == "system_settings" and values[0] == _LEASE_CUTOFF_KEY:
+                cutoff = float(row["value"])
+                if not math.isfinite(cutoff) or cutoff < 0:
+                    raise ValueError("Invalid lease retention cutoff")
+                if current and float(current["value"]) >= cutoff:
+                    continue
+            elif table == "system_settings" and values[0] == "v302_orphan_refund_cutoff_ts":
+                # Concurrent first boots must never extend the historical interval.
+                if current and float(current["value"]) <= float(row["value"]):
                     continue
             elif table == "system_settings" and values[0] in ("admin_sessions_ver", "admin_totp_last_step"):
                 if current and int(current["value"]) >= int(row["value"]):
@@ -426,9 +580,22 @@ def _merge_tables(peer, conn, snapshot, gone, invalidated, dirty, *, fenced_epoc
             elif table == "lottery_applications":
                 if not _accept_application(conn, row, current, values, gone):
                     continue
-            elif table == "penalty_events":
+            elif table in ("penalty_events", "quota_lease_refunds"):
                 if current:
                     continue
+                if table == "quota_lease_refunds":
+                    # The ledger may arrive without the released row (split delta or TTL).
+                    lease = conn.execute("""SELECT * FROM quota_grant_leases
+                        WHERE lease_id=? AND state IN ('reserved','orphaned_locked')""", values).fetchone()
+                    if lease:
+                        conn.execute("""UPDATE quota_grant_leases SET state='released',actual_cost=0,cost=0,
+                            updated_at=? WHERE lease_id=?""", (row["updated_at"], lease["lease_id"]))
+                        if settled_leases is not None:
+                            settled_leases.append((lease["lease_id"], {"state": "released", "actual_cost": 0}))
+                        if lease["natural_key"]:
+                            locked = peer.store._remaining_orphan_cost(conn, lease)
+                            peer.store._remove_carried_lock(conn, lease, locked, row["updated_at"])
+                            dirty.add(("quota_grant", lease["natural_key"]))
             elif table == "penalty_appeals":
                 if current and current["resolved_at"] >= row["resolved_at"]:
                     continue
@@ -484,10 +651,14 @@ def _prune_layout_and_applications(conn, layout_targets):
 def _merge_shards(conn, snapshot, dirty):
     from .. import peer_sync
 
+    cutoff_pt = _archive_cutoff(conn)
     for s in snapshot.get("peer_usage_shards", []):
         kind, natural = s["shard_kind"], s["natural_key"]
         if kind not in peer_sync._COUNTERS or min(s["count_a"], s["count_b"]) < 0:
             raise ValueError("Invalid peer counters")
+        if ((kind == "quota_grant" and natural < cutoff_pt)
+                or (kind == "daily_usage" and natural.partition("|")[2] < cutoff_pt)):
+            continue
         cur = conn.execute("""INSERT INTO peer_usage_shards VALUES (?,?,?,?,?,?)
             ON CONFLICT(origin_node,shard_kind,natural_key) DO UPDATE SET
             count_a=MAX(count_a,excluded.count_a), count_b=MAX(count_b,excluded.count_b),
@@ -498,6 +669,8 @@ def _merge_shards(conn, snapshot, dirty):
             dirty.add((kind, natural))
     for s in snapshot.get("peer_grant_call_shards", []):
         natural = s["natural_key"]
+        if natural < cutoff_pt:
+            continue
         if min(s["v24_calls"], s["v24_cost"]) < 0:
             raise ValueError("Invalid peer grant call counters")
         cur = conn.execute("""INSERT INTO peer_grant_call_shards VALUES (?,?,?,?,?)

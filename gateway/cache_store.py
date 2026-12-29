@@ -397,12 +397,7 @@ def normalize_usage(raw_usage: object) -> dict[str, int] | None:
 
 
 def _decode(raw: bytes | str) -> str:
-    if not isinstance(raw, bytes):
-        return raw
-    try:
-        return raw.decode("utf-8")
-    except UnicodeDecodeError:
-        return raw.decode("utf-8", "ignore")
+    return raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
 
 
 def _from_reply_obj(
@@ -433,14 +428,48 @@ def _from_reply_obj(
     return body, finish, usage
 
 
-def extract_reply(raw: bytes | str) -> tuple[str, str | None, dict[str, int] | None]:
+def _iter_sse_data(raw_text: str, *, strip_bom: bool = True):
+    """Assemble data fields before interpreting the event as JSON or a terminator."""
+    if strip_bom:
+        raw_text = raw_text.removeprefix("\ufeff")
+    # Only CRLF, CR and LF end SSE lines. Unicode separators can be JSON string data.
+    for block in raw_text.replace("\r\n", "\n").replace("\r", "\n").split("\n\n"):
+        data_lines = []
+        for raw_line in block.split("\n"):
+            if raw_line == "data":
+                data_lines.append("")
+            elif raw_line.startswith("data:"):
+                data_lines.append(raw_line[5:].removeprefix(" "))
+        if data_lines:
+            yield "\n".join(data_lines)
+
+
+def is_sse_done(raw: bytes | str, *, strip_bom: bool = True) -> bool:
+    """Only a single exact [DONE] payload terminates the stream."""
+    payloads = _iter_sse_data(_decode(raw), strip_bom=strip_bom)
+    return next(payloads, None) == "[DONE]" and next(payloads, None) is None
+
+
+def _iter_sse_json(raw_text: str, *, strip_bom: bool = True):
+    """Decode each nonempty, nonterminal payload exactly once."""
+    for payload in _iter_sse_data(raw_text, strip_bom=strip_bom):
+        if payload == "[DONE]" or not payload.strip(" \t\r\n"):
+            continue
+        try:
+            obj = json.loads(payload)
+        except ValueError:
+            continue
+        yield obj
+
+
+def extract_reply(raw: bytes | str, *, strip_bom: bool = True) -> tuple[str, str | None, dict[str, int] | None]:
     """从 OpenAI 或 Gemini 的 JSON 与 SSE 中提取可见正文、结束原因和用量。
 
     非流式：正文可能为空（纯 tool_calls），usage 照样要拿到。
     流式：末尾常有一个 choices 为空、只带 usage 的分片，必须单独识别。
     """
     text = _decode(raw)
-    stripped = text.strip()
+    stripped = (text.removeprefix("\ufeff") if strip_bom else text).strip()
     if not stripped:
         return "", None, None
 
@@ -457,17 +486,7 @@ def extract_reply(raw: bytes | str) -> tuple[str, str | None, dict[str, int] | N
     parts: list[str] = []
     finish: str | None = None
     usage: dict[str, int] | None = None
-    for line in stripped.splitlines():
-        line = line.strip()
-        if not line.startswith("data:"):
-            continue
-        payload = line[5:].strip()
-        if not payload or payload == "[DONE]":
-            continue
-        try:
-            obj = json.loads(payload)
-        except ValueError:
-            continue
+    for obj in _iter_sse_json(text, strip_bom=strip_bom):
         if not isinstance(obj, dict) or "error" in obj:
             continue
         body, reason, found = _from_reply_obj(obj)
@@ -524,13 +543,13 @@ def _error_tuple(err: dict[str, Any]) -> tuple[int, str, str]:
     return code, err_type, message
 
 
-def extract_error(raw: bytes | str) -> tuple[int, str, str] | None:
+def extract_error(raw: bytes | str, *, strip_bom: bool = True) -> tuple[int, str, str] | None:
     """提取上游错误 (code, type, message)，兼容非流式 JSON 与 SSE 的 data: 帧。
 
     只在真的存在非空 error 对象时返回；code 不是有效错误码（>=400）时落到 502。
     """
     text = _decode(raw)
-    stripped = text.strip()
+    stripped = (text.removeprefix("\ufeff") if strip_bom else text).strip()
     if not stripped:
         return None
 
@@ -545,17 +564,7 @@ def extract_error(raw: bytes | str) -> tuple[int, str, str] | None:
             return _error_tuple(err)
 
     # SSE 逐帧：取第一个非空 error
-    for line in stripped.splitlines():
-        line = line.strip()
-        if not line.startswith("data:"):
-            continue
-        payload = line[5:].strip()
-        if not payload or payload == "[DONE]":
-            continue
-        try:
-            obj = json.loads(payload)
-        except ValueError:
-            continue
+    for obj in _iter_sse_json(text, strip_bom=strip_bom):
         err = _error_payload(obj)
         if err:
             return _error_tuple(err)
@@ -578,14 +587,14 @@ def _tool_calls_in(obj: dict[str, Any]) -> bool:
     return False
 
 
-def has_tool_calls(raw: bytes | str) -> bool:
+def has_tool_calls(raw: bytes | str, *, strip_bom: bool = True) -> bool:
     """响应里是否出现 tool_calls / function_call。
 
     用来区分「纯工具调用（正文本来就为空）」与「上游真的返回了空流」，
     否则前者会被误判成空回复。
     """
     text = _decode(raw)
-    stripped = text.strip()
+    stripped = (text.removeprefix("\ufeff") if strip_bom else text).strip()
     if not stripped:
         return False
 
@@ -597,20 +606,7 @@ def has_tool_calls(raw: bytes | str) -> bool:
         if isinstance(obj, dict) and _tool_calls_in(obj):
             return True
 
-    for line in stripped.splitlines():
-        line = line.strip()
-        if not line.startswith("data:"):
-            continue
-        payload = line[5:].strip()
-        if not payload or payload == "[DONE]":
-            continue
-        try:
-            obj = json.loads(payload)
-        except ValueError:
-            continue
-        if isinstance(obj, dict) and _tool_calls_in(obj):
-            return True
-    return False
+    return any(isinstance(obj, dict) and _tool_calls_in(obj) for obj in _iter_sse_json(text, strip_bom=strip_bom))
 
 
 def _from_openai_obj(obj: dict[str, Any]) -> tuple[str, str | None]:

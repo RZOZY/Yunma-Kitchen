@@ -3,6 +3,7 @@ import asyncio
 import time
 from contextlib import closing
 from datetime import datetime, timezone
+from unittest.mock import AsyncMock
 from urllib.parse import urlencode
 
 import httpx
@@ -282,16 +283,211 @@ def test_boot_broadcast_freezes_prior_reservation_without_usage(nodes):
         pull(a)
     finally:
         b.peer.close_boot()
-    assert len(query(a, "SELECT * FROM upstream_attempt_events")) == 1
+    assert not query(a, "SELECT * FROM upstream_attempt_events")
     frozen, = a.peer.snapshot()["quota_grant_leases"]
-    assert frozen["state"] == "orphaned_locked"
+    assert (frozen["state"], frozen["cost"], frozen["actual_cost"]) == ("released", 0, 0)
     # Deliver the lease alone, with an older timestamp than the reservation.
     frozen["updated_at"] = frozen["created_at"]-1
     b.peer.merge({"quota_grant_leases": [frozen, dict(frozen, state="committed")]})
     for node in nodes:
-        assert query(node, "SELECT state FROM quota_grant_leases") == [{"state": "orphaned_locked"}]
+        assert query(node, "SELECT state FROM quota_grant_leases") == [{"state": "released"}]
         assert query(node, "SELECT used_valid,calls_valid,orphaned_locked_quota,status FROM quota_grants") == [
-            dict(used_valid=0, calls_valid=0, orphaned_locked_quota=1, status="exhausted")]
+            dict(used_valid=0, calls_valid=0, orphaned_locked_quota=0, status="active")]
+
+
+def _reserve_for_origins(writer, *origins):
+    ids = []
+    for index, origin in enumerate(origins, 42):
+        _, key = writer.issue_or_get_discord_key(discord_id=str(index), username=f"member{index}")
+        writer.grant_direct_ticket(str(index), BUCKET, 1)
+        decision = writer.acquire_quota_slot(key["key_value"], BUCKET, check_rpm=False,
+                                             _origin=(origin.peer.config.node_id, origin.peer.node_boot_seq))
+        assert decision.allowed, decision.message
+        ids.append(decision.reservation.lease_id)
+    return ids
+
+
+def _lease_states(store):
+    return {r["lease_id"]: r["state"] for r in query(store, "SELECT lease_id,state FROM quota_grant_leases")}
+
+
+def test_orphan_refund_restores_on_lease_only_merge_and_rejects_stale_snapshot(nodes):
+    a, b = nodes
+    lid, = _reserve_for_origins(a, a)
+    a.settle_lease(lid, "orphaned_locked")
+    before = a.peer.snapshot()
+    b.peer.merge(before)
+    assert b.refund_orphaned_locked_leases() == 0
+    assert _lease_states(b) == {lid: "orphaned_locked"}
+    assert query(b, "SELECT status FROM quota_grants") == [{"status": "exhausted"}]
+    asyncio.run(a.peer.tick())
+    after = a.peer.snapshot()
+    entry, = after["quota_lease_refunds"]
+    assert (entry["resolution"], entry["refunded_cost"], entry["comp_natural_key"]) == ("restored_in_place", 1, "")
+    released, = after["quota_grant_leases"]
+    assert (released["state"], released["cost"], released["actual_cost"]) == ("released", 0, 0)
+    b.peer.merge({"quota_grant_leases": [released]})
+    expected = [dict(status="active", orphaned_locked_quota=0, granted_quota=1)]
+    sql = "SELECT status,orphaned_locked_quota,granted_quota FROM quota_grants"
+    assert query(b, sql) == expected
+    b.peer.merge(after)
+    before["quota_grants"][0]["updated_at"] += 3600
+    before["quota_grants"][0]["used_valid"] = 99
+    b.peer.merge(before)
+    b.peer.merge({"quota_lease_refunds": [dict(entry, refunded_cost=42, updated_at=time.time()+3600)]})
+    for node in nodes:
+        assert query(node, sql) == expected
+        assert _lease_states(node) == {lid: "released"}
+        assert query(node, "SELECT * FROM quota_lease_refunds") == [entry]
+
+
+def test_orphan_refund_cutoff_guards_and_failover(nodes):
+    a, b = nodes
+    first, admin, later = _reserve_for_origins(a, a, a, a)
+    for lid in (first, admin, later):
+        a.settle_lease(lid, "orphaned_locked")
+    ts = time.time()
+    with closing(a._connect()) as conn, conn:
+        conn.execute("UPDATE quota_grant_leases SET created_at=? WHERE lease_id=?", (ts, first))
+        conn.execute("UPDATE quota_grant_leases SET created_at=? WHERE lease_id=?", (ts+1, later))
+        conn.execute("UPDATE quota_grant_leases SET is_admin_lease=1 WHERE lease_id=?", (admin,))
+        conn.execute("""CREATE TRIGGER skip_release BEFORE UPDATE ON quota_grant_leases
+            WHEN NEW.state='released' BEGIN SELECT RAISE(IGNORE); END""")
+    assert a.refund_orphaned_locked_leases(now=ts) == 0
+    assert not query(a, "SELECT * FROM quota_lease_refunds")
+    with closing(a._connect()) as conn, conn:
+        conn.execute("DROP TRIGGER skip_release")
+        conn.execute("UPDATE quota_grants SET expires_at=? WHERE discord_id='42'", (ts,))
+    assert a.refund_orphaned_locked_leases(now=ts+2) == 1
+    assert a.refund_orphaned_locked_leases(now=ts+3) == 0
+    asyncio.run(b.peer.promote())
+    assert a.peer.is_fenced and b.peer.is_draw_primary()
+    assert b.refund_orphaned_locked_leases(now=ts+4) == 0
+    assert float(b.get_setting("v302_orphan_refund_cutoff_ts")) == ts
+    assert _lease_states(b) == {first: "released", admin: "orphaned_locked", later: "orphaned_locked"}
+    entry, = query(b, "SELECT * FROM quota_lease_refunds")
+    comp, = query(b, "SELECT * FROM quota_grants WHERE window_idx<0")
+    assert entry["lease_id"] == first and entry["comp_natural_key"] == b.grant_key(comp)
+    # Even with a stale lease on disk, the inherited ledger alone prevents a second credit.
+    with closing(b._connect()) as conn, conn:
+        conn.execute("UPDATE quota_grant_leases SET state='orphaned_locked',cost=1 WHERE lease_id=?", (first,))
+    assert b.refund_orphaned_locked_leases(now=ts+5) == 0
+    assert query(b, "SELECT * FROM quota_grants WHERE window_idx<0") == [comp]
+
+
+def test_orphan_refund_collision_and_ineligible_members(nodes):
+    a, _ = nodes
+    ids = _reserve_for_origins(a, a, a, a, a)
+    for lid in ids:
+        a.settle_lease(lid, "orphaned_locked")
+    ts = time.time()
+    with closing(a._connect()) as conn, conn:
+        conn.execute("UPDATE quota_grants SET status='returned'")
+        conn.execute("UPDATE discord_users SET is_banned=1 WHERE discord_id='43'")
+        conn.execute("DELETE FROM discord_users WHERE discord_id='44'")
+        conn.execute("INSERT INTO discord_pre_blacklist(entry_uid,discord_id) VALUES('blocked','45')")
+        idx = a._compensation_window(conn, ids[0], db.pt_date_key(ts), "42", BUCKET)
+    a.grant_direct_ticket("42", BUCKET, 3, window_idx=idx, now=ts, duration_minutes=60)
+    assert a.refund_orphaned_locked_leases(now=ts) == 4
+    grants = query(a, "SELECT * FROM quota_grants WHERE window_idx<0 ORDER BY id")
+    assert [(r["window_idx"], r["granted_quota"], r["discord_id"]) for r in grants] == [
+        (idx, 3, "42"), (idx-1, 1, "42")]
+    assert len(query(a, "SELECT * FROM quota_lease_refunds WHERE resolution='ineligible'")) == 3
+
+
+def test_start_boot_preserves_pending_and_retries_past_failures(nodes):
+    a, _ = nodes
+    pending, stale = _reserve_for_origins(a, a, a)
+    a.peer._enqueue(dict(lease_id="missing", state="committed"))
+    a.peer._enqueue(dict(lease_id=pending, state="committed"))
+    a.peer.start_boot()
+    try:
+        assert _lease_states(a) == {pending: "reserved", stale: "released"}
+        asyncio.run(a.peer.retry_settlements())
+        assert _lease_states(a)[pending] == "committed"
+        assert a.peer.snapshot()["pending_lease_ids"] == ["missing"]
+    finally:
+        a.peer.close_boot()
+
+
+def test_start_boot_releases_lock_on_recovery_failure(nodes, monkeypatch):
+    a, _ = nodes
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("recovery failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(a, "freeze_prior_boot", fail)
+        with pytest.raises(RuntimeError, match="recovery failed"):
+            a.peer.start_boot()
+    a.peer.start_boot()
+    a.peer.close_boot()
+
+
+def test_retry_visits_entire_queue_after_timeout(nodes, monkeypatch):
+    a, _ = nodes
+    attempts = []
+
+    async def deliver(payload):
+        attempts.append(payload["lease_id"])
+        if len(attempts) == 1:
+            raise TimeoutError
+
+    monkeypatch.setattr(a.peer, "_deliver", deliver)
+    with closing(a._connect()) as conn, conn:
+        conn.executemany("INSERT INTO pending_settlements VALUES(?,json_object('lease_id',?))",
+                         [(str(i), str(i)) for i in range(52)])
+    asyncio.run(a.peer.retry_settlements())
+    assert len(attempts) == 52 and set(attempts) == a.peer.pending_lease_ids()
+
+
+def test_pull_requires_explicit_queue_and_protects_both_nodes(nodes, monkeypatch):
+    a, b = nodes
+    remote, local, stale = _reserve_for_origins(a, b, b, b)
+    b.peer._enqueue(dict(lease_id=remote, state="committed"))
+    a.peer._enqueue(dict(lease_id=local, state="committed"))
+    b.peer.start_boot()
+    try:
+        snapshot = b.peer.snapshot
+
+        def legacy(*args, **kwargs):
+            data = snapshot(*args, **kwargs)
+            del data["pending_lease_ids"]
+            return data
+
+        monkeypatch.setattr(b.peer, "snapshot", legacy)
+        pull(a)
+        assert set(_lease_states(a).values()) == {"reserved"}
+        monkeypatch.setattr(b.peer, "snapshot", snapshot)
+        pull(a)
+        assert _lease_states(a) == {remote: "reserved", local: "reserved", stale: "released"}
+        asyncio.run(b.peer.retry_settlements())
+        assert _lease_states(a)[remote] == "committed"
+        assert not b.peer.pending_lease_ids()
+    finally:
+        b.peer.close_boot()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_promotion_preserves_pending_and_requires_remote_queue(nodes, monkeypatch, legacy):
+    a, b = nodes
+    remote, remote_stale, local, local_stale = _reserve_for_origins(a, a, a, b, b)
+    a.peer._enqueue(dict(lease_id=remote, state="committed"))
+    b.peer._enqueue(dict(lease_id=local, state="committed"))
+    # Advance both boots without invoking recovery on the outgoing writer.
+    a.peer.node_boot_seq = b.peer.node_boot_seq = 1
+    if legacy:
+        data = a.peer.snapshot()
+        del data["pending_lease_ids"]
+        monkeypatch.setattr(a.peer, "snapshot", lambda: data)
+    asyncio.run(b.peer.promote())
+    assert _lease_states(b) == {
+        remote: "reserved", remote_stale: "reserved" if legacy else "released",
+        local: "reserved", local_stale: "released",
+    }
+    asyncio.run(b.peer.retry_settlements())
+    asyncio.run(a.peer.retry_settlements())
+    assert _lease_states(b)[local] == _lease_states(b)[remote] == "committed"
 
 
 def test_active_active_shards_and_restart(nodes):
@@ -326,6 +522,275 @@ def test_preexisting_usage_is_seeded_once(nodes, tmp_path):
         b.peer.merge(old.peer.snapshot())
     assert b.get_key_by_value(key)["total_used"] == 2
     assert query(b, "SELECT success_count FROM daily_usage") == [{"success_count": 2}]*2
+
+
+def test_archive_watermark_preserves_totals_on_pull_replay_and_restart(nodes):
+    a, b = nodes
+    # This UTC day is still the previous day in PT.
+    cutoff_ts = datetime(2026, 1, 2, 3, tzinfo=timezone.utc).timestamp()
+    now = cutoff_ts + 30 * 86400
+    old, boundary = db.pt_date_key(cutoff_ts - 86400), db.pt_date_key(cutoff_ts)
+    _, key = a.issue_or_get_discord_key(discord_id="42", username="member")
+    with closing(a._connect()) as conn, conn:
+        grant = conn.execute("""INSERT INTO quota_grants
+            (pt_date,window_idx,discord_id,bucket_id,granted_quota,status)
+            VALUES (?,1,'42',?,8,'expired')""", (old, BUCKET))
+        # The table is behind the shards. Four tickets represent only three calls.
+        a.peer.bump(conn, "quota_grant", grant.lastrowid, 1, 4, 2)
+        conn.execute("INSERT INTO peer_grant_call_shards VALUES ('node-sg',?,3,4,1)",
+                     (f"{old}|1|42|{BUCKET}",))
+        a.peer.bump(conn, "api_key_used", key["key_id"], 1, 4)
+        for day in (old, boundary):
+            conn.execute("INSERT INTO daily_usage VALUES ('42',?,?,4,0,1)", (day, BUCKET))
+            a.peer.bump(conn, "daily_usage", f"42|{day}|{BUCKET}", 1, 4)
+    stale = a.peer.snapshot()
+    a.peer.prune_terminal_tables(now)
+    pull(b)
+    stale["system_settings"] = [dict(key="shard_archive_cutoff_pt", value=old, updated_at=now+100)]
+    stale["quota_grants"][0].update(updated_at=now+100)
+    for store in nodes:
+        store.peer.merge(stale)
+        assert store.get_setting("shard_archive_cutoff_pt") == boundary
+        assert query(store, "SELECT pt_date FROM daily_usage") == [dict(pt_date=boundary)]
+        # Simulate a legacy daily row left behind at startup.
+        with closing(store._connect()) as conn, conn:
+            conn.execute("INSERT INTO daily_usage VALUES ('42',?,?,4,0,1)", (old, BUCKET))
+        restarted = db.ZyStore(store.db_path, peer_config=store.peer.config, data_dir=store.peer.root)
+        assert query(restarted, "SELECT used_valid,calls_valid,junk_strikes FROM quota_grants") == [
+            dict(used_valid=4, calls_valid=3, junk_strikes=2)]
+        assert not query(restarted, "SELECT * FROM peer_grant_call_shards")
+        assert query(restarted, "SELECT shard_kind,natural_key,count_a FROM peer_usage_shards ORDER BY shard_kind") == [
+            dict(shard_kind="api_key_used", natural_key=key["key_id"], count_a=4),
+            dict(shard_kind="daily_usage", natural_key=f"42|{boundary}|{BUCKET}", count_a=4)]
+    a.peer.prune_terminal_tables(now - 86400)
+    assert a.get_setting("shard_archive_cutoff_pt") == boundary
+
+
+def test_offline_standby_absorbs_archived_grant_summary(nodes):
+    primary, standby = nodes
+    primary.issue_or_get_discord_key(discord_id="42", username="member")
+    with closing(primary._connect()) as conn, conn:
+        grant = conn.execute("""INSERT INTO quota_grants
+            (pt_date,window_idx,discord_id,bucket_id,granted_quota,status)
+            VALUES ('2026-01-01',1,'42',?,8,'expired')""", (BUCKET,))
+    standby.peer.merge(primary.peer.snapshot())
+    sql = "SELECT used_valid,calls_valid,junk_strikes FROM quota_grants"
+    assert query(standby, sql) == [dict(used_valid=0, calls_valid=0, junk_strikes=0)]
+
+    # The standby missed every shard. Finalization leaves the grant's metadata clock tied.
+    with closing(primary._connect()) as conn, conn:
+        primary.peer.bump(conn, "quota_grant", grant.lastrowid, 1, 4, 2)
+        conn.execute("INSERT INTO peer_grant_call_shards VALUES ('node-sg',?,3,4,1)",
+                     (f"2026-01-01|1|42|{BUCKET}",))
+    primary.peer.prune_terminal_tables(datetime(2026, 3, 1, tzinfo=timezone.utc).timestamp())
+    pull(standby)
+    assert query(standby, sql) == [dict(used_valid=4, calls_valid=3, junk_strikes=2)]
+    assert not query(standby, "SELECT * FROM peer_usage_shards WHERE shard_kind='quota_grant'")
+
+    row, = query(primary, "SELECT * FROM quota_grants")
+    row.update(used_valid=3, calls_valid=2, junk_strikes=3, updated_at=row["updated_at"] + 1)
+    standby.peer.merge({"node_id": primary.peer.config.node_id, "quota_grants": [row]})
+    assert query(standby, sql) == [dict(used_valid=4, calls_valid=3, junk_strikes=3)]
+    primary.peer.merge(standby.peer.snapshot())
+    assert query(primary, sql) == [dict(used_valid=4, calls_valid=3, junk_strikes=2)]
+
+
+@pytest.mark.parametrize("cutoff_first", [False, True])
+def test_archived_summary_supersedes_partial_standby_shards(nodes, cutoff_first):
+    primary, standby = nodes
+    primary.issue_or_get_discord_key(discord_id="42", username="member")
+    natural = f"2026-01-01|1|42|{BUCKET}"
+    with closing(primary._connect()) as conn, conn:
+        grant = conn.execute("""INSERT INTO quota_grants
+            (pt_date,window_idx,discord_id,bucket_id,granted_quota,status)
+            VALUES ('2026-01-01',1,'42',?,4,'active')""", (BUCKET,))
+        primary.peer.bump(conn, "quota_grant", grant.lastrowid, 1, 1, 0)
+        conn.execute("INSERT INTO peer_grant_call_shards VALUES ('node-sg',?,1,1,1)", (natural,))
+    stale = primary.peer.snapshot()
+    standby.peer.merge(stale)
+    sql = "SELECT used_valid,calls_valid,junk_strikes,status FROM quota_grants"
+    assert query(standby, sql) == [dict(used_valid=1, calls_valid=1, junk_strikes=0, status="active")]
+    with closing(primary._connect()) as conn, conn:
+        primary.peer.bump(conn, "quota_grant", grant.lastrowid, 2, 3, 2)
+        conn.execute("UPDATE peer_grant_call_shards SET v24_calls=3,v24_cost=4")
+        conn.execute("UPDATE quota_grants SET status='exhausted'")
+    primary.peer.prune_terminal_tables(datetime(2026, 3, 1, tzinfo=timezone.utc).timestamp())
+    final = primary.peer.snapshot()
+    if cutoff_first:
+        standby.peer.merge({"node_id": final["node_id"], "system_settings": final["system_settings"]})
+    for snapshot in (final, stale, final):
+        standby.peer.merge(snapshot)
+        assert query(standby, sql) == [dict(used_valid=4, calls_valid=3, junk_strikes=2, status="exhausted")]
+        assert not query(standby, "SELECT * FROM peer_usage_shards WHERE shard_kind='quota_grant'")
+        assert not query(standby, "SELECT * FROM peer_grant_call_shards")
+
+
+def test_archive_waits_for_inactive_grant_and_no_reservation(nodes):
+    a, _ = nodes
+    reserved, other = _reserve_for_origins(a, a, a)
+    a.settle_lease(other, "released")
+    now = time.time() + 32 * 86400
+    with closing(a._connect()) as conn, conn:
+        conn.execute("UPDATE quota_grants SET status='expired' WHERE discord_id='42'")
+        for grant in conn.execute("SELECT * FROM quota_grants"):
+            a.peer.bump(conn, "quota_grant", grant["id"], 1)
+            conn.execute("INSERT INTO peer_grant_call_shards VALUES ('node-sg',?,1,1,1)", (a.grant_key(grant),))
+    a.peer.prune_terminal_tables(now)
+    assert len(query(a, "SELECT * FROM peer_usage_shards WHERE shard_kind='quota_grant'")) == 2
+    assert len(query(a, "SELECT * FROM peer_grant_call_shards")) == 2
+    # Shard archival is independent of the bidirectional lease deletion barrier.
+    assert _lease_states(a) == {reserved: "reserved", other: "released"}
+    with closing(a._connect()) as conn, conn:
+        conn.execute("UPDATE quota_grant_leases SET state='released'")
+        conn.execute("UPDATE quota_grants SET status='expired'")
+    a.peer.prune_terminal_tables(now)
+    assert not query(a, "SELECT * FROM peer_usage_shards WHERE shard_kind='quota_grant'")
+    assert not query(a, "SELECT * FROM peer_grant_call_shards")
+    assert query(a, "SELECT used_valid FROM quota_grants") == [dict(used_valid=1)] * 2
+
+
+def test_archived_grant_lease_only_merge_still_updates_locks(nodes):
+    a, b = nodes
+    lid, = _reserve_for_origins(a, a)
+    a.settle_lease(lid, "orphaned_locked")
+    with closing(a._connect()) as conn, conn:
+        conn.execute("UPDATE quota_grants SET status='expired', granted_quota=4, used_valid=2, calls_valid=1")
+    a.peer.prune_terminal_tables(time.time() + 32 * 86400)
+    pull(b)
+    sql = "SELECT used_valid,calls_valid,orphaned_locked_quota FROM quota_grants"
+    assert query(b, sql) == [dict(used_valid=2, calls_valid=1, orphaned_locked_quota=1)]
+    lease, = query(a, "SELECT * FROM quota_grant_leases")
+    b.peer.merge({"quota_grant_leases": [dict(lease, state="released", cost=0)]})
+    assert query(b, sql) == [dict(used_valid=2, calls_valid=1, orphaned_locked_quota=0)]
+
+
+def test_terminal_lease_ttl_protects_pending_reservations_and_both_clocks(nodes, monkeypatch):
+    a, b = nodes
+    # The later merge uses its own clock, by which time the boundary has passed.
+    now = time.time() - 60
+    cutoff = now - 30 * 86400
+    old = cutoff - 60
+    with closing(a._connect()) as conn, conn:
+        conn.executemany("""INSERT INTO quota_grant_leases
+            (lease_id,natural_key,bucket_id,grant_gen,write_epoch,origin_node,origin_boot_seq,
+             is_admin_lease,cost,est_slots_bound,state,created_at,updated_at)
+            VALUES (?,'','',1,1,'node-sg',1,1,0,0,?,?,?)""", [
+                ("paid", "committed", old, old), ("free", "released", old, old),
+                ("remote", "committed", old, old),
+                ("queued", "committed", old, old), ("open", "reserved", old, old),
+                ("locked", "orphaned_locked", old, old), ("updated", "released", old, now),
+                ("created", "committed", now, old), ("boundary", "released", old, cutoff)])
+    a.peer._enqueue(dict(lease_id="queued", state="committed"))
+    b.peer._enqueue(dict(lease_id="remote", state="committed"))
+    stale = a.peer.snapshot()
+    pull(a)
+    a.peer.prune_terminal_tables(now)
+    assert "paid" in _lease_states(a) and not a.get_setting("lease_retention_cutoff_ts")
+    pull(b)
+    snapshot = b.peer.snapshot
+    monkeypatch.setattr(b.peer, "snapshot", lambda *args, **kw: dict(snapshot(*args, **kw), pending_lease_ids=None))
+    pull(a)
+    a.peer.prune_terminal_tables(now)
+    assert "free" in _lease_states(a) and not a.get_setting("lease_retention_cutoff_ts")
+    monkeypatch.setattr(b.peer, "snapshot", snapshot)
+    pull(a)
+    a.peer.prune_terminal_tables(now)
+    assert set(_lease_states(a)) == {"queued", "remote", "open", "locked", "updated", "created", "boundary"}
+    assert float(a.get_setting("lease_retention_cutoff_ts")) == cutoff
+    b.peer.merge(stale)
+    assert set(_lease_states(b)) == {"open", "locked", "updated", "created"}
+
+
+def test_lease_cutoff_blocks_stale_reservation_and_double_charge(nodes, monkeypatch):
+    a, b = nodes
+    lid, = _reserve_for_origins(a, b)
+    pull(b)
+    stale = b.peer.snapshot()
+    assert _lease_states(b) == {lid: "reserved"}
+    a.settle_lease(lid, "committed")
+    # B goes offline before seeing the settlement and returns after the entire TTL.
+    now = time.time() + 32 * 86400
+    monkeypatch.setattr(time, "time", lambda: now)
+    a.peer.prune_terminal_tables(now)
+    assert _lease_states(a) == {lid: "committed"}
+    # Exchange fresh full snapshots after the cutoff, then replay the original standby image.
+    b.peer.pull_count = 0
+    pull(b)
+    assert _lease_states(b) == {lid: "committed"}
+    pull(a)
+    a.peer.prune_terminal_tables(now)
+    assert not _lease_states(a)
+    cutoff = now - 30 * 86400
+    setting = next(r for r in a.peer.snapshot()["system_settings"] if r["key"] == "lease_retention_cutoff_ts")
+    assert float(setting["value"]) == cutoff
+    stale["system_settings"] = [dict(setting, value=str(cutoff - 3 * 86400), updated_at=now + 1)]
+    a.peer.merge(stale)
+    assert float(a.get_setting(setting["key"])) == cutoff
+    assert not _lease_states(a)
+    with pytest.raises(ValueError, match="Unknown lease"):
+        a.settle_lease(lid, "committed")
+    assert query(a, "SELECT total_used FROM api_keys") == [dict(total_used=1)]
+    assert query(a, "SELECT used_valid,calls_valid FROM quota_grants") == [dict(used_valid=1, calls_valid=1)]
+    # A new replica must apply the watermark before leases from the same snapshot.
+    with closing(b._connect()) as conn, conn:
+        conn.execute("DELETE FROM quota_grant_leases")
+    b.peer.merge(dict(stale, system_settings=[setting]))
+    assert not _lease_states(b) and float(b.get_setting(setting["key"])) == cutoff
+
+
+def test_standalone_lease_cutoff_survives_restart_and_clock_rollback(tmp_path):
+    config = peer_sync.PeerConfig("solo", "primary", "", "")
+    solo = db.ZyStore(tmp_path / "solo.db", peer_config=config, data_dir=tmp_path)
+    sample_capacity(solo)
+    lid, = _reserve_for_origins(solo, solo)
+    stale = solo.peer.snapshot()
+    solo.settle_lease(lid, "released")
+    now = time.time() + 32 * 86400
+    solo.peer.prune_terminal_tables(now)
+    assert not _lease_states(solo)
+    restarted = db.ZyStore(solo.db_path, peer_config=config, data_dir=tmp_path)
+    restarted.peer.prune_terminal_tables(now - 3 * 86400)
+    restarted.peer.merge(stale)
+    assert float(restarted.get_setting("lease_retention_cutoff_ts")) == now - 30 * 86400
+    assert not _lease_states(restarted)
+
+
+def test_recent_settlement_of_old_lease_replicates_past_cutoff(nodes):
+    a, b = nodes
+    lid, = _reserve_for_origins(a, b)
+    pull(b)
+    assert _lease_states(b) == {lid: "reserved"}
+    now = time.time() + 32 * 86400
+    a.peer.merge(b.peer.snapshot())
+    a.peer._confirmed_through = now
+    a.peer._peer_pending_lease_ids = frozenset({lid})
+    a.peer.prune_terminal_tables(now)
+    # Lease was created before cutoff, but settles recently (updated_at >= cutoff).
+    with closing(a._connect()) as conn, conn:
+        conn.execute("UPDATE quota_grant_leases SET state='committed',actual_cost=1,updated_at=? WHERE lease_id=?",
+                     (now, lid))
+    pull(b)
+    assert _lease_states(b) == {lid: "committed"}
+
+
+def test_refund_ledger_blocks_orphan_replay_without_terminal_row(nodes):
+    a, b = nodes
+    lid, = _reserve_for_origins(a, a)
+    a.settle_lease(lid, "orphaned_locked")
+    stale = a.peer.snapshot()
+    b.peer.merge(stale)
+    assert a.refund_orphaned_locked_leases() == 1
+    ledger = a.peer.snapshot()["quota_lease_refunds"]
+    b.peer.merge({"quota_lease_refunds": ledger})
+    assert _lease_states(b) == {lid: "released"}
+    for node in nodes:
+        with closing(node._connect()) as conn, conn:
+            conn.execute("DELETE FROM quota_grant_leases")
+        node.peer.merge(stale)
+        assert not _lease_states(node)
+        assert query(node, "SELECT orphaned_locked_quota,status FROM quota_grants") == [
+            dict(orphaned_locked_quota=0, status="active")]
+        assert query(node, "SELECT * FROM quota_lease_refunds") == ledger
 
 
 def prepare_draw(a, b):
@@ -419,6 +884,7 @@ def test_nested_account_metadata_and_deletion(nodes, monkeypatch):
 
 def test_key_and_portal_miss(nodes, monkeypatch):
     a, b = nodes
+    b.set_settings({"public_base_url": "https://charity.example.org"})
     monkeypatch.setattr(db, "_GLOBAL_STORE", b)
     _, key = a.issue_or_get_discord_key(discord_id="16", username="key-miss")
     found, _ = asyncio.run(gw._verify_any_key(key["key_value"]))
@@ -497,3 +963,175 @@ def test_promotion_during_account_download_prevents_replica_write(nodes, monkeyp
     monkeypatch.setattr(standby.peer, "_get", promote)
     asyncio.run(standby.peer._sync_files(standby.peer.client, [entry], {}))
     assert not (standby.peer.root / name).exists()
+
+
+def test_merge_applies_incoming_shards_before_advancing_archive_watermark(nodes):
+    active, standby = nodes
+    old_day = "2026-01-01"
+    cutoff_pt = "2026-02-01"
+    natural = f"{old_day}|1|42|pg-gemini-4-carbon"
+    now = 1_770_000_000.0
+    for node in (active, standby):
+        node.issue_or_get_discord_key(discord_id="42", username="u42")
+        with closing(node._connect()) as conn, conn:
+            conn.execute("""INSERT INTO quota_grants
+                (pt_date,window_idx,discord_id,bucket_id,granted_quota,used_valid,calls_valid,
+                 status,audit_status,created_at,updated_at)
+                VALUES(?,1,'42','pg-gemini-4-carbon',5,0,0,'expired','passed',?,?)""",
+                (old_day, now - 40 * 86400, now - 35 * 86400))
+    # Snapshot carries both an advancing archive watermark and pre-archive shard counters.
+    snapshot = {
+        "node_id": active.peer.config.node_id,
+        "system_settings": [{"key": "shard_archive_cutoff_pt", "value": cutoff_pt, "updated_at": now}],
+        "peer_usage_shards": [{
+            "origin_node": active.peer.config.node_id, "shard_kind": "quota_grant",
+            "natural_key": natural, "count_a": 4, "count_b": 0, "updated_at": now - 35 * 86400,
+        }],
+        "peer_grant_call_shards": [{
+            "origin_node": active.peer.config.node_id, "natural_key": natural,
+            "v24_calls": 2, "v24_cost": 4, "updated_at": now - 35 * 86400,
+        }],
+    }
+    standby.peer.merge(snapshot)
+    with closing(standby._connect()) as conn:
+        row = conn.execute("""SELECT used_valid,calls_valid FROM quota_grants
+            WHERE pt_date=? AND window_idx=1 AND discord_id='42'""", (old_day,)).fetchone()
+        assert (row["used_valid"], row["calls_valid"]) == (4, 2)
+        assert conn.execute("SELECT value FROM system_settings WHERE key='shard_archive_cutoff_pt'").fetchone()[0] == cutoff_pt
+        assert conn.execute("SELECT COUNT(*) FROM peer_usage_shards WHERE natural_key=?", (natural,)).fetchone()[0] == 0
+
+
+def test_merged_terminal_lease_reconciles_live_inflight_across_failback(nodes):
+    a, b = nodes
+    _, key = a.issue_or_get_discord_key(discord_id="55", username="failback")
+    grant = a.grant_direct_ticket("55", BUCKET, 1)
+    pull(b)
+    dec = asyncio.run(b.peer.reserve_request(key["key_value"], BUCKET))
+    assert dec.allowed and dec.reservation is not None
+    res = dec.reservation
+    assert res.lease_id in a._live_reservations
+    assert sum(a._inflight_grants_by_gen.values()) == 1
+
+    asyncio.run(b.peer.promote())
+    asyncio.run(b.peer.finish_request(res, False))
+    assert res.released
+    pull(a)
+    assert res.lease_id not in a._live_reservations
+    assert not a._inflight_grants_by_gen
+
+    asyncio.run(a.peer.promote())
+    retry = a.acquire_quota_slot(key["key_value"], BUCKET, check_rpm=False)
+    assert retry.allowed, retry.message
+    a.release_quota_slot(retry.reservation)
+    assert not a.has_grant_inflight(grant["id"])
+    returned = a.release_active_grant("55", grant_id=grant["id"])
+    assert returned["ok"] and returned["returned"] == 1
+
+
+def test_acknowledged_standby_settlement_clears_local_lease_before_emergency_promote(nodes, monkeypatch):
+    a, b = nodes
+    _, key = a.issue_or_get_discord_key(discord_id="56", username="emerg")
+    a.grant_direct_ticket("56", BUCKET, 2)
+    pull(b)
+    dec = asyncio.run(b.peer.reserve_request(key["key_value"], BUCKET))
+    assert dec.allowed and dec.reservation is not None
+    res = dec.reservation
+    assert _lease_states(b) == {res.lease_id: "reserved"}
+
+    asyncio.run(b.peer.finish_request(res, True))
+    assert res.committed and not b.peer.pending_lease_ids()
+    assert _lease_states(b) == {res.lease_id: "committed"}
+
+    monkeypatch.setattr(b.peer, "_post_peer", AsyncMock(side_effect=httpx.ConnectError("primary offline")))
+    asyncio.run(b.peer.promote(emergency=True))
+    b.grant_direct_ticket("56", BUCKET, 2)
+    next_dec = b.acquire_quota_slot(key["key_value"], BUCKET, check_rpm=False)
+    assert next_dec.allowed, next_dec.message
+    b.release_quota_slot(next_dec.reservation)
+
+
+def test_uncertain_standby_reserve_cancels_absent_lease_and_blocks_delayed_reserve(nodes, monkeypatch):
+    a, b = nodes
+    _, key = a.issue_or_get_discord_key(discord_id="57", username="absent")
+    a.grant_direct_ticket("57", BUCKET, 2)
+    pull(b)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(b.peer, "_post_peer", AsyncMock(side_effect=httpx.ConnectError("unreachable")))
+        dec = asyncio.run(b.peer.reserve_request(key["key_value"], BUCKET, lease_id="unsent-lease"))
+        assert not dec.allowed and dec.status_code == 503
+        assert not b.peer.pending_lease_ids()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(b.peer, "_post_peer", AsyncMock(side_effect=httpx.ReadTimeout("timed out")))
+        dec = asyncio.run(b.peer.reserve_request(key["key_value"], BUCKET, lease_id="absent-lease"))
+        assert not dec.allowed and dec.status_code == 503
+        assert b.peer.pending_lease_ids() == {"absent-lease"}
+
+    asyncio.run(b.peer.retry_settlements())
+    assert not b.peer.pending_lease_ids()
+    assert _lease_states(a)["absent-lease"] == "released"
+
+    with pytest.raises(ValueError, match="already cancelled"):
+        a.acquire_quota_slot(key["key_value"], BUCKET, check_rpm=False, _lease_id="absent-lease")
+
+
+def test_emergency_promote_releases_old_primary_leases_and_blocks_delayed_replicate(nodes, monkeypatch):
+    a, b = nodes
+    _, key = a.issue_or_get_discord_key(discord_id="58", username="emg_old")
+    a.grant_direct_ticket("58", BUCKET, 2)
+    pull(b)
+    dec = asyncio.run(a.peer.reserve_request(key["key_value"], BUCKET))
+    assert dec.allowed and _lease_states(b)[dec.reservation.lease_id] == "reserved"
+    # A known remote-pending commit stays reserved even if _sync_files fails after DB merge.
+    kept_id, = _reserve_for_origins(a, a)
+    a.peer._enqueue(dict(lease_id=kept_id, state="committed"))
+    with monkeypatch.context() as patch:
+        patch.setattr(b.peer, "_sync_files", AsyncMock(side_effect=httpx.ConnectError("file sync failed")))
+        assert not asyncio.run(b.peer.pull())
+    assert kept_id in (b.peer._peer_pending_lease_ids or ())
+    # A settles locally and goes offline before snapshot reaches B; B also restarts before takeover.
+    asyncio.run(a.peer.finish_request(dec.reservation, True))
+    restarted_b = db.ZyStore(b.db_path, peer_config=b.peer.config, data_dir=b.peer.root)
+    sample_capacity(restarted_b)
+    monkeypatch.setattr(restarted_b.peer, "_post_peer", AsyncMock(side_effect=httpx.ConnectError("offline")))
+    asyncio.run(restarted_b.peer.promote(emergency=True))
+    assert _lease_states(restarted_b)[dec.reservation.lease_id] == "released"
+    assert _lease_states(restarted_b)[kept_id] == "reserved"
+    restarted_b.grant_direct_ticket("58", BUCKET, 2)
+    next_dec = restarted_b.acquire_quota_slot(key["key_value"], BUCKET, check_rpm=False)
+    assert next_dec.allowed, next_dec.message
+    restarted_b.release_quota_slot(next_dec.reservation)
+
+
+def test_delayed_replicate_cannot_resurrect_acknowledged_cancel(nodes):
+    a, b = nodes
+    _, key = a.issue_or_get_discord_key(discord_id="59", username="delayed_rep")
+    a.grant_direct_ticket("59", BUCKET, 2)
+    pull(b)
+    res = a.acquire_quota_slot(key["key_value"], BUCKET, check_rpm=False).reservation
+    lease, = query(a, "SELECT * FROM quota_grant_leases")
+    b.peer._enqueue(dict(lease_id=res.lease_id, state="released"))
+    b.peer._acknowledge(dict(lease_id=res.lease_id, state="released"), {"state": "released", "actual_cost": 0})
+    assert _lease_states(b)[res.lease_id] == "released"
+    ack = asyncio.run(b.peer.lease_rpc("replicate-lease", {"lease": lease}, a.peer.config.node_id))
+    assert not ack["ok"] and _lease_states(b)[res.lease_id] == "released"
+
+
+def test_replicate_lease_syncs_missing_grant_before_promotion_commit(nodes, monkeypatch):
+    a, b = nodes
+    _, key = a.issue_or_get_discord_key(discord_id="60", username="fresh_grant")
+    pull(b)
+    # Issue grant on A after B's last pull so B lacks the grant row before reservation.
+    a.grant_direct_ticket("60", BUCKET, 2)
+    assert not query(b, "SELECT * FROM quota_grants")
+    dec = asyncio.run(b.peer.reserve_request(key["key_value"], BUCKET))
+    assert dec.allowed and query(b, "SELECT * FROM quota_grants")
+    res = dec.reservation
+    # Primary vanishes before commit; B promotes and settles the queued commit locally.
+    b.peer._enqueue(dict(lease_id=res.lease_id, state="committed", forwarded=True, total_tokens=10, record_error=False))
+    monkeypatch.setattr(b.peer, "_post_peer", AsyncMock(side_effect=httpx.ConnectError("offline")))
+    asyncio.run(b.peer.promote(emergency=True))
+    asyncio.run(b.peer.retry_settlements())
+    assert not b.peer.pending_lease_ids()
+    assert _lease_states(b)[res.lease_id] == "committed"

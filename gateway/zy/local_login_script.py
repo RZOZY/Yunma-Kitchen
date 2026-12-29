@@ -362,7 +362,6 @@ function Push-Cookies($snap) {{
 
     $cookiesJson = ConvertTo-Json -InputObject $list -Depth 6 -Compress
     $bodyObj = @{{
-        sync_token = $script:SyncToken
         name_prefix = $NamePrefix
         cookies = $cookiesJson
         email = [string]$snap.email
@@ -373,7 +372,7 @@ function Push-Cookies($snap) {{
     $lastErr = $null
     for ($attempt = 1; $attempt -le 3; $attempt++) {{
         try {{
-            $resp = Invoke-RestMethod -Method Post -Uri "$GatewayUrl/__zy/admin/accounts/sync-by-token" -ContentType 'application/json; charset=utf-8' -Body $bodyBytes -TimeoutSec 45
+            $resp = Invoke-RestMethod -Method Post -Uri "$GatewayUrl/api/portal/account-sync" -Headers @{{ 'X-Zy-Sync-Token' = $script:SyncToken }} -ContentType 'application/json; charset=utf-8' -Body $bodyBytes -TimeoutSec 45
             if ($resp -and $resp.next_sync_token) {{
                 $script:SyncToken = [string]$resp.next_sync_token
             }}

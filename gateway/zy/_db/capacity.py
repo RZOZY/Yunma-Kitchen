@@ -103,7 +103,7 @@ class CapacityMixin:
         conn.execute("""UPDATE quota_grants SET
             status=CASE WHEN (expires_at>0 AND expires_at<=?) OR (expires_at<=0 AND pt_date=?)
                         THEN 'expired_upstream_exhausted' ELSE status END,
-            audit_status=CASE WHEN window_idx=0 THEN 'exempt_manual' ELSE 'exempt_upstream_exhausted' END,
+            audit_status=CASE WHEN window_idx<=0 THEN 'exempt_manual' ELSE 'exempt_upstream_exhausted' END,
             updated_at=? WHERE bucket_id=? AND status='active'""",
             (db.next_pt_midnight_ts(ts), day, ts, bid))
 
@@ -122,8 +122,10 @@ class CapacityMixin:
             where += " AND discord_id=?"
             params.append(did)
         paused = set() if include_paused else self.exhausted_buckets(conn, ts)
+        params.append(db.next_pt_midnight_ts(ts))
         return [r for r in conn.execute(f"""SELECT * FROM quota_grants WHERE {where}
-                ORDER BY (window_idx>0) DESC,id DESC""", params) if r["bucket_id"] not in paused]
+                ORDER BY CASE WHEN expires_at>0 THEN expires_at ELSE ? END, id ASC""", params)
+                if r["bucket_id"] not in paused]
 
     def _physical_supply(self, conn, bid, ts):
         day = db.pt_date_key(ts)

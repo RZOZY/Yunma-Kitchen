@@ -342,7 +342,8 @@ function lotItemRowHtml(it) {
       (rec > 0 ? `<div class="muted tnum" style="font-size:0.7rem;">收回 ${escAttr(rec)}</div>` : '');
     const expAt = Number(it.expires_at) > 0 ? gdFmtBjtMdHm(it.expires_at) : '';
     if (expAt) extra = `<div class="muted tnum" style="font-size:0.7rem;" title="北京时间到期">至 ${escAttr(expAt)}</div>`;
-    if (it.is_manual) extra += '<div class="muted" style="font-size:0.7rem;">手动直发</div>';
+    if (Number(it.window_idx) < 0) extra += '<div class="muted" style="font-size:0.7rem;">系统退票补偿</div>';
+    else if (it.is_manual) extra += '<div class="muted" style="font-size:0.7rem;">手动直发</div>';
   } else {
     amount = `${escAttr(Number(it.requested_quota) || 0)} / <b>${escAttr(Number(it.granted_quota) || 0)}</b>`;
   }

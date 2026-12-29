@@ -267,11 +267,23 @@ class QuotaMixin:
                 )
                 b_disp_map = {b["id"]: b["display_name"] for b in buckets}
                 grants = self.active_grants(conn, ts, did, include_paused=True)
-                g_row = next((g for g in grants if g["bucket_id"] == bucket_id), None)
                 if not grants:
                     return AccessDecision(False, 403, "no_active_claim", "请前往门户申请抽签。",
                                           bucket_id=bucket_id, key_row=key_row, policy=policy)
                 exhausted = self.exhausted_buckets(conn, ts)
+                # Each request must fit on one grant. Keep the largest remainder
+                # for the error response if none of the matching grants fits.
+                rem_g = -1
+                for grant in grants:
+                    if grant["bucket_id"] != bucket_id:
+                        continue
+                    inflight = self._get_gen_inflight_cost_locked(
+                        conn, grant["id"], self.grant_key(grant), grant["grant_gen"])
+                    remaining = max(0, self.eff_limit(grant) - grant["used_valid"] - inflight)
+                    if remaining > rem_g:
+                        g_row, rem_g, inflight_g = grant, remaining, inflight
+                    if remaining >= reserve_cost:
+                        break
                 if g_row is None:
                     names = "、".join(b_disp_map.get(g["bucket_id"], g["bucket_id"]) for g in grants
                                      if g["bucket_id"] not in exhausted)
@@ -286,8 +298,6 @@ class QuotaMixin:
                 g_bid = g_row["bucket_id"]
                 eff_limit = bucket_limit = self.eff_limit(g_row)
                 used_v = used_bucket = g_row["used_valid"]
-                inflight_g = self._get_gen_inflight_cost_locked(conn, gid, self.grant_key(g_row), g_row["grant_gen"])
-                rem_g = max(0, eff_limit-used_v-inflight_g)
                 if 0 < rem_g < reserve_cost:
                     return AccessDecision(False, 429, "insufficient_grant_for_large_context",
                         f"本次请求预计最多需要 {reserve_cost} 张饭票，当前剩余 {rem_g} 张，每票 {unit} Token。"

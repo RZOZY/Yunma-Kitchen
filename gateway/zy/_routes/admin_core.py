@@ -104,7 +104,7 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
                 return routes.RedirectResponse(target, 302, headers=admin_auth.BRIDGE_HEADERS)
             return routes.JSONResponse({"ok": True, "bridge_url": target}, headers=admin_auth.BRIDGE_HEADERS)
         parent, _, public, admin_origin = auth.domains(request)
-        if not parent or auth.origin(request) != admin_origin:
+        if not parent or not admin_origin or auth.origin(request) != admin_origin:
             return admin_auth.missing()
         lease = request.state.admin_lease
         state = await admin_auth.auth_state(routes.get_store())

@@ -22,6 +22,7 @@ import unittest
 import uuid
 from datetime import datetime
 from pathlib import Path
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -54,7 +55,7 @@ import cache_store  # noqa: E402
 from gateway import gateway  # noqa: E402
 import log_store  # noqa: E402
 
-ADMIN_HOST = "http://admin.example.com"
+ADMIN_HOST = "http://127.0.0.1:3001"
 MODEL = "pg-gemini-4-carbon"
 
 
@@ -252,6 +253,93 @@ class TestExtractReply(unittest.TestCase):
         self.assertEqual(text, "你好")
         self.assertIsNone(finish)
         self.assertEqual(usage, {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18})
+
+    def test_multiline_sse_scalar_is_part_of_the_event(self):
+        raw = 'data: {"choices":[{"delta":{"content":\ndata: "hello"\ndata: }}]}\n\n'
+        self.assertEqual(cache_store.extract_reply(raw), ("hello", None, None))
+
+    def test_bare_sse_data_field_adds_an_empty_line(self):
+        self.assertFalse(cache_store.is_sse_done("data: [DONE]\ndata\n\n"))
+        raw = 'data: {"ok":\ndata\ndata: true}\n\n'
+        self.assertEqual(list(cache_store._iter_sse_data(raw)), ['{"ok":\n\ntrue}'])
+        self.assertEqual(list(cache_store._iter_sse_json(raw)), [{"ok": True}])
+
+    def test_invalid_combined_sse_event_is_discarded(self):
+        raw = 'data: {"choices":[{"delta":{"content":"hello"}}]}\ndata: invalid\n\n'
+        self.assertEqual(list(cache_store._iter_sse_json(raw)), [])
+        self.assertEqual(cache_store.extract_reply(raw), ("", None, None))
+        self.assertEqual(list(cache_store._iter_sse_json(raw + 'data: {"ok":true}\n\n')), [{"ok": True}])
+
+    def test_sse_done_is_classified_after_assembly(self):
+        raw = 'data: {"choices":[{"delta":{"content":"hi"}}]}\ndata: [DONE]\n\n'
+        payload = '{"choices":[{"delta":{"content":"hi"}}]}\n[DONE]'
+        self.assertEqual(list(cache_store._iter_sse_data(raw)), [payload])
+        self.assertFalse(cache_store.is_sse_done(raw))
+        with patch.object(cache_store.json, "loads", wraps=json.loads) as loads:
+            self.assertEqual(list(cache_store._iter_sse_json(raw + "data: [DONE]\n\ndata: \t\n\n")), [])
+            loads.assert_called_once_with(payload)
+        self.assertEqual(cache_store.extract_reply(raw), ("", None, None))
+
+    def test_sse_done_requires_one_exact_payload(self):
+        done = "data: [DONE]\n\n"
+        self.assertTrue(cache_store.is_sse_done(done))
+        self.assertTrue(cache_store.is_sse_done(b"id: 1\ndata: [DONE]\n\n"))
+        self.assertTrue(cache_store.is_sse_done("\ufeffdata:[DONE]\r\n\r\n"))
+        self.assertFalse(cache_store.is_sse_done("\ufeff" + done, strip_bom=False))
+        for raw in ("", " " + done, "\ufeff\ufeff" + done, ": ping\n\n\ufeff" + done,
+                    "data:  [DONE]\n\n", "data:\t[DONE]\n\n", "data: [DONE] \n\n",
+                    "data:\n" + done, done + "data:\n\n", done + done, done + "data: {}\n\n"):
+            with self.subTest(raw=raw):
+                self.assertFalse(cache_store.is_sse_done(raw))
+
+    def test_sse_mixed_line_endings_and_metadata(self):
+        raw = 'id: 1\r\ndata: {"choices":\r: comment\ndata:  [{"delta":{"content":"hi"}}]}\r\r\n'
+        raw += 'id: 2\ndata: {"choices":[{"delta":{"content":"!"}}]}\n\rdata: [DONE]\n\n'
+        self.assertEqual(list(cache_store._iter_sse_data(raw)), [
+            '{"choices":\n [{"delta":{"content":"hi"}}]}', '{"choices":[{"delta":{"content":"!"}}]}', "[DONE]",
+        ])
+        self.assertEqual(cache_store.extract_reply(raw), ("hi!", None, None))
+
+    def test_sse_non_object_json_has_no_reply_fields(self):
+        raw = 'data: null\n\ndata: [1, 2]\n\ndata: "text"\n\n'
+        self.assertEqual(list(cache_store._iter_sse_json(raw)), [None, [1, 2], "text"])
+        self.assertEqual(cache_store.extract_reply(raw), ("", None, None))
+        self.assertFalse(cache_store.has_tool_calls(raw))
+        self.assertIsNone(cache_store.extract_error(raw))
+
+    def test_sse_bom_only_at_stream_start(self):
+        frame = '\ufeffdata: {"choices":[{"delta":{"content":"hello","tool_calls":[{}]}}]}\n\n'
+        self.assertEqual(cache_store.extract_reply(frame), ("hello", None, None))
+        self.assertTrue(cache_store.has_tool_calls(frame))
+        for raw in (": ping\n\n" + frame, "\ufeff" + frame):
+            self.assertEqual(cache_store.extract_reply(raw), ("", None, None))
+        self.assertEqual(list(cache_store._iter_sse_json(frame, strip_bom=False)), [])
+        self.assertEqual(cache_store.extract_reply(frame, strip_bom=False), ("", None, None))
+        self.assertFalse(cache_store.has_tool_calls(frame, strip_bom=False))
+        error = '\ufeffdata: {"error":"boom"}\n\n'
+        self.assertEqual(cache_store.extract_error(error), (502, "upstream_error", "boom"))
+        self.assertIsNone(cache_store.extract_error(error, strip_bom=False))
+
+    def test_sse_ignores_indented_data_fields(self):
+        for prefix in ("", "event: metadata\n"):
+            with self.subTest(prefix=prefix):
+                raw = prefix + ' data: {"choices":[{"delta":{"content":"X","tool_calls":[{}]}}]}\n\n'
+                self.assertEqual(cache_store.extract_reply(raw), ("", None, None))
+                self.assertFalse(cache_store.has_tool_calls(raw))
+                self.assertIsNone(cache_store.extract_error(prefix + ' data: {"error":"boom"}\n\n'))
+
+    def test_multiline_sse_across_event_boundaries(self):
+        for eol in ("\r", "\n", "\r\n"):
+            with self.subTest(eol=eol):
+                raw = eol.join([
+                    'data: {"choices":', 'data: [{"delta":{"content":"a"}}]}', "",
+                    'data: {"choices":[{"delta":{"content":"b"},"finish_reason":"stop"}]}', "", "",
+                ])
+                self.assertEqual(cache_store.extract_reply(raw), ("ab", "stop", None))
+
+    def test_sse_preserves_unicode_separators_in_content(self):
+        raw = 'data: {"choices":[{"delta":{"content":"a\u2028b\u2029c"}}]}\n\n'.encode("utf-8")
+        self.assertEqual(cache_store.extract_reply(raw), ("a\u2028b\u2029c", None, None))
 
     def test_extract_text_stays_compatible(self):
         raw = json.dumps(_completion("兼容", {"prompt_tokens": 1, "completion_tokens": 1}))
@@ -476,6 +564,10 @@ class TestExtractError(unittest.TestCase):
         self.assertIsNone(cache_store.extract_error(""))
         self.assertIsNone(cache_store.extract_error('{"choices":[]}'))
         self.assertIsNone(cache_store.extract_error('data: {"choices":[]}\n\n'))
+
+    def test_sse_tool_call_with_unicode_separator(self):
+        raw = 'data: {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"a\u2028b"}}]}}]}\n\n'
+        self.assertTrue(cache_store.has_tool_calls(raw.encode("utf-8")))
 
     def test_has_tool_calls(self):
         sse = 'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1"}]}}]}\n\n'
@@ -938,11 +1030,18 @@ class TestQuickTunnel(unittest.TestCase):
             self.assertEqual(r.status_code, 404, path)
 
     def test_obsolete_quick_host_is_rejected(self):
-        r = self.old.get("/v1/models")
-        self.assertEqual(r.status_code, 404)
-        self.assertIn("已失效", r.text)
-        r2 = self.old.post("/v1/chat/completions", json={"model": "m"})
-        self.assertEqual(r2.status_code, 404)
+        def assert_rejected(client):
+            for response in (client.get("/v1/models"), client.post("/v1/chat/completions", json={"model": "m"})):
+                with self.subTest(url=response.request.url):
+                    self.assertEqual(response.status_code, 404)
+                    self.assertEqual(response.content, b'{"error":"not found"}')
+                    self.assertEqual(response.headers["content-length"], "21")
+                    self.assertNotIn("set-cookie", response.headers)
+                    self.assertNotIn("content-security-policy", response.headers)
+
+        assert_rejected(self.old)
+        gateway.QUICK_URL_FILE.write_text("", encoding="utf-8")
+        assert_rejected(self.quick)
 
     def test_quick_url_api_requires_login(self):
         self.admin.cookies.clear()
@@ -1022,10 +1121,7 @@ class TestDeletedKeysFiltered(unittest.TestCase):
             client = TestClient(gateway.app, base_url=ADMIN_HOST)
             _lease_login(client)
 
-            r = client.get(
-                "/__gateway/quota/keys",
-                headers={"host": "admin.example.com"},
-            )
+            r = client.get("/__gateway/quota/keys")
             self.assertEqual(r.status_code, 200)
             names = [item["name"] for item in r.json()["keys"]]
             self.assertEqual(names, ["alive-key"])
@@ -1118,7 +1214,7 @@ class TestDeletedKeysFiltered(unittest.TestCase):
             client = TestClient(gateway.app, base_url=ADMIN_HOST)
             _lease_login(client)
 
-            r_list = client.get("/__gateway/cache", headers={"host": "admin.example.com"})
+            r_list = client.get("/__gateway/cache")
             self.assertEqual(r_list.status_code, 200)
             items = r_list.json()["items"]
             self.assertEqual(len(items), 1)
@@ -1126,10 +1222,7 @@ class TestDeletedKeysFiltered(unittest.TestCase):
             self.assertFalse(items[0]["key_deleted"])
 
             kid = items[0]["key_id"]
-            r_del = client.delete(
-                f"/__gateway/cache?key_id={kid}&model=gemini-3.8-flash",
-                headers={"host": "admin.example.com"},
-            )
+            r_del = client.delete(f"/__gateway/cache?key_id={kid}&model=gemini-3.8-flash")
             self.assertEqual(r_del.status_code, 200)
             self.assertEqual(r_del.json()["removed"], 1)
             self.assertEqual(gateway.cache_store.stats()["entries"], 0)
@@ -1145,31 +1238,29 @@ class TestDeletedKeysFiltered(unittest.TestCase):
     def test_admin_api_contracts_match_ui(self):
         client = TestClient(gateway.app, base_url=ADMIN_HOST)
         _lease_login(client)
-        h = client.get("/__gateway/health", headers={"host": "admin.example.com"}).json()
+        h = client.get("/__gateway/health").json()
         self.assertIn("requests", h["stats"])
-        l = client.get("/__gateway/logs?limit=5", headers={"host": "admin.example.com"}).json()
+        l = client.get("/__gateway/logs?limit=5").json()
         self.assertIn("keys", l)
         self.assertIn("error", l["stats"])
 
     def test_standalone_token_crud_and_login(self):
         gateway.token_store.clear()
-        client = TestClient(gateway.app)
+        client = TestClient(gateway.app, base_url=ADMIN_HOST)
         # 错误密码 401
         bad = client.post(
             "/__gateway/login",
-            headers={"host": "admin.example.com"},
             json={"password": "wrong-password"},
         )
         self.assertEqual(bad.status_code, 401)
         # 正确密码 200 并写 cookie
         ok = client.post(
             "/__gateway/login",
-            headers={"host": "admin.example.com"},
             json={"password": gateway._admin_password()},
         )
         self.assertEqual(ok.status_code, 200)
         self.assertTrue(ok.json()["success"])
-        csrf_hdr = {"host": "admin.example.com", "X-CSRF-Token": ok.cookies.get("gw_csrf") or ""}
+        csrf_hdr = {"X-CSRF-Token": ok.cookies.get("gw_csrf") or ""}
 
         # 新建/列出/禁用/启用/删除密钥
         c_resp = client.post(
@@ -1206,9 +1297,9 @@ class TestDeletedKeysFiltered(unittest.TestCase):
         self.addCleanup(gateway.token_store.delete, legacy["id"])
         body = {"key": "sk-" + legacy["key"]}
         public = "https://yunmaomao.org"
-        with (mock.patch.object(gateway, "GATEWAY_ADMIN_HOST", "admin.yunmaomao.org"),
+        with (mock.patch.object(gateway, "GATEWAY_ADMIN_HOST", "console.yunmaomao.org"),
               mock.patch.object(gateway, "_fetch_known_models", return_value=[MODEL])):
-            for origin in (public, "https://admin.yunmaomao.org", "http://127.0.0.1:3001"):
+            for origin in (public, "https://" + gateway.GATEWAY_ADMIN_HOST, ADMIN_HOST):
                 client = TestClient(gateway.app, base_url=origin, follow_redirects=False)
                 for path in ("/v1/my-quota", "/__gateway/my-quota"):
                     with self.subTest(origin=origin, path=path):
@@ -1273,6 +1364,10 @@ class TestDeletedKeysFiltered(unittest.TestCase):
 
 class TestOpenSourceOutOfBox(unittest.TestCase):
     """验证面向开源用户的 IP 直连管理、后缀规范化与缺失 cloudflared 容错。"""
+
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, GATEWAY_ALLOW_UNLISTED_HOSTS="1"))
+        self.enterContext(patch.object(gateway, "GATEWAY_ADMIN_HOST", ""))
 
     def test_literal_ip_admin_entry_requires_login_and_blocks_cf(self):
         client = TestClient(gateway.app)
@@ -1355,14 +1450,14 @@ class TestOpenSourceOutOfBox(unittest.TestCase):
         from unittest import mock
 
         local = TestClient(gateway.app, base_url="http://127.0.0.1:3001")
-        friend = TestClient(gateway.app, base_url="https://friend.example.com")
+        public = TestClient(gateway.app, base_url="https://yunmaomao.org")
         admin = TestClient(gateway.app, base_url=ADMIN_HOST)
         _lease_login(admin)
         with (
 
             mock.patch.object(gateway, "_client", new_callable=mock.AsyncMock) as engine,
         ):
-            for client in (local, friend, admin):
+            for client in (local, public, admin):
                 for path in ("/upstream", "/upstream/", "/upstream/stats", "/assets/app.js"):
                     with self.subTest(host=client.base_url.host, path=path):
                         response = client.get(path, headers={"Accept": "text/html"}, follow_redirects=False)
@@ -1631,6 +1726,7 @@ class TestOpenSourceOutOfBox(unittest.TestCase):
             else:
                 os.environ["GATEWAY_ADMIN_PORTAL_TOKEN"] = orig_portal_env
 
+    @patch.object(gateway, "GATEWAY_ADMIN_HOST", "admin.custom.dev")
     def test_trusted_proxy_headers_and_portal_rate_limit_isolation(self):
         from types import SimpleNamespace
 
@@ -1655,7 +1751,7 @@ class TestOpenSourceOutOfBox(unittest.TestCase):
         gateway._LOGIN_FAILS.pop(f"{test_ip}:login", None)
         gateway._LOGIN_FAILS.pop(f"{test_ip}:portal", None)
         try:
-            c = TestClient(gateway.app, base_url=ADMIN_HOST, client=("127.0.0.1", 50000))
+            c = TestClient(gateway.app, base_url="https://" + gateway.GATEWAY_ADMIN_HOST, client=("127.0.0.1", 50000))
             for _ in range(gateway._LOGIN_MAX_FAILS):
                 bad = c.post(
                     "/__gateway/login",
@@ -1688,6 +1784,7 @@ class TestOpenSourceOutOfBox(unittest.TestCase):
             else:
                 os.environ["GATEWAY_ADMIN_PORTAL_TOKEN"] = orig_portal_env
 
+    @patch.object(gateway, "GATEWAY_ADMIN_HOST", "admin.custom.dev")
     def test_security_h1_h2_m1_gateway_hardening(self):
         orig_client = gateway._client
         orig_suffix = gateway.DOMAIN_SUFFIX
@@ -1725,7 +1822,8 @@ class TestOpenSourceOutOfBox(unittest.TestCase):
                     os.environ["AISTUDIO_WEB_PASSWORD"] = orig_env_ai_pw
 
             # 2. H1: proxy() 对 /api/*、/config、/api-keys 等全部 fail-closed 返回 404，绝不透传上游
-            for base in ("http://127.0.0.1:3001", "https://admin.example.com", "https://3001-box.instabox.sh"):
+            admin_origin = "https://" + gateway.GATEWAY_ADMIN_HOST
+            for base in (ADMIN_HOST, admin_origin, "https://3001-box.instabox.sh"):
                 c = TestClient(gateway.app, base_url=base)
                 self.assertEqual(c.get("/api/accounts").status_code, 404)
                 self.assertEqual(c.post("/api/accounts", json={}).status_code, 404)
@@ -1755,7 +1853,7 @@ class TestOpenSourceOutOfBox(unittest.TestCase):
             orig_fails = dict(gateway._LOGIN_FAILS)
             gateway._LOGIN_FAILS.pop("198.51.100.77:login", None)
             try:
-                pub = TestClient(gateway.app, base_url=ADMIN_HOST, client=("198.51.100.77", 50000))
+                pub = TestClient(gateway.app, base_url=admin_origin, client=("198.51.100.77", 50000))
                 for idx in range(gateway._LOGIN_MAX_FAILS):
                     r_bad = pub.post(
                         "/__gateway/login",
@@ -1775,7 +1873,7 @@ class TestOpenSourceOutOfBox(unittest.TestCase):
 
             # 5. M1: HTTPS 下签发 Secure Cookie（gw_admin + gw_csrf）及跨子域 CSRF 拦截
             gateway.DOMAIN_SUFFIX = ".custom.dev"
-            adm = TestClient(gateway.app, base_url="https://admin.custom.dev", client=("127.0.0.1", 50000))
+            adm = TestClient(gateway.app, base_url=admin_origin, client=("127.0.0.1", 50000))
             r_ok = adm.post("/__gateway/login", json={"password": gateway._admin_password()})
             self.assertEqual(r_ok.status_code, 200)
             set_cookies = r_ok.headers.get_list("set-cookie")

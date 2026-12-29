@@ -48,6 +48,7 @@ from typing import Any
 from urllib.parse import quote, urlsplit
 
 import httpx
+import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import (
     HTMLResponse,
@@ -56,6 +57,7 @@ from fastapi.responses import (
     Response,
     StreamingResponse,
 )
+from starlette.requests import ClientDisconnect, HTTPConnection
 
 _GATEWAY_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _GATEWAY_DIR.parent
@@ -185,8 +187,54 @@ _HOP = {
     "content-encoding",
 }
 
+class SecurityHeadersMiddleware:
+    """Pure ASGI response-start hardening with disconnect containment."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            return await self.app(scope, receive, send)
+        started = False
+
+        async def send_headers(message):
+            nonlocal started
+            if message.get("type") == "http.response.start":
+                started = True
+                headers = list(message.get("headers") or [])
+                present = {key.lower() for key, _ in headers}
+
+                def add(name, value):
+                    key = name.lower().encode("latin1")
+                    if key not in present:
+                        headers.append((key, value.encode("latin1")))
+                        present.add(key)
+
+                add("x-content-type-options", "nosniff")
+                add("referrer-policy", "no-referrer")
+                add("permissions-policy", "camera=(), microphone=(), geolocation=()")
+                if _is_https_request(HTTPConnection(scope)):
+                    add("strict-transport-security", "max-age=31536000")
+                content_type = next((value.decode("latin1", "ignore").lower()
+                                     for key, value in headers if key.lower() == b"content-type"), "")
+                if message.get("status", 500) < 400 and content_type.startswith("text/html"):
+                    add("cross-origin-opener-policy", "same-origin")
+                message = {**message, "headers": headers}
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_headers)
+        except ClientDisconnect:
+            if not started:
+                await Response(status_code=499, headers=admin_auth.NO_STORE)(scope, receive, send_headers)
+
+
 app = FastAPI(title="relay-keepalive-gateway", openapi_url=None, docs_url=None, redoc_url=None)
+app.state.get_upstream_api_key = lambda: UPSTREAM_API_KEY
+# Only the outer middleware can handle disconnects after a stream has started.
 app.add_middleware(edge_check.PublicDomainGuard)
+app.add_middleware(SecurityHeadersMiddleware)
 run_edge_check = edge_check.run_edge_check
 app.get("/__zy/admin/edge-check")(edge_check.admin_edge_check)
 _client: httpx.AsyncClient | None = None
@@ -203,6 +251,37 @@ _stats = {
 
 
 _lottery_ticker_task: asyncio.Task[None] | None = None
+_shutting_down = False
+_inflight_ops: dict[object, str] = {}
+
+
+def _shutdown_settle_seconds() -> float:
+    try:
+        return max(0.0, min(5.0, float(os.getenv("GATEWAY_SHUTDOWN_SETTLE_SEC", "5"))))
+    except ValueError:
+        return 5.0
+
+
+def begin_drain() -> None:
+    global _shutting_down
+    _shutting_down = True
+
+
+def _drain_response() -> JSONResponse:
+    return _oa_error(503, "网关正在平滑重启，请数秒后重试", "api_error", {"Retry-After": "5"})
+
+
+async def _v1_my_quota(request: Request) -> Response:
+    if _shutting_down:
+        return _drain_response()
+    return await my_quota_api(request)
+
+
+class _DrainingServer(uvicorn.Server):
+    def handle_exit(self, sig, frame):
+        begin_drain()
+        super().handle_exit(sig, frame)
+
 
 _GEMINI_GEN_RE = re.compile(
     r"^(?:v1/)?v1beta/(.+):(generateContent|streamGenerateContent)$",
@@ -314,7 +393,7 @@ app.post("/api/token/")(api_token_create)
 app.post("/api/token/{token_id}/toggle")(api_token_toggle)
 app.post("/api/token/{token_id}/toggle-search")(api_token_toggle_search)
 app.delete("/api/token/{token_id}")(api_token_delete)
-app.post("/v1/my-quota")(my_quota_api)
+app.post("/v1/my-quota")(_v1_my_quota)
 app.post("/__gateway/my-quota")(my_quota_api)
 app.get("/__zy/admin/ssh-sso")(zy_admin_ssh_sso)
 
@@ -359,8 +438,6 @@ if __name__ == "__main__":
         print(json.dumps(report, ensure_ascii=False))
         sys.exit(0 if report["ok"] else 1)
 
-    import uvicorn
-
     bind_host = os.getenv("GATEWAY_HOST", "127.0.0.1").strip() or "127.0.0.1"
     ts_ips, lan_ips = _collect_local_ips()
     print(f"[gateway] admin console: http://127.0.0.1:{GATEWAY_PORT}/admin", flush=True)
@@ -368,10 +445,12 @@ if __name__ == "__main__":
         for ip in ts_ips + lan_ips:
             print(f"[gateway] admin console (network): http://{ip}:{GATEWAY_PORT}/admin", flush=True)
 
-    uvicorn.run(
+    config = uvicorn.Config(
         app,
         host=bind_host,
         port=GATEWAY_PORT,
         log_level=os.getenv("GATEWAY_LOG_LEVEL", "info"),
         access_log=False,
+        timeout_graceful_shutdown=int(os.getenv("GATEWAY_GRACEFUL_SHUTDOWN_SEC", "55")),
     )
+    _DrainingServer(config).run()

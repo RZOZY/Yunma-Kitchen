@@ -151,7 +151,7 @@ def test_all_candidates_unreachable_keeps_existing_selection(mihomo):
 def test_admin_status_manual_pin_and_forced_failover(mihomo, monkeypatch):
     core, client, store = mihomo
     monkeypatch.setattr(gw, "_admin_cookie_ok", lambda request: True)
-    with closing(TestClient(gw.app, base_url="https://admin.yunmaomao.org")) as admin:
+    with closing(TestClient(gw.app, base_url="http://127.0.0.1:3001")) as admin:
         status = admin.get(ROOT + "/status")
         assert status.status_code == 200
         policy = status.json()["sticky_policy"]

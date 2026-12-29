@@ -287,10 +287,21 @@ function setPkBusy(on) {
   pkBusy = on;
   document.querySelectorAll('[data-login-action="passkey"], [data-pk-scope]').forEach(function (b) { b.disabled = on; });
 }
-/* 同时持有父域与旧管理域密钥时，才提供旧管理域密钥入口 */
+function normHost(v) {
+  return String(v || '').trim().toLowerCase()
+    .replace(/^\[([^\]]*)\](?::\d+)?$/, '$1').replace(/^([^:]*):\d+$/, '$1').replace(/\.+$/, '');
+}
+/* 本地回环与单主域（当前主机即父域）均无法使用旧管理域密钥 */
+function legacyHostAllowed() {
+  var host = normHost(location.hostname);
+  return !/^(?:localhost|127(?:\.\d+){3}|\[?::1\]?)$/i.test(host) && host !== normHost(OPTS.parent_rp_id);
+}
+/* 独立管理域下同时持有父域与旧管理域密钥时，才提供旧管理域密钥入口 */
 function syncLegacyFallback() {
-  var hasFallback = OPTS.has_legacy_fallback === true || (OPTS.has_parent_passkey === true && OPTS.has_legacy_passkey === true);
-  var on = hasFallback && Boolean(window.PublicKeyCredential);
+  var parent = normHost(OPTS.parent_rp_id);
+  var hasFallback = OPTS.has_legacy_fallback === true
+    || (OPTS.has_parent_passkey === true && OPTS.has_legacy_passkey === true && Boolean(parent));
+  var on = Boolean(window.PublicKeyCredential) && legacyHostAllowed() && hasFallback;
   document.querySelectorAll('[data-pk-scope="admin_host"]').forEach(function (b) { b.classList.toggle('hidden', !on); });
 }
 async function passkeyLogin(rpScope) {
@@ -300,7 +311,7 @@ async function passkeyLogin(rpScope) {
   setPkBusy(true);
   try {
     var optBody = { portal: PORTAL };
-    if (rpScope) optBody.rp_scope = rpScope;
+    if (rpScope && (rpScope !== 'admin_host' || legacyHostAllowed())) optBody.rp_scope = rpScope;
     var optRes = await postJson('/__zy/admin/auth/passkey/login/options', optBody);
     if (!optRes.ok) throw new Error(errText(optRes, 'Passkey 暂不可用'));
     var o = optRes.data || {};

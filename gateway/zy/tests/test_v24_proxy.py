@@ -3,11 +3,14 @@ import asyncio
 import hashlib
 import hmac
 import json
+import sqlite3
+import threading
 from contextlib import closing
 from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
+from anyio.to_thread import current_default_thread_limiter
 from fastapi.testclient import TestClient
 from starlette.requests import Request
 
@@ -230,6 +233,7 @@ def test_cache_replay_releases_without_upstream_attempt(store, headers, upstream
     store.peer.finish_request.assert_awaited_once()
     reservation = store.peer.finish_request.await_args.args[0]
     assert reservation.released and not reservation.forwarded_to_upstream
+    assert not gw._inflight_ops
     with closing(store._connect()) as conn:
         assert conn.execute("SELECT COUNT(*) FROM upstream_attempt_events").fetchone()[0] == 0
 
@@ -252,6 +256,468 @@ def _request(headers, stream, disconnected):
 
 def _sse(*frames):
     return b"".join(b"data: " + json.dumps(frame).encode() + b"\n\n" for frame in frames)
+
+
+@pytest.fixture
+def repeat_headers(store, headers):
+    key = store.get_key_by_value(headers["Authorization"].removeprefix("Bearer "))
+    store.update_key(key["id"], {"rpm_override": 10})
+    return headers
+
+
+@pytest.mark.parametrize("tail", ["single", "multi", "done", "eof", "gemini", "openai", "error"])
+def test_carbon_retry_at_response_tail(store, repeat_headers, monkeypatch, tail):
+    stream = tail not in ("single", "multi")
+    data = (_sse(OUTPUT, {"usage": USAGE}) if stream else json.dumps({**OUTPUT, "usage": USAGE}).encode())
+    if tail == "multi":
+        data += b" " * 65536
+    if tail == "done":
+        data += b"data: [DONE]\n\n"
+    if tail == "gemini":
+        data = _sse({"candidates": [{"content": {"parts": [{"text": "eclipse"}]}}]},
+                    {"candidates": [{"finishReason": "STOP"}]})
+    if tail == "openai":
+        data += _sse({"choices": [{"delta": {}, "finish_reason": "stop"}]})
+    if tail == "error":
+        data += _sse({"error": {"code": 502, "message": "interrupted"}})
+    monkeypatch.setattr(gw.cache_store, "save", Mock())
+
+    async def scenario():
+        transport = httpx.MockTransport(lambda req: httpx.Response(200, content=data))
+        async with httpx.AsyncClient(transport=transport) as client:
+            monkeypatch.setattr(gw, "_client", client)
+            first = _request(repeat_headers, stream, asyncio.Event())
+            second = _request(repeat_headers, stream, asyncio.Event())
+            response = await gw.proxy(first, CHAT[1:])
+            assert response.status_code == 200
+            if not stream:
+                assert int(response.headers["content-length"]) == len(data)
+
+            reserving = asyncio.Event()
+            reserve = store.peer.reserve_request
+
+            async def retry_reserve(*args, **kwargs):
+                reserving.set()
+                return await reserve(*args, **kwargs)
+
+            monkeypatch.setattr(store.peer, "reserve_request", retry_reserve)
+            frames = []
+            retry = None
+
+            async def send(message):
+                nonlocal retry
+                if message["type"] != "http.response.body":
+                    return
+                frames.append((message["body"], message["more_body"]))
+                if tail == "eof":
+                    complete = not message["more_body"]
+                else:
+                    complete = b"".join(body for body, _ in frames) == data
+                if complete and retry is None:
+                    # Enter reservation before the first send returns or settlement can run.
+                    retry = asyncio.create_task(gw.proxy(second, CHAT[1:]))
+                    await reserving.wait()
+                elif retry is None:
+                    assert not store.peer._settling
+
+            await response(first.scope, first.receive, send)
+            assert retry is not None
+            following = await retry
+            assert following.status_code == 200
+            await following(second.scope, second.receive, AsyncMock())
+            if not stream:
+                assert frames == [(data[i:i + 65536], i + 65536 < len(data)) for i in range(0, len(data), 65536)]
+
+    asyncio.run(asyncio.wait_for(scenario(), 3))
+    assert [log["ticket_cost"] for log in store.query_logs()] == [1, 1]
+
+
+def test_carbon_retry_during_generation_fails_immediately(store, repeat_headers, monkeypatch):
+    async def scenario():
+        generating, release = asyncio.Event(), asyncio.Event()
+
+        async def slow_upstream(request):
+            generating.set()
+            await release.wait()
+            return httpx.Response(200, json={**OUTPUT, "usage": USAGE})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(slow_upstream)) as client:
+            monkeypatch.setattr(gw, "_client", client)
+            first = _request(repeat_headers, False, asyncio.Event())
+            pending = asyncio.create_task(gw.proxy(first, CHAT[1:]))
+            await generating.wait()
+            try:
+                assert not store.peer._settling
+                second = _request(repeat_headers, False, asyncio.Event())
+                denied = await asyncio.wait_for(gw.proxy(second, CHAT[1:]), 1)
+                assert denied.status_code == 429
+                error = json.loads(denied.body)["error"]
+                assert error["type"] == "user_carbon_inflight"
+                assert error["message"] == "您上一条 4C (pg-gemini-4-carbon) 请求仍在深思生成中，请等待完成或停止后再发（本次不扣饭票）。"
+            finally:
+                release.set()
+                response = await pending
+                await response(first.scope, first.receive, AsyncMock())
+
+    asyncio.run(asyncio.wait_for(scenario(), 3))
+    store.peer.finish_request.assert_awaited_once()
+
+
+def test_peer_reservation_rechecks_role_after_settlement(store, headers, monkeypatch):
+    peer = store.peer
+    api_key = headers["Authorization"].removeprefix("Bearer ")
+    acquire = Mock()
+    monkeypatch.setattr(store, "acquire_quota_slot", acquire)
+
+    async def scenario():
+        complete = peer.begin_settlement(api_key)
+        pending = asyncio.create_task(peer._reserve_primary(api_key, BODY["model"]))
+        await asyncio.sleep(0)
+        assert not pending.done()
+        monkeypatch.setattr(peer, "is_draw_primary", lambda: False)
+        complete()
+        with pytest.raises(PermissionError, match="not_primary"):
+            await pending
+        acquire.assert_not_called()
+
+    asyncio.run(asyncio.wait_for(scenario(), 1))
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("offline", [False, True])
+def test_inflight_until_delivery_or_enqueue(store, headers, monkeypatch, stream, offline):
+    reserve = store.peer.reserve_request
+    deliver = store.peer._deliver
+    persist = Mock(wraps=store.peer._persist_intent)
+    acknowledge = Mock(wraps=store.peer._acknowledge)
+    monkeypatch.setattr(store.peer, "_persist_intent", persist)
+    monkeypatch.setattr(store.peer, "_acknowledge", acknowledge)
+    monkeypatch.setattr(gw.cache_store, "save", Mock())
+
+    async def tracked_reserve(*args, **kwargs):
+        assert list(gw._inflight_ops.values()) == [kwargs["lease_id"]]
+        return await reserve(*args, **kwargs)
+
+    async def tracked_delivery(payload):
+        assert list(gw._inflight_ops.values()) == [payload["lease_id"]]
+        if offline:
+            raise httpx.ConnectError("offline")
+        return await deliver(payload)
+
+    monkeypatch.setattr(store.peer, "reserve_request", tracked_reserve)
+    monkeypatch.setattr(store.peer, "_deliver", tracked_delivery)
+
+    async def scenario():
+        reply = (httpx.Response(200, content=_sse(OUTPUT, {"usage": USAGE}) + b"data: [DONE]\n\n")
+                 if stream else httpx.Response(200, json={**OUTPUT, "usage": USAGE}))
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda req: reply)) as client:
+            monkeypatch.setattr(gw, "_client", client)
+            request = _request(headers, stream, asyncio.Event())
+            response = await gw.proxy(request, CHAT[1:])
+            lease_id = response.settlement.zy_res.lease_id
+            assert list(gw._inflight_ops.values()) == [lease_id]
+            await response(request.scope, request.receive, AsyncMock())
+            assert not gw._inflight_ops
+            assert not store.peer._settling
+            assert persist.call_count == int(offline)
+            acknowledge.assert_not_called()
+            assert store.peer.pending_lease_ids() == ({lease_id} if offline else set())
+            assert response.settlement.zy_res.committed == (not offline)
+
+    asyncio.run(asyncio.wait_for(scenario(), 3))
+
+
+@pytest.mark.parametrize("fault", ["sqlite", "sidecar", "demoted", "standby", "sqlite_link", "sidecar_link"])
+def test_deferred_settlement_repairs_log(store, headers, upstream, monkeypatch, fault):
+    peer = store.peer
+    monkeypatch.setattr(gw.cache_store, "save", Mock())
+    sidecar = fault.startswith("sidecar")
+    if fault.endswith("_link"):
+        link = peer.link_pending_log
+
+        def fail_link_write(lease_id, log_id):
+            with monkeypatch.context() as disk:
+                if sidecar:
+                    disk.setattr(peer, "_save_sidecar", Mock(side_effect=OSError("disk full")))
+                else:
+                    disk.setattr(store, "_connect", Mock(side_effect=sqlite3.OperationalError("busy")))
+                link(lease_id, log_id)
+            assert peer._pending_log_links[lease_id] == log_id
+
+        monkeypatch.setattr(peer, "link_pending_log", fail_link_write)
+
+    async def scenario():
+        request = _request(headers, False, asyncio.Event())
+        response = await gw.proxy(request, CHAT[1:])
+        res = response.settlement.zy_res
+
+        async def offline(endpoint, payload):
+            assert endpoint == "settle-lease"
+            assert payload["lease_id"] == res.lease_id
+            assert peer.pending_lease_ids() == {res.lease_id}
+            raise httpx.ConnectError("offline")
+
+        with monkeypatch.context() as patch:
+            post = AsyncMock(side_effect=offline)
+            patch.setattr(peer, "_post_peer", post)
+            if fault == "standby":
+                patch.setattr(peer, "is_draw_primary", lambda: False)
+            elif fault == "demoted":
+                patch.setattr(peer, "_settle_local", Mock(return_value=None))
+            else:
+                patch.setattr(store, "settle_lease", Mock(side_effect=sqlite3.OperationalError("busy")))
+                if sidecar:
+                    patch.setattr(peer, "_enqueue", Mock(side_effect=sqlite3.OperationalError("busy")))
+            await response(request.scope, request.receive, AsyncMock())
+            assert post.await_count == int(fault in ("demoted", "standby"))
+
+        assert not peer._settling
+        assert peer.pending_lease_ids() == {res.lease_id}
+        assert peer._sidecar_path(res.lease_id).exists() == sidecar
+        assert not res.committed and store.query_logs()[0]["ticket_cost"] == 0
+        await peer.retry_settlements()
+        assert not peer.pending_lease_ids()
+        assert not peer._pending_log_links
+        assert res.committed and store.query_logs()[0]["ticket_cost"] == 1
+
+    asyncio.run(asyncio.wait_for(scenario(), 3))
+
+
+@pytest.mark.parametrize("still_full", [False, True])
+def test_memory_settlement_survives_boot_release_and_repairs_log(store, headers, upstream, monkeypatch, still_full):
+    peer = store.peer
+    monkeypatch.setattr(peer, "node_boot_seq", 1)
+    monkeypatch.setattr(gw.cache_store, "save", Mock())
+
+    async def scenario():
+        request = _request(headers, False, asyncio.Event())
+        response = await gw.proxy(request, CHAT[1:])
+        res = response.settlement.zy_res
+        with monkeypatch.context() as disk:
+            disk.setattr(peer, "_enqueue", Mock(side_effect=sqlite3.OperationalError("database or disk is full")))
+            disk.setattr(peer, "_save_sidecar", Mock(side_effect=OSError("disk full")))
+            with monkeypatch.context() as writer:
+                writer.setattr(store, "settle_lease", Mock(side_effect=sqlite3.OperationalError("busy")))
+                await response(request.scope, request.receive, AsyncMock())
+            assert peer.pending_lease_ids() == {res.lease_id}
+            assert res.lease_id in peer.snapshot()["pending_lease_ids"]
+            assert peer._memory_pending[res.lease_id]["local_log_id"]
+            store.release_current_boot()
+            assert not res.released and not res.committed
+            if still_full:
+                await peer.retry_settlements(limit=1)
+        if not still_full:
+            await peer.retry_settlements()
+        assert res.committed and store.query_logs()[0]["ticket_cost"] == 1
+        assert not peer._memory_pending and not peer.pending_lease_ids()
+
+    asyncio.run(asyncio.wait_for(scenario(), 3))
+
+
+@pytest.mark.parametrize("log_first", [True, False])
+def test_replay_during_request_logging_preserves_cost(store, headers, upstream, monkeypatch, log_first):
+    peer = store.peer
+
+    async def scenario():
+        request = _request(headers, False, asyncio.Event())
+        response = await gw.proxy(request, CHAT[1:])
+        res = response.settlement.zy_res
+        loop = asyncio.get_running_loop()
+        paused, resume = asyncio.Event(), threading.Event()
+        target = store if log_first else response.settlement
+        method = "record_log" if log_first else "_record_log"
+        original = getattr(target, method)
+        acknowledge = peer._acknowledge
+        observed = []
+
+        def pause_log(**fields):
+            loop.call_soon_threadsafe(paused.set)
+            assert resume.wait(2)
+            return original(**fields)
+
+        def ack(payload, result):
+            if log_first:
+                # Replay has reached acknowledgement while record_log is paused.
+                acquired = store._lock.acquire(blocking=False)
+                if acquired:
+                    store._lock.release()
+                observed.append(not acquired)
+                resume.set()
+            acknowledge(payload, result)
+            observed.append(res.committed)
+
+        monkeypatch.setattr(target, method, pause_log)
+        monkeypatch.setattr(peer, "_acknowledge", ack)
+        monkeypatch.setattr(peer, "_settle_local", Mock(return_value=None))
+        monkeypatch.setattr(peer, "_post_peer", AsyncMock(side_effect=httpx.ConnectError("offline")))
+        sender = asyncio.create_task(response(request.scope, request.receive, AsyncMock()))
+        try:
+            await paused.wait()
+            peer._post_peer.side_effect = None
+            peer._post_peer.return_value = {"state": "committed", "actual_cost": 1}
+            await peer.retry_settlements()
+        finally:
+            resume.set()
+            await sender
+        assert observed == ([True, True] if log_first else [True])
+        assert not peer.pending_lease_ids()
+        assert store.query_logs()[0]["ticket_cost"] == 1
+
+    asyncio.run(asyncio.wait_for(scenario(), 4))
+
+
+@pytest.mark.parametrize("cancel_worker", [False, True])
+def test_repeated_cancellation_waits_for_durable_fallback(store, headers, upstream, monkeypatch, cancel_worker):
+    peer = store.peer
+    monkeypatch.setattr(peer, "_deliver", AsyncMock(side_effect=sqlite3.OperationalError("busy")))
+
+    async def scenario():
+        request = _request(headers, False, asyncio.Event())
+        response = await gw.proxy(request, CHAT[1:])
+        settlement = response.settlement
+        lease_id = settlement.zy_res.lease_id
+        limiter = current_default_thread_limiter()
+        monkeypatch.setattr(limiter, "total_tokens", 1)
+        async with limiter:
+            sender = asyncio.create_task(response(request.scope, request.receive, AsyncMock()))
+            while not limiter.statistics().tasks_waiting:
+                await asyncio.sleep(0)
+            for _ in range(3):
+                sender.cancel()
+                if cancel_worker:
+                    settlement._task.cancel()
+                await asyncio.sleep(0)
+                assert not settlement._task.done()
+                assert peer._settling and lease_id in gw._inflight_ops.values()
+                assert not peer.pending_lease_ids()
+        with pytest.raises(asyncio.CancelledError):
+            await sender
+        assert peer.pending_lease_ids() == {lease_id}
+        assert not peer._settling and not gw._inflight_ops
+
+    asyncio.run(asyncio.wait_for(scenario(), 3))
+
+
+def test_standby_reserve_cancellation_persists_release_intent(store, headers, monkeypatch):
+    peer = store.peer
+    key = headers["Authorization"].removeprefix("Bearer ")
+    lease_id = "standby-cancel-lease-1"
+    monkeypatch.setattr(peer, "is_draw_primary", lambda: False)
+    monkeypatch.setattr(peer, "_post_peer", AsyncMock(side_effect=httpx.ReadTimeout("lost reply")))
+
+    async def scenario():
+        limiter = current_default_thread_limiter()
+        monkeypatch.setattr(limiter, "total_tokens", 1)
+        async with limiter:
+            reserve = asyncio.create_task(
+                peer.reserve_request(key, BODY["model"], request_body=json.dumps(BODY).encode(), lease_id=lease_id)
+            )
+            while not limiter.statistics().tasks_waiting:
+                await asyncio.sleep(0)
+            for _ in range(3):
+                reserve.cancel()
+                await asyncio.sleep(0)
+                assert not reserve.done()
+                assert not peer.pending_lease_ids()
+        with pytest.raises(asyncio.CancelledError):
+            await reserve
+        assert peer.pending_lease_ids() == {lease_id}
+
+    asyncio.run(asyncio.wait_for(scenario(), 3))
+
+
+@pytest.mark.parametrize("failure", ["cancel_before_output", "cancel_after_output", "finish_error"])
+def test_failed_settlement_retains_delivered_output_before_release(store, headers, upstream, monkeypatch, failure):
+    peer = store.peer
+    retain = peer.retain_unsettled
+    delivered = failure != "cancel_before_output"
+
+    def retain_while_owned(payload):
+        assert peer._settling and payload["lease_id"] in gw._inflight_ops.values()
+        retain(payload)
+
+    monkeypatch.setattr(peer, "retain_unsettled", retain_while_owned)
+
+    async def scenario():
+        request = _request(headers, False, asyncio.Event())
+        response = await gw.proxy(request, CHAT[1:])
+        response.spool.close()
+        settlement = response.settlement
+        settlement.begin_tail(response.api_key)
+        if delivered:
+            settlement.delivered()
+        if failure == "finish_error":
+            peer.finish_request.side_effect = RuntimeError("settlement failed")
+            with pytest.raises(RuntimeError, match="settlement failed"):
+                await settlement.settle_once()
+        else:
+            caller = asyncio.create_task(settlement.settle_once())
+            await asyncio.sleep(0)  # Task published, but _finish has not run yet.
+            settlement._task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await caller
+            peer.finish_request.assert_not_awaited()
+        assert not peer._settling and not gw._inflight_ops
+        res = settlement.zy_res
+        assert peer._memory_pending[res.lease_id] == {
+            "lease_id": res.lease_id, "state": "committed" if delivered else "released", "forwarded": True,
+            "record_error": False, "total_tokens": USAGE["total_tokens"],
+        }
+        await peer.retry_settlements()
+        assert (res.committed if delivered else res.released) and not peer.pending_lease_ids()
+
+    asyncio.run(asyncio.wait_for(scenario(), 3))
+
+
+def test_finish_request_writer_contention_keeps_loop_running(store, headers, monkeypatch):
+    peer = store.peer
+
+    async def scenario():
+        key = headers["Authorization"].removeprefix("Bearer ")
+        res = (await peer.reserve_request(key, BODY["model"], request_body=json.dumps(BODY).encode())).reservation
+        loop = asyncio.get_running_loop()
+        held, release = asyncio.Event(), threading.Event()
+
+        def hold_writer():
+            with store._lock:
+                loop.call_soon_threadsafe(held.set)
+                return release.wait(2)
+
+        def check_role():
+            with store._lock:
+                return True
+
+        monkeypatch.setattr(peer, "is_draw_primary", check_role)
+        writer = asyncio.create_task(asyncio.to_thread(hold_writer))
+        await held.wait()
+        try:
+            finish = asyncio.create_task(peer.finish_request(res, False))
+            await asyncio.sleep(0)
+            assert not writer.done()
+            await asyncio.wait_for(finish, 1)
+            assert peer._sidecar_path(res.lease_id).exists()
+        finally:
+            release.set()
+            assert await writer
+
+    asyncio.run(asyncio.wait_for(scenario(), 4))
+
+
+def test_inflight_removed_on_reservation_error_and_denial(store, headers, upstream):
+    def fail(*args, **kwargs):
+        assert len(gw._inflight_ops) == 1
+        raise RuntimeError("reserve failed")
+
+    store.peer.reserve_request.side_effect = fail
+    client = TestClient(gw.app)
+    with pytest.raises(RuntimeError, match="reserve failed"):
+        client.post(CHAT, headers=headers, json=BODY)
+    assert not gw._inflight_ops
+    store.peer.reserve_request.side_effect = None
+    store.peer.reserve_request.return_value = db.AccessDecision(False, 429, "rpm_limit_exceeded", "busy")
+    assert client.post(CHAT, headers=headers, json=BODY).status_code == 429
+    assert not gw._inflight_ops
+    upstream.request.assert_not_awaited()
 
 
 def test_generator_exit_without_asgi_send_keeps_usage_but_releases(store, headers, monkeypatch):
@@ -316,7 +782,8 @@ def test_stop_at_headers_never_charges(store, headers, monkeypatch, reply, total
 
 
 @pytest.mark.parametrize("stream", [True, False])
-def test_failed_first_content_send_is_free(store, headers, monkeypatch, stream):
+@pytest.mark.parametrize("failure", [OSError, asyncio.CancelledError])
+def test_failed_first_content_send_is_free(store, headers, monkeypatch, stream, failure):
     data = (_sse({"choices": [{"delta": {"role": "assistant"}}]}, OUTPUT)
             if stream else json.dumps(OUTPUT).encode())
 
@@ -325,18 +792,267 @@ def test_failed_first_content_send_is_free(store, headers, monkeypatch, stream):
 
         async def send(message):
             if b"solar eclipse" in message.get("body", b""):
-                raise OSError("client closed")
+                raise failure("client closed")
 
         transport = httpx.MockTransport(lambda req: httpx.Response(200, content=data))
         async with httpx.AsyncClient(transport=transport) as client:
             monkeypatch.setattr(gw, "_client", client)
             response = await gw.proxy(request, CHAT[1:])
-            with pytest.raises(OSError):
+            with pytest.raises(failure):
                 await response(request.scope, request.receive, send)
 
     asyncio.run(scenario())
+    assert not store.peer._settling
     assert not store.peer.finish_request.await_args.kwargs["commit"]
     assert store.query_logs()[0]["ticket_cost"] == 0
+
+
+@pytest.mark.parametrize("mode", ["fixed", "stream", "watcher", "watcher_fixed", "completed"])
+def test_disconnect_during_send_drain(store, headers, monkeypatch, mode):
+    stream = mode in ("stream", "watcher")
+    data = _sse(OUTPUT) if stream else json.dumps(OUTPUT).encode()
+
+    async def scenario():
+        closed = asyncio.Event()
+        request = _request(headers, stream, closed)
+
+        class Cycle:
+            disconnected = response_complete = False
+
+            async def send(self, message):
+                if message.get("body"):
+                    await asyncio.sleep(0)  # flow.drain()
+                    self.disconnected = True
+                    if mode == "completed":
+                        self.response_complete = True
+                        closed.set()
+                        await asyncio.sleep(0)
+
+        cycle = Cycle()
+
+        async def wrapped(message):
+            await wrapped.__wrapped__(message)
+
+        wrapped.__wrapped__ = cycle.send
+
+        async def middleware(message):
+            await wrapped(message)
+
+        async def watcher_only(message):
+            if message.get("body"):
+                closed.set()
+                await asyncio.sleep(0)
+
+        transport = httpx.MockTransport(lambda req: httpx.Response(200, content=data))
+        async with httpx.AsyncClient(transport=transport) as client:
+            monkeypatch.setattr(gw, "_client", client)
+            response = await gw.proxy(request, CHAT[1:])
+            await response(request.scope, request.receive, watcher_only if mode.startswith("watcher") else middleware)
+            assert response.settlement.client_received_meaningful_output == (mode == "completed")
+
+    asyncio.run(asyncio.wait_for(scenario(), 3))
+    log, = store.query_logs()
+    assert (log["status_code"], log["ticket_cost"]) == ((200, 1) if mode == "completed" else (499, 0))
+    assert not store.peer._settling and not gw._inflight_ops
+
+
+@pytest.mark.parametrize(("body_obj", "expected_commit"), [
+    ({"choices": [{"message": {"content": "A" * 65540}}], "usage": USAGE}, True),
+    ({"choices": [{"message": {"content": "\f" + " " * 65536 + "OK"}, "meta": {"text": "ignored"}}], "usage": USAGE}, False),
+    ({"choices": [{"message": {"tool_calls": [
+        {"id": "call_1", "type": "function", "function": {"name": "a", "arguments": "{}"}},
+        {"id": "call_2", "type": "function", "function": {"name": "b", "arguments": "x" * 66000}},
+    ]}}], "usage": USAGE}, True),
+])
+def test_non_stream_multi_chunk_charges_after_first_chunk_delivered(
+    store, headers, monkeypatch, body_obj, expected_commit,
+):
+    large = json.dumps(body_obj).encode()
+
+    async def scenario():
+        request = _request(headers, False, asyncio.Event())
+        sent_chunks = 0
+
+        async def send(message):
+            nonlocal sent_chunks
+            if message["type"] == "http.response.body":
+                sent_chunks += 1
+                if sent_chunks == 2:
+                    raise OSError("client closed on tail")
+
+        transport = httpx.MockTransport(lambda req: httpx.Response(200, content=large))
+        async with httpx.AsyncClient(transport=transport) as client:
+            monkeypatch.setattr(gw, "_client", client)
+            response = await gw.proxy(request, CHAT[1:])
+            with pytest.raises(OSError):
+                await response(request.scope, request.receive, send)
+            assert response.settlement.client_received_meaningful_output is expected_commit
+
+    asyncio.run(asyncio.wait_for(scenario(), 3))
+    assert store.peer.finish_request.await_args.kwargs["commit"] is expected_commit
+    assert store.query_logs()[0]["ticket_cost"] == int(expected_commit)
+
+
+COMBINED_DONE = b'data: {"choices":[{"delta":{"content":"hi"}}]}\ndata: [DONE]\n\n'
+
+
+def test_combined_sse_done_is_forwarded_unbilled_on_completion(store, headers, monkeypatch):
+    async def scenario():
+        transport = httpx.MockTransport(lambda req: httpx.Response(200, content=COMBINED_DONE))
+        async with httpx.AsyncClient(transport=transport) as client:
+            monkeypatch.setattr(gw, "_client", client)
+            request = _request(headers, True, asyncio.Event())
+            response = await gw.proxy(request, CHAT[1:])
+            send = AsyncMock()
+            await response(request.scope, request.receive, send)
+            bodies = [call.args[0]["body"] for call in send.await_args_list if call.args[0].get("body")]
+            assert bodies[0] == COMBINED_DONE
+            assert b'"error"' in bodies[1]
+            assert bodies[2:] == [b"data: [DONE]\n\n"]
+            assert not response.settlement.client_received_meaningful_output
+            assert response.settlement.meaningful_output_bytes == 0
+
+    asyncio.run(asyncio.wait_for(scenario(), 3))
+    store.peer.finish_request.assert_awaited_once()
+    assert store.peer.finish_request.await_args.kwargs["commit"] is False
+    log, = store.query_logs()
+    assert (log["status_code"], log["ticket_cost"]) == (502, 0)
+
+
+async def _deliver_sse(headers, monkeypatch, upstream_body):
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, content=upstream_body))
+    async with httpx.AsyncClient(transport=transport) as client:
+        monkeypatch.setattr(gw, "_client", client)
+        request = _request(headers, True, asyncio.Event())
+        response = await gw.proxy(request, CHAT[1:])
+        send = AsyncMock()
+        await response(request.scope, request.receive, send)
+        assert response.settlement.client_received_meaningful_output
+        return [call.args[0]["body"] for call in send.await_args_list if call.args[0].get("body")]
+
+
+def test_cr_only_event_delivered_before_upstream_error(store, headers, monkeypatch):
+    event = _sse(OUTPUT).replace(b"\n", b"\r")
+
+    async def upstream_body():
+        yield event
+        raise httpx.ReadError("interrupted")
+
+    bodies = asyncio.run(_deliver_sse(headers, monkeypatch, upstream_body()))
+    assert bodies[0] == event
+    assert b"Upstream stream interrupted" in bodies[1]
+    log, = store.query_logs()
+    assert (log["status_code"], log["ticket_cost"]) == (502, 1)
+
+
+def test_split_crlf_consumes_only_the_final_lf(store, headers, monkeypatch):
+    first = b'data: {"choices":\r'
+    second = b'\ndata: [{"delta":{"content":"hi"}}]}\r\n\r'
+    done = b"data: [DONE]\n\n"
+
+    async def upstream_body():
+        yield first
+        yield second
+        yield b"\n"
+        yield done
+
+    assert asyncio.run(_deliver_sse(headers, monkeypatch, upstream_body())) == [first + second + b"\n", done]
+    assert store.query_logs()[0]["ticket_cost"] == 1
+
+
+@pytest.mark.parametrize("chunks", [
+    pytest.param((_sse(OUTPUT), b"data: [DONE]\n\n"), id="done"),
+    pytest.param((_sse(OUTPUT), b"id: 1\ndata: [DONE]\n\n"), id="id-done"),
+    pytest.param((b'data: {"choices":\ndata: [{"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\n',),
+                 id="multiline-json"),
+    pytest.param((b'id: 1\ndata: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\n',),
+                 id="id-json"),
+    pytest.param(('data: {"choices":[{"delta":{"content":"a\u2028b"}}]}\n\ndata: [DONE]\n\n'.encode(),),
+                 id="unicode-separator"),
+    pytest.param((_sse(OUTPUT).replace(b"\n", b"\r") + b"data: [DONE]\r\r",), id="cr-only"),
+    pytest.param((b"x-custom: 1\n" + _sse(OUTPUT),), id="extension-field"),
+    pytest.param((b" data: [DONE]\n\n", _sse(OUTPUT)), id="indented-done"),
+    pytest.param((b"\xef\xbb\xbf" + _sse(OUTPUT),), id="stream-start-bom"),
+])
+def test_sse_delivers_and_charges_one_ticket(store, headers, monkeypatch, chunks):
+    async def upstream_body():
+        for chunk in chunks:
+            yield chunk
+
+    bodies = asyncio.run(_deliver_sse(headers, monkeypatch, upstream_body()))
+    assert b"".join(bodies) == b"".join(chunks).removeprefix(b"\xef\xbb\xbf")
+    store.peer.finish_request.assert_awaited_once()
+    assert store.peer.finish_request.await_args.kwargs["commit"] is True
+    assert store.query_logs()[0]["ticket_cost"] == 1
+
+
+def test_delayed_sse_strips_upstream_bom_after_gateway_ping(store, headers, monkeypatch):
+    monkeypatch.setattr(gw, "GRACE", 0.01)
+
+    async def scenario():
+        ping_received = asyncio.Event()
+        bodies = []
+
+        async def upstream_body():
+            await ping_received.wait()
+            yield b"\xef\xbb\xbf" + _sse(OUTPUT) + b"data: [DONE]\n\n"
+
+        async def send(message):
+            if body := message.get("body"):
+                bodies.append(body)
+                if body == b": ping\n\n":
+                    ping_received.set()
+
+        transport = httpx.MockTransport(lambda req: httpx.Response(200, content=upstream_body()))
+        async with httpx.AsyncClient(transport=transport) as client:
+            monkeypatch.setattr(gw, "_client", client)
+            request = _request(headers, True, asyncio.Event())
+            response = await gw.proxy(request, CHAT[1:])
+            await response(request.scope, request.receive, send)
+            assert bodies == [b": ping\n\n", _sse(OUTPUT), b"data: [DONE]\n\n"]
+            assert response.settlement.client_received_meaningful_output
+
+    asyncio.run(asyncio.wait_for(scenario(), 3))
+    store.peer.finish_request.assert_awaited_once()
+    log, = store.query_logs()
+    assert (log["status_code"], log["ticket_cost"]) == (200, 1)
+
+
+@pytest.mark.parametrize(("preamble", "frame"), [
+    pytest.param(b"", COMBINED_DONE, id="combined-done"),
+    pytest.param(b": ping\n\n", b"\xef\xbb\xbfdata: [DONE]\n\n", id="mid-stream-bom-done"),
+    pytest.param(b"", b" " + _sse(OUTPUT), id="indented"),
+    pytest.param(b"", b"event: metadata\n " + _sse(OUTPUT), id="indented-after-metadata"),
+    pytest.param(b"", b'data: {"choices":[{"delta":{"content":"hello"}}]}\ndata: invalid\n\n',
+                 id="invalid-combined-event"),
+    pytest.param(b": ping\n\n", b"\xef\xbb\xbf" + _sse(OUTPUT), id="mid-stream-bom"),
+    pytest.param(b"", b"\xef\xbb\xbf" * 2 + _sse(OUTPUT), id="double-bom"),
+])
+def test_disconnect_after_ignored_sse_data_is_free(store, headers, monkeypatch, preamble, frame):
+    expected_frame = frame if preamble else frame.removeprefix(b"\xef\xbb\xbf")
+
+    async def upstream_body():
+        yield preamble + frame
+        await asyncio.Event().wait()  # Keep the stream open until the client disconnects.
+
+    async def scenario():
+        disconnected = asyncio.Event()
+        request = _request(headers, True, disconnected)
+
+        async def send(message):
+            if message.get("body") == expected_frame:
+                disconnected.set()
+
+        transport = httpx.MockTransport(lambda req: httpx.Response(200, content=upstream_body()))
+        async with httpx.AsyncClient(transport=transport) as client:
+            monkeypatch.setattr(gw, "_client", client)
+            response = await gw.proxy(request, CHAT[1:])
+            await response(request.scope, request.receive, send)
+            assert not response.settlement.client_received_meaningful_output
+
+    asyncio.run(asyncio.wait_for(scenario(), 3))
+    log, = store.query_logs()
+    assert (log["status_code"], log["ticket_cost"]) == (499, 0)
 
 
 def test_disconnect_after_thought_excludes_unsent_bytes(store, headers, monkeypatch):
@@ -415,6 +1131,28 @@ def test_disconnect_while_waiting_releases_once(store, headers, monkeypatch, str
     assert store.peer.finish_request.await_args.kwargs == {"commit": False, "record_error": False, "total_tokens": 0}
     log, = store.query_logs()
     assert (log["status_code"], log["error_type"], log["ticket_cost"]) == (499, "client_closed", 0)
+
+
+def test_pre_handoff_disconnect_releases_lease_when_spool_close_fails(store, headers, upstream, monkeypatch):
+    tempfiles = Mock()
+    tempfiles.SpooledTemporaryFile.return_value.close.side_effect = OSError("spool close failed")
+    monkeypatch.setattr("gateway._gw.proxy_keepalive.tempfile", tempfiles)
+
+    async def scenario():
+        disconnected = asyncio.Event()
+
+        async def blocked(*args, **kwargs):
+            disconnected.set()
+            await asyncio.Event().wait()
+
+        upstream.request.side_effect = blocked
+        await gw.proxy(_request(headers, False, disconnected), CHAT[1:])
+
+    with pytest.raises(OSError, match="spool close failed"):
+        asyncio.run(asyncio.wait_for(scenario(), 3))
+    store.peer.finish_request.assert_awaited_once()
+    assert store.peer.finish_request.await_args.args[0].released
+    assert not gw._inflight_ops
 
 
 @pytest.mark.parametrize("stop", [False, True])

@@ -162,14 +162,65 @@ record_pid() {
     echo "$pid" > "$PID_DIR/$name.pid.$$" && mv -f "$PID_DIR/$name.pid.$$" "$PID_DIR/$name.pid"
 }
 
+matches_mihomo() {
+  local proc=/proc/$1 field real effective rest self_real='' self_effective=''
+  local -a argv
+  # Read at most four NUL-delimited arguments so even an empty extra argument fails.
+  mapfile -d '' -t -n 4 argv 2>/dev/null < "$proc/cmdline" || return 1
+  [[ ${#argv[@]} == 3 && ${argv[0]} == "$ROOT_DIR/bin/mihomo" &&
+     ${argv[1]} == -d && ${argv[2]} == "$EGG_DATA_DIR/mihomo" ]] || return 1
+  # proot -0 can emulate root. Compare the kernel's real and effective UIDs.
+  while read -r field real effective rest; do
+    [[ $field == Uid: ]] || continue
+    self_real=$real
+    self_effective=$effective
+    break
+  done 2>/dev/null < /proc/self/status || return 1
+  [[ $self_real =~ ^[0-9]+$ && $self_effective =~ ^[0-9]+$ ]] || return 1
+  while read -r field real effective rest; do
+    if [[ $field == Uid: ]]; then
+      [[ $real == "$self_real" && $effective == "$self_effective" ]]
+      return
+    fi
+  done 2>/dev/null < "$proc/status"
+  return 1
+}
+
+cleanup_orphan_mihomo() {
+  local proc pid tick i active=''
+  if running mihomo; then active=$(<"$PID_DIR/mihomo.pid"); fi
+  for proc in /proc/[0-9]*; do
+    pid=${proc##*/}
+    [[ $pid != 1 && $pid != "$active" ]] || continue
+    # An upgrade can unlink the running executable. Filter by argv and UIDs
+    # before spawning a tick check, then recheck the match between start ticks.
+    matches_mihomo "$pid" || continue
+    tick=$(process_tick "$pid") || continue
+    matches_mihomo "$pid" && [[ $(process_tick "$pid") == "$tick" ]] || continue
+    kill -TERM "$pid" 2>/dev/null || continue
+    echo "[stop] orphan mihomo PID $pid"
+    # Give the old listener time to release its ports before starting a replacement.
+    for ((i=0; i<20; i++)); do
+      [[ $(process_tick "$pid") == "$tick" ]] || break
+      sleep 0.1
+    done
+    if matches_mihomo "$pid" && [[ $(process_tick "$pid") == "$tick" ]]; then
+      kill -KILL "$pid" 2>/dev/null || :
+    fi
+  done
+}
+
 start_one() {
   local name=$1
   local -a command
+  if [[ $name == mihomo ]]; then cleanup_orphan_mihomo; fi
   enabled "$name" || return 0
   if [[ $cmd != systemd-run-unit ]]; then running "$name" && return 0; fi
   case "$name" in
     mihomo) command=("$ROOT_DIR/bin/mihomo" -d "$EGG_DATA_DIR/mihomo") ;;
     aistudio)
+      local -x AISTUDIO_API_KEY="${AISTUDIO_API_KEY:-${GATEWAY_UPSTREAM_API_KEY:-}}"
+      local -x AISTUDIO_API_KEYS="${AISTUDIO_API_KEYS:-}"
       local -x EGG_INTERNAL_RELAY_SECRET="${EGG_INTERNAL_RELAY_SECRET:-}"
       if [[ $cmd == systemd-run-unit ]]; then
         cd "$ROOT_DIR/aistudio-api"
@@ -228,11 +279,12 @@ publish_quick_url() {
 }
 
 stop_one() {
-  local name=$1 pid i
+  local name=$1 pid i attempts=60
+  [[ $name != gateway ]] || attempts=260
   if running "$name"; then
     pid=$(<"$PID_DIR/$name.pid")
     kill -TERM "$pid" 2>/dev/null || true
-    for ((i=0; i<60; i++)); do
+    for ((i=0; i<attempts; i++)); do
       running "$name" || break
       sleep 0.25
     done
@@ -247,6 +299,7 @@ stop_one() {
     echo "[stop] $name PID $pid"
   fi
   rm -f "$PID_DIR/$name.pid" "$PID_DIR/$name.tick"
+  if [[ $name == mihomo ]]; then cleanup_orphan_mihomo; fi
 }
 
 probe() {
@@ -316,7 +369,7 @@ watchdog() {
   if [[ ${YUNMA_SYSTEMD_MANAGED:-0} == 1 ]] || systemd_managed; then managed=1; fi
   exec 9>"$PID_DIR/watchdog.lock"
   flock -n 9 || exit 0
-  local name interval threshold sleeper next_maintenance=0 stopping=0
+  local name interval threshold sleeper next_maintenance=0 stopping=0 backup_pid=''
   trap 'stopping=1' TERM INT
   trap 'rm -f "$PID_DIR/watchdog.pid" "$PID_DIR/watchdog.tick"' EXIT
   record_pid watchdog "$$"
@@ -328,6 +381,10 @@ watchdog() {
   set +e
   while (( !stopping )); do
     interval=$((SECONDS+5))
+    if [[ -n $backup_pid ]] && ! kill -0 "$backup_pid" 2>/dev/null; then
+      wait "$backup_pid" || :
+      backup_pid=''
+    fi
     if (( managed )) && tunnel_standby; then
       if systemctl is-active --quiet yunma-cloudflared.service; then
         control stop yunma-cloudflared.service
@@ -379,7 +436,10 @@ watchdog() {
     if (( SECONDS >= next_maintenance )); then
       next_maintenance=$((SECONDS+600))
       rotate_logs
-      backup_if_due 9>&- </dev/null &
+      if [[ -z $backup_pid ]]; then
+        backup_if_due 9>&- </dev/null &
+        backup_pid=$!
+      fi
     fi
     (( stopping )) && break
     interval=$((interval-SECONDS))
@@ -388,6 +448,7 @@ watchdog() {
     sleeper=$!
     wait "$sleeper" || kill "$sleeper" 2>/dev/null
   done
+  if [[ -n $backup_pid ]]; then wait "$backup_pid" || :; fi
 }
 
 prepare_data() {
@@ -429,7 +490,7 @@ stop_stack() {
   # Never stop services while a supervisor can still start replacements.
   exec 9>"$PID_DIR/watchdog.lock"
   flock -w 20 9 || { echo "Watchdog still active, shutdown aborted." >&2; return 1; }
-  for name in cloudflared_peer cloudflared gateway aistudio mihomo; do stop_one "$name"; done
+  for name in cloudflared gateway cloudflared_peer aistudio mihomo; do stop_one "$name"; done
   exec 9>&-
 }
 
@@ -456,6 +517,7 @@ case "$cmd" in
     case "$name" in mihomo|aistudio|gateway|cloudflared|cloudflared_peer|watchdog) ;; *) exit 2 ;; esac
     if [[ $cmd == systemd-cleanup-pid ]]; then
       running "$name" || rm -f "$PID_DIR/$name.pid" "$PID_DIR/$name.tick"
+      if [[ $name == mihomo ]]; then cleanup_orphan_mihomo; fi
       exit 0
     fi
     resolve_tunnel
@@ -474,7 +536,7 @@ case "$cmd" in
   systemd-wait|systemd-status|systemd-verify|watchdog) ;;
   *)
     exec 8>"$PID_DIR/stack.lock"
-    flock -w 120 8 || { echo "Stack operation already in progress" >&2; exit 1; } ;;
+    flock -w 160 8 || { echo "Stack operation already in progress" >&2; exit 1; } ;;
 esac
 if [[ $cmd != stop ]]; then resolve_tunnel; fi
 case "$cmd" in
@@ -484,7 +546,7 @@ case "$cmd" in
   restart) stop_stack; start_stack ;;
   reload-app)
     exec 6>"$PID_DIR/reload.lock"
-    flock -w 60 6
+    flock -w 95 6
     stop_one gateway
     stop_one aistudio
     prepare_data

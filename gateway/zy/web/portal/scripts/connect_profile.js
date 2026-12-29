@@ -232,7 +232,17 @@ function portalAdminGate(res) {
 }
 
 /* 认证主站失联只影响管理终端：绝不转登录门禁，门户浏览照常 */
-const PORTAL_ADMIN_UNAVAILABLE_TEXT = '管理认证主站暂不可用，请稍后重试或使用应急管理域';
+function portalAdminUnavailableText(term) {
+  return portalSafeNavUrl((term || STATE.adminTerminal || {}).admin_login_url)
+    ? '管理认证主站暂不可用，请稍后重试或使用应急管理域'
+    : '管理认证主站暂不可用，请稍后重试或使用本机 SSH 回环应急控制台';
+}
+/* 单主域模式下发空串，须清除残留的旧管理域地址；字段缺失或地址不安全时保持现状 */
+function applyPortalAdminLoginUrl(term, data) {
+  if (!('admin_login_url' in data)) return;
+  const url = portalSafeNavUrl(data.admin_login_url);
+  if (url || data.admin_login_url === '') term.admin_login_url = url;
+}
 function isPortalAdminUnavailable(res) {
   return res.status === 503 || res.codes.includes('cluster_auth_unavailable');
 }
@@ -241,7 +251,7 @@ function markPortalAdminUnavailable(data) {
   STATE.adminTerminalAppliedSeq = ++STATE.adminTerminalSeq;
   clearAdminTerminalTimer();
   const next = Object.assign({}, STATE.adminTerminal, { unlocked: false, unlock_expires_at: 0, auth_unavailable: true });
-  if (portalSafeNavUrl(data.admin_login_url)) next.admin_login_url = data.admin_login_url;
+  applyPortalAdminLoginUrl(next, data);
   STATE.adminTerminal = next;
   STATE.adminTerminalCheckedAt = Date.now();
   syncPortalAdminLockBtn();
@@ -259,7 +269,7 @@ async function bridgePortalToAdmin(targetTab) {
     if (isStale()) return;
     if (isPortalAdminUnavailable(res)) {
       markPortalAdminUnavailable(res.data);
-      showToast(PORTAL_ADMIN_UNAVAILABLE_TEXT);
+      showToast(portalAdminUnavailableText());
       openPortalAdminUnlock(targetTab);
       return;
     }
@@ -309,7 +319,7 @@ async function lockPortalAdminTerminal() {
     if (isStale()) return;
     if (isPortalAdminUnavailable(res)) {
       markPortalAdminUnavailable(res.data);
-      showToast(PORTAL_ADMIN_UNAVAILABLE_TEXT);
+      showToast(portalAdminUnavailableText());
       openPortalAdminUnlock();
       return;
     }
@@ -373,19 +383,20 @@ function renderPortalAdminUnlock() {
   show('portalAdminUnlockPkBtn', hasPk);
   show('portalAdminUnlockOr', hasTotp && hasPk);
 
+  const loginUrl = portalSafeNavUrl(t.admin_login_url);
   let notice = '';
-  if (unavailable) notice = PORTAL_ADMIN_UNAVAILABLE_TEXT;
-  else if (!configured) notice = '尚未配置二步验证，请先前往管理域完成首次 2FA 初始化';
-  else if (legacyOnly) notice = '当前仅存旧管理域 Passkey，请使用 6 位动态验证码解锁，或前往管理域登录后补录父域通行密钥';
+  if (unavailable) notice = portalAdminUnavailableText(t);
+  else if (!configured) notice = loginUrl ? '尚未配置二步验证，请先前往管理域完成首次 2FA 初始化' : '尚未配置二步验证，请先通过本机 SSH 回环控制台完成首次 2FA 初始化';
+  else if (legacyOnly) notice = loginUrl ? '当前仅存旧管理域 Passkey，请使用 6 位动态验证码解锁，或前往管理域登录后补录父域通行密钥' : '当前仅存旧管理域 Passkey，请使用 6 位动态验证码解锁进入后台，在「安全」页补录当前主域通行密钥';
   const noticeText = document.getElementById('portalAdminUnlockNoticeText');
   if (noticeText) noticeText.textContent = notice;
   show('portalAdminUnlockNotice', Boolean(notice));
   const link = document.getElementById('portalAdminLoginLink');
   if (link) {
-    const url = notice ? portalSafeNavUrl(t.admin_login_url) : '';
-    if (url) link.href = url;
+    const showLink = Boolean(notice && loginUrl);
+    if (showLink) link.href = loginUrl;
     else link.removeAttribute('href');
-    link.classList.toggle('hidden', !url);
+    link.classList.toggle('hidden', !showLink);
   }
   if (!hasTotp && !hasPk && !notice) setPortalAdminUnlockMsg('当前浏览器不支持可用的验证方式', 'err');
   return { hasTotp, hasPk };
@@ -477,7 +488,7 @@ async function rejectPortalAdminUnlock(flow, res, fallback) {
   if (needSetup || legacyOnly) {
     if (needSetup) STATE.adminTerminal.two_fa_configured = false;
     else STATE.adminTerminal.has_legacy_only_passkey = true;
-    if (portalSafeNavUrl(res.data.admin_login_url)) STATE.adminTerminal.admin_login_url = res.data.admin_login_url;
+    applyPortalAdminLoginUrl(STATE.adminTerminal, res.data);
     setPortalAdminUnlockMsg('');
     renderPortalAdminUnlock();
     return;

@@ -201,6 +201,7 @@ class SchemaMixin:
                         origin_node TEXT, natural_key TEXT, v24_calls INTEGER NOT NULL,
                         v24_cost INTEGER NOT NULL, updated_at REAL NOT NULL,
                         PRIMARY KEY(origin_node,natural_key));
+                    CREATE INDEX IF NOT EXISTS idx_peer_grant_call_key ON peer_grant_call_shards(natural_key);
                     CREATE TABLE IF NOT EXISTS upstream_attempt_events (
                         origin_node TEXT, node_seq INTEGER, pt_date TEXT, bucket_id TEXT,
                         slots_bound INTEGER NOT NULL, updated_at REAL NOT NULL,
@@ -216,6 +217,12 @@ class SchemaMixin:
                         benchmark INTEGER DEFAULT 0);
                     CREATE INDEX IF NOT EXISTS idx_lease_grant ON quota_grant_leases(natural_key,state,grant_gen);
                     CREATE INDEX IF NOT EXISTS idx_lease_bucket ON quota_grant_leases(state,bucket_id);
+                    CREATE INDEX IF NOT EXISTS idx_lease_terminal_age ON quota_grant_leases(updated_at,created_at)
+                        WHERE state IN ('committed','released');
+                    CREATE TABLE IF NOT EXISTS quota_lease_refunds (
+                        lease_id TEXT PRIMARY KEY, discord_id TEXT NOT NULL, bucket_id TEXT NOT NULL,
+                        natural_key TEXT NOT NULL, grant_gen INTEGER NOT NULL, refunded_cost INTEGER NOT NULL,
+                        resolution TEXT NOT NULL, comp_natural_key TEXT NOT NULL DEFAULT '', updated_at REAL NOT NULL);
                     CREATE TABLE IF NOT EXISTS gateway_local (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                     CREATE TABLE IF NOT EXISTS pending_settlements (lease_id TEXT PRIMARY KEY, payload TEXT NOT NULL);
                     CREATE TABLE IF NOT EXISTS matrix_snapshots (

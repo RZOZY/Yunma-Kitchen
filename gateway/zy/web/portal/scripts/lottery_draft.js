@@ -313,13 +313,52 @@ function renderWinNoticeCard(notice) {
   const isExpiredExempt = notice.status === 'expired_upstream_exhausted';
   const modelName = shortBucketTitle(notice.display_name, notice.bucket_id) || '--';
   const winIdx = Number(notice.window_idx || 0);
-  const winName = winIdx > 0 ? `第 ${winIdx} 锅` : '加开锅';
+  const isComp = winIdx < 0;
+  const winName = isComp ? '系统退票补偿' : (winIdx > 0 ? `第 ${winIdx} 锅` : '加开锅');
   const label = String(notice.label_bjt || '').trim();
   const granted = Number(notice.granted_quota || 0);
   const egg = Number(notice.easter_egg_quota || 0);
   const settledStr = notice.settled_at ? fmtBjtDateTime(notice.settled_at) : '';
   const expAt = Number(notice.expires_at) > 0 ? fmtBjtDateTime(notice.expires_at) : '';
   const eggHtml = egg > 0 ? `，另含彩蛋加赠 <b class="tnum">${escHtml(egg)}</b> 次` : '';
+
+  /* 系统退票补偿票（window_idx < 0）并非摇号中签，优先于常规收回/免责分支按票面状态分别说明 */
+  if (isComp) {
+    const quotaHtml = `<b class="tnum">${escHtml(granted)}</b> 次${eggHtml}`;
+    let title;
+    let text;
+    if (notice.status === 'active') {
+      title = '历史锁票已自动退还 · 24 小时补偿饭票已到账';
+      text = `系统已为你补发 <b>${escHtml(modelName)}</b> 饭票 ${quotaHtml}。本票自发放起 24 小时内有效，到期未用完<b>免除浪费度审计</b>。`;
+    } else if (notice.status === 'exhausted') {
+      title = '24 小时退票补偿饭票已用尽';
+      text = `你的 <b>${escHtml(modelName)}</b> 退票补偿饭票（共发放 ${quotaHtml}）已全部用完。`;
+    } else if (notice.status === 'returned') {
+      title = '24 小时退票补偿饭票已手动退回';
+      text = `你的 <b>${escHtml(modelName)}</b> 退票补偿饭票（共发放 ${quotaHtml}）已由你手动退回，不再可用。`;
+    } else if (notice.status === 'revoked') {
+      title = '24 小时退票补偿饭票已失效';
+      text = `你的 <b>${escHtml(modelName)}</b> 退票补偿饭票（共发放 ${quotaHtml}）已失效，不计浪费度惩罚。`;
+    } else if (isExpiredExempt) {
+      title = '24 小时退票补偿饭票已提前结单';
+      text = `你的 <b>${escHtml(modelName)}</b> 退票补偿饭票（共发放 ${quotaHtml}）因上游号池耗尽提前结单，已<b>免除浪费度审计</b>。`;
+    } else {
+      title = '24 小时退票补偿饭票已到期结束';
+      text = `你的 <b>${escHtml(modelName)}</b> 退票补偿饭票（共发放 ${quotaHtml}）已到期结束，未用完的余量不计浪费度惩罚。`;
+    }
+    const timeLine = settledStr
+      ? `发放时间：北京时间 ${escHtml(settledStr)}${expAt ? ` · 有效至 ${escHtml(expAt)}` : ''}`
+      : (expAt ? `发放时间：有效至北京时间 ${escHtml(expAt)}` : '');
+    card.className = 'win-notice-card';
+    card.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+      <div class="win-notice-body">
+        <div class="win-notice-title">${title}</div>
+        <div class="win-notice-text">${text}</div>
+        ${timeLine ? `<div class="muted tnum" style="font-size:0.78rem;margin-top:4px;">${timeLine}</div>` : ''}
+      </div>`;
+    card.classList.remove('hidden');
+    return;
+  }
 
   if (notice.status === 'expired_reclaimed') {
     card.className = 'win-notice-card';

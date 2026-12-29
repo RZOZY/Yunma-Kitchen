@@ -29,6 +29,12 @@ def _check_expected_window(w_row: Any, expected: tuple[str, int] | None) -> None
 
 
 class LotteryOpsMixin:
+    @staticmethod
+    def _grant_label(window_idx, label=""):
+        if window_idx < 0:
+            return "系统退票补偿"
+        return label or ("管理员直发" if window_idx == 0 else "")
+
     def admin_open_bonus_window(self, *, duration_minutes: int = 30, label: str = "加开锅", now: float | None = None) -> dict[str, Any]:
         """Immediately open a temporary bonus lottery window using any remaining unallocated daily pool."""
         from . import lottery as _lottery
@@ -150,7 +156,7 @@ class LotteryOpsMixin:
         from . import lottery as _lottery
 
         ts = _lottery.db.time.time() if now is None else float(now)
-        pt_today = _lottery.db.pt_date_key(ts) if window_idx == 0 else _lottery.bjt_date_key(ts)
+        pt_today = _lottery.db.pt_date_key(ts) if window_idx <= 0 else _lottery.bjt_date_key(ts)
         minutes = int(duration_minutes) if duration_minutes not in (None, "") else None
         expires_at = float(expires_at or 0)
         if expire_mode is None:
@@ -197,6 +203,8 @@ class LotteryOpsMixin:
                 )):
                     raise ValueError("成员当前已封禁或租约失效。")
                 for old in self.active_grants(conn, ts, did):
+                    if old["window_idx"] < 0 or window_idx < 0:
+                        continue
                     if old["pt_date"] == pt_today and old["window_idx"] == 0 and old["bucket_id"] == bid and manual:
                         continue
                     conn.execute("""UPDATE quota_grants SET status='returned',
@@ -218,7 +226,7 @@ class LotteryOpsMixin:
                         updated_at=excluded.updated_at, created_at=excluded.created_at, expires_at=excluded.expires_at
                     WHERE window_idx=0 RETURNING id
                     """,
-                    (pt_today, int(window_idx), did, bid, q, "exempt_manual" if manual else "pending", ts, ts, expires_at),
+                    (pt_today, int(window_idx), did, bid, q, "exempt_manual" if window_idx <= 0 else "pending", ts, ts, expires_at),
                 )
                 issued = cur.fetchone()
                 if not issued:
@@ -229,7 +237,7 @@ class LotteryOpsMixin:
                 conn.commit()
                 return dict(id=gid, pt_date=pt_today, discord_id=did, bucket_id=bid, granted_quota=q,
                             window_idx=int(window_idx), expires_at=expires_at, is_manual=manual,
-                            expire_mode=expire_mode, duration_minutes=minutes or None)
+                            label_bjt=self._grant_label(window_idx), expire_mode=expire_mode, duration_minutes=minutes or None)
             finally:
                 conn.close()
 
@@ -433,7 +441,7 @@ class LotteryOpsMixin:
                 exempt = preview["is_exempt"]
                 new_ret = int(g_row["returned_quota"]) + rem
                 new_elig = int(g_row["returned_eligible"]) + (rem if exempt else 0)
-                audit = ("exempt_manual" if int(g_row["window_idx"] or 0) == 0
+                audit = ("exempt_manual" if int(g_row["window_idx"] or 0) <= 0
                          else ("exempt_returned" if exempt else g_row["audit_status"]))
                 conn.execute(
                     """

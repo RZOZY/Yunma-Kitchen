@@ -8,7 +8,7 @@ import os
 import secrets
 import shutil
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -53,6 +53,12 @@ def _env_flag_enabled(*names: str) -> bool:
         if value is not None and value.strip().lower() in ("1", "true", "yes", "on"):
             return True
     return False
+
+
+def load_api_keys_from_env() -> frozenset[str]:
+    single = os.getenv("AISTUDIO_API_KEY", "")
+    multiple = os.getenv("AISTUDIO_API_KEYS", "").split(",")
+    return frozenset(key.strip() for key in (single, *multiple) if key.strip())
 
 
 def _web_password_file() -> Path:
@@ -264,7 +270,7 @@ class Settings:
     tmp_dir: str = os.getenv("AISTUDIO_TMP_DIR", tempfile.gettempdir())
     proxy_url: str | None = discover_proxy_url()
     web_password: str | None = _load_web_password()
-    api_keys: frozenset[str] = frozenset()
+    api_keys: frozenset[str] = field(default_factory=load_api_keys_from_env)
     timezone: str = resolve_timezone()
     data_dir: str = str(resolve_data_dir())
     accounts_dir: str = os.getenv("AISTUDIO_ACCOUNTS_DIR", "")

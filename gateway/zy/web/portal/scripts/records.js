@@ -364,7 +364,9 @@ function renderRecLottery() {
   el.innerHTML = recGroupByDay(items, it => it.updated_at).map(g =>
     `<div class="rec-day"><div class="rec-day-head"><span>${escHtml(recDayLabel(g.key))}</span><span class="cnt">${g.items.length} 条</span></div><div class="rec-group">${g.items.map(it => {
       const st = REC_LOT_STATUS[it.status] || [escHtml(it.status || '未知'), 'b-dim'];
-      const win = recNum(it.window_idx) > 0 ? `<span class="badge b-primary tnum">第 ${recNum(it.window_idx)} 锅</span>` : '<span class="badge b-primary">管理员直发</span>';
+      const winIdx = recNum(it.window_idx);
+      const win = winIdx > 0 ? `<span class="badge b-primary tnum">第 ${winIdx} 锅</span>`
+        : (winIdx < 0 ? '<span class="badge b-primary">系统退票补偿</span>' : '<span class="badge b-primary">管理员直发</span>');
       const aud = it.audit_status ? (AUDIT_STATUS_MAP[it.audit_status] || [escHtml(it.audit_status), 'b-dim']) : null;
       const audBadge = aud ? `<span class="badge ${aud[1]}" style="margin-left:4px;">${aud[0]}</span>` : '';
       const reclaimed = it.grant_status === 'expired_reclaimed' || it.status === 'expired_reclaimed';

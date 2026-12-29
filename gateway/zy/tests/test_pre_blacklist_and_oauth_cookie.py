@@ -342,6 +342,14 @@ def browser(store, monkeypatch):
     portal.register_routes(router, deps)
     admin_core.register_routes(router, deps)
     app = FastAPI()
+    try:
+        from gateway import gateway as _gw
+        from gateway._gw import edge_check as _edge_check
+    except ModuleNotFoundError:
+        import gateway as _gw
+        from _gw import edge_check as _edge_check
+    _ = _gw
+    app.add_middleware(_edge_check.PublicDomainGuard)
     admin_auth.AdminAuth(SimpleNamespace(
         app=app, _admin_secret=lambda: b"test-admin-secret", _host_of=lambda req: req.url.hostname,
         _is_https_request=deps.is_https_request,
@@ -408,12 +416,15 @@ def cookie_deleted(response, name=SESSION):
 
 def test_login_prefetch_rate_limit_config_and_logout(browser, store):
     client, _ = browser
+    root = client.get("/")
+    assert root.status_code == 302 and root.headers["cache-control"] == "no-store"
     resp = client.get(LOGIN, headers={"sec-purpose": "prefetch;prerender"})
     assert resp.status_code == 204 and not resp.headers.get("set-cookie")
     auth.LOGIN_IP_LIMITER.check_and_hit.assert_not_called()
     auth.LOGIN_IP_LIMITER.check_and_hit.return_value = (False, 0, 5)
     resp = client.get(LOGIN)
     assert "reason=rate_limited" in resp.headers["location"] and not cookie_deleted(resp)
+    assert resp.headers["cache-control"] == "no-store"
     auth.LOGIN_IP_LIMITER.check_and_hit.return_value = (True, 1, 0)
     settings(store, discord_client_id="")
     resp = client.get(LOGIN)
@@ -422,7 +433,7 @@ def test_login_prefetch_rate_limit_config_and_logout(browser, store):
     path = "/auth/discord/logout"
     for name in (SESSION, "zy_portal_admin_lease"):
         client.cookies.set(name, "existing", domain="localhost.local")
-    for method, origin, status in (("GET", "http://localhost", 405), ("POST", "https://other.test", 403)):
+    for method, origin, status in (("GET", "http://localhost", 404), ("POST", "https://other.test", 403)):
         response = client.request(method, path, headers={"origin": origin})
         assert response.status_code == status
         assert not response.headers.get_list("set-cookie")
@@ -448,6 +459,7 @@ def login(client):
 
 def login_binding(resp):
     assert resp.status_code == 302 and cookie_deleted(resp)
+    assert resp.headers["cache-control"] == "no-store"
     state = parse_qs(urlsplit(resp.headers["location"]).query)["state"][0]
     return state, "zy_oauth_" + hashlib.sha256(state.encode()).hexdigest()[:16]
 
@@ -498,6 +510,7 @@ def test_newer_signed_session_supersedes_callback_without_second_oauth_login(bro
     exchange.assert_not_awaited()
     replay = client.get(CALLBACK, params={"state": state, **params})
     assert "invalid_oauth_state" in replay.headers["location"] and not replay.headers.get("set-cookie")
+    assert replay.headers["cache-control"] == "no-store"
 
 
 def test_second_login_supersedes_first_even_before_session_is_issued(browser, monkeypatch):
@@ -739,7 +752,11 @@ def test_existing_rule_does_not_lock_out_new_admin(browser, store, monkeypatch):
     assert response.status_code == 302 and response.headers["location"] == "/portal#lottery"
     assert not response.headers.get_list("set-cookie")
     monkeypatch.setattr(store, "has_complete_upstream_caps", lambda: True)
-    assert client.get("/api/portal/me").json()["user"]["is_admin"]
+    monkeypatch.setattr(admin_auth.AdminAuth, "domains",
+                        lambda self, request: ("localhost", "", "http://localhost", ""))
+    me = client.get("/api/portal/me")
+    assert me.json()["user"]["is_admin"]
+    assert me.json()["admin_terminal"]["admin_login_url"] == ""
     assert store.list_pre_blacklist()[0]["hit_count"] == 0
 
 

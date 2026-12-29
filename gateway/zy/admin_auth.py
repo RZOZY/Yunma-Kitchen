@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import json
 import logging
@@ -53,6 +54,11 @@ def lease_fields(data):
                 write_epoch=data["write_epoch"])
 
 
+def _last_2fa_protected():
+    return JSONResponse({"success": False, "code": Last2FAProtected.code, "message": Last2FAProtected.message},
+                        status_code=409, headers=NO_STORE)
+
+
 async def rpc(store, op, **payload):
     try:
         result = await store.peer.admin_auth_rpc(op, payload)
@@ -64,11 +70,10 @@ async def rpc(store, op, **payload):
         return result
     code = result.get("code")
     if code == Last2FAProtected.code:
-        raise AuthDenied(JSONResponse({"success": False, "code": code, "message": Last2FAProtected.message},
-                                      status_code=409, headers=NO_STORE))
+        raise AuthDenied(_last_2fa_protected())
     if code == "admin_locked" and op in ("verify_lease", "touch_lease", "verify_portal_admin", "create_portal_lease"):
         return None
-    if code == "admin_auth_rejected" and op in ("admin_change", "consume_nonce", "create_lease"):
+    if code == "admin_auth_rejected" and op in ("admin_change", "consume_nonce", "create_lease", "redeem_ssh_sso"):
         raise ValueError("operation rejected")
     raise AuthDenied(unavailable())
 
@@ -81,8 +86,11 @@ async def auth_state(store, request=None):
     return (await rpc(store, "get_state"))["state"]
 
 
-async def change(store, ver, updates=None, *, refresh_request=None, **fields):
+async def change(store, ver, updates=None, *, request=None, refresh_request=None, **fields):
+    request = request or refresh_request
     public = refresh_request is not None and getattr(refresh_request.state, "public_state4_ok", False)
+    if request is not None:
+        fields["usable_rp_ids"] = request.app.state.admin_auth.usable_rp_ids(request)
     if public:
         fields["portal_refresh"] = refresh_request.state.portal_refresh
     result = await rpc(store, "admin_change", ver=ver, updates=updates or {}, **fields)
@@ -121,15 +129,23 @@ async def check_session(request, data):
         lease = result["lease"]
         snapshot = result["snapshot"]
         state = {r["key"]: r["value"] for r in snapshot["system_settings"]}
-        state["has_passkey"] = "1" if snapshot["admin_passkeys"] else "0"
+        keys = snapshot["admin_passkeys"]
+        state["has_passkey"] = "1" if keys else "0"
     else:
         lease, state = local
+        keys = store.list_admin_passkeys()
+    app = request.scope.get("app")
+    auth_ctrl = getattr(getattr(app, "state", None), "admin_auth", None) if app is not None else None
+    # Host scope limits which challenges can be offered, never whether MFA is required.
+    configured = bool(methods(state))
+    available = auth_ctrl.request_methods(request, state, keys) if auth_ctrl is not None else methods(state)
     if (lease and lease["lease_id"] == fields["lease_id"] and lease["admin_ver"] == fields["admin_ver"]
             and 0 <= fields["write_epoch"] <= lease["write_epoch"]
             and lease["browser_bind_hash"] == request.state.browser_bind_hash
-            and int(state["admin_sessions_ver"]) == data["ver"] and (data["mfa"] == 1 or not methods(state))):
+            and int(state["admin_sessions_ver"]) == data["ver"] and (data["mfa"] == 1 or not configured)):
         request.state.admin_lease = lease
-        request.state.admin_methods = methods(state)
+        request.state.admin_methods = available
+        request.state.admin_2fa_configured = configured
         request.state.discord_bound = bool(state.get("admin_discord_id", "").strip())
 
 
@@ -151,6 +167,16 @@ async def active_lease(request, data, *, touch=False):
 async def revoke(request, lease_id="", reason="manual_lock", *, portal_tok_hash=""):
     await rpc(db.get_store(), "revoke_lease", lease_id=lease_id,
               browser_bind_hash=request.state.browser_bind_hash, reason=reason, portal_tok_hash=portal_tok_hash)
+
+
+async def redeem_ssh_sso(request, ticket, saved_exp):
+    nonce = "ssh_sso:" + hashlib.sha256(ticket.encode()).hexdigest()
+    result = await rpc(db.get_store(), "redeem_ssh_sso", nonce=nonce, saved_exp=saved_exp,
+                       browser_bind_hash=request.state.browser_bind_hash)
+    lease = result.get("lease")
+    if not isinstance(lease, dict) or lease.get("source") != "ssh_sso":
+        raise AuthDenied(unavailable())
+    return lease
 
 
 async def redeem_bridge(request, ticket, direction):
@@ -219,7 +245,7 @@ class LeaseMiddleware:
         if valid or not entry or scope["type"] != "http":
             return await self.app(scope, receive, send)
         parent, admin, _, _ = self.auth.domains(request)
-        shared = parent and parent not in LOOPBACK and admin.endswith("." + parent)
+        shared = bool(parent and admin and parent not in LOOPBACK and admin.endswith("." + parent))
         domain = "." + parent if shared else None
         cookies = Response()
         cookies.set_cookie("zy_browser_id", browser, max_age=2592000, path="/", httponly=True,
@@ -296,7 +322,8 @@ class AdminAuth:
         request.state.admin_lease = result["lease"]
         request.state.admin_session = data
         request.state.admin_state = state
-        request.state.admin_methods = methods(state)
+        request.state.admin_methods = self.request_methods(request, state)
+        request.state.admin_2fa_configured = bool(methods(state))
         request.state.discord_bound = bool(state.get("admin_discord_id", "").strip())
         request.state.browser_bind_hash = fields["browser_bind_hash"]
         request.state.portal_refresh = fields
@@ -316,7 +343,7 @@ class AdminAuth:
 
     def domains(self, request):
         """Return parent RP, admin host and the two exact origins for this deployment."""
-        host = self.gw._host_of(request)
+        host = self.gw._host_of(request).rstrip(".").lower()
         origin = self.origin(request)
         if host in LOOPBACK:
             try:
@@ -327,29 +354,34 @@ class AdminAuth:
             except ValueError:
                 return "", "", "", ""
             return host, host, origin, origin
-        parent, admin = "yunmaomao.org", "admin.yunmaomao.org"
-        public = "https://" + parent
-        if host not in (parent, admin):
-            admin = (self.gw.GATEWAY_ADMIN_HOST or "").lower()
-            ec = getattr(self.gw, "edge_check", None)
-            public = ec.public_base_url() if ec else db.get_store().get_setting("public_base_url", "").strip().rstrip("/").lower()
-            if not public:
-                if (not re.fullmatch(r"[a-z0-9-]+(?:[.][a-z0-9-]+)+", admin)
-                        or admin in LOOPBACK or admin == "yunmaomao.org"
-                        or origin != "https://" + admin):
-                    return "", "", "", ""
-                return admin, admin, "", origin
-            try:
-                parsed = urlsplit(public)
-                parent = parsed.hostname or ""
-                if (not re.fullmatch(r"[a-z0-9-]+(?:[.][a-z0-9-]+)+", parent)
-                        or not re.fullmatch(r"[a-z0-9-]+(?:[.][a-z0-9-]+)+", admin)
-                        or admin in LOOPBACK or admin == parent
-                        or public != "https://" + parsed.netloc or parsed.username is not None
-                        or parsed.port == 0 or parent in LOOPBACK or parent == "yunmaomao.org"):
-                    return "", "", "", ""
-            except ValueError:
+        ec = getattr(self.gw, "edge_check", None)
+        public = ec.public_base_url() if ec else db.get_store().get_setting("public_base_url", "").strip().rstrip("/").lower()
+        try:
+            pub_host = (urlsplit(public).hostname or "").rstrip(".").lower()
+        except ValueError:
+            pub_host = ""
+        if (not public or pub_host in LOOPBACK) and host in getattr(ec, "PUBLIC_HOSTS", ("yunmaomao.org", "www.yunmaomao.org")):
+            public = "https://yunmaomao.org"
+        admin = (self.gw.GATEWAY_ADMIN_HOST or "").strip().rstrip(".").lower()
+        if admin and (not re.fullmatch(r"[a-z0-9-]+(?:[.][a-z0-9-]+)+", admin) or admin in LOOPBACK):
+            return "", "", "", ""
+        if not public and admin and origin == "https://" + admin:
+            return admin, admin, "", origin
+        try:
+            parsed = urlsplit(public)
+            parent = (parsed.hostname or "").rstrip(".").lower()
+            if (not re.fullmatch(r"[a-z0-9-]+(?:[.][a-z0-9-]+)+", parent)
+                    or public != "https://" + parsed.netloc.lower() or parsed.username is not None
+                    or parsed.port == 0 or parent in LOOPBACK):
                 return "", "", "", ""
+        except (AttributeError, ValueError):
+            return "", "", "", ""
+        if admin == "":
+            if origin == public:
+                return parent, "", public, ""
+            return "", "", "", ""
+        if admin == parent:
+            return "", "", "", ""
         admin_origin = "https://" + admin
         if origin not in (public, admin_origin):
             return "", "", "", ""
@@ -358,8 +390,26 @@ class AdminAuth:
     def key_groups(self, request, keys):
         parent, admin, _, _ = self.domains(request)
         parent_keys = [k for k in keys if parent and k["rp_id"] == parent]
-        legacy = [k for k in keys if admin and (not k["rp_id"] or k["rp_id"] == admin != parent)]
+        legacy = [k for k in keys if parent and k["rp_id"] != parent
+                  and (not admin or not k["rp_id"] or k["rp_id"] == admin)]
         return parent_keys, legacy
+
+    def usable_rp_ids(self, request):
+        parent, admin, public, admin_origin = self.domains(request)
+        origin = self.origin(request)
+        if parent in LOOPBACK:
+            return [self.gw._host_of(request).rstrip(".").lower()]
+        if origin == public or not admin:
+            return [parent] if parent else []
+        if origin == admin_origin != public:
+            return [parent, admin, ""]
+        return []
+
+    def request_methods(self, request, state, keys=None):
+        keys = db.get_store().list_admin_passkeys() if keys is None else keys
+        usable = set(self.usable_rp_ids(request))
+        scoped = dict(state, has_passkey="1" if any(k.get("rp_id", "") in usable for k in keys) else "0")
+        return methods(scoped)
 
     def metadata(self, request, state, keys):
         parent_keys, legacy = self.key_groups(request, keys)
@@ -391,7 +441,9 @@ class AdminAuth:
         return await self.gw.gateway_logout(request)
 
     async def bridge_redeem(self, request: Request, ticket: str = ""):
-        if not self.gw._is_admin_entry(request, check_cookie=False) or self.origin(request) != self.domains(request)[3]:
+        parent, _, _, admin_origin = self.domains(request)
+        if (not parent or not admin_origin or not self.gw._is_admin_entry(request, check_cookie=False)
+                or self.origin(request) != admin_origin):
             return missing()
         if is_oauth_prefetch(request.headers):
             return Response(status_code=204, headers=BRIDGE_HEADERS)
@@ -412,7 +464,14 @@ class AdminAuth:
 
     async def first_factor(self, request, state, via, trust, *, legacy_portal=False):
         ver = int(state["admin_sessions_ver"])
-        available = methods(state)
+        configured = bool(methods(state))
+        available = self.request_methods(request, state)
+        if configured and not available:
+            if via == "discord":
+                return self.oauth_error(request, "当前访问域名无可用的二步验证凭据")
+            return JSONResponse({"success": False, "code": "no_usable_2fa_for_host",
+                                 "message": "当前访问域名无可用的二步验证凭据，请通过主域或本机 SSH 回环票据进入"},
+                                status_code=409, headers=NO_STORE)
         if via == "discord":
             resp = RedirectResponse("/login?pre_2fa=1" if available else "/admin", 302, headers=NO_STORE)
         elif available:
@@ -454,7 +513,8 @@ class AdminAuth:
         available = getattr(request.state, "admin_methods", None)
         if available is None:
             return session_denied(request)
-        if available and not stepup_until(request, self.gw._admin_secret()):
+        configured = getattr(request.state, "admin_2fa_configured", bool(available))
+        if configured and not stepup_until(request, self.gw._admin_secret()):
             return JSONResponse({"error": "stepup_required", "message": "高危操作需要二次验证（Passkey 或 6 位动态码）",
                                  "methods": available}, status_code=428, headers=NO_STORE)
         return None
@@ -470,11 +530,13 @@ class AdminAuth:
         if not self.public_entry(request):
             return missing()
         state = await auth_state(db.get_store())
-        available = methods(state)
+        configured = bool(methods(state))
+        keys = db.get_store().list_admin_passkeys()
+        available = self.request_methods(request, state, keys)
         resp = JSONResponse(dict(has_passkey="passkey" in available, has_totp="totp" in available,
-                                 has_discord_admin=bool(state["admin_discord_id"]), two_fa_enabled=bool(available),
+                                 has_discord_admin=bool(state["admin_discord_id"]), two_fa_enabled=configured,
                                  discord_login_url="/auth/discord/admin-login",
-                                 **self.metadata(request, state, db.get_store().list_admin_passkeys())), headers=NO_STORE)
+                                 **self.metadata(request, state, keys)), headers=NO_STORE)
         ctx = (request.cookies.get("zy_admin_oauth_ctx") or "").strip()
         if not (16 <= len(ctx) <= 128 and ctx.isascii()):
             cookie(resp, "zy_admin_oauth_ctx", secrets.token_urlsafe(24), 86400 * 30, self.gw._is_https_request(request))
@@ -486,23 +548,29 @@ class AdminAuth:
         store = db.get_store()
         state = await auth_state(store, request)
         keys = store.list_admin_passkeys()
+        configured = bool(methods(state))
+        available = self.request_methods(request, state, keys)
         from .identity import member_token
         admin_ref = f"@{state['admin_discord_username']}" if state["admin_discord_username"] else (member_token(state["admin_discord_id"]) if state["admin_discord_id"] else "")
         return JSONResponse(dict(
             admin_host=self.domains(request)[1] or self.gw.GATEWAY_ADMIN_HOST or self.gw._host_of(request),
             has_custom_password=bool(state["admin_password_hash"]), **self.portal_location(request),
             admin_discord_id=admin_ref,
-            admin_discord_username=state["admin_discord_username"], totp_enabled="totp" in methods(state),
-            passkeys=keys, two_fa_active=bool(methods(state)), **self.metadata(request, state, keys),
+            admin_discord_username=state["admin_discord_username"], totp_enabled="totp" in available,
+            passkeys=keys, two_fa_active=configured, **self.metadata(request, state, keys),
             stepup_valid_until=stepup_until(request, self.gw._admin_secret()),
             trusted_sessions_ver=int(state["admin_sessions_ver"])), headers=NO_STORE)
 
     async def delete_key(self, request: Request, cred_id: str):
         if deny := self.gw._require_admin_api(request) or self.require_stepup(request):
             return deny
+        # SSH recovery can elevate a session with only out-of-scope credentials.
+        # Require enrollment before deleting those keys, too.
+        if request.state.admin_2fa_configured and not request.state.admin_methods:
+            return _last_2fa_protected()
         store = db.get_store()
         try:
-            ver = await change(store, request.state.admin_lease["admin_ver"], remove_key=cred_id, bump=True,
+            ver = await change(store, request.state.admin_lease["admin_ver"], remove_key=cred_id, bump=True, request=request,
                                refresh_request=request)
         except ValueError:
             return failure("Passkey 不存在", 404)
@@ -541,7 +609,8 @@ class AdminAuth:
         if not public and request.state.admin_lease["admin_ver"] != ver:
             return locked()
         if route.startswith("passkey/register/") and not stepup_until(request, gw._admin_secret()):
-            return JSONResponse({"error": "stepup_required", "methods": methods(state)}, status_code=428, headers=NO_STORE)
+            return JSONResponse({"error": "stepup_required", "methods": self.request_methods(request, state)},
+                                status_code=428, headers=NO_STORE)
         if not public and not route.startswith("stepup/") and route != "revoke-sessions":
             if deny := self.require_stepup(request):
                 return deny
@@ -563,6 +632,7 @@ class AdminAuth:
         return resp
 
     async def manage(self, request, route, body, store, state, ver):
+        configured = bool(methods(state))
         elevated = bool(stepup_until(request, self.gw._admin_secret()))
         if route == "password":
             password = body.get("new_password")
@@ -574,8 +644,8 @@ class AdminAuth:
             ):
                 raise ValueError("incorrect password")
             digest = await asyncio.to_thread(hash_password, password)
-            ver = await change(store, ver, {"admin_password_hash": digest}, bump=True, refresh_request=request)
-            return await self.refresh(request, success(), ver, mfa=bool(methods(state)))
+            ver = await change(store, ver, {"admin_password_hash": digest}, bump=True, request=request, refresh_request=request)
+            return await self.refresh(request, success(), ver, mfa=configured)
         if route == "discord":
             from .identity import resolve
             try:
@@ -593,27 +663,30 @@ class AdminAuth:
                 if u:
                     name = u.get("username") or ""
             ver = await change(store, ver, {"admin_discord_id": did, "admin_discord_username": name},
-                               refresh_request=request)
-            return await self.refresh(request, success(), ver, mfa=bool(methods(state)))
+                               request=request, refresh_request=request)
+            return await self.refresh(request, success(), ver, mfa=configured)
         if route == "totp/setup":
             setup = totp_setup()
             enc = token_crypto.encrypt_secret(setup["secret"], aad=TOTP_AAD)
-            await change(store, ver, {"admin_totp_pending_enc": enc})
+            await change(store, ver, {"admin_totp_pending_enc": enc}, request=request)
             return JSONResponse(setup, headers=NO_STORE)
         if route == "totp/disable":
             ver = await change(store, ver, {"admin_totp_secret_enc": "", "admin_totp_pending_enc": ""},
-                               bump=True, refresh_request=request)
-            return await self.refresh(request, success(), ver, mfa=bool(methods(state)))
+                               bump=True, request=request, refresh_request=request)
+            return await self.refresh(request, success(), ver, mfa=configured)
         if route == "revoke-sessions":
-            ver = await change(store, ver, bump=True, refresh_request=request)
+            ver = await change(store, ver, bump=True, request=request, refresh_request=request)
             # Revocation alone is never proof of another factor.
             return await self.refresh(request, success(trusted_sessions_ver=ver), ver,
-                                      mfa=bool(methods(state)), stepup=False)
+                                      mfa=configured, stepup=False)
         return missing()
 
     @staticmethod
     def valid_rp(origin, public, admin_origin, purpose, scope):
-        if origin == public and public != admin_origin:
+        if origin == public:
+            # Only verified loopback requests have two identical, nonempty origins.
+            if purpose == "wa_login":
+                return bool(public) and public == admin_origin and scope == "parent"
             return purpose in ("wa_portal", "wa_stepup", "wa_reg") and scope == "parent"
         if purpose == "wa_portal":
             return origin == public and scope == "parent"
@@ -685,11 +758,11 @@ class AdminAuth:
             ticket = self.challenge(request, body, ver, purpose, binding)
             if register:
                 key = registration(body["credential"], ticket)
-                ver = await change(store, ver, add_key=key, bump=True, ticket=ticket, refresh_request=request)
+                ver = await change(store, ver, add_key=key, bump=True, ticket=ticket, request=request, refresh_request=request)
                 result["passkey"] = next(k for k in store.list_admin_passkeys() if k["id"] == key["id"])
             else:
                 await change(store, ver, ticket=ticket, pre_ticket=pre if not stepup else None,
-                             assertion=assertion(store, body["credential"], ticket))
+                             assertion=assertion(store, body["credential"], ticket), request=request)
         else:
             enable = route == "totp/enable"
             if route == "2fa/totp" and not pre:
@@ -700,7 +773,7 @@ class AdminAuth:
             step = verify_totp(secret, body.get("code"))
             changes = {"admin_totp_secret_enc": encrypted, "admin_totp_pending_enc": ""} if enable else {}
             ver = await change(store, ver, changes, otp=(field, encrypted, step), bump=enable,
-                               refresh_request=request if enable else None,
+                               request=request, refresh_request=request if enable else None,
                                ticket=pre if route == "2fa/totp" else None)
         if stepup:
             exp = int(time.time()) + 600
@@ -800,7 +873,7 @@ class AdminAuth:
         if gw._client is None:
             return self.oauth_error(request, "网关尚未就绪")
         try:
-            await change(store, ticket["ver"], ticket=ticket)
+            await change(store, ticket["ver"], ticket=ticket, request=request)
             client = gw._client
             response = await client.post(get_discord_api_base() + "/oauth2/token", data={
                 "client_id": store.get_setting("discord_client_id"),
@@ -823,7 +896,7 @@ class AdminAuth:
                 raise ValueError()
             if binding:
                 ver = await change(store, ticket["ver"], {"admin_discord_id": did,
-                    "admin_discord_username": str(user.get("username") or "")[:128]}, refresh_request=request)
+                    "admin_discord_username": str(user.get("username") or "")[:128]}, request=request, refresh_request=request)
                 target = "/admin/zy" if public else "/admin"
                 resp = RedirectResponse(target + "?tab=admin-security&discord_bound=1", 302, headers=NO_STORE)
                 resp = await self.refresh(request, resp, ver, mfa=bool(methods(current)))

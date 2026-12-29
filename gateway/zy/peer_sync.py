@@ -29,10 +29,14 @@ from ._peer.crypto_files import (
     _signature, _write_file, safe_file, signed_headers,
 )
 from ._peer.merge_rules import (
-    _CLOCKS, _COUNTERS, _LOCAL_SETTINGS, _PURGE_CLOCKS, _TABLES, _accept_layout_version,
+    RETENTION_SEC, _CLOCKS, _COUNTERS, _LOCAL_SETTINGS, _PURGE_CLOCKS, _TABLES, _accept_layout_version,
     _grant_status_rank, _key, _layout_rank, _materialize, _seed, _subject_rank,
     _valid_layout_row, _where,
 )
+
+_TRANSIENT_TOMBSTONES = ("lottery_app", "observed_ua")
+_TICK_RETRY_LIMIT = 32
+_TICK_RETRY_SECONDS = 3.0
 
 
 class PeerSync(LeaseRPC):
@@ -43,12 +47,18 @@ class PeerSync(LeaseRPC):
         self._seen = {}
         self._lock = threading.Lock()
         self._pull_lock = asyncio.Lock()
+        self._retry_lock = asyncio.Lock()
+        self._retry_cursor = ""
         self._action_lock = asyncio.Lock()
         self._action_tasks: set[asyncio.Task] = set()
         self.last_mihomo_error = ""
         self._task = None
         self._last_fast = -math.inf
         self._since = 0.0
+        self._full_pull_ack = {}
+        self._confirmed_through = 0.0
+        self._peer_pending_lease_ids: frozenset[str] | None = None
+        self._next_prune = 0.0
         self.client = None
         self.on_files = None
         self.last_pull_ok_at = 0.0
@@ -275,6 +285,23 @@ class PeerSync(LeaseRPC):
         if self.enabled:
             _seed(conn, self.config.node_id)
 
+    def prune_terminal_tables(self, now=None):
+        from .db import pt_date_key
+
+        ts = time.time() if now is None else now
+        cutoff_ts = ts - RETENTION_SEC
+        with self.store._lock, closing(self.store._connect()) as conn, conn:
+            if self.is_fenced or not self.is_draw_primary():
+                return
+            conn.execute("BEGIN IMMEDIATE")
+            merge_rules._archive_shards(conn, pt_date_key(cutoff_ts), ts)
+            pending = self._peer_pending_lease_ids if self.enabled else frozenset()
+            if pending is not None and (not self.enabled or self._confirmed_through > cutoff_ts):
+                self.store._prune_terminal_leases_locked(conn, cutoff_ts, ts, pending)
+            horizon = min(cutoff_ts, self._confirmed_through) if self.enabled else cutoff_ts
+            conn.execute("DELETE FROM peer_tombstones WHERE entity_type IN (?,?) AND deleted_at<?",
+                         (*_TRANSIENT_TOMBSTONES, horizon))
+
     def bump(self, conn, kind, key, now, a=1, b=0):
         if not self.enabled:
             return
@@ -336,6 +363,8 @@ class PeerSync(LeaseRPC):
             return result or {"ok": False, "status": 401, "code": "admin_locked"}
         if op == "create_lease":
             return {"lease": self.store.create_admin_unlock_lease(**payload)}
+        if op == "redeem_ssh_sso":
+            return {"lease": self.store.redeem_ssh_sso(**payload)}
         if op in ("verify_lease", "touch_lease"):
             check = (self.store.verify_admin_unlock_lease if op == "verify_lease"
                      else self.store.touch_admin_unlock_lease)
@@ -358,6 +387,11 @@ class PeerSync(LeaseRPC):
             updates = payload.get("updates") or {}
             if not isinstance(updates, dict) or any(not key.startswith("admin_") for key in updates):
                 raise ValueError("invalid admin settings")
+            if "usable_rp_ids" in payload:
+                usable_rp_ids = payload["usable_rp_ids"]
+                if (not isinstance(usable_rp_ids, list)
+                        or any(type(rp_id) is not str for rp_id in usable_rp_ids)):
+                    raise ValueError("invalid usable RP IDs")
             result = self.store.admin_change(**payload)
             return result if isinstance(result, dict) else {"ver": result}
         return {"ok": False, "status": 400, "code": "invalid_auth_op"}
@@ -411,9 +445,12 @@ class PeerSync(LeaseRPC):
     def snapshot(self, since=0.0, *, metrics_since=None):
         from . import vps_monitor
         result = {"node_id": self.config.node_id, "node_boot_seq": self.node_boot_seq, "ts": time.time(),
+                  "full_pull_ack": self._full_pull_ack,
                   "telemetry": vps_monitor.local_telemetry(self.store)}
         with closing(self.store._connect()) as conn:
             conn.execute("BEGIN")
+            # Always send the complete queue, including on incremental pulls.
+            result["pending_lease_ids"] = sorted(self.pending_lease_ids(conn))
             result["vps_metrics_history"] = [dict(row) for row in conn.execute(
                 "SELECT * FROM vps_metrics_history WHERE updated_at>?", (since if metrics_since is None else metrics_since,))]
             for table in (*_TABLES, "peer_tombstones", "peer_usage_shards", "peer_grant_call_shards"):
@@ -435,42 +472,87 @@ class PeerSync(LeaseRPC):
 
     def merge(self, snapshot, *, fenced_epoch=None):
         source = snapshot.get("node_id")
-        accept_accounts = not self.is_draw_primary() and source == self.designated_primary()
+        from_primary = not self.is_draw_primary() and source == self.designated_primary()
         dirty = set()
-        with self.store._lock, closing(self.store._connect()) as conn, conn:
-            conn.execute("BEGIN IMMEDIATE")
-            if snapshot.get("vps_metrics_history"):
-                self.store.merge_vps_rows(conn, snapshot["vps_metrics_history"])
-            for t in snapshot.get("peer_tombstones", []):
-                if not accept_accounts and t["entity_type"] == "file" and _account_path(t["entity_key"]):
-                    continue
-                conn.execute("""INSERT INTO peer_tombstones VALUES(?,?,?,?)
-                    ON CONFLICT(entity_type,entity_key) DO UPDATE SET deleted_at=excluded.deleted_at,
-                    origin_node=excluded.origin_node WHERE deleted_at<excluded.deleted_at""",
-                    (t["entity_type"], t["entity_key"], t["deleted_at"], t["origin_node"]))
-            gone = {(t[0], t[1]): t[2] for t in conn.execute("SELECT * FROM peer_tombstones")}
-            invalidated = merge_rules._apply_tombstones(self.store, conn, gone)
-            layout_targets = merge_rules._merge_tables(
-                self, conn, snapshot, gone, invalidated, dirty, fenced_epoch=fenced_epoch,
-            )
-            self.store._prune_admin_unlock_leases_locked(conn, time.time())
-            merge_rules._prune_layout_and_applications(conn, layout_targets)
-            merge_rules._merge_shards(conn, snapshot, dirty)
-            for kind, natural in dirty:
-                _materialize(conn, kind, natural)
-            self._enforce_pre_blacklist_locked(conn, snapshot, invalidated)
-            if any(row["key"] == "public_base_url" for row in snapshot.get("system_settings", ())):
-                public = conn.execute("SELECT value FROM system_settings WHERE key='public_base_url'").fetchone()
-                conn.commit()
-                self.store.public_base_url = public[0] if public else ""
-        # Freeze in the store's own transaction, after the imported reservations are visible.
+        settled_leases = []
+        with self.store._lock:
+            with closing(self.store._connect()) as conn, conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if snapshot.get("vps_metrics_history"):
+                    self.store.merge_vps_rows(conn, snapshot["vps_metrics_history"])
+                confirmed_cutoff = min(time.time() - RETENTION_SEC, self._confirmed_through)
+                for t in snapshot.get("peer_tombstones", []):
+                    if t["entity_type"] in _TRANSIENT_TOMBSTONES and t["deleted_at"] < confirmed_cutoff:
+                        continue  # Don't reimport already confirmed deletions from a standby.
+                    if not from_primary and t["entity_type"] == "file" and _account_path(t["entity_key"]):
+                        continue
+                    conn.execute("""INSERT INTO peer_tombstones VALUES(?,?,?,?)
+                        ON CONFLICT(entity_type,entity_key) DO UPDATE SET deleted_at=excluded.deleted_at,
+                        origin_node=excluded.origin_node WHERE deleted_at<excluded.deleted_at""",
+                        (t["entity_type"], t["entity_key"], t["deleted_at"], t["origin_node"]))
+                gone = {(t[0], t[1]): t[2] for t in conn.execute("SELECT * FROM peer_tombstones")}
+                invalidated = merge_rules._apply_tombstones(self.store, conn, gone)
+                incoming_cutoff, incoming_cutoff_ts = merge_rules._incoming_archive(snapshot)
+                effective_cutoff = max(merge_rules._archive_cutoff(conn), incoming_cutoff)
+                layout_targets = merge_rules._merge_tables(
+                    self, conn, snapshot, gone, invalidated, dirty,
+                    fenced_epoch=fenced_epoch, effective_cutoff=effective_cutoff,
+                    from_primary=from_primary, settled_leases=settled_leases,
+                )
+                self.store._prune_admin_unlock_leases_locked(conn, time.time())
+                merge_rules._prune_layout_and_applications(conn, layout_targets)
+                merge_rules._merge_shards(conn, snapshot, dirty)
+                for kind, natural in dirty:
+                    _materialize(conn, kind, natural, cutoff_pt=effective_cutoff)
+                if incoming_cutoff and incoming_cutoff > merge_rules._archive_cutoff(conn):
+                    merge_rules._archive_shards(conn, incoming_cutoff, incoming_cutoff_ts)
+                elif effective_cutoff:
+                    # A delayed grant can become terminal after the watermark arrived.
+                    archived = []
+                    for kind, natural in dirty:
+                        if kind != "quota_grant" or natural >= effective_cutoff:
+                            continue
+                        if conn.execute("""SELECT 1 FROM quota_grants WHERE pt_date=? AND window_idx=?
+                                AND discord_id=? AND bucket_id=? AND status!='active' AND NOT EXISTS (
+                                    SELECT 1 FROM quota_grant_leases WHERE natural_key=? AND state='reserved')""",
+                                        (*natural.split("|"), natural)).fetchone():
+                            archived.append((natural,))
+                    merge_rules._discard_grant_shards(conn, archived)
+                self._enforce_pre_blacklist_locked(conn, snapshot, invalidated)
+                remote_pending = self._remote_pending(snapshot)
+                if remote_pending is not None:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO gateway_local VALUES('peer_pending_lease_ids',?)",
+                        (json.dumps(sorted(remote_pending)),),
+                    )
+                if any(row["key"] == "public_base_url" for row in snapshot.get("system_settings", ())):
+                    public = conn.execute("SELECT value FROM system_settings WHERE key='public_base_url'").fetchone()
+                    conn.commit()
+                    self.store.public_base_url = public[0] if public else ""
+            for lease_id, result in settled_leases:
+                self.store._forget_lease(lease_id, result)
+            if remote_pending is not None:
+                self._peer_pending_lease_ids = remote_pending
+        return {key: stamp for (kind, key), stamp in gone.items()
+                if kind == "file" and (from_primary or not _account_path(key))}
+
+    @staticmethod
+    def _remote_pending(snapshot):
+        # A legacy or malformed snapshot cannot attest that the remote queue is empty.
+        pending = snapshot.get("pending_lease_ids")
+        if isinstance(pending, list) and all(isinstance(lid, str) for lid in pending):
+            return frozenset(pending)
+        return None
+
+    def _recover_remote_boot(self, snapshot):
+        pending = self._remote_pending(snapshot)
+        source = snapshot.get("node_id")
         boot_seq = snapshot.get("node_boot_seq")
-        if (isinstance(source, str) and _NODE.fullmatch(source) and source != self.config.node_id
+        if (pending is not None
+                and isinstance(source, str) and _NODE.fullmatch(source) and source != self.config.node_id
                 and re.fullmatch(r"[0-9]{1,19}", str(boot_seq)) and 0 < int(boot_seq) < 2**63
                 and not self.is_fenced and self.is_draw_primary()):
-            self.store.freeze_prior_boot(source, int(boot_seq))
-        return {key: stamp for (kind, key), stamp in gone.items()
-                if kind == "file" and (accept_accounts or not _account_path(key))}
+            self.store.freeze_prior_boot(source, int(boot_seq), exclude_ids=pending | self.pending_lease_ids())
 
     async def sync_admin(self, *, notify=False):
         """Ask the other node to pull committed changes. Only the normal pull path returns data."""
@@ -648,6 +730,7 @@ class PeerSync(LeaseRPC):
         # A peer cannot change its own authority and install credentials in one snapshot.
         account_source = not self.is_draw_primary() and data["node_id"] == self.designated_primary()
         gone = await asyncio.to_thread(self.merge, data)
+        await asyncio.to_thread(self._recover_remote_boot, data)
         self._cache_telemetry(data["node_id"], data.get("telemetry"))
         remote = data.get("telemetry") or {}
         ready = (data["node_id"] == self.designated_primary() and remote.get("is_primary", True)
@@ -660,6 +743,14 @@ class PeerSync(LeaseRPC):
                 gone = {name: ts for name, ts in gone.items() if not _account_path(name)}
             await self._sync_files(client, entries, gone)
         self.last_peer_node_id = data["node_id"]
+        # Only acknowledge a completed full pull. An incremental response may
+        # omit an old deletion, and merely serving a snapshot proves no receipt.
+        if not since:
+            self._full_pull_ack = {data["node_id"]: float(data["ts"])}
+        ack = data.get("full_pull_ack", {}).get(self.config.node_id, 0.0)
+        with self.store._lock:
+            self._confirmed_through = min(self._full_pull_ack.get(data["node_id"], 0.0), ack)
+            self._peer_pending_lease_ids = self._remote_pending(data)
         self._since = max(0.0, float(data["ts"]) - 120)
         self.last_pull_ok_at = time.time()
         self.last_pull_error = ""
@@ -693,8 +784,16 @@ class PeerSync(LeaseRPC):
     async def tick(self, now=None):
         ts = time.time() if now is None else now
         await self.check_primary(now=ts)
+        with suppress(TimeoutError):
+            async with asyncio.timeout(_TICK_RETRY_SECONDS):
+                await self.retry_settlements(limit=_TICK_RETRY_LIMIT)
         refreshed = False
         if not self.is_fenced:
+            if self.is_draw_primary():
+                self.store.refund_orphaned_locked_leases(now=ts)
+                if ts >= self._next_prune:
+                    await asyncio.to_thread(self.prune_terminal_tables, ts)
+                    self._next_prune = ts + 3600
             with closing(self.store._connect()) as conn:
                 due = conn.execute("SELECT MIN(end_ts) FROM lottery_windows WHERE status='pending' AND end_ts<=?",
                                    (ts,)).fetchone()[0]
@@ -734,7 +833,7 @@ class PeerSync(LeaseRPC):
 
 def register_peer_routes(router: APIRouter, get_store):
     def missing():
-        return JSONResponse({"error": "not found"}, status_code=404, headers={"Cache-Control": "no-store"})
+        return JSONResponse({"error": "not found"}, status_code=404)
 
     async def serve(request: Request):
         from . import vps_monitor

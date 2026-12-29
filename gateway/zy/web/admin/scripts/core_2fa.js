@@ -78,23 +78,51 @@ function setStepUpMsg(text, cls) {
   const el = document.getElementById('stepUpMsg');
   if (el) { el.textContent = text || ''; el.className = 'su-msg' + (cls ? ' ' + cls : ''); }
 }
-function ensureStepUp(methods, force) {
-  if (ADM_LOCKED) return Promise.resolve(false);
-  if (!force && stepUpActive()) return Promise.resolve(true);
-  if (_stepUpPending) return _stepUpPending.promise;
-  const list = (Array.isArray(methods) && methods.length) ? methods : ['totp', 'passkey'];
+/* 是否存在独立于父域的管理子域；主域同源、单主域与本地回环均无法使用旧管理域密钥 */
+function hasDedicatedAdminHost(cfg) {
+  if (isAdmPublicSameOrigin()) return false;
+  const norm = v => String(v || '').trim().toLowerCase()
+    .replace(/^\[([^\]]*)\](?::\d+)?$/, '$1').replace(/^([^:]*):\d+$/, '$1').replace(/\.+$/, '');
+  const admin = norm(cfg && cfg.admin_host);
+  const parent = norm(cfg && cfg.parent_rp_id);
+  return Boolean(admin && parent) && admin !== parent
+    && ![admin, parent, norm(window.location.hostname)].some(isAdmLoopback);
+}
+function applyStepUpMethods(methods) {
+  const list = Array.isArray(methods) ? methods : ['totp', 'passkey'];
   const hasTotp = list.includes('totp');
   const hasPk = list.includes('passkey') && Boolean(window.PublicKeyCredential);
   document.getElementById('stepUpTotpBox').classList.toggle('hidden', !hasTotp);
   document.getElementById('stepUpPkBtn').classList.toggle('hidden', !hasPk);
-  /* 仅当同时存在父域与旧管理域密钥时展示旧管理域回退入口；主域无法使用旧管理域密钥，始终隐藏 */
-  const showLegacy = !isAdmPublicSameOrigin() && Boolean(hasPk && ADMIN_AUTH && ADMIN_AUTH.has_parent_passkey && ADMIN_AUTH.has_legacy_passkey);
+  /* 仅当存在独立管理域，且同时持有父域与旧管理域密钥时，才展示旧管理域回退入口 */
+  const showLegacy = hasDedicatedAdminHost(ADMIN_AUTH) && Boolean(hasPk && ADMIN_AUTH.has_parent_passkey && ADMIN_AUTH.has_legacy_passkey);
   document.getElementById('stepUpLegacyPkBtn').classList.toggle('hidden', !showLegacy);
   document.getElementById('stepUpOr').classList.toggle('hidden', !(hasTotp && hasPk));
+  const noMethodMsg = Array.isArray(methods) && methods.length === 0
+    ? '当前访问域名无可用的二步验证凭据，请通过主域或本机 SSH 回环票据进入'
+    : '当前浏览器不支持可用的验证方式';
+  setStepUpMsg(hasTotp || hasPk ? '' : noMethodMsg, hasTotp || hasPk ? '' : 'err');
+  return { hasTotp, hasPk };
+}
+function ensureStepUp(methods, force) {
+  if (ADM_LOCKED) return Promise.resolve(false);
+  if (!force && stepUpActive()) return Promise.resolve(true);
+  if (_stepUpPending) {
+    if (Array.isArray(methods)) {
+      _stepUpPending.token = {};
+      _stepUpTotpOwner = null;
+      _stepUpPkOwner = null;
+      ['stepUpPkBtn', 'stepUpLegacyPkBtn'].forEach(id => { const b = document.getElementById(id); if (b) b.removeAttribute('aria-busy'); });
+      document.getElementById('stepUpTotpBtn').disabled = false;
+      setStepUpPkDisabled(false);
+      applyStepUpMethods(methods);
+    }
+    return _stepUpPending.promise;
+  }
+  const { hasTotp } = applyStepUpMethods(methods);
   document.getElementById('stepUpCode').value = '';
   document.getElementById('stepUpTotpBtn').disabled = false;
   setStepUpPkDisabled(false);
-  setStepUpMsg(hasTotp || hasPk ? '' : '当前浏览器不支持可用的验证方式', hasTotp || hasPk ? '' : 'err');
   let resolveFn;
   const promise = new Promise(res => { resolveFn = res; });
   const pending = { token: {}, promise, resolve: resolveFn };
@@ -118,25 +146,27 @@ let _stepUpPkOwner = null;
 async function submitStepUpTotp() {
   const pending = _stepUpPending;
   if (!pending) return;
+  const token = pending.token;
+  const stale = () => _stepUpPending !== pending || pending.token !== token;
   const code = String(document.getElementById('stepUpCode').value || '').replace(/[^0-9]/g, '');
   if (code.length !== 6) { setStepUpMsg('请输入 6 位验证码', 'err'); return; }
-  if (_stepUpTotpOwner === pending) return;
-  _stepUpTotpOwner = pending;
+  if (_stepUpTotpOwner === token) return;
+  _stepUpTotpOwner = token;
   const btn = document.getElementById('stepUpTotpBtn');
   btn.disabled = true;
   setStepUpMsg('验证中...');
   try {
     const j = await zyRawPost('/__zy/admin/auth/stepup/totp', { code });
-    if (_stepUpPending !== pending) return;
+    if (stale()) return;
     setStepUpMsg('验证通过', 'ok');
     finishStepUp(true, j.stepup_valid_until || j.valid_until, pending);
   } catch (e) {
-    if (_stepUpPending !== pending) return;
+    if (stale()) return;
     setStepUpMsg(e.message || '验证码错误或已过期', 'err');
     document.getElementById('stepUpCode').value = '';
   } finally {
-    if (_stepUpTotpOwner === pending) _stepUpTotpOwner = null;
-    if (_stepUpPending === pending) btn.disabled = false;
+    if (_stepUpTotpOwner === token) _stepUpTotpOwner = null;
+    if (!stale()) btn.disabled = false;
   }
 }
 /* 两个 Passkey 入口共用同一次验证流程，须同时禁用与恢复 */
@@ -146,38 +176,42 @@ function setStepUpPkDisabled(off) {
 async function stepUpPasskey(rpScope, btnEl) {
   const pending = _stepUpPending;
   if (!pending) return;
+  const token = pending.token;
+  const stale = () => _stepUpPending !== pending || pending.token !== token;
   if (!window.PublicKeyCredential || !navigator.credentials) { setStepUpMsg('当前浏览器不支持 Passkey', 'err'); return; }
-  if (_stepUpPkOwner === pending) return;
-  _stepUpPkOwner = pending;
+  if (_stepUpPkOwner === token) return;
+  _stepUpPkOwner = token;
   setStepUpPkDisabled(true);
   if (btnEl) btnEl.setAttribute('aria-busy', 'true');
   setStepUpMsg('请在设备上完成指纹或硬件密钥验证...');
   try {
-    const optBody = rpScope === 'admin_host' && !isAdmPublicSameOrigin() ? { rp_scope: 'admin_host' } : {};
+    const optBody = rpScope === 'admin_host' && hasDedicatedAdminHost(ADMIN_AUTH) ? { rp_scope: 'admin_host' } : {};
     const res = await zyRawPost('/__zy/admin/auth/stepup/passkey/options', optBody);
-    if (_stepUpPending !== pending) return;
-    if (res.has_legacy_fallback === true && !isAdmPublicSameOrigin()) document.getElementById('stepUpLegacyPkBtn').classList.remove('hidden');
+    if (stale()) return;
+    if (res.has_legacy_fallback === true && hasDedicatedAdminHost(ADMIN_AUTH) && !document.getElementById('stepUpPkBtn').classList.contains('hidden')) {
+      document.getElementById('stepUpLegacyPkBtn').classList.remove('hidden');
+    }
     const o = zyPkOptions(res);
     const publicKey = Object.assign({}, o, { challenge: zyB64uToBuf(o.challenge) });
     if (Array.isArray(o.allowCredentials)) publicKey.allowCredentials = o.allowCredentials.map(c => Object.assign({}, c, { id: zyB64uToBuf(c.id) }));
     const cred = await navigator.credentials.get({ publicKey });
-    if (_stepUpPending !== pending) return;
+    if (stale()) return;
     if (!cred) throw new Error('未获取到 Passkey 凭据');
     const payload = { credential: zyAssertionJson(cred) };
     if (res.challenge_ticket) payload.challenge_ticket = res.challenge_ticket;
     const j = await zyRawPost('/__zy/admin/auth/stepup/passkey/verify', payload);
-    if (_stepUpPending !== pending) return;
+    if (stale()) return;
     setStepUpMsg('验证通过', 'ok');
     finishStepUp(true, j.stepup_valid_until || j.valid_until, pending);
   } catch (e) {
-    if (_stepUpPending !== pending) return;
+    if (stale()) return;
     setStepUpMsg(e && e.name === 'NotAllowedError' ? '已取消 Passkey 验证或操作超时' : (e.message || 'Passkey 验证失败'), 'err');
   } finally {
-    if (_stepUpPkOwner === pending) {
+    if (_stepUpPkOwner === token) {
       _stepUpPkOwner = null;
       if (btnEl) btnEl.removeAttribute('aria-busy');
     }
-    if (_stepUpPending === pending) setStepUpPkDisabled(false);
+    if (!stale()) setStepUpPkDisabled(false);
   }
 }
 document.addEventListener('input', e => {
@@ -335,7 +369,7 @@ async function startAdminDiscordBind() {
     if (cfg.two_fa_active && !stepUpActive()) {
       const methods = [];
       if (cfg.totp_enabled) methods.push('totp');
-      if (Array.isArray(cfg.passkeys) && cfg.passkeys.length) methods.push('passkey');
+      if (Boolean(cfg.has_parent_passkey || (hasDedicatedAdminHost(cfg) && cfg.has_legacy_passkey))) methods.push('passkey');
       const ok = await ensureStepUp(methods);
       if (!ok) return;
     }

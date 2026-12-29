@@ -1,11 +1,19 @@
 from __future__ import annotations
 
+import asyncio
+import logging
+import math
+import threading
+import time
+from concurrent.futures import Future
 from typing import Any
 
 from fastapi import Request
 from fastapi.responses import Response
 
 from .facade import gw
+
+logger = logging.getLogger(__name__)
 
 __all__ = (
     '_lottery_background_loop', '_peer_files_changed', '_startup', '_shutdown',
@@ -27,34 +35,46 @@ async def _lottery_background_loop() -> None:
     while True:
         minute = int(gw().time.time() // 60)
         if tick_n == 0 or minute != sampled_minute:
-            store = gw().zy_db.get_store()
             if tick_n:
-                with gw().contextlib.suppress(Exception):
+                try:
+                    store = gw().zy_db.get_store()
                     await gw().asyncio.to_thread(gw().vps_monitor.local_telemetry, store, sample=True, force=True)
                     sampled_minute = minute
+                except Exception:
+                    logger.exception("Local telemetry failed")
             if gw()._client is not None:
-                with gw().contextlib.suppress(Exception):
+                try:
+                    store = gw().zy_db.get_store()
                     store.peer.local_services = await gw().vps_monitor.check_services_health(
                         gw()._client, upstream_url=gw().UPSTREAM, mihomo_api_url=mihomo_mgr.mihomo_controller_url())
+                except Exception:
+                    logger.exception("Service health check failed")
+        if tick_n % 6 == 0:
+            try:
+                await gw().zy_db.get_store().refresh_upstream_matrix(sync_caps=True)
+            except Exception:
+                logger.exception("Upstream matrix refresh failed")
         try:
-            store = gw().zy_db.get_store()
-            if tick_n % 6 == 0:
-                await store.refresh_upstream_matrix(sync_caps=True)
-            await store.peer.tick()
+            await gw().zy_db.get_store().peer.tick()
         except Exception:
-            pass
+            logger.exception("Peer tick failed")
         await gw().asyncio.sleep(5.0)
         tick_n += 1
         if tick_n % 6 == 0 and gw()._client is not None:
             try:
                 await mihomo_mgr.maybe_run_sticky_failover(gw()._client, gw().zy_db.get_store())
             except Exception:
-                pass
+                logger.exception("Sticky failover failed")
         if tick_n % 12 == 0 and gw()._client is not None:
             try:
                 await mihomo_mgr.maybe_auto_refresh_due_profiles(gw()._client)
             except Exception:
-                pass
+                logger.exception("Profile refresh failed")
+
+
+def _background_done(task: asyncio.Task) -> None:
+    if not task.cancelled() and (error := task.exception()) is not None:
+        logger.error("Gateway task %s exited unexpectedly", task.get_name(), exc_info=error)
 
 
 async def _peer_files_changed(changed: set[str]) -> None:
@@ -73,8 +93,11 @@ async def _peer_files_changed(changed: set[str]) -> None:
 
 
 async def _startup() -> None:
+    gw()._shutting_down = False
+    gw()._inflight_ops.clear()
     store = gw().zy_db.get_store()
     store.peer.start_boot()
+    store.refund_orphaned_locked_leases()
     gw()._client = gw().httpx.AsyncClient(
         timeout=gw().httpx.Timeout(connect=15.0, read=None, write=120.0, pool=15.0),
         limits=gw().httpx.Limits(max_connections=300, max_keepalive_connections=80),
@@ -89,11 +112,15 @@ async def _startup() -> None:
     tloaded = gw().token_store.load()
     print("[gateway] tokens loaded: %d keys" % tloaded, flush=True)
     gw().app.state.peer = store.peer
+    retry = asyncio.create_task(store.peer.retry_settlements(), name="startup-settlements")
+    retry.add_done_callback(_background_done)
+    gw().app.state.settlement_retry = retry
     await gw().asyncio.to_thread(gw().vps_monitor.local_telemetry, store, sample=True)
     if store.peer.enabled:
         store.peer.on_files = gw()._peer_files_changed
         store.peer.start()
-    gw()._lottery_ticker_task = gw().asyncio.create_task(gw()._lottery_background_loop())
+    gw()._lottery_ticker_task = asyncio.create_task(gw()._lottery_background_loop(), name="lottery-ticker")
+    gw()._lottery_ticker_task.add_done_callback(_background_done)
     print("[gateway] zy SQLite store & 4-window lottery ticker initialized", flush=True)
     topped = gw()._ensure_admin_unlimited_quota()
     if topped:
@@ -103,21 +130,81 @@ async def _startup() -> None:
     gw()._admin_portal_token()
 
 
+def _shutdown_worker(func, **kwargs):
+    # asyncio.run joins its default executor on exit. A blocked filesystem or
+    # SQLite call there could outlive the entire graceful-shutdown allowance.
+    result = Future()
+
+    def run():
+        try:
+            func(**kwargs)
+        except Exception:
+            logger.exception("Shutdown worker failed: %s", func)
+        finally:
+            result.set_result(None)
+
+    result.set_running_or_notify_cancel()
+    threading.Thread(target=run, daemon=True, name="gateway-teardown").start()
+    return asyncio.wrap_future(result)
+
+
+async def _wait_shutdown(deadline, *tasks):
+    if not tasks:
+        return
+    # wait_for/timeout also wait for cancellation cleanup, which can itself hang.
+    done, pending = await asyncio.wait(tasks, timeout=max(0, deadline - time.monotonic()))
+    for task in pending:
+        task.cancel()
+    for task in done:
+        if not task.cancelled() and (error := task.exception()) is not None:
+            logger.error("Shutdown step failed", exc_info=error)
+
+
 async def _shutdown() -> None:
-    if gw()._lottery_ticker_task is not None:
-        gw()._lottery_ticker_task.cancel()
-        if gw()._lottery_ticker_task.get_loop() is gw().asyncio.get_running_loop():
-            await gw().asyncio.gather(gw()._lottery_ticker_task, return_exceptions=True)
-        gw()._lottery_ticker_task = None
-    if getattr(gw().app.state, "peer", None) is not None:
-        await gw().app.state.peer.stop()
-        gw().app.state.peer.close_boot()
-        gw().app.state.peer = None
-    # 停机前强制落盘，别把最近 1 秒的日志丢了
-    gw().log_store.save(force=True)
-    gw()._stop_quick_tunnels()
-    if gw()._client is not None:
-        await gw()._client.aclose()
+    budget = gw()._shutdown_settle_seconds()
+    deadline = time.monotonic() + budget
+    already_draining = bool(gw()._shutting_down)
+    gw().begin_drain()
+    state = gw().app.state
+    peer = getattr(state, "peer", None)
+    try:
+        # Reserve a short tail for each subsequent step within the same budget.
+        drain_until = deadline - min(0.5, budget / 2)
+        while gw()._inflight_ops and (remaining := drain_until - time.monotonic()) > 0:
+            await asyncio.sleep(min(0.025, remaining))
+
+        loop = asyncio.get_running_loop()
+        background = [task for task in (gw()._lottery_ticker_task, getattr(state, "settlement_retry", None))
+                      if task is not None and task.get_loop() is loop]
+        gw()._lottery_ticker_task = state.settlement_retry = None
+        for task in background:
+            task.cancel()
+        await _wait_shutdown(drain_until, *background)
+
+        teardown = []
+        if peer is not None:
+            retry_until = deadline - min(0.25, budget / 3)
+            if time.monotonic() < retry_until:
+                await _wait_shutdown(retry_until, asyncio.create_task(peer.retry_settlements()))
+            release_until = deadline - min(0.1, budget / 5)
+            if time.monotonic() < release_until:
+                await _wait_shutdown(release_until, _shutdown_worker(
+                    peer.store.release_current_boot, exclude_ids=set(gw()._inflight_ops.values())))
+            teardown.append(asyncio.create_task(peer.stop()))
+
+        close_by = deadline - min(0.025, budget / 10)
+        if time.monotonic() < close_by:
+            teardown.append(_shutdown_worker(gw().log_store.save, force=True))
+            teardown.append(_shutdown_worker(gw()._stop_quick_tunnels, deadline=close_by))
+        if gw()._client is not None:
+            teardown.append(asyncio.create_task(gw()._client.aclose()))
+        await _wait_shutdown(close_by, *teardown)
+    finally:
+        if peer is not None:
+            state.peer = None
+            await _wait_shutdown(deadline, _shutdown_worker(peer.close_boot))
+        if not already_draining:
+            gw()._shutting_down = False
 
 
 async def logs_api(request: Request) -> Response:
@@ -381,7 +468,7 @@ async def zy_admin_ssh_sso(request: Request, t: str = "") -> Response:
 
     def _fail() -> Response:
         if direct_admin:
-            return gw().RedirectResponse(url="/login", status_code=302)
+            return gw().RedirectResponse(url="/login", status_code=302, headers={"Cache-Control": "no-store"})
         return gw().JSONResponse({"error": "not found"}, status_code=404)
 
     ticket = (t or "").strip()
@@ -395,7 +482,8 @@ async def zy_admin_ssh_sso(request: Request, t: str = "") -> Response:
         if not isinstance(saved, dict):
             t_path.unlink(missing_ok=True)
             return _fail()
-        if float(saved.get("exp") or 0) < gw().time.time():
+        saved_exp = float(saved.get("exp") or 0)
+        if not math.isfinite(saved_exp) or saved_exp <= gw().time.time():
             t_path.unlink(missing_ok=True)
             return _fail()
         if not gw().hmac.compare_digest(ticket.encode(), str(saved.get("ticket") or "").encode()):
@@ -412,7 +500,11 @@ async def zy_admin_ssh_sso(request: Request, t: str = "") -> Response:
         with gw().contextlib.suppress(Exception):
             t_path.unlink(missing_ok=True)
         return _fail()
-    resp = gw().RedirectResponse(url="/admin", status_code=302)
+    try:
+        lease = await gw().admin_auth.redeem_ssh_sso(request, ticket, saved_exp)
+    except (ValueError, gw().admin_auth.AuthDenied):
+        return _fail()
+    resp = gw().RedirectResponse(url="/admin", status_code=302, headers={"Cache-Control": "no-store"})
     await gw()._issue_admin_cookie(resp, request=request, secure=gw()._is_https_request(request),
-                                    mfa=True, source="ssh_sso")
+                                    mfa=True, stepup=True, existing_lease=lease)
     return resp

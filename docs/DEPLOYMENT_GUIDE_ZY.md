@@ -31,7 +31,7 @@ GATEWAY_UPSTREAM=http://127.0.0.1:8080
 AISTUDIO_PROXY=http://127.0.0.1:7890
 MIHOMO_API_URL=http://127.0.0.1:9090
 PUBLIC_BASE_URL=https://charity.example.org
-GATEWAY_ADMIN_HOST=admin.charity.example.org
+GATEWAY_ADMIN_HOST=
 GATEWAY_PUBLIC_SAME_ORIGIN_ADMIN=1
 GATEWAY_PUBLIC_REQUIRE_PORTAL=1
 AUTO_QUICK_TUNNEL=0
@@ -41,10 +41,8 @@ UA_FILTER_MODE=audit
 ```
 
 - 新站用密码管理器生成三份独立的 `32` 字节随机值，分别保存为 `GATEWAY_ADMIN_SECRET`、`GATEWAY_PORTAL_SECRET`、`GATEWAY_PEER_SECRET`。单机留空 `GATEWAY_PEER_URL`。迁机沿用原密钥。
-- 按[部署与管理手册](DEPLOY_AND_ADMIN_GUIDE.md)核对引擎管理密码和推理密钥，另设网关与引擎共享的 `EGG_INTERNAL_RELAY_SECRET`。
-- 在 Discord 应用中登记以下两个完整回调。填写 `DISCORD_CLIENT_ID`、`DISCORD_CLIENT_SECRET`、`DISCORD_ALLOWED_GUILD_IDS` 和 `DISCORD_GUILD_NAME`。多个 Guild ID 用逗号分隔。按社区规则填写 `DISCORD_REQUIRED_ROLE_IDS` 与 `DISCORD_BLOCKED_ROLE_IDS`。
-  - 成员登录用 `https://charity.example.org/auth/discord/callback`，授权范围为 `identify guilds.members.read`。
-  - 管理员登录用 `https://admin.charity.example.org/auth/discord/admin-callback`，授权范围为 `identify`。
+- `GATEWAY_ADMIN_HOST=` 留空，仅为双域回滚保留。Discord 应用只登记主域回调 `https://charity.example.org/auth/discord/callback`，授权范围为 `identify guilds.members.read`。填写 `DISCORD_CLIENT_ID`、`DISCORD_CLIENT_SECRET`、`DISCORD_ALLOWED_GUILD_IDS` 和 `DISCORD_GUILD_NAME`。多个 Guild ID 用逗号分隔，按需配置 `DISCORD_REQUIRED_ROLE_IDS` 与 `DISCORD_BLOCKED_ROLE_IDS`。
+- 将 `GATEWAY_UPSTREAM_API_KEY` 作为 `AISTUDIO_API_KEY` 注入引擎，仅用于 `/v1`、`/v1beta` 推理。`GATEWAY_UPSTREAM_ADMIN_PASSWORD` 对应 `AISTUDIO_WEB_PASSWORD`，仅用于引擎内部管理。专用推理密钥启用后不再回退到管理密码。网关管理员密码和共享转发密钥 `EGG_INTERNAL_RELAY_SECRET` 各自独立，旧站升级须拆分曾复用的值。
 
 ## 3. 启动、接入隧道与验收
 
@@ -56,29 +54,31 @@ curl -fsS -o /dev/null http://127.0.0.1:8080/health
 ss -lnt
 ```
 
-核对网关、上游及 Mihomo 的 `7890` 和 `9090` 均只监听回环。需要本地管理时，在自己的电脑上通过已配置的 SSH 别名执行 `ssh -N -L 127.0.0.1:3001:127.0.0.1:3001 node-primary`，打开 `http://127.0.0.1:3001/login`。确认恢复入口可用后再限制公网入站。
-
-在 Cloudflare 创建一条公网 Named Tunnel。以下两条路由都保留原始 Host，启用 HTTPS，禁止对公网发布同步路径 `/__zy/peer/*`。
-
-| 主机名 | 回源 | 用途 |
-| --- | --- | --- |
-| `charity.example.org` | `http://127.0.0.1:3001` | 成员门户与模型请求 |
-| `admin.charity.example.org` | `http://127.0.0.1:3001` | 管理员登录与后台 |
-
-将该隧道连接器令牌私下写入 `CLOUDFLARE_TUNNEL_TOKEN`。对 `/login`、`/admin` 及子路径、`/auth/*`、`/__zy/*`、`/__gateway/*`、`/api/*`、`/v1/*` 设置缓存绕过。执行 `bash scripts/linux/run_stack.sh restart`。单机公网隧道指标监听 `127.0.0.1:20241`。
-
-先限制管理域访问来源，在管理域 `admin.charity.example.org` 登录「中心 ▸ 安全」，修改强密码、绑定本人 Discord、注册父域 Passkey（手机或 YubiKey）并验证 TOTP。专用管理域保留为独立应急登录入口，同时兼容父域与旧管理域双 RP Passkey 回退。默认 `GATEWAY_PUBLIC_SAME_ORIGIN_ADMIN=1` 时，已在主域 `/portal` 登录的管理员可通过单点树菜单完成 2FA 解锁进入第四态同源 `/admin/zy`（设 `0` 可关闭主域同源管理端）。全部有效 HTML 页面均启用逐响应密码学随机 Nonce 严格 CSP 与 `Cache-Control: no-store`。保留现有会话，用新浏览器验证第二因素和恢复方式后再退出。
-
-从站外以无 Cookie 请求验收，检查原始响应，不跟随重定向。
+核对网关、引擎及 Mihomo 均只监听回环。首次配置与 Discord 宕机应急均只走纯本机 SSH 回环。用自己的 SSH 别名替换 `node-primary`，在本机运行以下命令。
 
 ```bash
-for path in /portal /api/portal/me /login /admin /admin/zy; do
-  curl -sS -o /dev/null -w "%{http_code} $path\n" "https://charity.example.org$path"
-done
-curl -sS -o /dev/null -w '%{http_code}\n' https://admin.charity.example.org/login
+ssh -N -L 127.0.0.1:3001:127.0.0.1:3001 node-primary
 ```
 
-主域依次应为 `200 / 401 / 404 / 404 / 404`（未授权访问 `/login`、`/admin`、`/admin/zy` 严格返回无 CSP、无 `Set-Cookie` 的原始 `404`），管理域登录页应为 `200`。若额外配置了边缘访问控制，先通过该层认证。再验证成员能授权、非成员无法领取密钥。域名迁移后核对「站点设置」中已保存的固定地址，旧值可能仍然生效。
+打开 `http://127.0.0.1:3001/login`，或持有效票据打开 `http://127.0.0.1:3001/__zy/admin/ssh-sso?t=<ticket>`。全程留在回环地址。首次在「中心 ▸ 安全」设置强密码、绑定管理员 Discord、启用并验证 TOTP。确认恢复入口可用后再限制公网入站。
+
+Cloudflare Named Tunnel 只发布 `charity.example.org`，保留原始 Host，外部使用 HTTPS，回源到本机 `http://127.0.0.1:3001`。撤下旧管理子域路由，禁止主域转发 `/__zy/peer/*`。私下设置 `CLOUDFLARE_TUNNEL_TOKEN`。动态页面、认证、API、流式请求与会话全部绕过缓存。运行 `bash scripts/linux/run_stack.sh restart`，公网隧道指标仅监听 `127.0.0.1:20241`。
+
+另开浏览器访问 `https://charity.example.org/portal`，用 Discord 登录，从单点树菜单用 TOTP 完成 2FA，进入第四态同源 `/admin/zy`。在主域注册并测试 Passkey（`rp_id="charity.example.org"`），以后可任选其一解锁。`last_2fa_protected` 只计 TOTP 与 `rp_id == parent` 的可用 Passkey，旧域或空 RP 凭证不计。验证后再关闭回环会话与转发。
+
+从站外匿名验收，不跟随重定向。下列命令只打印状态码、响应字节数和路径。
+
+```bash
+for path in /portal /api/portal/me /login /admin /admin/zy /api/portal/admin/bridge /__zy/peer/ /auth/discord/logout; do
+  curl -sS -o /dev/null -w "%{http_code} %{size_download} $path\n" "https://charity.example.org$path"
+done
+```
+
+前两项依次为 `200`、`401`，其余为 `404`。按[验收清单](AI_DEPLOY_SPEC.md)再核对以下边界。
+
+- 最外层 ASGI 守卫只接受 `Public`、`Peer` 和 `Loopback`。未知 Host、非回环裸 IP、带伪造 `CF-*` 头的回环请求均返回 21B `404 {"error":"not found"}`，无 `Set-Cookie`，WebSocket 以 `1008` 关闭。
+- Public 上匿名或普通成员访问 `/api/portal/admin/*` 在路由前收到同一隐身响应。`GET /auth/discord/logout` 返回 `404`，只允许同源 `POST /auth/discord/logout`。验证成员能授权、非成员无法领取密钥，迁域后核对「站点设置」保存的地址。
+- 核对 `X-Content-Type-Options: nosniff`、`Referrer-Policy`、`Permissions-Policy`、HTTPS 的 HSTS 和 HTML 的 COOP、逐响应随机 Nonce CSP 与 `Cache-Control: no-store`。确认 SSE 实时到达，无额外缓冲。
 
 ## 4. 管理后台单点树状菜单与等高面板工作台
 
@@ -99,15 +99,22 @@ curl -sS -o /dev/null -w '%{http_code}\n' https://admin.charity.example.org/logi
 ## 5. 首次开锅与日常维护
 
 1. **先通出口。** 在「FLClash」导入合规 Clash YAML，执行全节点并发测速，选定出口后检查 Gemini、Claude、ChatGPT、Discord、Google 五项服务。确认代理和控制口仍仅本机可达。
-2. **再录账号。** 在管理员自己的 Windows 电脑访问「账号蓄池 → 本地抓号」，下载并运行 `.bat`。在洁净临时 Chrome / Edge 沙盒中登录获授权的账号。每次确认入库后按回车继续，单次下载可在两小时内多号连抓。用完立即删除脚本。手动录入可选「导入 Cookie」，核对目标账号后开始探测。不要把 Cookie 发给他人，也不要在小内存 VPS 上运行浏览器。
+2. **再录账号。** 从「账号蓄池 → 本地抓号」下载 `yunma-kitchen-local-login.bat`，在自己的 Windows 电脑逐个登录获授权账号，确认入库后继续，用完删除脚本。脚本直连主域 `POST /api/portal/account-sync`，用 `X-Zy-Sync-Token` 发送 2h 可复用签名令牌，成功后自动改用 `next_sync_token`。缺失或无效时，网关在读请求体前返回无 Cookie 的 21B `404`。切勿分享脚本、令牌或 Cookie。
 3. **按余量开锅。** 用测试成员完成一次小额调用，在「调用日志」和「模型配额」核对扣减。核对「博弈」中的结算结果后再逐步放量。
    - **配额日**按美国太平洋时间 `00:00`（`America/Los_Angeles`）重置。美国实行夏令时期间为北京时间 `15:00`，标准时期间为北京时间 `16:00`。
    - **摇号窗口**按北京时间（`Asia/Shanghai`）排定，默认 `16:00`、`20:00`、`00:00`、`10:00` 开放报名。
 4. **维护进程。** 修改环境后用 `bash scripts/linux/run_stack.sh restart`，停机用 `bash scripts/linux/run_stack.sh stop`。重启主机后确认已执行 `start`。排错先查 `status` 与 `data/logs/watchdog.log`，只分享脱敏片段。
 
+### 停机与恢复核对
+
+- 先停公网入口，保持引擎和同步隧道在线，待网关排空后再停。Uvicorn 排空 `55s`，结算收尾最多 `5s`，`run_stack.sh` 等待 `65s`，systemd 设置 `TimeoutStopSec=75s`。排空期间新 `/v1*` 和 `/v1beta*` 请求在预冻前收到 `503` 和 `Retry-After: 5`。
+- 重启先核对并补交 `pending_settlements`。对端重启时须等快照明确提供 `pending_lease_ids`，排除待结算项后，才自动释放中断未结算的 `reserved` 预冻并退票。
+- 首次迁移固定历史截止时间。核对截止前 `orphaned_locked` 用户租约按 `lease_id` 只退一次。同代有效票原位恢复，过期、已退回或跨代且符合资格时，另发独立 24h 补偿票。
+- 30 天 TTL 清理前先保存授权汇总。核对旧终态租约和分片按条件清理，待结算项、`api_key_used` 终身计数及未确认同步的墓碑仍保留。
+
 ## 6. 增加热备与切主
 
-两端使用相同代码版本、同一公网隧道令牌，管理员会话、门户和主备同步的三把密钥按用途对应一致。另建两条独立同步隧道，各回源到所在机器的 `http://127.0.0.1:3001`，只匹配 `^/__zy/peer/.*`，允许 `GET` 和 `POST`，其他路径返回 `HTTP 404`。保持系统时钟同步。
+两端使用相同代码版本、同一公网隧道令牌，管理员会话、门户和主备同步的三把密钥按用途对应一致。另建两条独立同步隧道，各回源到所在机器的 `http://127.0.0.1:3001`，在 Cloudflare 与应用层双重限制 Peer 仅可 `GET/POST /__zy/peer/*`，其他请求隐身拒绝。保持系统时钟同步。
 
 | 配置 | A 机 | B 机 |
 | --- | --- | --- |

@@ -2,8 +2,12 @@
 import asyncio
 import json
 import os
+import signal
+import sqlite3
+import time
 from contextlib import asynccontextmanager, closing
-from unittest.mock import Mock
+from threading import Event
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -14,7 +18,7 @@ from gateway import gateway as gw
 from gateway.zy import db, routes
 
 CHAT = "/v1/chat/completions"
-ADMIN = "https://admin.yunmaomao.org"
+ADMIN = "http://127.0.0.1:3001"
 EVENT = b'data: {"choices":[{"delta":{"content":"hello"}}]}\n\n'
 DONE = b"data: [DONE]\n\n"
 
@@ -50,6 +54,192 @@ def ticket(store, monkeypatch):
 def body(stream):
     return {"model": "gemini-4-carbon", "stream": stream,
             "messages": [{"role": "user", "content": "Explain how lunar eclipses occur in detail."}]}
+
+
+def test_signal_drains_api_before_reservation(store, ticket, monkeypatch):
+    headers, _ = ticket
+    monkeypatch.setattr(gw, "_shutting_down", False)
+    monkeypatch.setattr(store.peer, "reserve_request", AsyncMock())
+    server = gw._DrainingServer(gw.uvicorn.Config(gw.app, log_config=None))
+    server.handle_exit(signal.SIGTERM, None)
+    assert server.should_exit and gw._shutting_down
+    client = TestClient(gw.app)
+    for method, path in (("POST", CHAT), ("POST", "/v1beta/models/gemini:generateContent"),
+                         ("GET", "/v1/models"), ("POST", "/v1/my-quota"), ("GET", "/v1beta/models")):
+        result = client.request(method, path, headers=headers, json=body(False))
+        assert result.status_code == 503 and result.headers["Retry-After"] == "5"
+        assert result.json()["error"]["message"] == "网关正在平滑重启，请数秒后重试"
+    store.peer.reserve_request.assert_not_awaited()
+    assert not gw._inflight_ops
+    assert client.get("/healthz").status_code == 200
+
+
+def test_startup_resets_drain_and_idle_shutdown_skips_wait(store, monkeypatch):
+    monkeypatch.setattr(gw, "_shutting_down", True)
+    monkeypatch.setattr(gw, "_inflight_ops", {object(): "previous-boot"})
+    monkeypatch.setattr(gw, "_client", None)
+    monkeypatch.setattr(gw.httpx, "AsyncClient", Mock(return_value=AsyncMock()))
+    for module in (gw.cache_store, gw.log_store, gw.quota_store, gw.token_store):
+        monkeypatch.setattr(module, "load", Mock(return_value=0))
+    monkeypatch.setattr(gw.log_store, "save", Mock())
+    monkeypatch.setattr(gw.vps_monitor, "local_telemetry", Mock())
+    for name in ("_admin_password", "_admin_portal_token", "_ensure_admin_unlimited_quota", "_stop_quick_tunnels"):
+        monkeypatch.setattr(gw, name, Mock(return_value=None))
+    monkeypatch.setattr(gw, "_lottery_background_loop", AsyncMock())
+    retry_drain_states = []
+
+    async def record_retry():
+        retry_drain_states.append(gw._shutting_down)
+
+    monkeypatch.setattr(store.peer, "retry_settlements", AsyncMock(side_effect=record_retry))
+    monkeypatch.setattr(gw.asyncio, "sleep", AsyncMock())
+
+    async def scenario():
+        cutoff = None
+        for idx in range(2):
+            await gw._startup()
+            try:
+                assert not gw._shutting_down and not gw._inflight_ops
+                saved = float(store.get_setting("v302_orphan_refund_cutoff_ts"))
+                assert saved > 0 and (cutoff is None or cutoff == saved)
+                cutoff = saved
+                await gw.app.state.settlement_retry
+            finally:
+                if idx == 1:
+                    gw.begin_drain()
+                await gw._shutdown()
+            assert gw._shutting_down == (idx == 1) and store.peer._boot_lock is None
+
+    asyncio.run(scenario())
+    gw.asyncio.sleep.assert_not_awaited()
+    assert store.peer.retry_settlements.await_count == 4
+    assert retry_drain_states == [False, True, False, True]
+
+
+def test_shutdown_retries_before_releasing_only_idle_local_leases(store, monkeypatch):
+    peer = store.peer
+    sample_capacity(store)
+    monkeypatch.setenv("GATEWAY_SHUTDOWN_SETTLE_SEC", "0.5")
+    monkeypatch.setattr(gw, "_shutting_down", False)
+    monkeypatch.setattr(gw, "_inflight_ops", {})
+    monkeypatch.setattr(gw, "_client", AsyncMock())
+    monkeypatch.setattr(gw, "_stop_quick_tunnels", Mock())
+    monkeypatch.setattr(gw.log_store, "save", Mock())
+    monkeypatch.setattr(gw.app.state, "peer", peer, raising=False)
+    peer.start_boot()
+    try:
+        ids = []
+        for i in range(5):
+            user = str(123450 + i)
+            _, key = store.issue_or_get_discord_key(discord_id=user, username=user)
+            store.grant_direct_ticket(user, "pg-gemini-4-carbon", 1)
+            origin = ("other-node", peer.node_boot_seq) if i == 4 else None
+            dec = store.acquire_quota_slot(key["key_value"], "pg-gemini-4-carbon", check_rpm=False, _origin=origin)
+            assert dec.allowed, dec.message
+            ids.append(dec.reservation.lease_id)
+        active, pending, ready, idle, remote = ids
+        gw._inflight_ops[object()] = active
+        peer._enqueue(dict(lease_id=pending, state="committed"))
+        peer._enqueue(dict(lease_id=ready, state="committed"))
+        deliver = peer._deliver
+
+        async def retry(payload):
+            assert gw._shutting_down
+            if payload["lease_id"] == pending:
+                raise httpx.ConnectError("offline")
+            return await deliver(payload)
+
+        monkeypatch.setattr(peer, "_deliver", retry)
+        asyncio.run(gw._shutdown())
+        assert not gw._shutting_down and peer._boot_lock is None
+        gw._client.aclose.assert_awaited_once()
+        assert peer.pending_lease_ids() == {pending}
+        with closing(store._connect()) as conn:
+            rows = {r["lease_id"]: r for r in conn.execute("SELECT * FROM quota_grant_leases")}
+        assert {lid for lid, r in rows.items() if r["state"] == "reserved"} == {active, pending, remote}
+        assert rows[ready]["state"] == "committed"
+        assert (rows[idle]["state"], rows[idle]["actual_cost"], rows[idle]["cost"]) == ("released", 0, 0)
+    finally:
+        peer.close_boot()
+
+
+def test_shutdown_bounds_blocking_and_async_teardown_together(store, monkeypatch):
+    peer = store.peer
+    unblock = Event()
+    started = set()
+
+    def block(name):
+        def worker(**kwargs):
+            started.add(name)
+            unblock.wait(2)
+        return worker
+
+    async def stall(name):
+        started.add(name)
+        await asyncio.Event().wait()
+
+    monkeypatch.setenv("GATEWAY_SHUTDOWN_SETTLE_SEC", "0.3")
+    monkeypatch.setattr(gw, "_shutting_down", False)
+    monkeypatch.setattr(gw, "_inflight_ops", {object(): "still-active"})
+    monkeypatch.setattr(gw.app.state, "peer", peer, raising=False)
+    monkeypatch.setattr(peer, "retry_settlements", lambda: stall("retry"))
+    monkeypatch.setattr(store, "release_current_boot", block("release"))
+    monkeypatch.setattr(peer, "stop", lambda: stall("stop"))
+    monkeypatch.setattr(peer, "close_boot", block("close"))
+    monkeypatch.setattr(gw.log_store, "save", block("logs"))
+    monkeypatch.setattr(gw, "_stop_quick_tunnels", block("tunnel"))
+    monkeypatch.setattr(gw, "_client", Mock(aclose=lambda: stall("client")))
+    start = time.monotonic()
+    try:
+        asyncio.run(gw._shutdown())
+        assert time.monotonic() - start < 0.45
+        assert started == {"retry", "release", "stop", "logs", "tunnel", "client", "close"}
+        assert not gw._shutting_down and gw.app.state.peer is None
+    finally:
+        unblock.set()
+
+
+def test_zero_shutdown_budget_leaves_pending_for_next_boot(store, monkeypatch):
+    peer = store.peer
+    peer.start_boot()
+    peer._enqueue(dict(lease_id="queued", state="committed"))
+    monkeypatch.setenv("GATEWAY_SHUTDOWN_SETTLE_SEC", "0")
+    monkeypatch.setattr(gw.app.state, "peer", peer, raising=False)
+    monkeypatch.setattr(gw, "_client", None)
+    monkeypatch.setattr(gw, "_inflight_ops", {object(): "active"})
+    monkeypatch.setattr(store, "release_current_boot", Mock())
+    monkeypatch.setattr(gw, "_stop_quick_tunnels", Mock())
+    monkeypatch.setattr(gw.log_store, "save", Mock())
+    try:
+        asyncio.run(gw._shutdown())
+        assert peer.pending_lease_ids() == {"queued"}
+        store.release_current_boot.assert_not_called()
+        gw._stop_quick_tunnels.assert_not_called()
+        gw.log_store.save.assert_not_called()
+    finally:
+        peer.close_boot()
+
+
+def test_ticker_continues_after_independent_failures(store, monkeypatch):
+    from gateway.zy import mihomo_mgr
+
+    monkeypatch.setattr(gw, "_client", Mock())
+    monkeypatch.setattr(gw, "time", Mock(time=Mock(side_effect=range(0, 1000, 60))))
+    monkeypatch.setattr(gw.vps_monitor, "local_telemetry", Mock(side_effect=RuntimeError))
+    monkeypatch.setattr(gw.vps_monitor, "check_services_health", AsyncMock(side_effect=RuntimeError))
+    monkeypatch.setattr(store, "refresh_upstream_matrix", AsyncMock(side_effect=RuntimeError))
+    monkeypatch.setattr(store.peer, "tick", AsyncMock(side_effect=RuntimeError))
+    monkeypatch.setattr(mihomo_mgr, "maybe_run_sticky_failover", AsyncMock(side_effect=RuntimeError))
+    monkeypatch.setattr(mihomo_mgr, "maybe_auto_refresh_due_profiles", AsyncMock(side_effect=RuntimeError))
+    monkeypatch.setattr(gw.asyncio, "sleep", AsyncMock(side_effect=[None] * 12 + [asyncio.CancelledError()]))
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(gw._lottery_background_loop())
+    assert gw.vps_monitor.local_telemetry.call_count == 12
+    assert gw.vps_monitor.check_services_health.await_count == 13
+    assert store.refresh_upstream_matrix.await_count == 3
+    assert store.peer.tick.await_count == 13
+    assert mihomo_mgr.maybe_run_sticky_failover.await_count == 2
+    mihomo_mgr.maybe_auto_refresh_due_profiles.assert_awaited_once()
 
 
 class Upstream:
@@ -138,6 +328,57 @@ def test_heartbeats_preserve_split_json_and_crlf(ticket, monkeypatch):
     assert response.content.replace(ping, b"").replace(b"\r\n", b"\n") == EVENT * 2 + DONE
     assert EVENT[:-2] + b"\r\n\r\n" in response.content
     check(1)
+
+
+@pytest.mark.parametrize("fail_queue", [False, True])
+def test_delivered_primary_sqlite_failure_survives_restart(store, ticket, monkeypatch, fail_queue):
+    headers, _ = ticket
+
+    async def frames():
+        yield EVENT
+        yield DONE
+
+    monkeypatch.setattr(gw, "_client", Upstream(frames=frames))
+    peer = store.peer
+    peer.start_boot()
+    try:
+        with closing(store._connect()) as conn, conn:
+            if fail_queue:
+                conn.execute("""CREATE TRIGGER fail_queue BEFORE INSERT ON pending_settlements
+                    BEGIN SELECT RAISE(FAIL, 'queue unavailable'); END""")
+        fault = Mock(side_effect=sqlite3.OperationalError("writer unavailable"))
+        monkeypatch.setattr(store, "settle_lease", fault)
+        response = TestClient(gw.app).post(CHAT, headers=headers, json=body(True))
+        assert response.status_code == 200 and EVENT in response.content
+        assert not gw._inflight_ops
+        lease_id, = peer.pending_lease_ids()
+        assert peer.snapshot()["pending_lease_ids"] == [lease_id]
+        if not fail_queue:
+            fault.assert_called_once()
+            assert fault.call_args.kwargs["state"] == "committed"
+        asyncio.run(peer.retry_settlements())
+        store.release_current_boot()
+        with closing(store._connect()) as conn, conn:
+            assert conn.execute("SELECT state FROM quota_grant_leases").fetchone()[0] == "reserved"
+            conn.execute("DROP TRIGGER IF EXISTS fail_queue")
+    finally:
+        peer.close_boot()
+
+    restarted = db.ZyStore(store.db_path, peer_config=peer.config, data_dir=peer.root)
+    restarted.peer.start_boot()
+    try:
+        assert restarted.peer.pending_lease_ids() == {lease_id}
+        with closing(restarted._connect()) as conn:
+            assert conn.execute("SELECT state FROM quota_grant_leases").fetchone()[0] == "reserved"
+        asyncio.run(restarted.peer.retry_settlements())
+        asyncio.run(restarted.peer.retry_settlements())
+        assert not restarted.peer.pending_lease_ids()
+        with closing(restarted._connect()) as conn:
+            assert tuple(conn.execute("SELECT state,actual_cost FROM quota_grant_leases").fetchone()) == ("committed", 1)
+            assert tuple(conn.execute("SELECT used_valid,calls_valid FROM quota_grants").fetchone()) == (1, 1)
+        assert restarted.query_logs()[0]["ticket_cost"] == 1
+    finally:
+        restarted.peer.close_boot()
 
 
 def test_truncated_tail_after_valid_output(ticket, monkeypatch):
@@ -257,9 +498,12 @@ def test_public_boundary_and_edge_report(store, monkeypatch, require_portal):
             assert client.get("/__zy/admin/" + path).status_code == 404
         assert client.post("/__zy/admin/accounts/sync-by-token", json={}).status_code == 404
         assert client.get("/admin/zy").status_code == client.get("/upstream/").status_code == 404
-    for host in ("admin.yunmaomao.org", "127.0.0.1", "admin.unrelated.test"):
+    for host in ("127.0.0.1", "admin.unrelated.test"):
         client = TestClient(gw.app, base_url="https://" + host)
         assert client.get("/__zy/admin/overview").status_code == 401
         assert client.get("/__zy/admin/edge-check").status_code == 401
+    unlisted = TestClient(gw.app, base_url="https://admin.yunmaomao.org")
+    assert unlisted.get("/__zy/admin/overview").status_code == 404
+    assert unlisted.get("/__zy/admin/edge-check").status_code == 404
     report = asyncio.run(gw.run_edge_check())
     assert report["ok"] and report["checks"], report

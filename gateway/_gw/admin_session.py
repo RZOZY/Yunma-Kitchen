@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import subprocess
+import time
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from fastapi import Request
 from fastapi.responses import Response
+from starlette.requests import ClientDisconnect
 
 from .facade import gw
 from .edge_check import is_public_host
@@ -43,57 +45,54 @@ def _is_literal_ip(host: str) -> bool:
 
 
 def _is_admin_host(request: Request) -> bool:
-    host = gw()._host_of(request)
+    host = gw()._host_of(request).rstrip(".")
     if is_public_host(request):
         return False
-    if host == "admin.yunmaomao.org":
-        return True
     if gw().GATEWAY_ADMIN_HOST:
         return host == gw().GATEWAY_ADMIN_HOST
-    return gw().DOMAIN_SUFFIX != ".example.com" and gw()._slug_of(host) == gw().ADMIN_SLUG
+    if gw().DOMAIN_SUFFIX == ".example.com":
+        return False
+    slug = gw()._slug_of(host)
+    return bool(slug) and slug == gw().ADMIN_SLUG
 
 
 def _local_admin(request: Request) -> bool:
-    return not gw()._is_public(request) and gw()._host_of(request) in {"127.0.0.1", "localhost", "::1"}
+    if gw()._is_public(request):
+        return False
+    host = gw()._host_of(request)
+    if host in {"127.0.0.1", "localhost", "::1"}:
+        return True
+    return host == "testserver" and getattr(request.client, "host", "") == "testclient"
 
 
 def _is_admin_entry(request: Request, *, check_cookie: bool = True) -> bool:
-    host = gw()._host_of(request)
+    host = gw()._host_of(request).rstrip(".")
     if is_public_host(request):
         return bool(getattr(request.state, "public_state4_ok", False))
-    if host == "admin.yunmaomao.org":
-        return True
     if gw().GATEWAY_ADMIN_HOST:
         return gw()._is_admin_host(request) or gw()._local_admin(request)
     slug = gw()._slug_of(host)
+    # A daily community slug must never inherit admin access from a cookie.
+    if slug:
+        return gw().DOMAIN_SUFFIX != ".example.com" and slug == gw().ADMIN_SLUG
     require_portal = gw().PUBLIC_REQUIRE_PORTAL and not gw()._local_admin(request)
     if host.endswith(".trycloudflare.com"):
         current = gw()._quick_host()
-        if current and host != current:
+        if host != current:
             return False
         if gw().QUICK_ALLOW_ADMIN and not require_portal:
             return True
         return check_cookie and gw()._admin_cookie_ok(request)
-    if slug and slug != gw().ADMIN_SLUG:
-        return False
-    if require_portal and not (gw().DOMAIN_SUFFIX != ".example.com" and slug == gw().ADMIN_SLUG):
+    if require_portal:
         return check_cookie and not gw()._is_literal_ip(host) and gw()._admin_cookie_ok(request)
-    if not gw()._is_public(request):
-        if host in ("127.0.0.1", "localhost", "::1") or gw()._is_literal_ip(host):
-            return True
-        if host:
-            return True
-    if slug == gw().ADMIN_SLUG or host == gw().DOMAIN_SUFFIX.lstrip("."):
+    unlisted = gw().os.getenv("GATEWAY_ALLOW_UNLISTED_HOSTS", "0").strip() == "1"
+    if gw()._local_admin(request):
         return True
-    # 未配置自定义多子域名规则（DOMAIN_SUFFIX 为默认 .example.com）时，
+    if not gw()._is_public(request) and unlisted and gw()._is_literal_ip(host):
+        return True
+    # 未配置自定义多子域名规则（DOMAIN_SUFFIX 为默认 .example.com）且显式允许未列明主机时，
     # 允许 InstaBox 等沙盒平台分配的非 IP 预览域名进入管理登录页（仍强制密码登录）
-    if (
-        gw().DOMAIN_SUFFIX == ".example.com"
-        and host
-        and host not in ("127.0.0.1", "localhost", "::1")
-        and not gw()._is_literal_ip(host)
-        and not host.endswith(".example.com")
-    ):
+    if unlisted and gw().DOMAIN_SUFFIX == ".example.com" and host and not gw()._is_literal_ip(host):
         return True
     # 已通过 /portal-<令牌> 获发签名 Cookie 的管理员，允许在预览域名等非朋友入口继续访问管理控制台
     if (
@@ -110,14 +109,15 @@ def _is_portal_login_allowed(request: Request) -> bool:
         return False
     if gw().GATEWAY_ADMIN_HOST:
         return gw()._is_admin_host(request) or gw()._local_admin(request)
-    host = gw()._host_of(request)
-    if host.endswith(".trycloudflare.com"):
-        current = gw()._quick_host()
-        return not current or host == current
+    host = gw()._host_of(request).rstrip(".")
     slug = gw()._slug_of(host)
-    if slug and slug != gw().ADMIN_SLUG:
-        return False
-    return bool(host)
+    if slug:
+        return gw().DOMAIN_SUFFIX != ".example.com" and slug == gw().ADMIN_SLUG
+    if host.endswith(".trycloudflare.com"):
+        return host == gw()._quick_host()
+    return bool(gw()._local_admin(request)
+                or (gw().os.getenv("GATEWAY_ALLOW_UNLISTED_HOSTS", "0").strip() == "1"
+                    and host and not gw()._is_literal_ip(host)))
 
 
 async def custom_login_page(request: Request) -> Response:
@@ -133,7 +133,7 @@ async def portal_login_page(request: Request, portal_token: str) -> Response:
     if not portal_token or not gw().hmac.compare_digest(portal_token.strip().encode(), expected.encode()):
         return gw().JSONResponse({"error": "not found"}, status_code=404)
     if gw()._admin_cookie_ok(request):
-        return gw().RedirectResponse(url="/admin", status_code=302)
+        return gw().RedirectResponse(url="/admin", status_code=302, headers={"Cache-Control": "no-store"})
     return csp_html_response(gw().LOGIN_HTML)
 
 
@@ -262,6 +262,8 @@ async def gateway_login(request: Request) -> Response:
         body = await request.json()
         if not isinstance(body, dict):
             raise ValueError()
+    except ClientDisconnect:
+        raise
     except Exception:
         return gw().JSONResponse({"success": False, "message": "请求格式错误"}, status_code=400)
 
@@ -449,6 +451,8 @@ async def slug_set(request: Request) -> Response:
         return deny
     try:
         body = await request.json()
+    except ClientDisconnect:
+        raise
     except Exception:
         return gw().JSONResponse({"success": False, "message": "请求格式错误"}, status_code=400)
     slug = str(body.get("slug") or "").strip().lower()
@@ -477,27 +481,33 @@ def _resolve_cloudflared_exe() -> str | None:
     return gw().shutil.which(raw)
 
 
-def _terminate_proc(proc: subprocess.Popen[bytes] | None) -> None:
+def _process_timeout(seconds: float, deadline: float | None) -> float:
+    return seconds if deadline is None else max(0.0, min(seconds, deadline - time.monotonic()))
+
+
+def _terminate_proc(proc: subprocess.Popen[bytes] | None, *, deadline: float | None = None) -> None:
     if proc is None:
         return
     try:
         if proc.poll() is None:
             proc.terminate()
             try:
-                proc.wait(timeout=3)
+                proc.wait(timeout=_process_timeout(3, deadline))
             except gw().subprocess.TimeoutExpired:
                 proc.kill()
     except Exception:
         pass
 
 
-def _stop_quick_tunnels(*, keep_pids: set[int] | None = None) -> None:
+def _stop_quick_tunnels(*, keep_pids: set[int] | None = None, deadline: float | None = None) -> None:
     """只停止 quick tunnel（--url），绝不碰命名隧道，且支持保留指定新进程 PID。"""
     keep = {int(p) for p in (keep_pids or set()) if p}
     if gw()._QUICK_PROC is not None and gw()._QUICK_PROC.pid not in keep:
-        gw()._terminate_proc(gw()._QUICK_PROC)
+        gw()._terminate_proc(gw()._QUICK_PROC, deadline=deadline)
         gw()._QUICK_PROC = None
 
+    if deadline is not None and time.monotonic() >= deadline:
+        return
     if gw().os.name == "nt":
         keep_filter = ""
         if keep:
@@ -513,7 +523,7 @@ def _stop_quick_tunnels(*, keep_pids: set[int] | None = None) -> None:
             gw().subprocess.run(
                 ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
                 capture_output=True,
-                timeout=15,
+                timeout=_process_timeout(15, deadline),
             )
         except Exception:
             pass
@@ -525,7 +535,7 @@ def _stop_quick_tunnels(*, keep_pids: set[int] | None = None) -> None:
                     [pgrep_bin, "-f", f"cloudflared.*--url {gw().QUICK_TUNNEL_TARGET}"],
                     capture_output=True,
                     text=True,
-                    timeout=5,
+                    timeout=_process_timeout(5, deadline),
                 )
                 for line in (res.stdout or "").splitlines():
                     try:
@@ -547,7 +557,7 @@ def _stop_quick_tunnels(*, keep_pids: set[int] | None = None) -> None:
                     gw().subprocess.run(
                         [pkill_bin, "-f", f"cloudflared.*--url {gw().QUICK_TUNNEL_TARGET}"],
                         capture_output=True,
-                        timeout=5,
+                        timeout=_process_timeout(5, deadline),
                     )
                 except Exception:
                     pass

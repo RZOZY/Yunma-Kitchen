@@ -4,6 +4,7 @@ from typing import Any
 
 from fastapi import Request
 from fastapi.responses import Response
+from starlette.requests import ClientDisconnect
 
 from .facade import gw
 
@@ -46,6 +47,8 @@ async def quota_model_defaults_set(request: Request) -> Response:
         return deny
     try:
         body = await request.json()
+    except ClientDisconnect:
+        raise
     except Exception:
         return gw().JSONResponse({"success": False, "message": "请求格式错误"}, status_code=400)
 
@@ -135,6 +138,8 @@ async def quota_set_default(request: Request) -> Response:
         return deny
     try:
         body = await request.json()
+    except ClientDisconnect:
+        raise
     except Exception:
         return gw().JSONResponse({"success": False, "message": "请求格式错误"}, status_code=400)
     key = str(body.get("key") or "").strip()
@@ -155,6 +160,8 @@ async def quota_set_model(request: Request) -> Response:
         return deny
     try:
         body = await request.json()
+    except ClientDisconnect:
+        raise
     except Exception:
         return gw().JSONResponse({"success": False, "message": "请求格式错误"}, status_code=400)
     key = str(body.get("key") or "").strip()
@@ -182,6 +189,8 @@ async def quota_reset(request: Request) -> Response:
         return deny
     try:
         body = await request.json()
+    except ClientDisconnect:
+        raise
     except Exception:
         body = {}
     key = str(body.get("key") or "").strip()
@@ -266,6 +275,8 @@ async def api_token_create(request: Request) -> Any:
         return deny
     try:
         body = await request.json()
+    except ClientDisconnect:
+        raise
     except Exception:
         body = {}
     name = str((body or {}).get("name") or "friend").strip()
@@ -321,6 +332,8 @@ async def my_quota_api(request: Request) -> Response:
         return reject
     try:
         body = await request.json()
+    except ClientDisconnect:
+        raise
     except Exception:
         body = {}
     key = str((body or {}).get("key") or gw()._api_key(request) or "").strip()
