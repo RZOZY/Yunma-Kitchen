@@ -11,7 +11,10 @@ RETENTION_SEC = 30 * 86400
 _ARCHIVE_KEY = "shard_archive_cutoff_pt"
 _LEASE_CUTOFF_KEY = "lease_retention_cutoff_ts"
 _GRANT_COUNTERS = ("used_valid", "calls_valid", "junk_strikes")
-_LOCAL_SETTINGS = ("tunnel_mode", "tunnel_token")
+_LOCAL_SETTINGS = ("tunnel_mode", "tunnel_token", "v304_purged_azure_hk")
+# Only these kinds expire after confirmation. VPS retirements are permanent.
+_TRANSIENT_TOMBSTONES = ("lottery_app", "observed_ua")
+RETIRED_VPS_NODES_SQL = "SELECT entity_key FROM peer_tombstones WHERE entity_type='retired_vps_node'"
 _TABLES = {
     "system_settings": ("key",),
     "admin_passkeys": ("id",),
@@ -367,21 +370,23 @@ def _merge_unlock_lease(row, current, fenced_epoch):
     # change a lease's identity, version or epoch, even with a newer clock.
     if current["revoked_at"] > 0:
         return None
-    if row["revoked_at"] > 0:
-        row = dict(current, revoked_at=row["revoked_at"], revoked_reason=row["revoked_reason"],
-                   updated_at=max(current["updated_at"], row["updated_at"]))
-    elif current["admin_ver"] != row["admin_ver"]:
-        return None
-    elif current["write_epoch"] != row["write_epoch"]:
+    if current["admin_ver"] != row["admin_ver"] or current["write_epoch"] != row["write_epoch"]:
+        if row["revoked_at"] > 0:
+            return dict(revoked_at=row["revoked_at"], revoked_reason=row["revoked_reason"],
+                        updated_at=max(current["updated_at"], row["updated_at"]))
         # Only the old writer's final, fenced snapshot can transfer a lease.
-        if row["write_epoch"] != fenced_epoch or current["write_epoch"] >= fenced_epoch:
-            return None
-    else:
-        row = {col: max(current[col], row[col])
-               for col in ("last_active_at", "expires_at", "updated_at")}
-        if all(current[col] == value for col, value in row.items()):
-            return None
-    return row
+        if (current["admin_ver"] == row["admin_ver"] and row["write_epoch"] == fenced_epoch
+                and current["write_epoch"] < fenced_epoch):
+            return row
+        return None
+    merged = {col: max(current[col], row[col]) for col in ("last_active_at", "expires_at", "updated_at")}
+    merged["trusted"] = max(current["trusted"], row.get("trusted", 0))
+    if row["revoked_at"] > 0:
+        merged.update(revoked_at=row["revoked_at"], revoked_reason=row["revoked_reason"])
+    for field in ("device_label", "ip_masked"):
+        if row.get(field) and (row["updated_at"] > current["updated_at"] or not current[field]):
+            merged[field] = row[field]
+    return merged if any(current[col] != value for col, value in merged.items()) else None
 
 
 def _window_rank(w):
@@ -610,11 +615,17 @@ def _merge_tables(peer, conn, snapshot, gone, invalidated, dirty, *, fenced_epoc
                     if current["updated_at"] >= row["updated_at"]:
                         conn.execute("""UPDATE user_standing_ledger SET ban_count=?,permanent_banned=?
                             WHERE discord_id=?""", (row["ban_count"], row["permanent_banned"], values[0]))
+                if table == "discord_users":
+                    # Profile timestamps and session invalidations advance independently.
+                    if current:
+                        row["session_ver"] = max(current["session_ver"], int(row.get("session_ver", 1)))
+                    if not current or row["session_ver"] > current["session_ver"]:
+                        invalidated.add(row["discord_id"])
+                        if current and current["updated_at"] >= row["updated_at"]:
+                            conn.execute("UPDATE discord_users SET session_ver=? WHERE discord_id=?",
+                                         (row["session_ver"], row["discord_id"]))
                 if current and current["updated_at"] >= row["updated_at"]:
                     continue
-                # A full snapshot can already carry the first session invalidation.
-                if table == "discord_users" and (not current or row.get("session_ver") != current["session_ver"]):
-                    invalidated.add(row["discord_id"])
                 if table == "api_keys":
                     from ..db import compute_key_id
                     if compute_key_id(row["key_value"]) != row["key_id"]:

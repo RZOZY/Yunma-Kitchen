@@ -527,23 +527,14 @@ initCsrf().then(() => {
   if (ADM_LOCKED) return;
   /* 尽早取得绑定态与锁屏状态，使首屏树菜单拓扑立即收敛 */
   if (typeof checkAdminSession === 'function') checkAdminSession(true);
-  /* 默认的账号页不经过 showTab，首屏须在此主动对齐一次云端布局 */
+  /* 首屏强制对齐一次云端布局；随后 showTab 内的拉取会并入同一在途请求 */
   if (window.ZyLayoutPrefs) window.ZyLayoutPrefs.pull('admin', { force: true });
-  const qs = new URLSearchParams(location.search);
-  const tab = qs.get('tab');
-  const bound = qs.get('discord_bound') === '1';
-  const err = qs.get('error');
-  if (tab || bound || err) {
-    try { history.replaceState({}, '', location.pathname + location.hash); } catch (e) {}
-  }
-  let target = tab ? (ADM_LEGACY_TABS[tab] || tab) : '';
-  if (bound || target === 'admin-security') target = 'admin-security';
-  if (target && target !== 'accounts' && ADM_TABS.includes(target) && document.getElementById('tab-' + target)) showTab(target);
-  else loadAccountsTab();
+  /* 首屏页签已由 core_nav_tree.js 同步选定；此处只读实时页签，等待期间用户已切换并加载过的页面不再重复拉取 */
+  if (!ADM_TAB_LOADED.has(ADM_ACTIVE_TAB)) showTab(ADM_ACTIVE_TAB, { pushHistory: false });
   if (typeof ADM_TREE_CTRL !== 'undefined' && ADM_TREE_CTRL) {
     if (typeof ADM_TREE_CTRL.syncIdentity === 'function') ADM_TREE_CTRL.syncIdentity();
     if (typeof ADM_TREE_CTRL.syncActive === 'function') ADM_TREE_CTRL.syncActive();
   }
-  if (bound) toast('管理员 Discord 已成功绑定');
-  else if (err) toast('操作未完成：' + err);
+  if (ADM_BOOT_FLAGS.bound) toast('管理员 Discord 已成功绑定');
+  else if (ADM_BOOT_FLAGS.err) toast('操作未完成：' + ADM_BOOT_FLAGS.err);
 });

@@ -84,6 +84,39 @@ def test_discord_oauth_guild_member_pass_and_reject(tmp_path: Path, monkeypatch)
     assert key2["key_value"].startswith("sk-egg-")
 
 
+def test_azure_hk_startup_purge_preserves_offline_nodes(tmp_path, monkeypatch):
+    monkeypatch.setenv("GATEWAY_PEER_URL", "")
+    monkeypatch.setenv("GATEWAY_PEER_SECRET", "")
+    path = tmp_path / "gateway" / "egg_relay.db"
+    marker = "v304_purged_azure_hk"
+    now = 7200 * 240000
+
+    def start(node):
+        monkeypatch.setenv("GATEWAY_NODE_ID", node)
+        return zy_db.ZyStore(path, data_dir=tmp_path)
+
+    hk = start("azure-hk")
+    assert not hk.get_setting(marker, "")
+    active = {"azure-jp", "altare-sg"}
+    for node in active | {"azure-hk"}:
+        for age in (7 * 86400 - 60, 3 * 86400, 86400 + 60):
+            hk.record_vps_metrics_sample(node, {"cpu_percent": 42}, ts=now-age, now=now)
+    assert set(hk.query_vps_metrics_history("7d", now=now)["series"]) == active | {"azure-hk"}
+
+    for local in ("azure-jp", "altare-sg"):
+        store = start(local)
+        assert store.get_setting(marker) == "1"
+        with closing(store._connect()) as conn:
+            retired, = conn.execute("SELECT * FROM peer_tombstones WHERE entity_type='retired_vps_node'")
+            assert retired["entity_key"] == "azure-hk" and retired["origin_node"] == "azure-jp"
+            assert retired["deleted_at"] > 0
+            counts = dict(conn.execute("SELECT node_id, COUNT(*) FROM vps_metrics_history GROUP BY node_id"))
+            assert counts == {"azure-jp": 3, "altare-sg": 3}
+        history = store.query_vps_metrics_history("7d", now=now)
+        assert set(history["series"]) == set(history["quota_map"]) == active
+        assert all(len(points) == 3 for points in history["series"].values())
+
+
 def test_portal_sillytavern_only_and_mihomo_hardening_and_migration(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("EGG_DATA_DIR", str(tmp_path / "data"))
     store = zy_db.reset_store_for_test(tmp_path / "data" / "gateway" / "egg_relay.db")
@@ -300,3 +333,40 @@ def test_ssh_sso_single_use_ticket_login(tmp_path: Path, monkeypatch) -> None:
         assert r2.headers["location"] == "/login"
 
 
+
+
+def test_device_metadata_masks_addresses_and_never_echoes_user_agents():
+    from gateway.zy._db.admin_settings import mask_client_ip, summarize_user_agent
+
+    examples = {
+        "": "", "<svg onload=alert(1)>": "",
+        "Windows NT 10.0 Chrome/120 Safari/537 Edg/120": "Windows PC · Edge",
+        "iPad CPU OS 16 like Mac OS X Safari/605": "iPad · Safari",
+        "iPhone like Mac OS X CriOS/129 Mobile Safari/604": "iPhone · Chrome",
+        "Macintosh Intel Mac OS X Firefox/133": "Mac · Firefox",
+        "X11 Linux Chrome/120 Safari/537": "Linux · Chrome",
+        "Linux Android 14 Chrome/120 EdgA/119": "Android · Edge",
+    }
+    for ua, expected in examples.items():
+        assert summarize_user_agent(ua) == expected
+        assert len(summarize_user_agent(ua * 100)) <= 64
+    assert mask_client_ip("203.0.113.55") == "203.0.113.*"
+    assert mask_client_ip("2001:0db8:abcd:fe::4567") == "2001:db8:abcd::*"
+    assert mask_client_ip("fe80::1%eth0") == "fe80:0:0::*"
+    for value in ("", "unknown", "203.0.113.258", "invalid://203.0.113.4"):
+        assert mask_client_ip(value) == ""
+
+
+def test_admin_unlock_lease_schema_upgrade_preserves_existing_lease(tmp_path, monkeypatch):
+    monkeypatch.setenv("EGG_DATA_DIR", str(tmp_path))
+    path = tmp_path / "gateway" / "egg_relay.db"
+    store = zy_db.ZyStore(path)
+    old = store.create_admin_unlock_lease(1, browser_bind_hash="old", source="password")
+    with closing(store._connect()) as conn, conn:
+        for column in ("trusted", "device_label", "ip_masked"):
+            conn.execute(f"ALTER TABLE admin_unlock_leases DROP COLUMN {column}")
+    upgraded = zy_db.ZyStore(path)
+    assert upgraded.get_admin_unlock_lease(old["lease_id"]) == old
+    item, = upgraded.list_active_admin_devices("old")
+    assert item["is_current"] and not item["trusted"]
+    assert item["device_label"] == "已授权设备" and item["ip_masked"] == "--"

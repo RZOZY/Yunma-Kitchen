@@ -201,19 +201,22 @@
         </div>
 
         <div class="aas-sec">
-          <h4><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>通行密钥 <span class="tip" tabindex="0" data-tip="本机指纹或外置硬件密钥（如 YubiKey）">?</span></h4>
+          <h4><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>通行密钥 <span class="tip" tabindex="0" data-tip="设备指纹（当前设备通行密钥）">?</span></h4>
           <div class="aas-pk-list" id="aasPkList"><div class="aas-note">暂无已注册的 Passkey</div></div>
           <div class="aas-row">
             <input id="aasPkName" placeholder="设备名称" maxlength="40" />
-            <button class="btn btn-primary btn-sm" type="button" id="aasPkAddBtn" data-pk-register="platform">本机指纹</button>
-            <button class="btn btn-ghost btn-sm" type="button" id="aasPkAddXBtn" data-pk-register="cross-platform">硬件密钥</button>
+            <button class="btn btn-primary btn-sm" type="button" id="aasPkAddBtn" data-pk-register="platform">设备指纹</button>
           </div>
         </div>
 
         <div class="aas-sec">
-          <h4><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="14" height="11" rx="2"/><rect x="15" y="9" width="7" height="12" rx="1.5"/><path d="M6 19h6"/></svg>信任设备</h4>
-          <div class="aas-note">当前信任凭证版本：<b class="tnum" id="aasSessVer">--</b>。吊销后，所有勾选过「信任此设备 30 天」的手机和电脑都需要重新完成二步验证。</div>
-          <div class="aas-row"><button class="btn btn-red btn-sm" type="button" data-adm-action="sessions-revoke">注销全部信任设备</button></div>
+          <h4><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="14" height="11" rx="2"/><rect x="15" y="9" width="7" height="12" rx="1.5"/><path d="M6 19h6"/></svg>信任设备与管理会话</h4>
+          <div class="aas-note">信任凭证版本：<b class="tnum" id="aasSessVer">--</b>。被移除的设备需重新验证才能进入后台。</div>
+          <div class="aas-device-list" id="aasDeviceList"><div class="aas-note">读取中...</div></div>
+          <div class="aas-row">
+            <button class="btn btn-tonal btn-sm" type="button" id="aasRevokeOthersBtn" data-adm-action="devices-revoke-others" disabled>注销其他设备</button>
+            <button class="btn btn-red btn-sm" type="button" id="aasRevokeAllBtn" data-adm-action="devices-revoke-all">全部注销（含本机）</button>
+          </div>
         </div>
       </div>
       </div></div>

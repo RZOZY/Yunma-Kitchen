@@ -51,6 +51,25 @@
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
   .aas-pk-row > .btn { flex-shrink: 0; }
+  /* 信任设备与管理会话：与通行密钥列表同款行样式，配色全部取自主题变量以适配明暗双主题 */
+  .aas-device-list { display: flex; flex-direction: column; min-width: 0; }
+  .aas-device-row { display: flex; align-items: center; gap: 10px; padding: 9px 0; min-width: 0; }
+  .aas-device-row + .aas-device-row { border-top: 1px solid var(--border); }
+  .aas-device-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+  .aas-device-title-row { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; min-width: 0; max-width: 100%; }
+  .aas-device-name {
+    flex: 0 1 auto; min-width: 0; max-width: 100%; font-size: 0.84rem; font-weight: 600;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .aas-device-badges { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px; min-width: 0; max-width: 100%; }
+  .aas-device-main .badge {
+    display: inline-block; min-width: 0; max-width: 100%; padding: 1px 7px; font-size: 0.68rem; line-height: 1.5;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  /* 窄屏在各项之间换行，时间本身不拆行；超长 IP 可任意断行，避免横向溢出 */
+  .aas-device-meta { font-size: 0.72rem; line-height: 1.5; color: var(--muted); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .aas-device-time { display: inline-block; max-width: 100%; }
+  .aas-device-row > .btn { flex-shrink: 0; }
   .su-box { display: flex; flex-direction: column; gap: 10px; }
   .su-or { display: flex; align-items: center; gap: 10px; font-size: 0.74rem; color: var(--muted); }
   .su-or::before, .su-or::after { content: ""; flex: 1; height: 1px; background: var(--border); }

@@ -516,15 +516,14 @@ def test_cross_subdomain_appearance_cookie_boot_and_resync() -> None:
 def test_passkey_guidance_and_delegated_controls() -> None:
     portal, admin, login = portal_ui.PORTAL_HTML, admin_zy_ui.ADMIN_ZY_HTML, ui_theme.LOGIN_ZY_HTML
     for html in (portal, admin, login):
-        assert not re.search(r"刷脸|面容|face\s*id|设备\s*PIN", html, re.IGNORECASE)
-        assert all(text in html for text in ("指纹", "硬件密钥", "6 位", "challenge_ticket"))
+        assert not re.search(r"刷脸|面容|硬件密钥|本机指纹|face\s*id|设备\s*PIN", html, re.IGNORECASE)
+        assert all(text in html for text in ("设备指纹", "6 位", "challenge_ticket"))
         controls = re.findall(r'<button\b[^>]*\bdata-(?:admin-unlock-action|pk-register|stepup-pk-scope|'
                               r'adm-action|login-action|pk-scope)="[^"]+"[^>]*>', html)
         assert controls and not any(re.search(r"\son\w+\s*=", tag, re.I) for tag in controls)
     for action in ("totp", "passkey"):
         assert f'data-admin-unlock-action="{action}"' in portal
-    for attachment in ("platform", "cross-platform"):
-        assert f'data-pk-register="{attachment}"' in admin
+    assert 'data-pk-register="platform"' in admin and 'data-pk-register="cross-platform"' not in admin
     for html in (login, admin):
         assert "rp_scope" in html and "admin_host" in html and "改用旧管理域密钥验证" in html
     assert "/__zy/admin/auth/public-options" in login and "/__zy/admin/auth/passkey/login/verify" in login
