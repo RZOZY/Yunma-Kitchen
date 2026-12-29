@@ -67,9 +67,11 @@ function zyTs(ts) {
   return `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}`;
 }
 function stepUpActive() { return STEPUP_UNTIL > Date.now() / 1000 + 5; }
-function noteStepUpUntil(v) {
+/* allowReset 仅用于采纳后端配置：后端明确给出 0 或已过期时归零，其余调用只延长不缩短 */
+function noteStepUpUntil(v, allowReset = false) {
   let t = Number(v || 0);
   if (t > 1e12) t = t / 1000;
+  if (allowReset && !(t > Date.now() / 1000)) { STEPUP_UNTIL = 0; return; }
   if (t > STEPUP_UNTIL) STEPUP_UNTIL = t;
 }
 
@@ -133,7 +135,12 @@ function ensureStepUp(methods, force) {
 }
 function finishStepUp(ok, validUntil, expectedPending) {
   if (expectedPending && _stepUpPending !== expectedPending) return;
-  if (ok) noteStepUpUntil(validUntil || (Date.now() / 1000 + 300));
+  if (ok) {
+    ++_admAuthSeq;
+    noteStepUpUntil(validUntil || (Date.now() / 1000 + 300));
+    /* 同步到已缓存配置，避免下方就地重绘时被验证前的旧值归零 */
+    if (ADMIN_AUTH) ADMIN_AUTH.stepup_valid_until = STEPUP_UNTIL;
+  }
   closeModal('modalStepUp');
   const p = _stepUpPending;
   _stepUpPending = null;
@@ -183,7 +190,7 @@ async function stepUpPasskey(rpScope, btnEl) {
   _stepUpPkOwner = token;
   setStepUpPkDisabled(true);
   if (btnEl) btnEl.setAttribute('aria-busy', 'true');
-  setStepUpMsg('请在设备上完成指纹或硬件密钥验证...');
+  setStepUpMsg('请使用设备指纹完成验证...');
   try {
     const optBody = rpScope === 'admin_host' && hasDedicatedAdminHost(ADMIN_AUTH) ? { rp_scope: 'admin_host' } : {};
     const res = await zyRawPost('/__zy/admin/auth/stepup/passkey/options', optBody);
@@ -237,16 +244,18 @@ function guessDeviceName() {
   if (/Windows/.test(ua)) return 'Windows PC';
   return '当前设备';
 }
+let _admAuthSeq = 0;
 async function loadAdminAuthConfig() {
   if (ADM_LOCKED) return;
+  const seq = ++_admAuthSeq;
   const note = document.getElementById('aasFallbackNote');
   try {
     const cfg = await api('/__zy/admin/auth/config');
-    if (ADM_LOCKED) return;
+    if (ADM_LOCKED || seq !== _admAuthSeq) return;
     ADMIN_AUTH = (cfg && typeof cfg === 'object') ? cfg : {};
     if (note) note.classList.add('hidden');
   } catch (e) {
-    if (ADM_LOCKED) return;
+    if (ADM_LOCKED || seq !== _admAuthSeq) return;
     ADMIN_AUTH = ADMIN_AUTH || {};
     if (note) note.classList.remove('hidden');
   }
@@ -263,7 +272,7 @@ function isParentScopePasskey(pk, cfg) {
   const host = norm(cfg.admin_host);
   return host.endsWith('.' + rp) || (rp === host && /^(localhost|127\.0\.0\.1)$/.test(rp));
 }
-const PK_ATTACHMENT_LABELS = { platform: '本机指纹', 'cross-platform': '硬件密钥' };
+const PK_ATTACHMENT_LABELS = { platform: '设备指纹', 'cross-platform': '外部密钥' };
 function pkBadgesHtml(pk, cfg) {
   const kind = PK_ATTACHMENT_LABELS[pk.attachment];
   const legacy = '旧管理域专属' + (pk.rp_id ? ` · ${pk.rp_id}` : '');
@@ -281,7 +290,7 @@ function renderAdminAuth(cfg) {
     _admBoundCfg = cfg;
     syncAdmDiscordBound(Boolean(cfg.admin_discord_id));
   }
-  noteStepUpUntil(cfg.stepup_valid_until);
+  if ('stepup_valid_until' in cfg) noteStepUpUntil(cfg.stepup_valid_until, true);
   const badges = [];
   const twoFa = Boolean(cfg.two_fa_active || cfg.totp_enabled || (cfg.passkeys || []).length);
   badges.push(twoFa ? '<span class="badge b-ok">2FA 已开启</span>' : '<span class="badge b-warn">未开启 2FA</span>');
@@ -333,12 +342,100 @@ function renderAdminAuth(cfg) {
           <span class="aas-pk-meta">添加于 ${zyTs(pk.created_at)} · 最近使用 ${zyTs(pk.last_used_at)}</span>
         </div>
         <button class="btn btn-red btn-sm" type="button" data-pk-delete="${escAttr(pk.id)}">删除</button>
-      </div>`).join('') : '<div class="aas-note">暂无已注册的 Passkey，添加后可在登录页使用指纹或硬件密钥一键进入。</div>';
+      </div>`).join('') : '<div class="aas-note">暂无已注册的 Passkey，添加后可在登录页使用设备指纹一键进入。</div>';
   }
   const nameIn = document.getElementById('aasPkName');
   if (nameIn && !nameIn.value) nameIn.value = guessDeviceName();
   const ver = document.getElementById('aasSessVer');
   if (ver) ver.textContent = cfg.trusted_sessions_ver != null ? String(cfg.trusted_sessions_ver) : '--';
+  renderAdminDevices(cfg);
+}
+
+/* ---------- 信任设备与管理会话 ---------- */
+/* 注销请求在途标记；期间二次验证会触发整页重绘，按钮禁用态须由此推导，不能只改单个节点 */
+let _admDeviceBusy = false;
+function admDeviceList(cfg) {
+  return cfg && Array.isArray(cfg.devices) ? cfg.devices.filter(d => d && typeof d === 'object') : [];
+}
+function syncAdminDeviceButtons(cfg) {
+  const devices = admDeviceList(cfg);
+  document.querySelectorAll('#aasDeviceList [data-device-revoke]').forEach(b => { b.disabled = _admDeviceBusy; });
+  const others = document.getElementById('aasRevokeOthersBtn');
+  if (others) others.disabled = _admDeviceBusy || devices.filter(d => !d.is_current).length === 0;
+  const all = document.getElementById('aasRevokeAllBtn');
+  if (all) all.disabled = _admDeviceBusy;
+}
+function adminDeviceRowHtml(d) {
+  const label = escAttr(d.device_label || '已授权设备');
+  const act = d.is_current ? '锁定本机' : '移除';
+  return `<div class="aas-device-row">
+        <div class="aas-device-main">
+          <div class="aas-device-title-row">
+            <span class="aas-device-name" title="${label}">${label}</span>
+            <span class="aas-device-badges">${d.is_current ? '<span class="badge b-primary">当前设备</span>' : ''}${d.trusted ? '<span class="badge b-ok">已信任 30 天</span>' : '<span class="badge b-dim">当前会话</span>'}</span>
+          </div>
+          <span class="aas-device-meta">IP ${escAttr(d.ip_masked || '--')} · <span class="aas-device-time">最近活跃 ${zyTs(d.last_active_at)}</span> · <span class="aas-device-time">有效至 ${zyTs(d.expires_at)}</span></span>
+        </div>
+        <button class="btn ${d.is_current ? 'btn-ghost' : 'btn-red'} btn-sm" type="button" data-device-revoke="${escAttr(d.device_id)}"${d.is_current ? ' data-device-current="1"' : ''} aria-label="${act} ${label}">${act}</button>
+      </div>`;
+}
+function renderAdminDevices(cfg) {
+  const list = document.getElementById('aasDeviceList');
+  if (list) {
+    const devices = admDeviceList(cfg);
+    const emptyText = Array.isArray(cfg.devices) ? '暂无有效的管理会话' : '设备列表暂不可用，请稍后刷新';
+    list.innerHTML = devices.length ? devices.map(adminDeviceRowHtml).join('') : `<div class="aas-note">${emptyText}</div>`;
+  }
+  syncAdminDeviceButtons(cfg);
+}
+async function postAdminDeviceRevoke(body, okMsg, btnEl) {
+  if (_admDeviceBusy || ADM_LOCKED) return;
+  _admDeviceBusy = true;
+  if (btnEl) btnEl.setAttribute('aria-busy', 'true');
+  syncAdminDeviceButtons(ADMIN_AUTH);
+  try {
+    const j = await api('/__zy/admin/auth/devices/revoke', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+    });
+    /* 本机一并失权时 api() 已负责退出后台 */
+    if (ADM_LOCKED) return;
+    if (ADMIN_AUTH && j && Array.isArray(j.devices)) {
+      ++_admAuthSeq;
+      ADMIN_AUTH.devices = j.devices;
+      renderAdminAuth(ADMIN_AUTH);
+    } else {
+      loadAdminAuthConfig();
+    }
+    toast(okMsg);
+  } catch (e) {
+    if (ADM_LOCKED) return;
+    toast(e.message || '注销失败，请重试');
+    /* 目标设备可能已自行失效，重新读取以免列表停留在旧状态 */
+    if (e.status === 404) loadAdminAuthConfig();
+  } finally {
+    /* 已锁定时保持禁用，等待页面跳转 */
+    if (!ADM_LOCKED) {
+      _admDeviceBusy = false;
+      if (btnEl) btnEl.removeAttribute('aria-busy');
+      syncAdminDeviceButtons(ADMIN_AUTH);
+    }
+  }
+}
+async function revokeAdminDevice(deviceId, isCurrent, btnEl) {
+  if (!deviceId || _admDeviceBusy) return;
+  const target = admDeviceList(ADMIN_AUTH).find(d => d.device_id === deviceId);
+  const label = (target && target.device_label) || '已授权设备';
+  if (!confirm(isCurrent
+    ? '确认锁定本机？将立即退出后台并取消本机信任，再次进入需重新验证。'
+    : `确认移除设备「${label}」？该设备将立即退出后台，再次进入需重新验证。`)) return;
+  await postAdminDeviceRevoke({ mode: 'single', device_id: deviceId }, '已移除该设备', btnEl);
+}
+async function revokeAdminDevicesMode(mode, btnEl) {
+  if ((mode !== 'others' && mode !== 'all') || _admDeviceBusy) return;
+  if (!confirm(mode === 'all'
+    ? '确认注销全部设备（含本机）？所有设备将立即退出后台，再次进入需重新验证。'
+    : '确认注销其他设备？除本机外的所有设备将立即退出后台，再次进入需重新验证。')) return;
+  await postAdminDeviceRevoke({ mode }, mode === 'all' ? '已注销全部设备' : '已注销其他设备', btnEl);
 }
 
 async function changeAdminPassword() {
@@ -496,7 +593,7 @@ function zyPkErrZh(e) {
   if (name === 'NotAllowedError') return '已取消 Passkey 操作或等待超时，请重试';
   if (name === 'InvalidStateError') return '本设备已注册过 Passkey，无需重复添加';
   if (name === 'NotSupportedError' || name === 'UnknownError' || /credential manager/i.test(msg)) {
-    return '当前设备系统凭据管理器不支持本机指纹，可尝试点击「硬件密钥」、更换浏览器，或使用动态验证码';
+    return '当前设备系统凭据管理器不支持设备指纹，可尝试更换浏览器，或使用动态验证码';
   }
   if (name === 'SecurityError') return '当前连接不满足 Passkey 安全要求（需 HTTPS 且域名与后台一致）';
   if (name === 'AbortError') return 'Passkey 操作已中断，请重试';

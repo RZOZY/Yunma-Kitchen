@@ -54,6 +54,48 @@ def pull(store):
     assert asyncio.run(store.peer.pull()), store.peer.status()
 
 
+def test_retired_vps_tombstone_precedes_same_snapshot_and_stale_replays(nodes):
+    sender, receiver = nodes
+    now = time.time()
+    # Simulate a receiver that has not yet learned the retirement.
+    with closing(receiver._connect()) as conn, conn:
+        conn.execute("DELETE FROM peer_tombstones WHERE entity_type='retired_vps_node'")
+    receiver.record_vps_metrics_sample("azure-hk", {"cpu_percent": 99}, now=now)
+    stale, = query(receiver, "SELECT * FROM vps_metrics_history")
+    receiver.peer._cache_telemetry("azure-hk", {"node_id": "azure-hk", "captured_at": now})
+    assert receiver.peer.remote_telemetry
+    sender.record_vps_metrics_sample("altare-sg", {"cpu_percent": 33}, now=now)
+    with closing(sender._connect()) as conn, conn:
+        conn.execute("UPDATE peer_tombstones SET deleted_at=? WHERE entity_type='retired_vps_node'",
+                     (now - 40 * 86400,))
+    receiver.peer._confirmed_through = now
+    snapshot = sender.peer.snapshot()
+    assert all(row["key"] != "v304_purged_azure_hk" for row in snapshot["system_settings"])
+    snapshot["vps_metrics_history"].append(dict(stale, ts=stale["ts"]+60, updated_at=now+60))
+    receiver.peer.merge(snapshot)
+    assert not receiver.peer.remote_telemetry and not receiver.peer.last_peer_node_id
+    assert query(receiver, "SELECT node_id FROM vps_metrics_history") == [{"node_id": "altare-sg"}]
+    retired, = receiver.peer.snapshot(since=now+1)["peer_tombstones"]
+    assert (retired["entity_type"], retired["entity_key"], retired["origin_node"]) == (
+        "retired_vps_node", "azure-hk", sender.peer.config.node_id)
+    receiver.peer.merge({"vps_metrics_history": [stale]})
+    receiver.record_vps_metrics_sample("azure-hk", {}, now=now+120)
+    assert not query(receiver, "SELECT 1 FROM vps_metrics_history WHERE node_id='azure-hk'")
+
+
+def test_signed_pull_and_status_cannot_restore_retired_telemetry(nodes):
+    local, remote = nodes
+    pull(local)
+    node = remote.peer.config.node_id
+    assert local.peer.remote_telemetry["node_id"] == node
+    with closing(remote._connect()) as conn, conn:
+        remote.peer.tombstone(conn, "retired_vps_node", node, time.time())
+    pull(local)
+    assert not local.peer.remote_telemetry and not local.peer.last_peer_node_id
+    assert asyncio.run(local.peer.fetch_remote_telemetry()) == {}
+    assert not local.peer.remote_telemetry and not local.peer.last_peer_node_id
+
+
 def test_signatures_and_replay(nodes):
     a, b = nodes
     async def run():
@@ -119,6 +161,28 @@ def test_bidirectional_identity_and_deletion(nodes):
             assert node.get_key_by_value(removed["key_value"]) is None
             assert ("discord_user", did) in tombstones
             assert ("api_key", removed["key_id"]) in tombstones
+
+
+def test_peer_session_version_outlives_newer_profile_and_trusted_lease(nodes):
+    a, b = nodes
+    a.issue_or_get_discord_key(discord_id="42", username="local")
+    a.set_settings({"admin_discord_id": "42", "admin_totp_secret_enc": "configured"})
+    pull(b)
+    row, = b.peer.snapshot()["discord_users"]
+    sv = row["session_ver"]
+    identity = dict(did="42", sv=sv, browser_bind_hash="browser", portal_tok_hash="token")
+    lease = a.create_portal_admin_lease(**identity, admin_ver=int(a.get_setting("admin_sessions_ver")),
+                                        source="portal_totp", trusted=1)
+    assert a.verify_portal_admin(**identity, allow_trusted_browser=True)["lease"] == lease
+    for offset, version, name in [(-1, sv+1, "older"), (1, sv, "newer")]:
+        incoming = dict(row, username=name, updated_at=row["updated_at"] + offset, session_ver=version)
+        a.peer.merge({"node_id": b.peer.config.node_id, "discord_users": [incoming]})
+        user = a.get_discord_user("42")
+        assert user["username"] == ("local" if offset < 0 else "newer")
+        assert user["session_ver"] == sv+1
+        assert not a.verify_portal_admin(**identity, allow_trusted_browser=True)
+        assert not a.verify_portal_admin(**dict(identity, sv=sv+1), allow_trusted_browser=True)
+        assert not a.list_active_admin_devices("browser")
 
 
 def test_permanent_ban_survives_cross_node_deletion(nodes):

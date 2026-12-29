@@ -20,14 +20,17 @@ from starlette.requests import HTTPConnection
 
 from . import db, discord_auth, token_crypto
 from ._auth.crypto_webauthn import (
-    HARDWARE, NO_STORE, PORTAL_LEASE, USER_ID, _DEFAULT_PORTAL_SECRET,
+    ADMIN_STEPUP_SECONDS, HARDWARE, NO_STORE, PORTAL_LEASE, USER_ID, _DEFAULT_PORTAL_SECRET,
     _bch, _cbor, _ceremony, _ecc, _gf_mul, _portal_file_secret, _public_key,
     assertion, b64, clear_admin_cookies, cookie, failure, hash_password, issue_stepup,
     locked, methods, missing, options, portal_identity, portal_secret, qr_svg, read_token,
     registration, session_denied, sign, stepup_until, success, token_hash, totp_code,
     totp_setup, transport_hints, unavailable, unb64, verify_password, verify_totp,
 )
-from ._db.admin_settings import Last2FAProtected
+from ._db.admin_settings import (
+    ADMIN_SESSION_LEASE_SECONDS, ADMIN_TRUSTED_LEASE_SECONDS, Last2FAProtected,
+    device_id, lease_seconds, mask_client_ip, summarize_user_agent,
+)
 from .discord_auth import get_discord_api_base, get_discord_authorize_url, is_oauth_prefetch
 from .identity import identity
 from .request_origin import same_origin_write
@@ -71,6 +74,8 @@ async def rpc(store, op, **payload):
     code = result.get("code")
     if code == Last2FAProtected.code:
         raise AuthDenied(_last_2fa_protected())
+    if code == "admin_locked" and op in ("admin_change", "revoke_devices"):
+        raise AuthDenied(locked())
     if code == "admin_locked" and op in ("verify_lease", "touch_lease", "verify_portal_admin", "create_portal_lease"):
         return None
     if code == "admin_auth_rejected" and op in ("admin_change", "consume_nonce", "create_lease", "redeem_ssh_sso"):
@@ -78,33 +83,47 @@ async def rpc(store, op, **payload):
     raise AuthDenied(unavailable())
 
 
-async def auth_state(store, request=None):
+async def auth_state(store, request=None, *, read_only=False):
     if request is not None and getattr(request.state, "public_state4_ok", False):
         return request.state.admin_state
     if store.peer.is_auth_primary():
         return store.admin_state()
-    return (await rpc(store, "get_state"))["state"]
+    return (await rpc(store, "get_state", read_only=read_only))["state"]
 
 
 async def change(store, ver, updates=None, *, request=None, refresh_request=None, **fields):
     request = request or refresh_request
-    public = refresh_request is not None and getattr(refresh_request.state, "public_state4_ok", False)
     if request is not None:
         fields["usable_rp_ids"] = request.app.state.admin_auth.usable_rp_ids(request)
-    if public:
-        fields["portal_refresh"] = refresh_request.state.portal_refresh
+        if getattr(request.state, "public_state4_ok", False):
+            if refresh_request is not None:
+                fields["portal_refresh"] = request.state.portal_refresh
+        elif getattr(request.state, "admin_lease", None):
+            fields["caller"] = dict(lease_fields(request.state.admin_lease),
+                                    browser_bind_hash=request.state.browser_bind_hash)
+            fields["standalone_refresh"] = refresh_request is not None
+        elif refresh_request is not None:
+            raise AuthDenied(locked())
     result = await rpc(store, "admin_change", ver=ver, updates=updates or {}, **fields)
-    if public:
+    if refresh_request is not None:
         refresh_request.state.refreshed_lease = result["lease"]
     if store.peer.enabled and store.peer.is_auth_primary():
         await store.peer.sync_admin(notify=True)
     return result["ver"]
 
 
+def device_info(request):
+    app = request.scope.get("app")
+    aa = getattr(getattr(app, "state", None), "admin_auth", None)
+    raw_ip = aa.gw._client_ip(request) if aa is not None else (request.client.host if request.client else "")
+    return dict(device_label=summarize_user_agent(request.headers.get("user-agent", "")),
+                ip_masked=mask_client_ip(raw_ip))
+
+
 async def create_lease(request, ver, source, **fields):
     try:
         result = await rpc(db.get_store(), "create_lease", admin_ver=ver, source=source,
-                           browser_bind_hash=request.state.browser_bind_hash, **fields)
+                           browser_bind_hash=request.state.browser_bind_hash, **device_info(request), **fields)
     except ValueError:
         raise AuthDenied(locked()) from None
     return result["lease"]
@@ -157,6 +176,8 @@ async def active_lease(request, data, *, touch=False):
     if store.peer.is_auth_primary() and not touch:
         lease = store.verify_admin_unlock_lease(**fields, allow_promoted=True)
     else:
+        if touch:
+            fields.update(device_info(request))
         result = await rpc(store, "touch_lease" if touch else "verify_lease", **fields, allow_promoted=True)
         lease = result and result["lease"]
     if lease and lease["browser_bind_hash"] == request.state.browser_bind_hash:
@@ -165,14 +186,19 @@ async def active_lease(request, data, *, touch=False):
 
 
 async def revoke(request, lease_id="", reason="manual_lock", *, portal_tok_hash=""):
+    binding = request.state.browser_bind_hash
+    if lease_id and reason == "portal_logout" and not getattr(request.state, "browser_cookie_valid", False):
+        claims = request.app.state.admin_auth.read(request, PORTAL_LEASE, "portal_lease")
+        if claims.get("lease_id") == lease_id:
+            binding = claims["browser_bind_hash"]
     await rpc(db.get_store(), "revoke_lease", lease_id=lease_id,
-              browser_bind_hash=request.state.browser_bind_hash, reason=reason, portal_tok_hash=portal_tok_hash)
+              browser_bind_hash=binding, reason=reason, portal_tok_hash=portal_tok_hash)
 
 
 async def redeem_ssh_sso(request, ticket, saved_exp):
     nonce = "ssh_sso:" + hashlib.sha256(ticket.encode()).hexdigest()
     result = await rpc(db.get_store(), "redeem_ssh_sso", nonce=nonce, saved_exp=saved_exp,
-                       browser_bind_hash=request.state.browser_bind_hash)
+                       browser_bind_hash=request.state.browser_bind_hash, **device_info(request))
     lease = result.get("lease")
     if not isinstance(lease, dict) or lease.get("source") != "ssh_sso":
         raise AuthDenied(unavailable())
@@ -231,6 +257,7 @@ class LeaseMiddleware:
             valid = len(unb64(browser, 43)) == 32
         except ValueError:
             valid = False
+        request.state.browser_cookie_valid = valid
         if not valid:
             browser = secrets.token_urlsafe(32)
         request.state.browser_bind_hash = token_hash(browser)
@@ -244,13 +271,8 @@ class LeaseMiddleware:
 
         if valid or not entry or scope["type"] != "http":
             return await self.app(scope, receive, send)
-        parent, admin, _, _ = self.auth.domains(request)
-        shared = bool(parent and admin and parent not in LOOPBACK and admin.endswith("." + parent))
-        domain = "." + parent if shared else None
         cookies = Response()
-        cookies.set_cookie("zy_browser_id", browser, max_age=2592000, path="/", httponly=True,
-                           samesite="lax", secure=bool(domain) or self.auth.gw._is_https_request(request),
-                           domain=domain)
+        self.auth.set_browser_cookie(request, cookies, browser)
 
         async def send_with_browser(message):
             if message["type"] == "http.response.start" and message["status"] not in (204, 404):
@@ -273,6 +295,7 @@ class AdminAuth:
         app.get(PREFIX + "/session")(self.session)
         app.post(PREFIX + "/touch")(self.session)
         app.post(PREFIX + "/lock")(self.lock)
+        app.post(PREFIX + "/devices/revoke")(self.revoke_devices)
         app.get(PREFIX + "/bridge-redeem")(self.bridge_redeem)
         app.get(PREFIX + "/public-options")(self.public_options)
         app.get(PREFIX + "/config")(self.config)
@@ -313,7 +336,8 @@ class AdminAuth:
         touch = (request.scope.get("method") == "POST" and request.scope["path"] == PREFIX + "/touch"
                  and self.gw._check_admin_csrf(Request(request.scope)) is None)
         try:
-            result = await rpc(db.get_store(), "verify_portal_admin", admin_ver=data["ver"], touch=touch, **fields)
+            result = await rpc(db.get_store(), "verify_portal_admin", admin_ver=data["ver"], touch=touch,
+                               **fields, **(device_info(request) if touch else {}))
         except AuthDenied:
             return False
         if not result or not result.get("lease") or not result.get("state"):
@@ -330,12 +354,38 @@ class AdminAuth:
         request.state.public_state4_ok = True
         return True
 
-    def set_portal_lease(self, request, resp, lease):
-        ttl = 7 * 86400
-        token = sign(self.gw._admin_secret(), "portal_lease", int(time.time()) + ttl,
+    def set_browser_cookie(self, request, resp, browser=None):
+        browser = browser or request.cookies.get("zy_browser_id")
+        if not browser or token_hash(browser) != request.state.browser_bind_hash:
+            return  # LeaseMiddleware seeds a new binding once when absent or malformed.
+        parent, admin, _, _ = self.domains(request)
+        domain = "." + parent if parent and parent not in LOOPBACK and admin.endswith("." + parent) else None
+        resp.set_cookie("zy_browser_id", browser, max_age=ADMIN_TRUSTED_LEASE_SECONDS, path="/", httponly=True,
+                        samesite="lax", secure=bool(domain) or self.gw._is_https_request(request), domain=domain)
+
+    def set_portal_lease(self, request, resp, lease, *, restore=False):
+        now = time.time()
+        ttl = max(1, int(lease["expires_at"] - now)) if restore else lease_seconds(lease["trusted"])
+        token = sign(self.gw._admin_secret(), "portal_lease", int(lease["expires_at"]),
                      did=lease["discord_id"], sv=lease["portal_session_ver"],
                      browser_bind_hash=lease["browser_bind_hash"], **lease_fields(lease))
         cookie(resp, PORTAL_LEASE, token, ttl, self.gw._is_https_request(request))
+
+    async def renew_cookies(self, request, resp, lease, *, bridge=False, portal=False):
+        if lease["discord_id"]:
+            self.set_portal_lease(request, resp, lease)
+        if not bridge:
+            self.set_browser_cookie(request, resp)
+        session = self.read(request, "gw_admin", "session")
+        matches = (session.get("lease_id") == lease["lease_id"] and session.get("ver") == lease["admin_ver"]
+                   and 0 <= session.get("write_epoch", -1) <= lease["write_epoch"])
+        if portal and (not matches or session.get("mfa") != 1):
+            return
+        prev_exp = stepup_until(request, self.gw._admin_secret()) if matches else 0
+        await self.gw._issue_admin_cookie(resp, request=request, secure=self.gw._is_https_request(request),
+                                          existing_lease=lease, mfa=bridge or bool(session.get("mfa")),
+                                          trust_device=bool(lease["trusted"]), stepup=bool(prev_exp),
+                                          stepup_exp=prev_exp or None)
 
     def origin(self, request):
         scheme = "https" if request.scope.get("scheme") == "wss" or self.gw._is_https_request(request) else "http"
@@ -431,9 +481,11 @@ class AdminAuth:
             lease = await active_lease(request, lease, touch=True)
             if not lease:
                 return locked()
-        return success(lease_expires_at=lease["expires_at"], remaining_seconds=max(0, int(lease["expires_at"]-time.time())),
-                       discord_bound=request.state.discord_bound,
-                       **self.portal_location(request))
+        resp = success(lease_expires_at=lease["expires_at"], remaining_seconds=max(0, int(lease["expires_at"]-time.time())),
+                       discord_bound=request.state.discord_bound, **self.portal_location(request))
+        if request.method == "POST":
+            await self.renew_cookies(request, resp, lease)
+        return resp
 
     async def lock(self, request: Request):
         if deny := self.gw._require_admin_api(request):
@@ -484,23 +536,25 @@ class AdminAuth:
         else:
             await self.gw._issue_admin_cookie(resp, request=request, source="portal_token" if legacy_portal else via,
                                               secure=self.gw._is_https_request(request), ver=ver,
-                                              trust_device=trust, stepup=not legacy_portal)
+                                              trust_device=trust)
         return resp
 
     async def refresh(self, request, resp, ver, *, trust=None, mfa=True, verified=False, source="refresh",
                       stepup: bool | None = None):
-        if trust is None:
-            trust = self.read(request, "gw_admin", "session").get("trust", False)
         previous = stepup_until(request, self.gw._admin_secret()) if stepup is None else None
-        lease = None
-        if getattr(request.state, "public_state4_ok", False):
-            # admin_change verified the old session and issued the successor in one transaction.
-            lease = request.state.refreshed_lease
-            if not lease:
-                locked_resp = (RedirectResponse("/portal", 302, headers=NO_STORE) if isinstance(resp, RedirectResponse)
-                               else success(admin_locked=True, redirect_url="/portal"))
-                return clear_admin_cookies(locked_resp, self.gw._is_https_request(request))
-            self.set_portal_lease(request, resp, lease)
+        lease = getattr(request.state, "refreshed_lease", None)
+        public = getattr(request.state, "public_state4_ok", False)
+        if lease is None and (public or not verified):
+            url = "/portal" if public else "/login?locked=1"
+            locked_resp = (RedirectResponse(url, 302, headers=NO_STORE) if isinstance(resp, RedirectResponse)
+                           else success(admin_locked=True, redirect_url=url))
+            return clear_admin_cookies(locked_resp, self.gw._is_https_request(request))
+        if lease is not None:
+            if public:
+                self.set_portal_lease(request, resp, lease)
+            else:
+                self.set_browser_cookie(request, resp)
+            trust = bool(lease["trusted"])
         await self.gw._issue_admin_cookie(resp, request=request, secure=self.gw._is_https_request(request),
                                           ver=ver, trust_device=trust, mfa=mfa, source=source, existing_lease=lease,
                                           stepup=(verified or bool(previous)) if stepup is None else stepup,
@@ -559,7 +613,28 @@ class AdminAuth:
             admin_discord_username=state["admin_discord_username"], totp_enabled="totp" in available,
             passkeys=keys, two_fa_active=configured, **self.metadata(request, state, keys),
             stepup_valid_until=stepup_until(request, self.gw._admin_secret()),
+            devices=(await rpc(store, "get_devices", current_browser_hash=request.state.browser_bind_hash))["devices"],
             trusted_sessions_ver=int(state["admin_sessions_ver"])), headers=NO_STORE)
+
+    async def revoke_devices(self, request: Request):
+        if deny := self.gw._require_admin_api(request):
+            return deny
+        try:
+            body = await request.json()
+            mode, target = body.get("mode"), body.get("device_id", "")
+            if mode not in ("single", "others", "all") or (
+                    mode == "single" and not re.fullmatch("[a-fA-F0-9]{16}", target)):
+                raise ValueError()
+        except (ValueError, AttributeError, TypeError, RecursionError):
+            return failure("无效的注销模式或设备编号", 400)
+        result = await rpc(db.get_store(), "revoke_devices", mode=mode, target_device_id=target,
+                           current_browser_hash=request.state.browser_bind_hash,
+                           caller=lease_fields(request.state.admin_lease))
+        if result.get("admin_locked"):
+            url = "/portal" if getattr(request.state, "public_state4_ok", False) else "/login?locked=1"
+            return clear_admin_cookies(success(ok=True, admin_locked=True, redirect_url=url),
+                                       self.gw._is_https_request(request))
+        return success(ok=True, revoked_count=result["revoked_count"], devices=result["devices"])
 
     async def delete_key(self, request: Request, cred_id: str):
         if deny := self.gw._require_admin_api(request) or self.require_stepup(request):
@@ -609,8 +684,13 @@ class AdminAuth:
         if not public and request.state.admin_lease["admin_ver"] != ver:
             return locked()
         if route.startswith("passkey/register/") and not stepup_until(request, gw._admin_secret()):
-            return JSONResponse({"error": "stepup_required", "methods": self.request_methods(request, state)},
-                                status_code=428, headers=NO_STORE)
+            lease = request.state.admin_lease
+            # Permit first enrollment after a recent standalone login without granting elevation.
+            bootstrap = (not methods(state) and lease["source"] in ("password", "discord")
+                         and time.time() < lease["created_at"] + ADMIN_STEPUP_SECONDS)
+            if not bootstrap:
+                return JSONResponse({"error": "stepup_required", "methods": self.request_methods(request, state)},
+                                    status_code=428, headers=NO_STORE)
         if not public and not route.startswith("stepup/") and route != "revoke-sessions":
             if deny := self.require_stepup(request):
                 return deny
@@ -776,12 +856,13 @@ class AdminAuth:
                                request=request, refresh_request=request if enable else None,
                                ticket=pre if route == "2fa/totp" else None)
         if stepup:
-            exp = int(time.time()) + 600
+            exp = int(time.time()) + ADMIN_STEPUP_SECONDS
             resp = success(stepup_valid_until=exp)
             issue_stepup(resp, self.gw._admin_secret(), session, secure, exp)
             return resp
-        trust = None if register or route == "totp/enable" else body.get("trust_device", pre.get("trust")) is True
-        return await self.refresh(request, success(**result), ver, trust=trust, verified=True, source=route)
+        verified = route in ("2fa/totp", "passkey/login/verify")
+        trust = verified and body.get("trust_device", pre.get("trust")) is True
+        return await self.refresh(request, success(**result), ver, trust=trust, verified=verified, source=route)
 
 
     async def discord_start(self, request: Request, trust_device: bool = False):

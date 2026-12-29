@@ -6,6 +6,7 @@ import json
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from threading import Event
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -28,6 +29,8 @@ API = "/__zy/admin/auth/"
 PORTAL = "/api/portal/admin/"
 PASSWORD = "first-login-test"
 DID = "123456789012345678"
+WEEK = 7 * 86400
+MONTH = 30 * 86400
 
 
 @pytest.fixture
@@ -69,7 +72,7 @@ def check_session(response, days=False):
             assert not cookie.domain_specified and cookie.secure
     header = next(h for h in response.headers.get_list("set-cookie") if h.startswith("gw_admin="))
     assert "Domain=" not in header and "HttpOnly" in header and "Secure" in header
-    assert "Max-Age=" + ("2592000" if days else "43200") in header
+    assert "Max-Age=" + ("2592000" if days else "604800") in header
 
 
 def assert_error(response, status, code):
@@ -79,6 +82,13 @@ def assert_error(response, status, code):
 
 def session_claims(client):
     return auth.read_token(gw._admin_secret(), client.cookies["gw_admin"], "session")
+
+
+def stepup_next_totp(client, secret, monkeypatch):
+    now = int(time.time()) + 30
+    monkeypatch.setattr(time, "time", lambda: now)
+    response = post(client, "stepup/totp", code=auth.totp_code(secret))
+    assert response.json()["stepup_valid_until"] == now + 1800
 
 
 def test_host_entry_and_password(store):
@@ -172,12 +182,12 @@ def test_totp_login_replay_stepup(store, monkeypatch):
     monkeypatch.setattr(backup_mgr, "export_migration_tar_bytes", lambda store: b"backup")
     path = "/__zy/admin/backup/export"
     assert c.get(path).content == b"backup"
-    now += 601
+    now += 1801
     assert c.get(path).status_code == 428
     assert post(c, "totp/disable").status_code == 428
     assert post(c, "passkey/register/options").status_code == 428
     assert c.get("/auth/discord/admin-bind").status_code == 428
-    assert post(c, "stepup/totp", code=auth.totp_code(secret)).json()["stepup_valid_until"] == int(now)+600
+    assert post(c, "stepup/totp", code=auth.totp_code(secret)).json()["stepup_valid_until"] == int(now)+1800
     assert c.get(path).content == b"backup"
     assert_error(post(c, "totp/disable"), 409, "last_2fa_protected")
     assert c.get(API+"config").json()["totp_enabled"]
@@ -273,6 +283,9 @@ def test_mixed_passkeys_still_require_uv_for_platform(store):
     check_session(login(c))
     platform = Authenticator()
     check_session(platform.use(c, "passkey/register"))
+    assert "gw_stepup" not in c.cookies
+    assert post(c, "passkey/register/options").status_code == 428
+    assert platform.use(c, "stepup/passkey").status_code == 200
     hardware = Authenticator(cred_id=b"hardware-key")
     opts = post(c, "passkey/register/options", attachment="cross-platform").json()["publicKey"]
     credential = hardware.credential(opts, uv=False)
@@ -388,7 +401,7 @@ def test_ssh_recovers_legacy_only_without_removing_last_factor(store, monkeypatc
     assert browser(PUBLIC).get(url).status_code == 404
     assert client.get(url).headers["location"] == "/admin"
     exp = client.get(API + "config").json()["stepup_valid_until"]
-    assert time.time() < exp <= time.time() + 600
+    assert time.time() < exp <= time.time() + 1800
     assert "gw_stepup" not in browser(origin).get(url).cookies
     assert_error(delete_passkey(client, legacy), 409, "last_2fa_protected")
     if replacement == "totp":
@@ -504,32 +517,40 @@ def test_multi_rp_login_backfill_and_independent_tab_tickets(store):
     assert post(c, "stepup/passkey/verify", credential=assertion).status_code == 200
 
 
-def test_session_read_touch_and_idle_lock(store, monkeypatch):
+@pytest.mark.parametrize("trust,ttl", [(False, WEEK), (True, MONTH)])
+def test_session_read_touch_and_idle_lock(store, monkeypatch, trust, ttl):
     now = int(time.time())
     monkeypatch.setattr(time, "time", lambda: now)
     c = browser()
-    check_session(login(c, trust_device=True), True)
+    check_session(login(c, trust_device=trust), trust)
+    assert "gw_stepup" not in c.cookies
     lease_id = session_claims(c)["lease_id"]
     initial = store.get_admin_unlock_lease(lease_id)
-    assert initial["last_active_at"] == now and initial["expires_at"] == now + 1800
+    assert initial["last_active_at"] == now and initial["expires_at"] == now + ttl
     now += 120
     for _ in range(2):
         state = c.get(API+"session").json()
-        assert state["remaining_seconds"] == 1680 and state["lease_expires_at"] == initial["expires_at"]
+        assert state["remaining_seconds"] == ttl - 120 and state["lease_expires_at"] == initial["expires_at"]
         assert not state["discord_bound"] and state["portal_url"] == PUBLIC + "/portal"
     assert c.post(API+"touch").status_code == 403
     assert store.get_admin_unlock_lease(lease_id) == initial
     touched = post(c, "touch")
-    assert touched.json()["lease_expires_at"] == now + 1800 and "gw_stepup" not in touched.cookies
+    assert touched.json()["lease_expires_at"] == now + ttl and "gw_stepup" not in touched.cookies
     renewed = store.get_admin_unlock_lease(lease_id)
-    assert renewed["last_active_at"] == now and renewed["expires_at"] == now + 1800
-    now += 1799
+    assert renewed["last_active_at"] == now and renewed["expires_at"] == now + ttl
+    assert renewed["trusted"] == int(trust)
+    assert {"gw_admin", "gw_csrf", "zy_browser_id"} <= set(touched.cookies)
+    check_session(touched, trust)
+    stale_token = c.cookies["gw_admin"]
+    now += ttl - 1
     assert c.get(API+"session").json()["remaining_seconds"] == 1
     now += 1
     assert_error(post(c, "touch"), 401, "admin_locked")
     assert store.get_admin_unlock_lease(lease_id) == renewed
     for path in (API+"session", "/__zy/admin/overview", "/__gateway/slug"):
         assert_error(c.get(path), 401, "admin_locked")
+    assert c.get("/admin").headers["location"] == "/login"
+    c.cookies.set("gw_admin", stale_token, domain=HOST)
     for path in ("/admin", "/admin/zy"):
         response = c.get(path)
         assert response.status_code == 302 and response.headers["location"] == "/login?locked=1"
@@ -564,12 +585,40 @@ def test_revoke_only_same_browser_leases(store, reason):
     assert independent.get(API+"session").status_code == 200
 
 
+@pytest.mark.parametrize("route", ["totp/enable", "passkey/register"])
+def test_elevated_enrollment_preserves_deadline(store, monkeypatch, route):
+    now = int(time.time())
+    monkeypatch.setattr(time, "time", lambda: now)
+    c, key = browser(), Authenticator()
+    check_session(login(c))
+    check_session(key.use(c, "passkey/register"))
+    assert "gw_stepup" not in c.cookies and c.get(API+"config").json()["stepup_valid_until"] == 0
+    assert cookie_age(key.use(c), "gw_stepup") == 1800
+    previous = c.cookies["gw_admin"]
+    now += 300
+    if route == "totp/enable":
+        secret = post(c, "totp/setup").json()["secret"]
+        response = post(c, route, code=auth.totp_code(secret))
+    else:
+        response = Authenticator(cred_id=b"second").use(c, route)
+    check_session(response)
+    assert previous != c.cookies["gw_admin"] and cookie_age(response, "gw_stepup") == 1500
+    assert c.get(API+"config").json()["stepup_valid_until"] == now + 1500
+
+
 def test_refresh_preserves_only_existing_elevation(store, monkeypatch):
     now = int(time.time())
     monkeypatch.setattr(time, "time", lambda: now)
     c = browser()
     check_session(login(c))
-    expires = now + 600
+    assert "gw_stepup" not in c.cookies
+    secret = post(c, "totp/setup").json()["secret"]
+    check_session(post(c, "totp/enable", code=auth.totp_code(secret)))
+    assert "gw_stepup" not in c.cookies
+    assert post(c, "password", new_password="other-password").status_code == 428
+    now += 30
+    assert post(c, "stepup/totp", code=auth.totp_code(secret)).status_code == 200
+    expires = now + 1800
     now += 90
     refreshed = post(c, "password", new_password="other-password")
     assert "gw_stepup" in refreshed.cookies
@@ -578,17 +627,17 @@ def test_refresh_preserves_only_existing_elevation(store, monkeypatch):
     refreshed = post(c, "revoke-sessions")
     assert refreshed.status_code == 200 and "gw_stepup" not in refreshed.cookies
     assert c.get(API+"config").json()["stepup_valid_until"] == 0
-    secret = post(c, "totp/setup").json()["secret"]
-    verified = post(c, "totp/enable", code=auth.totp_code(secret))
+    verified = post(c, "stepup/totp", code=auth.totp_code(secret))
     assert "gw_stepup" in verified.cookies
-    assert c.get(API+"config").json()["stepup_valid_until"] == now + 600
+    assert c.get(API+"config").json()["stepup_valid_until"] == now + 1800
 
 
-def test_revoke_sessions_clears_active_stepup(store):
+def test_revoke_sessions_clears_active_stepup(store, monkeypatch):
     c = browser()
     check_session(login(c))
     secret = post(c, "totp/setup").json()["secret"]
     check_session(post(c, "totp/enable", code=auth.totp_code(secret)))
+    stepup_next_totp(c, secret, monkeypatch)
     config = c.get(API+"config").json()
     assert config["totp_enabled"] and config["stepup_valid_until"] > time.time()
     assert "gw_stepup" in c.cookies
@@ -642,13 +691,13 @@ ADMIN_COOKIES = {"gw_admin", "gw_csrf", "gw_stepup", auth.PORTAL_LEASE}
 TOTP_SECRET = "A"*32
 
 
-def assert_public_lease(store, portal, response, source, target=None):
-    check_session(response)
+def assert_public_lease(store, portal, response, source, target=None, *, trusted=False):
+    check_session(response, trusted)
     if target:
         result = response.json()
         assert result["same_origin_admin"] is True and result["unlocked"] is True
         assert result["admin_url"] == result["bridge_url"] == "/admin/zy?tab=" + target
-        assert "gw_stepup" not in response.cookies
+        assert "gw_stepup" in response.cookies
     assert ADMIN_COOKIES - {"gw_stepup"} <= set(response.cookies)
     for cookie in response.cookies.jar:
         if cookie.name in ADMIN_COOKIES:
@@ -686,23 +735,27 @@ def test_portal_legacy_only_requires_admin_host_or_totp(store, portal, monkeypat
     store.set_settings({"admin_totp_secret_enc": token_crypto.encrypt_secret(secret, aad=auth.TOTP_AAD)})
     now = int(time.time())
     monkeypatch.setattr(time, "time", lambda: now)
+    portal.cookies.set("zy_portal_session", discord_auth.issue_portal_session(
+        DID, session_ver=int(store.get_discord_user(DID)["session_ver"]), ttl_seconds=WEEK + 3600), domain=PARENT)
     body = {"code": auth.totp_code(secret), "target_tab": "accounts"}
     assert portal.post(PORTAL+"unlock/totp", json=body, headers={"Origin": BASE}).status_code == 403
     unlocked = portal.post(PORTAL+"unlock/totp", json=body)
-    assert unlocked.status_code == 200 and unlocked.json()["unlock_expires_at"] == now + 1800
+    assert unlocked.status_code == 200 and unlocked.json()["unlock_expires_at"] == now + WEEK
     lease = assert_public_lease(store, portal, unlocked, "portal_totp", "accounts")
     assert store.peer.admin_snapshot()["admin_unlock_leases"] == [lease]
     assert portal.get(unlocked.json()["admin_url"]).status_code == 200
     assert portal.post(PORTAL+"unlock/totp", json=body).status_code == 401
     assert portal.get("/api/portal/me").json()["admin_terminal"]["unlocked"]
-    now += 1800
+    now += WEEK
     assert_error(portal.post(PORTAL+"bridge"), 401, "admin_locked")
     assert not portal.get("/api/portal/me").json()["admin_terminal"]["unlocked"]
     assert not ADMIN_COOKIES.intersection(portal.cookies)
     assert portal.get(API+"session").status_code == 404
 
 
-def test_portal_passkey_bridge_reuses_lease_and_locks_both_hosts(store, portal, monkeypatch):
+@pytest.mark.parametrize("trusted", [False, True])
+def test_portal_passkey_bridge_reuses_lease_and_locks_both_hosts(store, portal, monkeypatch, trusted):
+    ttl = MONTH if trusted else WEEK
     c, key = browser(), Authenticator()
     check_session(login(c))
     check_session(key.use(c, "passkey/register"))
@@ -720,19 +773,23 @@ def test_portal_passkey_bridge_reuses_lease_and_locks_both_hosts(store, portal, 
     verify = PORTAL+"unlock/passkey/verify"
     before = {row["lease_id"] for row in store.peer.admin_snapshot()["admin_unlock_leases"]}
     unlocked = portal.post(verify, json={"target_tab": "accounts", "challenge_ticket": challenge["challenge_ticket"],
-                                         "credential": key.credential(opts, origin=PUBLIC)})
-    lease = assert_public_lease(store, portal, unlocked, "portal_passkey", "accounts")
+                                         "trust_device": trusted, "credential": key.credential(opts, origin=PUBLIC)})
+    lease = assert_public_lease(store, portal, unlocked, "portal_passkey", "accounts", trusted=trusted)
+    assert lease["trusted"] == int(trusted) and cookie_age(unlocked, "gw_stepup") == 1800
     assert {row["lease_id"] for row in store.peer.admin_snapshot()["admin_unlock_leases"]} - before == {lease["lease_id"]}
     lease_cookie, = [h for h in unlocked.headers.get_list("set-cookie") if h.startswith("zy_portal_admin_lease=")]
     assert "HttpOnly" in lease_cookie and "Secure" in lease_cookie and "Domain=" not in lease_cookie
     claims = auth.read_token(gw._admin_secret(), portal.cookies["zy_portal_admin_lease"], "portal_lease")
     assert claims["did"] == DID and claims["browser_bind_hash"] == auth.token_hash(portal.cookies["zy_browser_id"])
     now += 100
-    assert portal.get("/api/portal/me").json()["admin_terminal"]["unlock_expires_at"] == now + 1700
+    assert portal.get("/api/portal/me").json()["admin_terminal"]["unlock_expires_at"] == now + ttl - 100
     bridge_response = portal.post(PORTAL+"bridge", json={"target_tab": "admin-security"})
-    renewed = assert_public_lease(store, portal, bridge_response, "portal_passkey", "admin-security")
-    assert renewed["lease_id"] == lease["lease_id"] and renewed["expires_at"] == now + 1800
+    renewed = assert_public_lease(store, portal, bridge_response, "portal_passkey", "admin-security", trusted=trusted)
+    assert renewed["lease_id"] == lease["lease_id"] and renewed["expires_at"] == now + ttl
     assert {row["lease_id"] for row in store.peer.admin_snapshot()["admin_unlock_leases"]} == before | {lease["lease_id"]}
+    assert portal.get(API+"config").json()["stepup_valid_until"] == now + 1700
+    now += 1700
+    assert "gw_stepup" not in portal.post(PORTAL+"bridge").cookies
     assert post(portal, "totp/setup").status_code == 428
     locked = portal.post(PORTAL+"lock")
     assert locked.status_code == 200
@@ -756,7 +813,7 @@ def test_6a_rollback_uses_single_use_cross_host_bridge(store, portal, monkeypatc
     bridge = portal.post(PORTAL+"bridge", json={"target_tab": "admin-security"}).json()
     assert not {"gw_admin", "gw_csrf", "gw_stepup"}.intersection(portal.cookies)
     assert portal.get("/admin/zy").status_code == 404
-    assert bridge["expires_in"] == 30 and bridge["unlock_expires_at"] == now + 1800
+    assert bridge["expires_in"] == 30 and bridge["unlock_expires_at"] == now + WEEK
     url = bridge["bridge_url"]
     assert url.startswith(BASE + API + "bridge-redeem?ticket=")
     proof = discord_auth.verify_portal_bridge_ticket(parse_qs(urlsplit(url).query)["ticket"][0], "portal_to_admin")
@@ -961,7 +1018,7 @@ def test_peer_replication_and_cross_node_challenge(peers, monkeypatch):
     switch(a)
     c = browser()
     login(c)
-    assert post(c, "password", new_password="new-test-password").status_code == 200
+    assert post(c, "password", new_password="new-test-password", current_password=PASSWORD).status_code == 200
     assert b.get_setting("admin_password_hash") == a.get_setting("admin_password_hash")
     secret = post(c, "totp/setup").json()["secret"]
     switch(b)
@@ -969,6 +1026,7 @@ def test_peer_replication_and_cross_node_challenge(peers, monkeypatch):
     assert post(c, "totp/enable", code=auth.totp_code(secret)).status_code == 200
     switch(a)
     assert token_crypto.decrypt_secret(a.get_setting("admin_totp_secret_enc"), aad=auth.TOTP_AAD) == secret
+    stepup_next_totp(c, secret, monkeypatch)
     key = Authenticator()
     assert key.use(c, "passkey/register").status_code == 200
     switch(b)
@@ -1215,30 +1273,50 @@ def test_public_logout_fences_late_unlock(store, elevated, monkeypatch):
     assert_error(denied, 401, "admin_locked")
 
 
+@contextmanager
+def paused_rpc(store, monkeypatch, operation, call, *args, **kwargs):
+    rpc = store.peer.admin_auth_rpc
+    ready, resume = Event(), Event()
+
+    async def pause_before_write(op, payload):
+        if op == operation:
+            ready.set()
+            assert await asyncio.to_thread(resume.wait, 5)
+        return await rpc(op, payload)
+
+    monkeypatch.setattr(store.peer, "admin_auth_rpc", pause_before_write)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        future = worker.submit(call, *args, **kwargs)
+        try:
+            assert ready.wait(5)
+            yield
+        finally:
+            resume.set()
+        assert_error(future.result(timeout=5), 401, "admin_locked")
+
+
+def test_single_revoke_blocks_inflight_standalone_change(store, monkeypatch):
+    a, b = browser(), browser()
+    check_session(login(a))
+    check_session(login(b, trust_device=True), True)
+    config = a.get(API+"config").json()
+    mine, target = config["devices"]
+    with paused_rpc(store, monkeypatch, "admin_change", post, b, "revoke-sessions"):
+        revoked = post(a, "devices/revoke", mode="single", device_id=target["device_id"])
+        assert revoked.json()["revoked_count"] == 1
+    assert int(store.get_setting("admin_sessions_ver")) == config["trusted_sessions_ver"]
+    assert a.get(API+"config").json()["devices"] == [mine]
+    assert_error(b.get(API+"session"), 401, "admin_locked")
+
+
 def test_logout_during_public_unlock(store, portal, monkeypatch):
     unlock_public(store, portal, monkeypatch)
     pending = browser(PUBLIC)
     pending.cookies.update(portal.cookies)
     pending.headers["Origin"] = PUBLIC
-    rpc = store.peer.admin_auth_rpc
-    ready, resume = Event(), Event()
-
-    async def pause_before_insert(op, payload):
-        # Hold a verified unlock before it enters the primary's serialized write path.
-        if op == "create_portal_lease":
-            ready.set()
-            assert await asyncio.to_thread(resume.wait, 5)
-        return await rpc(op, payload)
-
-    monkeypatch.setattr(store.peer, "admin_auth_rpc", pause_before_insert)
-    with ThreadPoolExecutor(max_workers=1) as worker:
-        future = worker.submit(pending.post, PORTAL+"unlock/totp", json={"code": auth.totp_code(TOTP_SECRET)})
-        try:
-            assert ready.wait(5)
-            assert portal.post("/auth/discord/logout", headers={"accept": "application/json"}).status_code == 200
-        finally:
-            resume.set()
-        assert_error(future.result(timeout=5), 401, "admin_locked")
+    with paused_rpc(store, monkeypatch, "create_portal_lease", pending.post, PORTAL+"unlock/totp",
+                    json={"code": auth.totp_code(TOTP_SECRET)}):
+        assert portal.post("/auth/discord/logout", headers={"accept": "application/json"}).status_code == 200
     assert all(row["revoked_at"] for row in store.peer.admin_snapshot()["admin_unlock_leases"])
 
 
@@ -1306,3 +1384,311 @@ def test_public_lease_after_promotion(peers, secondary_portal, monkeypatch, emer
         assert lease["write_epoch"] == secondary.peer.current_write_epoch
         assert c.get(API+"session").status_code == 200
         assert c.post(PORTAL+"bridge").status_code == 200
+
+
+def cookie_age(response, name):
+    header, = [h for h in response.headers.get_list("set-cookie") if h.startswith(name + "=")]
+    return int(re.search(r"Max-Age=([0-9]+)", header).group(1))
+
+
+def unlock_with_trust(store, portal, trust=True):
+    store.set_settings({"admin_totp_secret_enc": token_crypto.encrypt_secret(TOTP_SECRET, aad=auth.TOTP_AAD)})
+    portal.headers.update({"user-agent": "Windows NT 10.0 Chrome/130 Safari/537 Edg/130",
+                           "x-forwarded-for": "203.0.113.52"})
+    result = portal.post(PORTAL+"unlock/totp", json={"code": auth.totp_code(TOTP_SECRET), "trust_device": trust})
+    assert result.status_code == 200, result.text
+    claims = auth.read_token(gw._admin_secret(), portal.cookies[auth.PORTAL_LEASE], "portal_lease")
+    return result, store.get_admin_unlock_lease(claims["lease_id"])
+
+
+@pytest.fixture
+def redeemed_admin(store, portal, monkeypatch):
+    monkeypatch.setattr(gw, "GATEWAY_PUBLIC_SAME_ORIGIN_ADMIN", False)
+    _, origin = unlock_with_trust(store, portal)
+    url = portal.post(PORTAL+"bridge", json={"target_tab": "admin-security"}).json()["bridge_url"]
+    assert url.startswith(BASE + API + "bridge-redeem?ticket=")
+    admin = browser()
+    admin.cookies.set("zy_browser_id", portal.cookies["zy_browser_id"], domain="." + PARENT)
+    assert admin.get(url).status_code == 302
+    assert session_claims(admin)["lease_id"] == origin["lease_id"]
+    return admin, origin
+
+
+@pytest.mark.parametrize("case", ["banned", "session_ver"])
+def test_redeemed_bridge_refresh_preserves_discord_boundary(store, redeemed_admin, case):
+    admin, origin = redeemed_admin
+    response = post(admin, "revoke-sessions")
+    check_session(response, days=True)
+    renewed = store.get_admin_unlock_lease(session_claims(admin)["lease_id"])
+    assert renewed["lease_id"] != origin["lease_id"]
+    assert store.get_admin_unlock_lease(origin["lease_id"])["revoked_at"]
+    assert renewed["discord_id"] == origin["discord_id"] == DID
+    assert renewed["portal_session_ver"] == origin["portal_session_ver"] == store.get_discord_user(DID)["session_ver"]
+    assert renewed["source"] == "portal_refresh" and renewed["trusted"] == 1
+    assert renewed["expires_at"] - renewed["created_at"] == MONTH
+    for key in ("device_label", "ip_masked", "browser_bind_hash"):
+        assert renewed[key] == origin[key]
+    assert admin.get(API+"session").status_code == 200
+    with db.closing(store._connect()) as conn, conn:
+        if case == "banned":
+            conn.execute("UPDATE discord_users SET is_banned=1 WHERE discord_id=?", (DID,))
+        else:
+            conn.execute("UPDATE discord_users SET session_ver=session_ver+1 WHERE discord_id=?", (DID,))
+    assert_error(admin.get(API+"session"), 401, "admin_locked")
+
+
+@pytest.mark.parametrize("new_id", [OTHER_DID, ""], ids=["rebind", "unlink"])
+def test_redeemed_bridge_discord_change_locks_admin(store, redeemed_admin, monkeypatch, new_id):
+    admin, origin = redeemed_admin
+    stepup_next_totp(admin, TOTP_SECRET, monkeypatch)
+    response = post(admin, "discord", admin_discord_id=new_id)
+    assert response.status_code == 200
+    assert response.json() == {"success": True, "admin_locked": True, "redirect_url": "/login?locked=1"}
+    assert store.get_setting("admin_discord_id") == new_id
+    assert_public_cleared(admin, response)
+    only_lease, = store.peer.admin_snapshot()["admin_unlock_leases"]
+    assert only_lease["lease_id"] == origin["lease_id"] and only_lease["revoked_at"]
+
+
+@pytest.mark.parametrize("trust,ttl", [(True, MONTH), (False, WEEK), ("true", WEEK), (1, WEEK)])
+def test_dual_touch_slides_only_lease_and_preserves_stepup(store, portal, monkeypatch, trust, ttl):
+    now = int(time.time())
+    monkeypatch.setattr(time, "time", lambda: now)
+    portal.get("/portal")
+    unlocked, lease = unlock_with_trust(store, portal, trust)
+    assert lease["trusted"] == int(trust is True)
+    assert lease["device_label"] == "Windows PC · Edge" and lease["ip_masked"] == "203.0.113.*"
+    assert unlocked.json()["unlock_expires_at"] == now + ttl
+    until = now + 1800
+
+    def check_cookies(response):
+        for name in ("gw_admin", "gw_csrf", auth.PORTAL_LEASE):
+            assert cookie_age(response, name) == ttl
+        assert cookie_age(response, "zy_browser_id") == MONTH
+        assert cookie_age(response, "gw_stepup") == until - now
+        assert portal.get(API+"config").json()["stepup_valid_until"] == until
+        assert session_claims(portal)["trust"] is (trust is True)
+        assert session_claims(portal)["exp"] == now + ttl
+
+    check_cookies(unlocked)
+    now += 75
+    assert portal.post(PORTAL+"touch", headers={"origin": BASE}).status_code == 403
+    assert portal.post(API+"touch").status_code == 403
+    assert store.get_admin_unlock_lease(lease["lease_id"]) == lease
+    portal.headers.update({"user-agent": "Android Chrome/130", "x-forwarded-for": "2001:db8:432:1::8"})
+    touched = portal.post(PORTAL+"touch")
+    assert touched.json() == {"ok": True, "unlocked": True, "unlock_expires_at": now + ttl}
+    check_cookies(touched)
+    now += 60
+    touched = post(portal, "touch")
+    assert touched.json()["lease_expires_at"] == now + ttl
+    check_cookies(touched)
+    renewed = store.get_admin_unlock_lease(lease["lease_id"])
+    assert renewed["last_active_at"] == now and renewed["expires_at"] == now + ttl
+    assert renewed["device_label"] == "Android · Chrome" and renewed["ip_masked"] == "2001:db8:432::*"
+    now += 60
+    bridge = portal.post(PORTAL+"bridge", json={"trust_device": not trust})
+    assert "zy_browser_id" not in bridge.cookies
+    assert cookie_age(bridge, "gw_stepup") == until - now
+    now = until + 1
+    for response in (post(portal, "touch"), portal.post(PORTAL+"touch"), portal.post(PORTAL+"bridge")):
+        assert response.status_code == 200 and "gw_stepup" not in response.cookies
+    assert portal.get(API+"config").json()["stepup_valid_until"] == 0
+    portal.cookies.set("gw_admin", "invalid", domain=PARENT)
+    touched = portal.post(PORTAL+"touch")
+    assert touched.status_code == 200 and set(touched.cookies) == {auth.PORTAL_LEASE, "zy_browser_id"}
+    assert portal.post(PORTAL+"lock").status_code == 200
+    assert_error(portal.post(PORTAL+"touch"), 401, "admin_locked")
+
+
+def test_trusted_relogin_reseeds_without_writes_and_logout_ends_trust(store, portal, monkeypatch):
+    now = int(time.time())
+    monkeypatch.setattr(time, "time", lambda: now)
+    _, lease = unlock_with_trust(store, portal)
+    now += WEEK + 321
+    for name in ADMIN_COOKIES:
+        portal.cookies.delete(name)
+    def relogin():
+        portal.cookies.set("zy_portal_session", discord_auth.issue_portal_session(DID, session_ver=lease["portal_session_ver"]),
+                           domain=PARENT)
+    relogin()
+    other = browser(PUBLIC)
+    other.cookies.set("zy_portal_session", portal.cookies["zy_portal_session"], domain=PARENT)
+    assert not other.get("/api/portal/me").json()["admin_terminal"]["unlocked"]
+    writes = []
+    connect = store._connect
+    def traced():
+        conn = connect()
+        conn.set_trace_callback(lambda sql: writes.append(sql.split()[0]) if
+                                sql.lstrip().upper().startswith(("UPDATE", "DELETE", "INSERT", "REPLACE")) else None)
+        return conn
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_connect", traced)
+        me = portal.get("/api/portal/me")
+        assert me.json()["admin_terminal"]["unlocked"]
+        assert set(me.cookies) == {auth.PORTAL_LEASE}
+        assert cookie_age(me, auth.PORTAL_LEASE) == lease["expires_at"] - now
+        assert auth.read_token(gw._admin_secret(), me.cookies[auth.PORTAL_LEASE], "portal_lease")["exp"] == lease["expires_at"]
+        assert "set-cookie" not in portal.get("/api/portal/me").headers
+        assert not writes
+    assert store.get_admin_unlock_lease(lease["lease_id"]) == lease
+    assert set(portal.post(PORTAL+"touch").cookies) == {auth.PORTAL_LEASE, "zy_browser_id"}
+    portal.cookies.delete(auth.PORTAL_LEASE)
+    assert portal.post("/auth/discord/logout", headers={"accept": "application/json"}).status_code == 200
+    assert store.get_admin_unlock_lease(lease["lease_id"])["revoked_reason"] == "portal_logout"
+    now += 601
+    relogin()
+    assert not portal.get("/api/portal/me").json()["admin_terminal"]["unlocked"]
+
+
+@pytest.mark.parametrize("case", ["untrusted", "expired", "revoked", "epoch", "version", "sv", "banned", "fence"])
+def test_trusted_browser_and_devices_respect_invalidation(store, portal, case):
+    _, lease = unlock_with_trust(store, portal, case != "untrusted")
+    portal.cookies.delete(auth.PORTAL_LEASE)
+    binding = lease["browser_bind_hash"]
+    mutations = {"expired": "expires_at=1", "revoked": "revoked_at=1",
+                 "epoch": "write_epoch=write_epoch-1", "version": "admin_ver=admin_ver-1"}
+    with db.closing(store._connect()) as conn, conn:
+        if case in mutations:
+            conn.execute("UPDATE admin_unlock_leases SET " + mutations[case])
+        elif case == "sv":
+            conn.execute("UPDATE discord_users SET session_ver=session_ver+1")
+            portal.cookies.set("zy_portal_session", discord_auth.issue_portal_session(
+                DID, session_ver=lease["portal_session_ver"] + 1), domain=PARENT)
+        elif case == "banned":
+            conn.execute("UPDATE discord_users SET is_banned=1,ban_expires_at=?", (time.time()+86400,))
+        elif case == "fence":
+            store.revoke_admin_unlock_leases(portal_tok_hash=auth.token_hash(portal.cookies["zy_portal_session"]))
+    me = portal.get("/api/portal/me")
+    assert not me.json().get("admin_terminal", {}).get("unlocked")
+    assert auth.PORTAL_LEASE not in me.cookies
+    assert bool(store.list_active_admin_devices(binding)) == (case in ("untrusted", "fence"))
+
+
+def test_portal_refresh_preserves_trusted_metadata(store, portal):
+    _, lease = unlock_with_trust(store, portal)
+    portal.headers["user-agent"] = "Firefox/128"
+    stale_cookie = portal.cookies[auth.PORTAL_LEASE]
+    result = post(portal, "password", new_password="new-admin-password")
+    check_session(result, True)
+    renewed = store.get_admin_unlock_lease(session_claims(portal)["lease_id"])
+    assert renewed["source"] == "portal_refresh" and renewed["trusted"] == 1
+    assert renewed["expires_at"] - renewed["created_at"] == MONTH
+    for key in ("device_label", "ip_masked", "browser_bind_hash", "portal_session_ver"):
+        assert renewed[key] == lease[key]
+    assert store.get_admin_unlock_lease(lease["lease_id"])["revoked_at"]
+    portal.cookies.set(auth.PORTAL_LEASE, stale_cookie, domain=PARENT)
+    restored = portal.get("/api/portal/me")
+    assert restored.json()["admin_terminal"]["unlocked"]
+    claims = auth.read_token(gw._admin_secret(), restored.cookies[auth.PORTAL_LEASE], "portal_lease")
+    assert claims["lease_id"] == renewed["lease_id"]
+
+
+def test_grouped_device_revoke_exact_target_and_others(store, monkeypatch):
+    now = int(time.time())
+    monkeypatch.setattr(time, "time", lambda: now)
+    current, other, last = browser(), browser(), browser()
+    check_session(login(current))
+    now += 5
+    check_session(login(other, trust_device=True), True)
+    now += 5
+    check_session(login(other))
+    now += 5
+    check_session(login(last))
+    cfg = current.get(API+"config").json()
+    mine, recent, grouped = cfg["devices"]
+    assert mine["is_current"] and not recent["is_current"] and not grouped["is_current"]
+    assert grouped["trusted"] and grouped["created_at"] == now-10 and grouped["last_active_at"] == now-5
+    assert grouped["expires_at"] == now-10+MONTH and grouped["device_label"] == "已授权设备"
+    assert set(grouped) == {"device_id", "device_label", "ip_masked", "is_current", "trusted", "source",
+                            "created_at", "last_active_at", "expires_at"}
+    binding = auth.token_hash(other.cookies["zy_browser_id"])
+    assert grouped["device_id"] == hashlib.sha256(("admin_dev:"+binding).encode()).hexdigest()[:16]
+    path = "devices/revoke"
+    assert current.post(API+path, json={"mode": "all"}).status_code == 403
+    assert current.post(API+path, json={"mode": "all"}, headers={
+        "origin": PUBLIC, "x-csrf-token": current.cookies["gw_csrf"]}).status_code == 403
+    for payload in ({}, {"mode": "single"}, {"mode": "single", "device_id": "x"*16}, {"mode": "other"}):
+        assert post(current, path, **payload).status_code == 400
+    assert post(current, path, mode="single", device_id="0"*16).json()["revoked_count"] == 0
+    response = post(current, path, mode="single", device_id=grouped["device_id"])
+    assert "set-cookie" not in response.headers
+    assert response.json() == {"success": True, "ok": True, "revoked_count": 2, "devices": [mine, recent]}
+    assert_error(other.get(API+"session"), 401, "admin_locked")
+    assert last.get(API+"session").status_code == 200
+    result = post(current, path, mode="others")
+    assert result.json() == {"success": True, "ok": True, "revoked_count": 1, "devices": [mine]}
+    assert_error(last.get(API+"session"), 401, "admin_locked")
+    assert current.get(API+"config").json()["trusted_sessions_ver"] == cfg["trusted_sessions_ver"]
+    result = post(current, path, mode="single", device_id=mine["device_id"])
+    assert result.json() == {"ok": True, "success": True, "admin_locked": True, "redirect_url": "/login?locked=1"}
+    assert_public_cleared(current, result)
+    assert int(store.get_setting("admin_sessions_ver")) == cfg["trusted_sessions_ver"]
+
+
+def test_revoke_all_public_has_no_successor(store, portal):
+    _, lease = unlock_with_trust(store, portal)
+    store.create_admin_unlock_lease(lease["admin_ver"], browser_bind_hash="other")
+    result = post(portal, "devices/revoke", mode="all")
+    assert result.json() == {"ok": True, "success": True, "admin_locked": True, "redirect_url": "/portal"}
+    assert_public_cleared(portal, result)
+    assert "zy_portal_session" in portal.cookies
+    assert not portal.get("/api/portal/me").json()["admin_terminal"]["unlocked"]
+    assert int(store.get_setting("admin_sessions_ver")) == lease["admin_ver"] + 1
+    rows = store.peer.admin_snapshot()["admin_unlock_leases"]
+    assert len(rows) == 2 and all(r["revoked_at"] for r in rows)
+
+
+def test_standby_trusted_restore_uses_primary_without_snapshot_writes(peers, secondary_portal, monkeypatch):
+    primary, secondary = peers
+    client = secondary_portal
+    binding = auth.token_hash(client.cookies["zy_browser_id"])
+    session = session_claims(client)
+    old = primary.get_admin_unlock_lease(session["lease_id"])
+    trusted = primary.create_portal_admin_lease(
+        admin_ver=session["ver"], did=DID, sv=old["portal_session_ver"], browser_bind_hash=binding,
+        portal_tok_hash=auth.token_hash(client.cookies["zy_portal_session"]), source="portal_totp", trusted=1)
+    assert secondary.get_admin_unlock_lease(trusted["lease_id"]) is None
+    client.cookies.delete(auth.PORTAL_LEASE)
+    monkeypatch.setattr(secondary.peer, "merge", lambda *_: pytest.fail("GET must not merge a snapshot"))
+    response = client.get("/api/portal/me")
+    assert response.json()["admin_terminal"]["unlocked"]
+    assert auth.read_token(gw._admin_secret(), response.cookies[auth.PORTAL_LEASE],
+                           "portal_lease")["lease_id"] == trusted["lease_id"]
+    assert primary.get_admin_unlock_lease(trusted["lease_id"]) == trusted
+    primary.revoke_admin_unlock_leases(browser_bind_hash=binding)
+    assert not client.get("/api/portal/me").json()["admin_terminal"]["unlocked"]
+
+
+def test_standalone_mfa_touch_rebinds_without_extending_elevation(store, monkeypatch):
+    now = int(time.time())
+    monkeypatch.setattr(time, "time", lambda: now)
+    store.set_settings({"admin_totp_secret_enc": token_crypto.encrypt_secret(TOTP_SECRET, aad=auth.TOTP_AAD)})
+    client = browser()
+    assert login(client, trust_device=True).json()["requires_2fa"]
+    result = post(client, "2fa/totp", code=auth.totp_code(TOTP_SECRET))
+    assert cookie_age(result, "gw_stepup") == 1800
+    first = client.cookies["gw_admin"]
+    lease_id = session_claims(client)["lease_id"]
+    now += 300
+    client.headers["user-agent"] = "Linux Firefox/134"
+    renewed = post(client, "touch")
+    assert cookie_age(renewed, "gw_stepup") == 1500
+    assert cookie_age(renewed, "gw_csrf") == MONTH
+    assert first != client.cookies["gw_admin"] and session_claims(client)["lease_id"] == lease_id
+    assert client.get(API+"config").json()["stepup_valid_until"] == now+1500
+    assert store.get_admin_unlock_lease(lease_id)["device_label"] == "Linux · Firefox"
+    now += 1501
+    assert "gw_stepup" not in post(client, "touch").cookies
+    assert post(client, "totp/setup").status_code == 428
+
+
+def test_logout_without_browser_cookie_uses_signed_lease_binding(store, portal):
+    _, lease = unlock_with_trust(store, portal)
+    sibling = store.create_admin_unlock_lease(lease["admin_ver"], browser_bind_hash=lease["browser_bind_hash"])
+    other = store.create_admin_unlock_lease(lease["admin_ver"], browser_bind_hash="independent")
+    portal.cookies.delete("zy_browser_id")
+    assert portal.post("/auth/discord/logout", headers={"accept": "application/json"}).status_code == 200
+    for row in (lease, sibling):
+        assert store.get_admin_unlock_lease(row["lease_id"])["revoked_reason"] == "portal_logout"
+    assert not store.get_admin_unlock_lease(other["lease_id"])["revoked_at"]

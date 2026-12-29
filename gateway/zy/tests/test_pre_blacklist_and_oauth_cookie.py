@@ -285,7 +285,8 @@ def test_peer_conflicts_converge_and_tombstones_win(store, tmp_path):
     for db in (store, peer):
         row, = db.list_pre_blacklist()
         assert (row["entry_uid"], row["hit_count"], row["last_hit_at"], row["updated_at"]) == ("a", 5, 8, 5)
-        assert snapshot(db)["peer_tombstones"][0]["entity_key"] == "z"
+        tombstones = snapshot(db)["peer_tombstones"]
+        assert ("pre_blacklist", "z") in {(r["entity_type"], r["entity_key"]) for r in tombstones}
     stale = snapshot(store)
     store.remove_pre_blacklist_entry("a")
     peer.peer.merge(snapshot(store))

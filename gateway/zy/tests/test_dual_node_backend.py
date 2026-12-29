@@ -134,6 +134,47 @@ def test_history_buckets_counts_and_retention(pair):
         assert conn.execute("SELECT COUNT(*) FROM vps_metrics_history").fetchone()[0] == 1
 
 
+def test_stale_retired_rows_hidden_from_latest_history_and_snapshots(pair):
+    store, _ = pair
+    now = int(time.time())
+    store.record_vps_metrics_sample("altare-sg", {"cpu_percent": 23}, now=now-2*86400)
+    store.record_vps_metrics_sample("node-sg", {"cpu_percent": 45}, now=now)
+    with closing(store._connect()) as conn, conn:
+        store.peer.tombstone(conn, "retired_vps_node", "node-sg", now)
+        conn.execute("INSERT INTO vps_metrics_history(node_id,ts,updated_at) VALUES('azure-hk',?,?)", (now, now))
+    assert store.latest_vps_metrics() == {}
+    assert store.latest_vps_metrics(remote=True)["node_id"] == "altare-sg"
+    history = store.query_vps_metrics_history("7d", now=now)
+    assert set(history["series"]) == set(history["quota_map"]) == {"altare-sg"}
+    exported, = store.peer.snapshot()["vps_metrics_history"]
+    assert exported["node_id"] == "altare-sg"
+    assert not store.peer.snapshot(metrics_since=now-3600)["vps_metrics_history"]
+
+
+def test_retired_primary_rejected_before_pull_and_for_known_targets(pair, monkeypatch):
+    store, _ = pair
+    peer = store.peer
+
+    def rejected(target):
+        with pytest.raises(ValueError, match="^未知的主站节点$"):
+            asyncio.run(peer.switch_primary(target, confirm_old_primary_halted=True))
+        assert not store.get_setting("cluster_primary_node", "")
+
+    assert not peer.last_peer_node_id
+    rejected("azure-hk")
+    with closing(store._connect()) as conn, conn:
+        conn.execute("INSERT INTO vps_metrics_history(node_id,ts) VALUES('azure-hk',1)")
+        peer.tombstone(conn, "retired_vps_node", peer.config.node_id, time.time())
+    peer.last_peer_node_id = "node-hk"
+    rejected("azure-hk")
+    rejected(peer.config.node_id)
+    peer.last_peer_node_id = "azure-hk"
+    rejected("azure-hk")
+    peer.last_peer_node_id = "node-hk"
+    monkeypatch.setenv("GATEWAY_DEFAULT_PRIMARY", "azure-hk")
+    rejected("azure-hk")
+
+
 def test_dual_history_overview_and_retired_ops(pair, monkeypatch):
     a, b = pair
     now = time.time()
@@ -191,7 +232,7 @@ def test_transient_tombstone_ttl_requires_bidirectional_confirmation(pair):
     standby, primary = pair
     now = time.time()
     cutoff = now - 30 * 86400
-    permanent = {"member_purge", "admin_passkey", "pre_blacklist", "discord_user", "api_key", "file"}
+    permanent = {"member_purge", "admin_passkey", "pre_blacklist", "discord_user", "api_key", "file", "retired_vps_node"}
     transient = {"lottery_app", "observed_ua"}
     with closing(primary._connect()) as conn, conn:
         for kind in permanent | transient:
@@ -231,7 +272,8 @@ def test_standalone_tick_prunes_transient_tombstones_and_preserves_unsharded_tot
             VALUES (?,1,'42','pg-gemini-4-carbon',8,'expired','done',4,3,2)""", (db.pt_date_key(old),))
     asyncio.run(solo.peer.tick(now=now))
     with closing(solo._connect()) as conn:
-        assert [r[0] for r in conn.execute("SELECT entity_type FROM peer_tombstones")] == ["admin_passkey"]
+        assert {tuple(r) for r in conn.execute("SELECT entity_type,entity_key FROM peer_tombstones")} == {
+            ("admin_passkey", "old"), ("retired_vps_node", "azure-hk")}
         assert tuple(conn.execute("SELECT used_valid,calls_valid,junk_strikes FROM quota_grants").fetchone()) == (4, 3, 2)
 
 
@@ -1208,3 +1250,56 @@ def test_v23_18_digit_config_whitelist_and_avatar_proxy(pair):
     assert target["display_name"] == "real_vip"
     assert target["avatar_url"] == f"/__zy/admin/avatar/{avatar_hash}"
     assert c.get(target["avatar_url"]).status_code == 404
+
+
+def test_standby_lists_primary_devices_and_revokes_exact_group(pair, monkeypatch):
+    standby, primary = pair
+    assert primary.peer.is_auth_primary() and not standby.peer.is_auth_primary()
+    client = admin()
+    root = ROOT + "auth/"
+    monkeypatch.setattr(db, "_GLOBAL_STORE", primary)
+    other = admin()
+    target = other.get(root+"config").json()["devices"][0]
+    monkeypatch.setattr(db, "_GLOBAL_STORE", standby)
+    cfg = client.get(root+"config").json()
+    assert cfg["devices"][1] == dict(target, is_current=False)
+    response = client.post(root+"devices/revoke", json={"mode": "single", "device_id": target["device_id"]})
+    assert response.json() == {"ok": True, "success": True, "revoked_count": 1, "devices": cfg["devices"][:1]}
+    assert other.get(root+"session").status_code == 401
+    assert client.get(root+"session").status_code == 200
+    for store in pair:
+        assert int(store.get_setting("admin_sessions_ver")) == cfg["trusted_sessions_ver"]
+        rows = store.peer.admin_snapshot()["admin_unlock_leases"]
+        assert sorted(r["revoked_reason"] for r in rows) == ["", "device_revoked"]
+    response = client.post(root+"devices/revoke", json={"mode": "all"})
+    assert response.json()["admin_locked"] and "gw_admin" not in client.cookies
+    for store in pair:
+        assert int(store.get_setting("admin_sessions_ver")) == cfg["trusted_sessions_ver"] + 1
+        assert store.list_active_admin_devices("") == []
+
+
+def test_merge_lease_metadata_trust_and_revocation(pair):
+    standby, primary = pair
+    initial = primary.create_admin_unlock_lease(1, browser_bind_hash="shared", source="password",
+                                                device_label="Mac · Safari", ip_masked="192.0.2.*")
+    standby.peer.merge(primary.peer.admin_snapshot())
+    def send(**values):
+        snapshot = primary.peer.admin_snapshot()
+        snapshot["admin_unlock_leases"] = [dict(initial, **values)]
+        standby.peer.merge(snapshot)
+        return standby.get_admin_unlock_lease(initial["lease_id"])
+    newer = initial["updated_at"] + 10
+    updated = send(updated_at=newer, last_active_at=newer, expires_at=newer+30*86400,
+                   trusted=1, device_label="Mac · Chrome", ip_masked="")
+    assert updated["trusted"] == 1 and updated["expires_at"] == newer + 30*86400
+    assert updated["device_label"] == "Mac · Chrome" and updated["ip_masked"] == initial["ip_masked"]
+    assert send(ip_masked="203.0.113.*") == updated
+    assert send(write_epoch=initial["write_epoch"]+1, updated_at=newer+1) == updated
+    legacy = primary.peer.admin_snapshot()
+    for key in ("trusted", "device_label", "ip_masked"):
+        legacy["admin_unlock_leases"][0].pop(key)
+    standby.peer.merge(legacy)
+    assert standby.get_admin_unlock_lease(initial["lease_id"]) == updated
+    revoked = send(revoked_at=newer-1, revoked_reason="device_revoked")
+    assert revoked["revoked_at"] and revoked["revoked_reason"] == "device_revoked"
+    assert send(updated_at=newer+100) == revoked

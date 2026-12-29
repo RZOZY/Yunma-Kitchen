@@ -9,10 +9,34 @@ from fastapi.responses import HTMLResponse, Response
 from .. import admin_auth, routes
 from .._db.layout_prefs import portal_prefs_subject, valid_subject
 from .._db.lottery_ops import WindowChangedError
+from .._db.lottery_views import LotteryViewsMixin
 from .._db.standing import PreBlacklistError
 from .context import RouteContext
 
 _PRIVATE = {"Cache-Control": "private, no-store"}
+
+
+class _PortalSnapshot(LotteryViewsMixin):
+    """Use the existing views without running scheduled draws or penalty decay on a poll."""
+
+    def __init__(self, store):
+        self.store = store
+
+    def __getattr__(self, name):
+        return getattr(self.store, name)
+
+    def tick_lottery_and_audits(self, *, now):
+        pass
+
+    def _decay_locked(self, conn, ts):
+        pass
+
+    def _next_regular_end_locked(self, conn, after):
+        # Before the scheduler's first tick a new store has no windows yet.
+        try:
+            return self.store._next_regular_end_locked(conn, after)
+        except ValueError:
+            return 0
 
 
 def _lottery_expectation(body: dict[str, Any]) -> dict[str, Any]:
@@ -145,16 +169,21 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
     async def _portal_status(request, user, *, touch=False):
         claims = _portal_claims(request)
         identity = admin_auth.portal_identity(request)
-        if (identity and claims.get("did") == user["discord_id"] == identity["did"]
-                and claims.get("sv") == int(user["session_ver"]) == identity["sv"]
-                and claims.get("browser_bind_hash") == request.state.browser_bind_hash
-                and claims.get("lease_id") and "write_epoch" in claims):
-            result = await admin_auth.rpc(routes.get_store(), "verify_portal_admin", **identity,
-                                          **admin_auth.lease_fields(claims), touch=touch,
-                                          browser_bind_hash=request.state.browser_bind_hash)
+        binding = request.state.browser_bind_hash
+        store = routes.get_store()
+        if (identity and identity["did"] == user["discord_id"] and identity["sv"] == int(user["session_ver"])
+                and getattr(request.state, "browser_cookie_valid", False)):
+            fields = {}
+            if (claims.get("did") == identity["did"] and claims.get("sv") == identity["sv"]
+                    and claims.get("browser_bind_hash") == binding and claims.get("lease_id")
+                    and "write_epoch" in claims):
+                fields = admin_auth.lease_fields(claims)
+            result = await admin_auth.rpc(store, "verify_portal_admin", **identity, **fields, touch=touch,
+                                          browser_bind_hash=binding, allow_trusted_browser=True,
+                                          **(admin_auth.device_info(request) if touch else {}))
             if result:
                 return result["state"], result["lease"]
-        return await admin_auth.auth_state(routes.get_store()), None
+        return await admin_auth.auth_state(store, read_only=not touch), None
 
     def _clear_invalid(request, resp):
         auth = getattr(request.app.state, "admin_auth", None)
@@ -177,6 +206,7 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
     @router.post("/api/portal/admin/unlock/passkey/options")
     @router.post("/api/portal/admin/unlock/passkey/verify")
     @router.post("/api/portal/admin/bridge")
+    @router.post("/api/portal/admin/touch")
     @router.post("/api/portal/admin/lock")
     async def portal_admin(request: Request) -> Response:
         user, deny = await deps.require_portal_user(request)
@@ -191,12 +221,20 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
                 or not public or auth.origin(request) != public):
             return admin_auth.failure("拒绝访问", 403)
         rate = gw._client_ip(request) + ":admin-mfa"
-        if gw._login_blocked(rate):
-            return admin_auth.failure("验证次数过多，请稍后重试", 429)
         op = request.url.path.rsplit("/", 1)[-1]
+        if op in ("totp", "options", "verify") and gw._login_blocked(rate):
+            return admin_auth.failure("验证次数过多，请稍后重试", 429)
         identity = admin_auth.portal_identity(request)
         if not identity or identity["did"] != did or identity["sv"] != int(user["session_ver"]):
             return admin_auth.failure("拒绝访问", 403)
+        if op == "touch":
+            _, lease = await _portal_status(request, user, touch=True)
+            if not lease:
+                return admin_auth.clear_admin_cookies(admin_auth.locked(), deps.is_https_request(request))
+            resp = routes.JSONResponse({"ok": True, "unlocked": True, "unlock_expires_at": lease["expires_at"]},
+                                       headers=_PRIVATE)
+            await auth.renew_cookies(request, resp, lease, portal=True)
+            return resp
         state = await admin_auth.auth_state(store) if op != "bridge" else None
         if state and (not store.is_admin_discord(did) or state["admin_discord_id"].strip() != did):
             return admin_auth.failure("拒绝访问", 403)
@@ -247,7 +285,10 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
                 return admin_auth.failure()
             gw._login_success(rate)
             gw._login_success(rate + ":options")
+            trust_device = body.get("trust_device") is True
             created = await admin_auth.rpc(store, "create_portal_lease", admin_ver=ver, **identity,
+                                           trusted=int(trust_device), ttl=admin_auth.lease_seconds(trust_device),
+                                           **admin_auth.device_info(request),
                                            source="portal_totp" if op == "totp" else "portal_passkey",
                                            browser_bind_hash=request.state.browser_bind_hash)
             if not created:
@@ -267,10 +308,15 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             result.update(bridge_url=f"{admin_origin}/__zy/admin/auth/bridge-redeem?ticket={routes.quote(ticket)}",
                           expires_in=30)
         resp = admin_auth.success(**result)
-        auth.set_portal_lease(request, resp, lease)
-        if same_origin:
-            await gw._issue_admin_cookie(resp, request=request, secure=deps.is_https_request(request),
-                                         existing_lease=lease, mfa=True, stepup=False)
+        if op == "bridge" and same_origin:
+            await auth.renew_cookies(request, resp, lease, bridge=True)
+        else:
+            auth.set_portal_lease(request, resp, lease)
+        if op in ("totp", "verify"):
+            auth.set_browser_cookie(request, resp)
+            if same_origin:
+                await gw._issue_admin_cookie(resp, request=request, secure=deps.is_https_request(request),
+                                             existing_lease=lease, trust_device=trust_device, mfa=True, stepup=True)
         if op == "verify":
             resp.delete_cookie("gw_wa_chal", httponly=True, secure=deps.is_https_request(request))
         return resp
@@ -286,9 +332,10 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         store = routes.get_store()
         did = user["discord_id"]
         terminal = {}
+        lease = None
         if user["is_admin"] and not user["is_banned"]:
             try:
-                state, lease = await _portal_status(request, user)
+                state, lease = await _portal_status(request, user, touch=False)
                 user["is_admin"] = state["admin_discord_id"].strip() == did and store.is_admin_discord(did)
                 if user["is_admin"]:
                     terminal["admin_terminal"] = _terminal(request, state, lease)
@@ -299,13 +346,9 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         identity = {k: user[k] for k in ("discord_id", "username", "global_name", "avatar", "is_admin",
                                           "user_state", "is_banned", "penalty_stacks")}
         identity["prefs_subject"] = portal_prefs_subject(did)
-        lottery = None
-        if not user["is_banned"]:
-            if not store.has_complete_upstream_caps():
-                await deps.fetch_upstream_matrix()
-            # Run the due draw before reading standing or quota for this response.
-            lottery = store.get_portal_lottery_state(did)
-        notice = store.standing_notice(did)
+        snapshot = _PortalSnapshot(store)
+        lottery = None if user["is_banned"] else snapshot.get_portal_lottery_state(did)
+        notice = snapshot.standing_notice(did)
         identity.update({k: notice[k] for k in ("application_frozen", "penalty_stacks", "code_strike_count") if k in notice})
         if user["is_banned"]:
             resp = routes.JSONResponse({"logged_in": True, "user_state": "banned", "standing_notice": notice,
@@ -314,19 +357,8 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             return resp
         key_row = store.get_discord_key(did)
         if not key_row:
-            try:
-                user, key_row = store.issue_or_get_discord_key(
-                    discord_id=did,
-                    username=user["username"],
-                    global_name=user["global_name"],
-                    avatar=user["avatar"],
-                    guild_id=user["guild_id"],
-                    activate_lease=False,
-                )
-            except PreBlacklistError:
-                deny = deps.pre_blacklist_gate(store)
-                deny.headers.update(_PRIVATE)
-                return deny
+            # Key issuance belongs to login, never to a read-only session probe.
+            return deps.gate_401(store, clear_cookie=True)
         tier = store.get_tier(user["tier_id"])
         my_status = lottery.get("my_status") or {}
         layout_prefs = (
@@ -360,7 +392,10 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         }, headers=_PRIVATE)
 
         status = terminal.get("admin_terminal", {})
-        if not status.get("auth_unavailable") and not status.get("unlocked"):
+        if (status.get("unlocked") and lease["trusted"]
+                and _portal_claims(request).get("lease_id") != lease["lease_id"]):
+            request.app.state.admin_auth.set_portal_lease(request, resp, lease, restore=True)
+        elif not status.get("auth_unavailable") and not status.get("unlocked"):
             _clear_invalid(request, resp)
         return resp
 

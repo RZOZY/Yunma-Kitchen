@@ -15,6 +15,7 @@ from starlette.requests import ClientDisconnect
 
 from gateway import gateway as gw
 from gateway.zy import admin_auth as auth, db, discord_auth, local_login_script, token_crypto
+from gateway.zy._db.admin_settings import ADMIN_SESSION_LEASE_SECONDS
 
 PUBLIC = "https://charity.example.org"
 PRODUCTION = "https://yunmaomao.org"
@@ -265,9 +266,11 @@ def state4_cookies(store, **overrides):
     fields = dict(discord_id=DID, portal_session_ver=sv, source="portal_totp",
                   browser_bind_hash=auth.token_hash(browser))
     lease = store.create_admin_unlock_lease(ver, **{**fields, **overrides})
-    token = auth.sign(gw._admin_secret(), "session", int(time.time()) + 3600, uid=1, mfa=1, ver=ver,
+    cookie_ttl = ADMIN_SESSION_LEASE_SECONDS + 3600
+    token = auth.sign(gw._admin_secret(), "session", int(time.time()) + cookie_ttl, uid=1, mfa=1, ver=ver,
                       lease_id=lease["lease_id"], write_epoch=lease["write_epoch"])
-    return dict(zy_browser_id=browser, zy_portal_session=discord_auth.issue_portal_session(DID, session_ver=sv),
+    portal = discord_auth.issue_portal_session(DID, session_ver=sv, ttl_seconds=cookie_ttl)
+    return dict(zy_browser_id=browser, zy_portal_session=portal,
                 gw_admin=token, gw_csrf=gw._csrf_token_for(token))
 
 
@@ -527,7 +530,7 @@ def test_signed_session_requires_current_portal_lease(domain, split_domain, inva
     if invalid == "revoked":
         assert domain.revoke_admin_unlock_leases(browser_bind_hash=auth.token_hash(cookies["zy_browser_id"])) == 1
     elif invalid == "expired":
-        later = time.time() + 1801
+        later = time.time() + ADMIN_SESSION_LEASE_SECONDS + 1
         monkeypatch.setattr(time, "time", lambda: later)
     elif invalid == "wrong-browser":
         cookies["zy_browser_id"] = secrets.token_urlsafe(32)
@@ -557,7 +560,6 @@ def test_anonymous_guard_never_opens_store_or_calls_primary(domain, split_domain
 
 def test_non_admin_paths_skip_session_check(domain, split_domain, monkeypatch):
     cookies = state4_cookies(domain)
-    # /me can independently verify a portal lease. Do not supply one here.
     monkeypatch.setattr(domain, "has_complete_upstream_caps", lambda: True)
     upstream = httpx.AsyncClient(transport=httpx.MockTransport(
         lambda request: httpx.Response(200, json={"object": "list", "data": []})
@@ -569,12 +571,35 @@ def test_non_admin_paths_skip_session_check(domain, split_domain, monkeypatch):
     monkeypatch.setattr(domain.peer, "admin_auth_rpc", rpc)
     client = TestClient(gw.app, base_url=split_domain, cookies=cookies, follow_redirects=False)
     try:
-        for path in ("/", "/portal", "/api/portal/gate", "/api/portal/me", "/v1/models", "/v1beta/models",
+        for path in ("/", "/portal", "/api/portal/gate", "/v1/models", "/v1beta/models",
                      "/terms", "/privacy", "/health", "/healthz"):
             response = client.get(path)
             assert "gw_admin=" in response.request.headers["cookie"]
             check.assert_not_called()
             rpc.assert_not_called()
+
+        member_id = "123456789012345679"
+        domain.issue_or_get_discord_key(discord_id=member_id, username="member")
+        sv = int(domain.get_discord_user(member_id)["session_ver"])
+        member = TestClient(gw.app, base_url=split_domain, cookies={
+            "zy_browser_id": secrets.token_urlsafe(32),
+            "zy_portal_session": discord_auth.issue_portal_session(member_id, session_ver=sv),
+        })
+        me = member.get("/api/portal/me")
+        assert me.status_code == 200 and me.json()["user"]["is_admin"] is False
+        check.assert_not_called()
+        rpc.assert_not_called()
+
+        # Without PORTAL_LEASE, only an admin gets a read-only trusted-browser lookup.
+        me = client.get("/api/portal/me")
+        assert me.status_code == 200 and me.json()["user"]["is_admin"] is True
+        check.assert_not_called()
+        rpc.assert_called_once()
+        rpc.assert_awaited_once()
+        action, payload = rpc.await_args.args
+        assert action == "verify_portal_admin"
+        assert payload["touch"] is False
+        assert payload["allow_trusted_browser"] is True
     finally:
         asyncio.run(upstream.aclose())
 

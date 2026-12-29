@@ -22,6 +22,7 @@ from .. import discord_auth, token_crypto
 USER_ID = b"egg-admin-1"
 NO_STORE = {"Cache-Control": "no-store"}
 HARDWARE = ("usb", "nfc", "ble", "smart-card")
+ADMIN_STEPUP_SECONDS = 1800
 PORTAL_LEASE = "zy_portal_admin_lease"
 _DEFAULT_PORTAL_SECRET = discord_auth._portal_secret
 
@@ -366,8 +367,11 @@ def cookie(resp, name, value, ttl, secure):
 
 
 def issue_stepup(resp, secret, token, secure, exp=None):
-    exp = exp or int(time.time()) + 600
-    cookie(resp, "gw_stepup", sign(secret, "stepup", exp, admin_tok_hash=token_hash(token)), 600, secure)
+    now = int(time.time())
+    if exp is None:
+        exp = now + ADMIN_STEPUP_SECONDS
+    cookie(resp, "gw_stepup", sign(secret, "stepup", exp, admin_tok_hash=token_hash(token)),
+           max(1, exp - now), secure)
     return exp
 
 
@@ -397,7 +401,7 @@ def unavailable():
 
 
 def locked():
-    return JSONResponse({"success": False, "code": "admin_locked", "message": "管理会话已闲置超时锁定，请重新验证"},
+    return JSONResponse({"success": False, "code": "admin_locked", "message": "管理会话已锁定，请重新验证"},
                         status_code=401, headers=NO_STORE)
 
 

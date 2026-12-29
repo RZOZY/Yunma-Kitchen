@@ -365,8 +365,8 @@ async def _issue_admin_cookie(resp: Response, uid: int = 1, *, request: Request,
                               trust_device=False, ver=None, stepup=False, stepup_exp=None,
                               source="login", existing_lease_id: str | None = None,
                               existing_lease: dict | None = None) -> None:
-    ttl = 30 * 86400 if trust_device else gw()._ADMIN_TTL
     auth = gw().admin_auth
+    ttl = auth.ADMIN_TRUSTED_LEASE_SECONDS if trust_device else gw()._ADMIN_TTL
     if existing_lease is not None and ver is None:
         ver = existing_lease["admin_ver"]
     if ver is None:
@@ -377,14 +377,19 @@ async def _issue_admin_cookie(resp: Response, uid: int = 1, *, request: Request,
         if lease["admin_ver"] != ver or lease["browser_bind_hash"] != request.state.browser_bind_hash:
             raise auth.AuthDenied(auth.locked())
     elif existing_lease_id is None:
-        lease = await auth.create_lease(request, ver, source)
+        lease = await auth.create_lease(request, ver, source, trusted=int(trust_device), ttl=ttl)
+        aa = getattr(getattr(request.scope.get("app"), "state", None), "admin_auth", None)
+        if aa is not None:
+            aa.set_browser_cookie(request, resp)
     else:
         lease = request.state.redeemed_lease
         if lease["lease_id"] != existing_lease_id or lease["admin_ver"] != ver:
             raise auth.AuthDenied(auth.locked())
         stepup = False
     secret = gw()._admin_secret()
-    token = auth.sign(secret, "session", int(gw().time.time()) + ttl, uid=uid, ver=ver,
+    trust_device = bool(lease["trusted"])
+    ttl = auth.lease_seconds(trust_device)
+    token = auth.sign(secret, "session", int(lease["expires_at"]), uid=uid, ver=ver,
                       lease_id=lease["lease_id"], write_epoch=lease["write_epoch"],
                       mfa=int(mfa), trust=trust_device)
     auth.cookie(resp, gw()._ADMIN_COOKIE, token, ttl, secure)

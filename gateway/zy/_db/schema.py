@@ -140,6 +140,8 @@ class SchemaMixin:
                         lease_id TEXT PRIMARY KEY, admin_ver INTEGER NOT NULL,
                         write_epoch INTEGER NOT NULL DEFAULT 0, discord_id TEXT NOT NULL DEFAULT '',
                         portal_session_ver INTEGER NOT NULL DEFAULT 0, browser_bind_hash TEXT NOT NULL DEFAULT '',
+                        trusted INTEGER NOT NULL DEFAULT 0,
+                        device_label TEXT NOT NULL DEFAULT '', ip_masked TEXT NOT NULL DEFAULT '',
                         source TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL,
                         last_active_at REAL NOT NULL, expires_at REAL NOT NULL,
                         revoked_at REAL NOT NULL DEFAULT 0, revoked_reason TEXT NOT NULL DEFAULT '',
@@ -455,6 +457,11 @@ class SchemaMixin:
                     ("rp_id", "TEXT NOT NULL DEFAULT ''"),
                     ("attachment", "TEXT NOT NULL DEFAULT ''"),
                 ])
+                self._ensure_columns(conn, "admin_unlock_leases", [
+                    ("trusted", "INTEGER NOT NULL DEFAULT 0"),
+                    ("device_label", "TEXT NOT NULL DEFAULT ''"),
+                    ("ip_masked", "TEXT NOT NULL DEFAULT ''"),
+                ])
                 self._prune_admin_unlock_leases_locked(conn, now)
                 self._ensure_columns(conn, "penalty_appeals", [
                     ("appeal_type", "TEXT DEFAULT 'penalty'"),
@@ -464,6 +471,12 @@ class SchemaMixin:
                     col[1] for col in conn.execute("PRAGMA table_info(discord_users)")
                 }
                 self._ensure_columns(conn, "vps_metrics_history", [("cpu_quota_percent", "INTEGER NOT NULL DEFAULT 100")])
+                if self.peer.config.node_id != "azure-hk" and conn.execute("""
+                    INSERT OR IGNORE INTO system_settings (key, value, updated_at)
+                    VALUES ('v304_purged_azure_hk', '1', ?)
+                """, (now,)).rowcount:
+                    self.peer.tombstone(conn, "retired_vps_node", "azure-hk", now, persist=True)
+                    conn.execute("DELETE FROM vps_metrics_history WHERE node_id='azure-hk'")
                 legacy_grants = "calls_valid" not in {c[1] for c in conn.execute("PRAGMA table_info(quota_grants)")}
                 self._ensure_columns(conn, "request_logs", [
                     ("est_input_tokens", "INTEGER NOT NULL DEFAULT 0"),

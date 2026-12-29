@@ -121,6 +121,34 @@ function admGlobalSave() { return admRunGlobalAction('save'); }
 const ADM_TABS = ['accounts', 'keys', 'quotas', 'settings', 'mihomo', 'monitor', 'logs', 'audit', 'admin-security'];
 const ADM_LEGACY_TABS = { models: 'quotas', security: 'audit', ops: 'monitor' };
 const ADM_TAB_LOADED = new Map();
+/* 统一归一页签名：映射旧名并校验面板存在，无效时返回空串 */
+function admNormalizeTab(raw) {
+  const t = ADM_LEGACY_TABS[raw] || raw;
+  return ADM_TABS.includes(t) && document.getElementById('tab-' + t) ? t : '';
+}
+function admRememberTab(name) {
+  try { sessionStorage.setItem('zy_admin_last_tab', name); } catch (e) {}
+}
+function admActivatePanel(name) {
+  document.querySelectorAll('.panel').forEach(p => p.classList.toggle('active', p.id === 'tab-' + name));
+}
+/* 首屏同步选页：不等 initCsrf()，也不发请求、不标记 ADM_TAB_LOADED，首次拉取由启动流程按实时页签执行。
+   URL 归一化会清掉查询参数，回调提示须先行暂存 */
+const ADM_BOOT_FLAGS = (qs => ({ bound: qs.get('discord_bound') === '1', err: qs.get('error') || '' }))(new URLSearchParams(location.search));
+(function admBootInitialTab() {
+  const qs = new URLSearchParams(location.search);
+  let last = '';
+  try { last = sessionStorage.getItem('zy_admin_last_tab') || ''; } catch (e) {}
+  const initial = (ADM_BOOT_FLAGS.bound && admNormalizeTab('admin-security'))
+    || admNormalizeTab(qs.get('tab'))
+    || admNormalizeTab(location.hash.replace(/^#/, ''))
+    || admNormalizeTab(last)
+    || 'accounts';
+  admActivatePanel(initial);
+  ADM_ACTIVE_TAB = initial;
+  admRememberTab(initial);
+  try { history.replaceState({ tab: initial }, '', location.pathname + '#' + initial); } catch (e) {}
+})();
 /* 清空未提交的敏感草稿，避免明文 ID 残留在隐藏面板 */
 const ADM_AUDIT_DRAFT_IDS = ['preBlacklistTargetsInput', 'preBlacklistReasonInput'];
 const ADM_SENSITIVE_DRAFT_IDS = ['aasDiscordId', ...ADM_AUDIT_DRAFT_IDS, 'gdDiscordId'];
@@ -212,9 +240,8 @@ function admClearNumericSearchFilters(leavingTab, leavingSubView) {
     });
   }
 }
-function showTab(name) {
-  name = ADM_LEGACY_TABS[name] || name;
-  if (!ADM_TABS.includes(name) || !document.getElementById('tab-' + name)) name = 'accounts';
+function showTab(name, opts = { pushHistory: true }) {
+  name = admNormalizeTab(name) || 'accounts';
   const isTabSwitch = ADM_ACTIVE_TAB && name !== ADM_ACTIVE_TAB;
   if (isTabSwitch) {
     admClearDrafts(ADM_SENSITIVE_DRAFT_IDS);
@@ -222,8 +249,11 @@ function showTab(name) {
   }
   stopFlPoll();
   stopMonitorPoll();
-  document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
-  document.getElementById('tab-' + name).classList.add('active');
+  admActivatePanel(name);
+  admRememberTab(name);
+  if (opts.pushHistory !== false && location.hash !== '#' + name) {
+    try { history.pushState({ tab: name }, '', location.pathname + '#' + name); } catch (e) {}
+  }
   if (typeof window.syncZyPanelDeck === 'function') window.syncZyPanelDeck({ surface: 'admin', closeMenus: true, clearTemp: Boolean(isTabSwitch) });
   pullAdminLayout();
   // 首次进入才回填表单，切回时保留非敏感草稿。手动刷新仍走全局路由。
@@ -241,6 +271,15 @@ function showTab(name) {
   // 须在当前页标识更新之后同步，否则菜单仍会高亮上一页
   if (ADM_TREE_CTRL && typeof ADM_TREE_CTRL.syncActive === 'function') ADM_TREE_CTRL.syncActive();
 }
+/* 后退、前进或手改 #hash 时静默切页，不重复入栈；两个事件接连触发时，后者因页签已一致而直接返回 */
+function admSyncTabFromHistory(e) {
+  if (ADM_LOCKED) return;
+  const rawHash = location.hash.replace(/^#/, '');
+  const target = rawHash ? admNormalizeTab(rawHash) : (e && e.type === 'popstate' ? admNormalizeTab(e.state && e.state.tab) : '');
+  if (target && target !== ADM_ACTIVE_TAB) showTab(target, { pushHistory: false });
+}
+window.addEventListener('popstate', admSyncTabFromHistory);
+window.addEventListener('hashchange', admSyncTabFromHistory);
 function setAuditView(view) {
   const targetView = view === 'penalty' || view === 'pre_blacklist' ? view : 'appeals';
   const isViewSwitch = targetView !== AUDIT_ACTIVE_VIEW;
@@ -478,7 +517,8 @@ const ADM_TREE_CTRL = window.createZyTreeMenu({
   getTitle: n => (n.tab && ADM_TAB_TITLES[n.tab]) || n.label,
 });
 if (typeof window.initZyPanelDeck === 'function') window.initZyPanelDeck();
-admSyncGlobalActions('accounts');
+admSyncGlobalActions(ADM_ACTIVE_TAB);
+ADM_TREE_CTRL.syncActive();
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => admSyncGlobalActions());
 
 /* ---------- 模型配额页事件委托 ---------- */

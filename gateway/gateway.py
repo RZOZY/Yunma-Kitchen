@@ -334,7 +334,7 @@ for _raw_cidr in (os.getenv("GATEWAY_TRUSTED_PROXIES") or "").split(","):
 _ADMIN_SESSIONS: dict[str, float] = {}
 _ADMIN_COOKIE = "gw_admin"
 _ADMIN_CSRF_COOKIE = "gw_csrf"
-_ADMIN_TTL = 12 * 3600
+_ADMIN_TTL = 7 * 86400
 _EPHEMERAL_SECRET = secrets.token_bytes(32)
 _ACTIVE_QUICK_LOG: Path | None = None
 _ADMIN_QUOTA_FLOOR = 500_000_000_000

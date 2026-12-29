@@ -29,12 +29,11 @@ from ._peer.crypto_files import (
     _signature, _write_file, safe_file, signed_headers,
 )
 from ._peer.merge_rules import (
-    RETENTION_SEC, _CLOCKS, _COUNTERS, _LOCAL_SETTINGS, _PURGE_CLOCKS, _TABLES, _accept_layout_version,
-    _grant_status_rank, _key, _layout_rank, _materialize, _seed, _subject_rank,
+    RETENTION_SEC, RETIRED_VPS_NODES_SQL, _CLOCKS, _COUNTERS, _LOCAL_SETTINGS, _PURGE_CLOCKS, _TABLES,
+    _TRANSIENT_TOMBSTONES, _accept_layout_version, _grant_status_rank, _key, _layout_rank, _materialize, _seed, _subject_rank,
     _valid_layout_row, _where,
 )
 
-_TRANSIENT_TOMBSTONES = ("lottery_app", "observed_ua")
 _TICK_RETRY_LIMIT = 32
 _TICK_RETRY_SECONDS = 3.0
 
@@ -186,18 +185,22 @@ class PeerSync(LeaseRPC):
         local = self.config.node_id
         if not target_node_id or not _NODE.fullmatch(target_node_id):
             raise ValueError("未知的主站节点")
-        known = {local}
-        if self.enabled:
-            known.update((self.last_peer_node_id, self.designated_primary(),
-                          os.getenv("GATEWAY_DEFAULT_PRIMARY", "").strip()))
-            if not self.last_peer_node_id:
-                # Permit initial configuration before the first successful pull.
-                known.add(target_node_id)
-            elif target_node_id not in known:
-                with closing(self.store._connect()) as conn:
-                    known.update(row[0] for row in conn.execute("SELECT DISTINCT node_id FROM vps_metrics_history"))
-        if target_node_id not in known:
-            raise ValueError("未知的主站节点")
+        with closing(self.store._connect()) as conn:
+            if conn.execute(f"{RETIRED_VPS_NODES_SQL} AND entity_key=?", (target_node_id,)).fetchone():
+                raise ValueError("未知的主站节点")
+            known = {local}
+            if self.enabled:
+                known.update((self.last_peer_node_id, self.designated_primary(),
+                              os.getenv("GATEWAY_DEFAULT_PRIMARY", "").strip()))
+                if not self.last_peer_node_id:
+                    # Permit initial configuration before the first successful pull.
+                    known.add(target_node_id)
+                elif target_node_id not in known and conn.execute(
+                    "SELECT 1 FROM vps_metrics_history WHERE node_id=? LIMIT 1", (target_node_id,)
+                ).fetchone():
+                    known.add(target_node_id)
+            if target_node_id not in known:
+                raise ValueError("未知的主站节点")
         if target_node_id == local and self.enabled:
             await self.promote(emergency=confirm_old_primary_halted)
         self.evaluate_tunnel()
@@ -361,6 +364,10 @@ class PeerSync(LeaseRPC):
                 lease = self.store.create_portal_admin_lease(**payload)
                 result = {"lease": lease} if lease else None
             return result or {"ok": False, "status": 401, "code": "admin_locked"}
+        if op == "get_devices":
+            return {"devices": self.store.list_active_admin_devices(**payload)}
+        if op == "revoke_devices":
+            return self.store.revoke_admin_devices(**payload)
         if op == "create_lease":
             return {"lease": self.store.create_admin_unlock_lease(**payload)}
         if op == "redeem_ssh_sso":
@@ -396,8 +403,16 @@ class PeerSync(LeaseRPC):
             return result if isinstance(result, dict) else {"ver": result}
         return {"ok": False, "status": 400, "code": "invalid_auth_op"}
 
+    @staticmethod
+    def _read_only_auth(op, payload):
+        return isinstance(payload, dict) and (
+            op == "get_devices"
+            or (op == "get_state" and payload.get("read_only"))
+            or (op == "verify_portal_admin" and payload.get("allow_trusted_browser") and not payload.get("touch"))
+        )
+
     def _execute_admin_auth(self, op, payload, target=None):
-        from ._db.admin_settings import Last2FAProtected
+        from ._db.admin_settings import AdminLocked, Last2FAProtected
 
         # Serialize the authority check, operation and response with fence-epoch.
         # The route must never recursively forward a peer's request.
@@ -408,23 +423,34 @@ class PeerSync(LeaseRPC):
                 if not isinstance(payload, dict):
                     raise TypeError("invalid payload")
                 result = self._admin_auth_operation(op, payload)
+            except AdminLocked:
+                result = {"ok": False, "status": 401, "code": "admin_locked"}
             except Last2FAProtected as exc:
                 result = {"ok": False, "status": 409, "code": exc.code, "message": str(exc)}
             except ValueError as exc:
                 result = {"ok": False, "status": 409, "code": "admin_auth_rejected", "message": str(exc)}
             except (KeyError, TypeError, AttributeError, OverflowError, sqlite3.IntegrityError):
                 result = {"ok": False, "status": 400, "code": "invalid_auth_payload"}
-            if op == "verify_portal_admin" and target is None:
-                return {"ok": True, "status": 200, **result, "write_epoch": self.current_write_epoch}
-            return {"ok": True, "status": 200, **result, "write_epoch": self.current_write_epoch,
-                    "snapshot": self.admin_snapshot()}
+            reply = {"ok": True, "status": 200, **result, "write_epoch": self.current_write_epoch}
+            if self._read_only_auth(op, payload):
+                # Keep signed node verification without transferring the entire lease table on a poll.
+                reply["snapshot"] = {"node_id": self.config.node_id}
+            elif op != "verify_portal_admin" or target is not None:
+                reply["snapshot"] = self.admin_snapshot()
+            return reply
+
+    async def _run_admin_auth(self, op, payload, target=None):
+        result = await asyncio.to_thread(self._execute_admin_auth, op, payload, target)
+        if op == "revoke_devices" and result.get("ok"):
+            await self.sync_admin(notify=True)
+        return result
 
     async def admin_auth_rpc(self, op, payload):
         """Return a primary decision and its HTTP status. Never authorize from a standby cache."""
         unavailable = {"ok": False, "status": 503, "code": "cluster_auth_unavailable"}
         try:
             if self.is_auth_primary():
-                result = await asyncio.to_thread(self._execute_admin_auth, op, payload)
+                result = await self._run_admin_auth(op, payload)
                 return unavailable if result.get("code") == "not_auth_primary" else result
             target = self.explicit_auth_primary() or self.last_peer_node_id
             if not target or target == self.config.node_id:
@@ -435,7 +461,8 @@ class PeerSync(LeaseRPC):
                     or type(result["ok"]) is not bool or result["write_epoch"] < self.current_write_epoch
                     or self.is_auth_primary() or target != (self.explicit_auth_primary() or self.last_peer_node_id)):
                 return unavailable
-            await asyncio.to_thread(self.merge, result["snapshot"])
+            if not self._read_only_auth(op, payload):
+                await asyncio.to_thread(self.merge, result["snapshot"])
             return result
         except (httpx.HTTPError, OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError,
                 sqlite3.Error) as exc:
@@ -452,15 +479,20 @@ class PeerSync(LeaseRPC):
             # Always send the complete queue, including on incremental pulls.
             result["pending_lease_ids"] = sorted(self.pending_lease_ids(conn))
             result["vps_metrics_history"] = [dict(row) for row in conn.execute(
-                "SELECT * FROM vps_metrics_history WHERE updated_at>?", (since if metrics_since is None else metrics_since,))]
+                f"SELECT * FROM vps_metrics_history WHERE updated_at>? AND node_id NOT IN ({RETIRED_VPS_NODES_SQL})",
+                (since if metrics_since is None else metrics_since,))]
             for table in (*_TABLES, "peer_tombstones", "peer_usage_shards", "peer_grant_call_shards"):
                 clock = _CLOCKS.get(table, "updated_at")
                 # Explicit changes to a pending schedule need not advance created_at.
                 lower = 0 if table == "lottery_windows" else since
                 sql = f"SELECT * FROM {table} WHERE {clock}>=?"
+                params = (lower,)
                 if table == "system_settings":
-                    sql += " AND key NOT IN ('tunnel_token','tunnel_mode')"
-                result[table] = [dict(row) for row in conn.execute(sql, (lower,))]
+                    sql += f" AND key NOT IN ({','.join('?' for _ in _LOCAL_SETTINGS)})"
+                    params += _LOCAL_SETTINGS
+                elif table == "peer_tombstones":
+                    sql += " OR entity_type='retired_vps_node' ORDER BY entity_type, entity_key"
+                result[table] = [dict(row) for row in conn.execute(sql, params)]
         result["files"] = list(_manifest(self.root).values())
         return result
 
@@ -478,8 +510,6 @@ class PeerSync(LeaseRPC):
         with self.store._lock:
             with closing(self.store._connect()) as conn, conn:
                 conn.execute("BEGIN IMMEDIATE")
-                if snapshot.get("vps_metrics_history"):
-                    self.store.merge_vps_rows(conn, snapshot["vps_metrics_history"])
                 confirmed_cutoff = min(time.time() - RETENTION_SEC, self._confirmed_through)
                 for t in snapshot.get("peer_tombstones", []):
                     if t["entity_type"] in _TRANSIENT_TOMBSTONES and t["deleted_at"] < confirmed_cutoff:
@@ -490,6 +520,9 @@ class PeerSync(LeaseRPC):
                         ON CONFLICT(entity_type,entity_key) DO UPDATE SET deleted_at=excluded.deleted_at,
                         origin_node=excluded.origin_node WHERE deleted_at<excluded.deleted_at""",
                         (t["entity_type"], t["entity_key"], t["deleted_at"], t["origin_node"]))
+                conn.execute(f"DELETE FROM vps_metrics_history WHERE node_id IN ({RETIRED_VPS_NODES_SQL})")
+                if snapshot.get("vps_metrics_history"):
+                    self.store.merge_vps_rows(conn, snapshot["vps_metrics_history"])
                 gone = {(t[0], t[1]): t[2] for t in conn.execute("SELECT * FROM peer_tombstones")}
                 invalidated = merge_rules._apply_tombstones(self.store, conn, gone)
                 incoming_cutoff, incoming_cutoff_ts = merge_rules._incoming_archive(snapshot)
@@ -529,6 +562,7 @@ class PeerSync(LeaseRPC):
                     public = conn.execute("SELECT value FROM system_settings WHERE key='public_base_url'").fetchone()
                     conn.commit()
                     self.store.public_base_url = public[0] if public else ""
+            self._clear_retired_telemetry({key for kind, key in gone if kind == "retired_vps_node"})
             for lease_id, result in settled_leases:
                 self.store._forget_lease(lease_id, result)
             if remote_pending is not None:
@@ -651,15 +685,27 @@ class PeerSync(LeaseRPC):
             async with httpx.AsyncClient(trust_env=False, timeout=2.5) as client:
                 return await fetch(client)
 
+    def _clear_retired_telemetry(self, retired):
+        if self.remote_telemetry.get("node_id") in retired:
+            self.remote_telemetry = {}
+        if self.last_peer_node_id in retired:
+            self.last_peer_node_id = ""
+
     def _cache_telemetry(self, node, data):
-        if data and data.get("node_id") == node and data.get("captured_at", 0) >= self.remote_telemetry.get("captured_at", 0):
-            self.remote_telemetry = data
+        # Serialize status responses with snapshot merges, including in-flight requests.
+        with self.store._lock, closing(self.store._connect()) as conn:
+            retired = {row[0] for row in conn.execute(RETIRED_VPS_NODES_SQL)}
+            self._clear_retired_telemetry(retired)
+            if node in retired or (data and data.get("node_id") != node):
+                return {}
+            self.last_peer_node_id = node
+            if data and data.get("captured_at", 0) >= self.remote_telemetry.get("captured_at", 0):
+                self.remote_telemetry = data
+            return data or {}
 
     async def fetch_remote_telemetry(self):
         node, data = await self._fetch_json("/__zy/peer/status")
-        self._cache_telemetry(node, data.get("telemetry"))
-        self.last_peer_node_id = node
-        return data.get("telemetry") or {}
+        return self._cache_telemetry(node, data.get("telemetry"))
 
     def _install_peer_file(self, entry, data):
         # Resolve the public write hook at installation time, including after a download.
@@ -731,18 +777,16 @@ class PeerSync(LeaseRPC):
         account_source = not self.is_draw_primary() and data["node_id"] == self.designated_primary()
         gone = await asyncio.to_thread(self.merge, data)
         await asyncio.to_thread(self._recover_remote_boot, data)
-        self._cache_telemetry(data["node_id"], data.get("telemetry"))
-        remote = data.get("telemetry") or {}
-        ready = (data["node_id"] == self.designated_primary() and remote.get("is_primary", True)
-                 and remote.get("tunnel_state", "active") == "active")
-        self.evaluate_tunnel(True if ready else None)
         if not quick:
             entries = data["files"]
             if not account_source or data["node_id"] != self.designated_primary():
                 entries = [entry for entry in entries if not _account_path(entry["path"])]
                 gone = {name: ts for name, ts in gone.items() if not _account_path(name)}
             await self._sync_files(client, entries, gone)
-        self.last_peer_node_id = data["node_id"]
+        remote = self._cache_telemetry(data["node_id"], data.get("telemetry"))
+        ready = (remote.get("node_id") == self.designated_primary() and remote.get("is_primary", True)
+                 and remote.get("tunnel_state", "active") == "active")
+        self.evaluate_tunnel(True if ready else None)
         # Only acknowledge a completed full pull. An incremental response may
         # omit an old deletion, and merely serving a snapshot proves no receipt.
         if not since:
@@ -849,8 +893,7 @@ def register_peer_routes(router: APIRouter, get_store):
                 data = await request.json()
                 if not isinstance(data, dict):
                     return missing()
-                result = await asyncio.to_thread(peer._execute_admin_auth, data.get("op"), data.get("payload", {}),
-                                                 data.get("target"))
+                result = await peer._run_admin_auth(data.get("op"), data.get("payload", {}), data.get("target"))
                 response = JSONResponse(result, status_code=result.get("status", 409))
             elif endpoint_name in ("fence-epoch", "replicate-lease", "settle-lease", "reserve-lease", "promote"):
                 try:

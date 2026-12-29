@@ -300,6 +300,8 @@ function runAdmAction(btn) {
     case 'totp-copy': copyAdminTotpSecret(); break;
     case 'totp-enable': enableAdminTotp(); break;
     case 'sessions-revoke': revokeAdminSessions(); break;
+    case 'devices-revoke-others': revokeAdminDevicesMode('others', btn); break;
+    case 'devices-revoke-all': revokeAdminDevicesMode('all', btn); break;
     /* 站点设置 */
     case 'maint-toggle': toggleMaintClosedSwitch(); break;
     case 'ann-add': addAnnouncementItem(); break;
@@ -334,7 +336,7 @@ document.addEventListener('click', e => {
   const downEl = _admPointerDownEl;
   _admPointerDownEl = null;
   const btn = e.target && e.target.closest
-    ? e.target.closest('[data-pk-register], [data-stepup-pk-scope], [data-adm-action], [data-pk-delete], [data-adm-backdrop]')
+    ? e.target.closest('[data-pk-register], [data-stepup-pk-scope], [data-adm-action], [data-pk-delete], [data-device-revoke], [data-adm-backdrop]')
     : null;
   if (!btn || btn.disabled) return;
   if (btn.dataset.admBackdrop) {
@@ -343,6 +345,7 @@ document.addEventListener('click', e => {
   else if (btn.dataset.stepupPkScope) stepUpPasskey(btn.dataset.stepupPkScope, btn);
   else if (btn.dataset.admAction) runAdmAction(btn);
   else if (btn.dataset.pkDelete) deleteAdminPasskey(btn.dataset.pkDelete);
+  else if (btn.dataset.deviceRevoke) revokeAdminDevice(btn.dataset.deviceRevoke, btn.dataset.deviceCurrent === '1', btn);
 });
 document.addEventListener('input', e => {
   const el = e.target && e.target.closest ? e.target.closest('[data-adm-input]') : null;

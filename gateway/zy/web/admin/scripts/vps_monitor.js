@@ -45,7 +45,8 @@ function renderDualNodes(d) {
   let nodes = Array.isArray(d && d.nodes) ? d.nodes.filter(n => n && typeof n === 'object') : [];
   if (!nodes.length) {
     const ps = (d && d.peer_sync) || {};
-    nodes = [{ node_id: ps.node_id || '本机', role: ps.role || 'primary', is_current: true, online: true, vps: (d && d.vps) || {}, services: (d && d.services) || {} }];
+    const vpsObj = d && d.vps && typeof d.vps === 'object' && Object.keys(d.vps).length ? d.vps : null;
+    nodes = [{ node_id: ps.node_id || '本机', role: ps.role || 'primary', is_current: true, online: Boolean(vpsObj), vps: vpsObj || {}, services: (d && d.services) || {} }];
   }
   const cur = nodes.find(n => n.is_current);
   if (cur && cur.node_id) window._ADM_CUR_NODE = cur.node_id;
@@ -272,8 +273,14 @@ function renderVpsHistory() {
     const vals = ln.pts.map(p => p.v);
     let cur = vals[vals.length - 1];
     const live = window._ADM_LAST_NODES && window._ADM_LAST_NODES[ln.id];
-    if (metric === 'cpu' && live && live.vps && live.vps.cpu_percent != null) cur = vmNum(live.vps.cpu_percent);
-    const peak = Math.max(...vals), mean = vals.reduce((a, b) => a + b, 0) / vals.length;
+    const hasVps = Boolean(live && live.vps && typeof live.vps === 'object' && Object.keys(live.vps).length > 0);
+    const isOnline = Boolean(live && live.online !== false && hasVps);
+    if (metric === 'cpu' && isOnline && live.vps.cpu_percent != null) cur = vmNum(live.vps.cpu_percent);
+    /* 采样点为聚合桶均值，CPU 峰值须取后端桶内真实峰值 */
+    const peak = metric === 'cpu'
+      ? Math.max(...ln.pts.map(p => Math.max(p.v, vmNum(p.raw && p.raw.cpu_peak))))
+      : Math.max(...vals);
+    const mean = vals.reduce((a, b) => a + b, 0) / vals.length;
     let extra = '';
     if (metric === 'req') {
       const errSum = ln.pts.reduce((a, p) => a + vmNum(p.raw.req_err), 0);
@@ -281,7 +288,7 @@ function renderVpsHistory() {
       extra = `<span>累计成功 <b class="tnum">${Math.round(okSum)}</b></span><span>累计异常 <b class="tnum" style="color:${errSum ? 'var(--err)' : 'inherit'};">${Math.round(errSum)}</b></span>`;
     }
     return `<div class="vh-sum"><span class="vh-leg"><i style="background:${ln.color};"></i><b>${escAttr(ln.label)}</b></span>
-      <span>当前 <b class="tnum">${escAttr(vhFmtVal(cur, metric))}</b></span>
+      <span>${isOnline ? '当前' : '离线 · 末次'} <b class="tnum">${escAttr(vhFmtVal(cur, metric))}</b></span>
       <span>峰值 <b class="tnum">${escAttr(vhFmtVal(peak, metric))}</b></span>
       <span>均值 <b class="tnum">${escAttr(vhFmtVal(mean, metric))}</b></span>${extra}</div>`;
   }).join('');
@@ -304,10 +311,10 @@ async function loadMonitorTab(silent = false, force = false) {
     if (silent && !document.getElementById('tab-monitor')?.classList.contains('active')) return;
     renderPeerCluster(d.peer_sync, d.peer_remote_status);
     try { renderDualNodes(d); } catch (e) { console.warn('dual nodes render failed', e); }
-    /* 静默轮询不顶替仍有效的在途历史请求，否则慢接口会被反复作废而永远画不出曲线 */
+    /* 静默轮询不顶替仍有效的在途历史请求，但已有历史数据时须立即按最新节点在线态刷新汇总标签 */
     const histPending = VPS_HIST.pending > 0 && VPS_HIST.pending === VPS_HIST.seq;
+    if (VPS_HIST.data) renderVpsHistory();
     if (!silent || (!histPending && (!VPS_HIST.loadedAt || Date.now() - VPS_HIST.loadedAt > 60000))) loadVpsHistory();
-    else if (!histPending) renderVpsHistory();
     const v = d.vps || {};
     const kpis = document.getElementById('vpsKpis');
     if (kpis) kpis.innerHTML = `

@@ -4,6 +4,7 @@ from datetime import date, timedelta
 from typing import Any
 
 from .. import db
+from .._peer.merge_rules import RETIRED_VPS_NODES_SQL
 from ..identity import identity
 
 
@@ -69,7 +70,8 @@ class LogsVpsMixin:
         columns = ("node_id", "ts", *fields)
         assignments = ",".join(f"{key}=excluded.{key}" for key in fields)
         conn.executemany(f"""INSERT INTO vps_metrics_history ({','.join(columns)})
-            VALUES ({','.join(':'+key for key in columns)})
+            SELECT {','.join(':'+key for key in columns)}
+            WHERE :node_id NOT IN ({RETIRED_VPS_NODES_SQL})
             ON CONFLICT(node_id,ts) DO UPDATE SET {assignments}
             WHERE excluded.updated_at>vps_metrics_history.updated_at""",
             ({"cpu_quota_percent": 100, **row} for row in rows))
@@ -93,8 +95,8 @@ class LogsVpsMixin:
             self.merge_vps_rows(conn, [row])
             # The last sample was taken before the end of its minute.
             if ts is None and minute-60 in counts:
-                conn.execute("""UPDATE vps_metrics_history SET req_ok=?,req_err=?,updated_at=?
-                    WHERE node_id=? AND ts=? AND updated_at<?""",
+                conn.execute(f"""UPDATE vps_metrics_history SET req_ok=?,req_err=?,updated_at=?
+                    WHERE node_id=? AND ts=? AND updated_at<? AND node_id NOT IN ({RETIRED_VPS_NODES_SQL})""",
                     (*counts[minute-60], stamp, node_id, minute-60, stamp))
             if stamp - self._last_metrics_prune >= 600:
                 conn.execute("DELETE FROM vps_metrics_history WHERE ts<?", (int(stamp)-7*86400,))
@@ -103,7 +105,8 @@ class LogsVpsMixin:
     def latest_vps_metrics(self, *, remote=False):
         op = "!=" if remote else "="
         with db.closing(self._connect()) as conn:
-            row = conn.execute(f"SELECT * FROM vps_metrics_history WHERE node_id{op}? ORDER BY ts DESC LIMIT 1",
+            row = conn.execute(f"""SELECT * FROM vps_metrics_history WHERE node_id{op}?
+                               AND node_id NOT IN ({RETIRED_VPS_NODES_SQL}) ORDER BY ts DESC LIMIT 1""",
                                (self.peer.config.node_id,)).fetchone()
             return dict(row) if row else {}
 
@@ -116,12 +119,13 @@ class LogsVpsMixin:
         averages = ",".join(f"AVG({key}) AS {key}" for key in self._METRICS)
         series = {}
         with db.closing(self._connect()) as conn:
-            quota_map = dict(conn.execute("""SELECT v.node_id,v.cpu_quota_percent
+            quota_map = dict(conn.execute(f"""SELECT v.node_id,v.cpu_quota_percent
                 FROM vps_metrics_history v JOIN (SELECT node_id, MAX(ts) ts FROM vps_metrics_history
-                WHERE ts>? AND ts<=? GROUP BY node_id) latest USING(node_id,ts)""", (end-span, end)))
+                WHERE ts>? AND ts<=? AND node_id NOT IN ({RETIRED_VPS_NODES_SQL})
+                GROUP BY node_id) latest USING(node_id,ts)""", (end-span, end)))
             for row in conn.execute(f"""SELECT node_id, ts - ts % ? AS bucket, {averages},
                 MAX(cpu_percent) AS cpu_peak, SUM(req_ok) AS req_ok, SUM(req_err) AS req_err
-                FROM vps_metrics_history WHERE ts>? AND ts<=?
+                FROM vps_metrics_history WHERE ts>? AND ts<=? AND node_id NOT IN ({RETIRED_VPS_NODES_SQL})
                 GROUP BY node_id, bucket ORDER BY node_id, bucket""", (step, end-span, end)):
                 point = dict(row)
                 point["ts"] = point.pop("bucket")
