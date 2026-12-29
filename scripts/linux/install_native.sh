@@ -5,7 +5,10 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT_DIR"
 
-mkdir -p "$ROOT_DIR/bin" "$ROOT_DIR/data/gateway" "$ROOT_DIR/data/aistudio" "$ROOT_DIR/data/mihomo" "$ROOT_DIR/data/logs"
+private_dirs=("$ROOT_DIR"/data/{gateway,aistudio,mihomo,logs} "$ROOT_DIR/gateway/cache")
+mkdir -p "$ROOT_DIR/bin"
+mkdir -p -m 700 "${private_dirs[@]}"
+chmod 700 "${private_dirs[@]}"
 
 echo "=== [1/5] 检查基础依赖 (Python 3 / curl / gzip) ==="
 if ! command -v python3 >/dev/null 2>&1; then
@@ -49,15 +52,25 @@ fi
 echo "=== [3/5] 初始化 .env 与默认安全 Mihomo 本机配置 ==="
 if [ ! -f "$ROOT_DIR/.env" ]; then
   umask 077
-  cp "$ROOT_DIR/.env.example" "$ROOT_DIR/.env"
+  # 在同一进程中生成并写入凭据，避免密钥出现在命令行参数中。
+  python3 - <<'PYTHON'
+import secrets
+from pathlib import Path
+
+credentials = {
+    "GATEWAY_ADMIN_PASSWORD": secrets.token_urlsafe(12),
+    "AISTUDIO_WEB_PASSWORD": secrets.token_urlsafe(24),
+    "GATEWAY_UPSTREAM_API_KEY": secrets.token_hex(32),
+    "EGG_INTERNAL_RELAY_SECRET": secrets.token_urlsafe(32),
+    "GATEWAY_ADMIN_PORTAL_TOKEN": secrets.token_hex(12),
+}
+template = Path(".env.example").read_text(encoding="utf-8")
+with Path(".env").open("x", encoding="utf-8") as env:
+    for line in template.splitlines(keepends=True):
+        key = line.partition("=")[0]
+        env.write(f"{key}={credentials[key]}\n" if key in credentials else line)
+PYTHON
   chmod 600 "$ROOT_DIR/.env"
-  RAND_ADMIN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(12))')"
-  RAND_UP_PW="$(python3 -c 'import secrets; print(secrets.token_urlsafe(14))')"
-  RAND_PORTAL="$(python3 -c 'import secrets; print(secrets.token_hex(12))')"
-  sed -i "s|^GATEWAY_ADMIN_PASSWORD=.*|GATEWAY_ADMIN_PASSWORD=${RAND_ADMIN}|" "$ROOT_DIR/.env"
-  sed -i "s|^AISTUDIO_WEB_PASSWORD=.*|AISTUDIO_WEB_PASSWORD=${RAND_UP_PW}|" "$ROOT_DIR/.env"
-  sed -i "s|^GATEWAY_UPSTREAM_API_KEY=.*|GATEWAY_UPSTREAM_API_KEY=${RAND_UP_PW}|" "$ROOT_DIR/.env"
-  sed -i "s|^GATEWAY_ADMIN_PORTAL_TOKEN=.*|GATEWAY_ADMIN_PORTAL_TOKEN=${RAND_PORTAL}|" "$ROOT_DIR/.env"
   echo "已自动生成 .env（管理密码与私密入口令牌已写入 .env，权限 0600）"
 fi
 

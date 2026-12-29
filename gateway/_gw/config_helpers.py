@@ -388,15 +388,15 @@ def _error_fields(status: int, body: bytes) -> tuple[str, str]:
     return err_type, message[:300]
 
 
-def _stream_outcome(raw: bytes) -> dict[str, Any]:
+def _stream_outcome(raw: bytes, *, strip_bom: bool = True) -> dict[str, Any]:
     """流结束后的统一判定：内嵌 error / 空流 / 正常，顺带解析正文与 usage。
 
     「纯工具调用」正文本来就是空的，用 has_tool_calls 区分，避免误判为空流。
     """
     try:
-        text, finish, usage = gw().cache_store.extract_reply(raw)
-        error = gw().cache_store.extract_error(raw)
-        tools = gw().cache_store.has_tool_calls(raw)
+        text, finish, usage = gw().cache_store.extract_reply(raw, strip_bom=strip_bom)
+        error = gw().cache_store.extract_error(raw, strip_bom=strip_bom)
+        tools = gw().cache_store.has_tool_calls(raw, strip_bom=strip_bom)
     except Exception:
         text, finish, usage, error, tools = "", None, None, None, False
 

@@ -259,16 +259,21 @@ function renderMyTicketSection(lot) {
       ? `已用 ${Number(relPrev.used_pct || 0)}%${relPrev.can_release !== false ? ` · 可退 ${Number(relPrev.refundable_quota || 0)} 次` : ''}${Number(relPrev.free_deadline_ts) > 0 ? ` · 免责退票截止 ${fmtBjtDateTime(relPrev.free_deadline_ts)}` : ''}`
       : '';
     const eggQ = Number(grant.easter_egg_quota || 0);
-    const isManual = Number(grant.window_idx) === 0 || !!grant.is_manual;
+    const isComp = Number(grant.window_idx) < 0;
+    const isManual = !isComp && (Number(grant.window_idx) === 0 || !!grant.is_manual);
     const expAt = Number(grant.expires_at) > 0 ? fmtBjtDateTime(grant.expires_at) : '';
     const expireHtml = expAt
-      ? `<div class="bowl-expire tnum"><span>${isManual ? '有效至' : '到点自动收回'}：北京时间 <b>${escHtml(expAt)}</b></span><span id="bowlExpireCd"></span></div>`
+      ? `<div class="bowl-expire tnum"><span>${isComp || isManual ? '有效至' : '到点自动收回'}：北京时间 <b>${escHtml(expAt)}</b></span><span id="bowlExpireCd"></span></div>`
       : `<div class="bowl-expire tnum"><span>有效至北京时间 <b>${escHtml(STATE.resetHm || '16:00')}</b></span></div>`;
     const earlyHtml = hold.early ? `<div class="lot-early-note">${lotEarlyNoteHtml(grant.expires_at)}</div>` : '';
-    const bowlBadge = isManual
+    const bowlBadge = isComp
+      ? '<span class="badge b-primary">我的碗里饭票 · 系统退票补偿</span>'
+      : isManual
       ? '<span class="badge b-primary">我的碗里饭票 · 管理员直发</span>'
       : `<span class="badge b-primary">我的碗里饭票 · 第 ${escHtml(grant.window_idx)} 锅中签</span>`;
-    const bowlWarn = isManual
+    const bowlWarn = isComp
+      ? '<div class="bowl-warn">系统退票补偿饭票 · 24 小时有效，到期未用完免计浪费度惩罚。刷新 <code class="inline">/v1/models</code> 即可选用 <code class="inline">pg-*</code> 模型。</div>'
+      : isManual
       ? '<div class="bowl-warn">管理员直发饭票 · 到期未用完免计浪费度惩罚。刷新 <code class="inline">/v1/models</code> 即可选用 <code class="inline">pg-*</code> 模型。</div>'
       : `<div class="bowl-warn">刷新 <code class="inline">/v1/models</code> 即可选用中签 <code class="inline">pg-*</code> 模型。${grant.shortened_exempt ? '本票因排班提前而缩短，到点收回时免审计。' : `到点未用余票自动收回：0 使用 +2 层，浪费超过 ${wastePct}% +1 层 DEBUFF，不超过 ${wastePct}% 免罚。`}</div>`;
     bowlEl.className = 'bowl-card';

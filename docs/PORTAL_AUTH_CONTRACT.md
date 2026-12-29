@@ -48,9 +48,21 @@
 }
 ```
 
+### 1.1 最外层 ASGI 守卫
+
+V3.0 模板默认 `PUBLIC_BASE_URL=`（留空，供本地或 Quick Tunnel 开箱启动；固定主域 Named Tunnel 生产部署示例为 `PUBLIC_BASE_URL=https://charity.example.org`）、`GATEWAY_ADMIN_HOST=`（留空，仅为双域回滚保留配置项）。路由前只接受以下三类 Host。隐身拒绝统一返回 HTTP `404`，正文为 21B `{"error":"not found"}`，不发 `Set-Cookie`（包括 `zy_browser_id`），WebSocket 以 `1008` 关闭。
+
+| Host | 访问边界 |
+|---|---|
+| `Public` · `charity.example.org` | 封锁 `/__zy/peer/*`。访问 `/api/portal/admin/*` 必须持有未封禁管理员的有效 `zy_portal_session`，否则在路由前隐身拒绝。通过身份检查后仍需验证解锁状态 |
+| `Peer` · `peer-a.charity.example.org`、`peer-b.charity.example.org` | Cloudflare 与应用双层只放行 `GET/POST /__zy/peer/*`，仍须通过同步签名校验 |
+| `Loopback` · `127.0.0.1:3001` | 仅限本机回环。伪造 `CF-*` 头、未知 Host 和其他裸 IP 均隐身拒绝 |
+
+响应头在发送时写入，不缓冲 SSE。全局使用 `X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`、`Permissions-Policy: camera=(), microphone=(), geolocation=()`。HTTPS 增加 `Strict-Transport-Security`（HSTS），有效 HTML 增加 `Cross-Origin-Opener-Policy: same-origin`（COOP）、逐响应随机 Nonce CSP 与 `Cache-Control: no-store`。认证跳转的 `302` 也禁用缓存。
+
 ## 2. 门户会话
 
-用户域名的 `GET /` 和 `GET /portal` 返回页面壳。页面先请求 `GET /api/portal/me`，根据状态码和账号状态选择视图。写操作须同源。
+主域的 `GET /` 和 `GET /portal` 返回页面壳。页面先请求 `GET /api/portal/me`，根据状态码和账号状态选择视图。写操作须同源。
 
 | 情况 | `GET /api/portal/me` | 页面行为 |
 |---|---|---|
@@ -85,7 +97,7 @@
 | `POST /api/portal/activate` | 已退役，返回 `HTTP 410` 和 `endpoint_retired`。移除手动续期按钮 |
 | `POST /api/portal/lookup-key` | 已退役，返回 `HTTP 410` 和 `endpoint_retired`。登录后从 `/api/portal/me` 查看额度 |
 | `POST /api/portal/rotate-key` | 正常登录后重置个人密钥，保留当日用量 |
-| `POST /auth/discord/logout` | 清除会话 Cookie。请求头含 `Accept: application/json` 时返回 `HTTP 200` 和 `{"ok":true}`，否则以 `HTTP 302` 返回 `/portal` |
+| `POST /auth/discord/logout` | 仅接受同源请求，主域 `GET /auth/discord/logout` 返回 `404`。成功退出时清除会话 Cookie。请求头含 `Accept: application/json` 时返回 `HTTP 200` 和 `{"ok":true}`，否则以 `HTTP 302` 返回 `/portal` |
 
 ### 2.2 Discord OAuth 与并发回调
 
@@ -98,13 +110,26 @@
 
 ### 2.3 跨端面板布局同步与主域第四态管理解锁
 
+管理员在 `https://charity.example.org/portal` 完成 Discord 登录，从单点树菜单选择「管理」，用 TOTP 或主域 Passkey（`rp_id="charity.example.org"`）完成 2FA 后进入第四态同源 `/admin/zy`。可手动锁定，闲置 30 分钟自动锁定。
+
+单主域下，`methods` 与 `last_2fa_protected` 使用相同的计数规则。只计已启用的 TOTP 和 `rp_id == parent` 的可用 Passkey。旧管理域或空 RP 的凭证均不计入。若只剩 TOTP 和旧域凭证，关闭 TOTP 必须被拒绝。
+
 | 接口 | 行为 |
 |---|---|
 | `GET /api/portal/layout-prefs`、`PUT /api/portal/layout-prefs`、`POST /api/portal/layout-prefs/reset` | 按 `prefs_subject` 读写或重置门户 14 页 42 面板等高 Panel Deck 布局偏好（管理端对应 `GET/PUT /__zy/admin/layout-prefs` 与 `POST /__zy/admin/layout-prefs/reset`） |
 | `POST /api/portal/admin/unlock/totp` | 已登录未封禁管理员在主域 `/portal` 提交 TOTP 验证码解锁第四态；默认 `GATEWAY_PUBLIC_SAME_ORIGIN_ADMIN=1` 下签发同源 Host-Only 租约与 `gw_admin`/`gw_csrf`，返回 `/admin/zy?tab=...` |
-| `POST /api/portal/admin/unlock/passkey/options`、`POST /api/portal/admin/unlock/passkey/verify` | 主域父域 RP Passkey 第四态解锁起签与校验，流程与 TOTP 解锁共用单租约语义 |
+| `POST /api/portal/admin/unlock/passkey/options`、`POST /api/portal/admin/unlock/passkey/verify` | 主域 Passkey 第四态解锁起签与校验，流程与 TOTP 解锁共用单租约语义 |
 | `POST /api/portal/admin/bridge`、`POST /api/portal/admin/lock` | `bridge` 核验当前活跃第四态租约并滑动续期 30 分钟返回目标管理页（主站失联返回 `HTTP 503 cluster_auth_unavailable`）；`lock` 立即撤销当前浏览器租约并清除主域管理 Cookie |
-| `GET /__zy/admin/auth/bridge-redeem`、`POST /__zy/admin/auth/touch`、`POST /__zy/admin/auth/lock`、`GET /__zy/admin/auth/session` | 管理端桥票兑付（仅限管理域）、活跃租约续期、手动锁屏与会话状态查询 |
+| `GET /__zy/admin/auth/bridge-redeem`、`POST /__zy/admin/auth/touch`、`POST /__zy/admin/auth/lock`、`GET /__zy/admin/auth/session` | 管理端桥票兑付（仅双域回滚时使用）、活跃租约续期、手动锁屏与会话状态查询 |
+
+### 2.4 本地账号同步与应急登录
+
+- `yunma-kitchen-local-login.bat` 直连主域 `POST /api/portal/account-sync`，仅通过请求头 `X-Zy-Sync-Token` 发送 2h 内可复用的签名令牌。按 IP 限流，成功后脚本自动改用响应中的 `next_sync_token`。缺失或无效时，守卫在读取请求体前返回上述无 Cookie 的 21B `404`。
+- Discord 不可用时仅允许纯本机 SSH 回环转发。执行 `ssh -N -L 127.0.0.1:3001:127.0.0.1:3001 node-primary`，打开 `http://127.0.0.1:3001/__zy/admin/ssh-sso?t=<ticket>` 或 `http://127.0.0.1:3001/login`。全程留在回环地址。
+
+### 2.5 引擎凭据边界
+
+浏览器不接收引擎凭据。网关以 `GATEWAY_UPSTREAM_API_KEY` 对接 `AISTUDIO_API_KEY`，仅用于 `/v1`、`/v1beta`。`AISTUDIO_WEB_PASSWORD` 仅供内部管理，配置专用推理密钥后禁止密码回退。中断结算和归档规则见[部署规格第 6.2 节](AI_DEPLOY_SPEC.md#62-排空退票与-30-天归档)。
 
 ## 3. 管理端身份组与等级线
 
@@ -168,7 +193,7 @@
 
 **清退与结算** 在同一 `BEGIN IMMEDIATE` 事务中写入规则、使旧会话失效、删除个人密钥、取消待开奖报名并释放有效饭票余量。在途请求仍按原 `lease_id` 完成一次结算。迟到扣费会修正已退额度，不扣减新一代饭票余额。
 
-**节点同步** `peer_sync` 同步规则和清退结果，为已删除的密钥、已取消的报名写入持久墓碑。移除规则时按 `entry_uid` 写入 `pre_blacklist` 墓碑，防止旧快照恢复规则。解除禁入后须重新登录，已清退的密钥和饭票不会自动恢复。
+**节点同步** `peer_sync` 同步规则和清退结果，为已删除的密钥、已取消的报名写入墓碑。密钥墓碑永久保留，报名墓碑仅在满 30 天且满足同步确认条件后清理。移除规则时按 `entry_uid` 写入 `pre_blacklist` 墓碑，防止旧快照恢复规则。解除禁入后须重新登录，已清退的密钥和饭票不会自动恢复。
 
 ## 5. 成员复核与调用审计
 

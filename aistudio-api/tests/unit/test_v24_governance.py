@@ -60,9 +60,43 @@ def signed(secret, ts=1000, admin="1"):
     }
 
 
-def test_direct_and_signed_identity(monkeypatch):
+@pytest.fixture
+def auth_settings(monkeypatch):
     settings = SimpleNamespace(web_password="password", api_keys=set())
     monkeypatch.setattr(dependencies, "settings", settings)
+    monkeypatch.setattr(model_defaults, "get_configured_api_keys", set)
+    monkeypatch.delenv("AISTUDIO_API_KEY", raising=False)
+    monkeypatch.delenv("AISTUDIO_API_KEYS", raising=False)
+    return settings
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_inference_and_direct_admin_reject_shared_key(monkeypatch, auth_settings, mixed):
+    warning = Mock()
+    monkeypatch.setattr(dependencies.logger, "warning", warning)
+    monkeypatch.setenv("AISTUDIO_API_KEY", " password ")
+    if mixed:
+        auth_settings.api_keys.add("from-settings")
+        monkeypatch.setattr(model_defaults, "get_configured_api_keys", lambda: {"from-yaml"})
+        monkeypatch.setenv("AISTUDIO_API_KEYS", " from-env, other ")
+
+    shared = request({"authorization": "Bearer password"})
+    with pytest.raises(HTTPException) as exc_info:
+        dependencies.require_api_key(shared)
+    assert exc_info.value.status_code == 401
+    assert any("AISTUDIO_WEB_PASSWORD" in call.args[0] for call in warning.call_args_list)
+    assert "password" not in str(warning.call_args_list)
+    assert dependencies.trusted_caller(shared) == (False, "")
+
+    if mixed:
+        for key in ("from-settings", "from-yaml", "from-env", "other"):
+            inference = request({"x-api-key": key})
+            dependencies.require_api_key(inference)
+            assert dependencies.trusted_caller(inference) == (False, "")
+
+
+def test_direct_and_signed_identity(monkeypatch, auth_settings):
+    settings = auth_settings
     monkeypatch.setattr(dependencies, "time", SimpleNamespace(time=lambda: 1000))
     monkeypatch.delenv("EGG_INTERNAL_RELAY_SECRET", raising=False)
     admin = dependencies.is_trusted_admin_request

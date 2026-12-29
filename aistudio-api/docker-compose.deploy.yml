@@ -14,6 +14,8 @@ services:
       - AISTUDIO_STATS_FILE=/app/data/stats.json
       - AISTUDIO_ROTATOR_STATE_FILE=/app/data/rotator_state.json
       - AISTUDIO_CONFIG_FILE=/app/data/config.yaml
+      - AISTUDIO_API_KEY=${AISTUDIO_API_KEY:-}
+      - AISTUDIO_API_KEYS=${AISTUDIO_API_KEYS:-}
 
 volumes:
   aistudio-api-data:

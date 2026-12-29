@@ -150,6 +150,8 @@ async def _serve_cached_model(
 
 async def list_models(request: Request) -> Response:
     """返回旗舰模型与可访问的独立上游模型。"""
+    if gw()._shutting_down:
+        return gw()._drain_response()
     assert gw()._client is not None
 
     # 与 proxy 一致的 slug 校验（这个路由独立注册，不走 proxy）

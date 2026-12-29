@@ -9,7 +9,7 @@ import time
 
 from fastapi import HTTPException, Request
 
-from aistudio_api.config import settings
+from aistudio_api.config import load_api_keys_from_env, settings
 from aistudio_api.infrastructure.gateway.client import AIStudioClient
 from aistudio_api.infrastructure.utils.logger import get_logger
 
@@ -50,7 +50,17 @@ def _extract_request_token(request: Request) -> str | None:
 def _raw_regular_api_keys() -> set[str]:
     from aistudio_api.infrastructure.gateway.model_defaults import get_configured_api_keys
 
-    return get_configured_api_keys() | settings.api_keys
+    return get_configured_api_keys() | settings.api_keys | load_api_keys_from_env()
+
+
+def _password_collides(password: str, keys: set[str]) -> bool:
+    if not password.strip() or password not in keys:
+        return False
+    logger.warning(
+        "安全警告: 推理 API Key 与管理密码 (AISTUDIO_WEB_PASSWORD) 冲突，"
+        "已拒绝该凭据用于管理和推理，请配置不同的密钥"
+    )
+    return True
 
 
 def _verified_relay(request: Request, password: str) -> bool:
@@ -102,11 +112,12 @@ def require_web_auth(request: Request) -> None:
         return
 
     token = _extract_request_token(request)
+    password = settings.web_password or ""
     if (
         token
-        and settings.web_password
-        and settings.web_password.strip()
-        and secrets.compare_digest(token, settings.web_password)
+        and password.strip()
+        and not _password_collides(password, _raw_regular_api_keys())
+        and secrets.compare_digest(token.encode(), password.encode())
     ):
         return
     client_ip = request.client.host if request.client else "unknown"
@@ -119,15 +130,16 @@ def require_web_auth(request: Request) -> None:
 
 
 def require_api_key(request: Request) -> None:
-    """保护对外 Gemini API 路由 (通过 config.yaml 中的 api_keys 配置)。"""
-    all_valid_keys = _raw_regular_api_keys()
-    _has_password = bool((settings.web_password or "").strip())
-
-    # 只有「既没有 api_keys 也没有管理密码」时才免密开放。
-    # 之前只判断 all_valid_keys，导致设了 AISTUDIO_WEB_PASSWORD 但 api_keys 为空时
-    # 整个 /v1 路由完全不校验——服务绑 0.0.0.0 时局域网任何人都能白嫖配额。
-    if not all_valid_keys and not _has_password:
-        return
+    """仅在未配置专用推理密钥时兼容管理密码鉴权。"""
+    valid_keys = _raw_regular_api_keys()
+    password = settings.web_password or ""
+    if not valid_keys:
+        if not password.strip():
+            return
+        valid_keys = {password}
+    elif _password_collides(password, valid_keys):
+        # 即使移除冲突密钥后集合为空，也不能开放访问或回退到管理密码。
+        valid_keys = valid_keys - {password}
 
     token = _extract_request_token(request)
     if not token:
@@ -142,16 +154,8 @@ def require_api_key(request: Request) -> None:
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    if token in all_valid_keys:
-        return
-
-    # 匹配管理密码（管理员具备超级 API 访问权限）
-    if (
-        token
-        and settings.web_password
-        and settings.web_password.strip()
-        and secrets.compare_digest(token, settings.web_password)
-    ):
+    token_bytes = token.encode()
+    if any(secrets.compare_digest(token_bytes, key.encode()) for key in valid_keys):
         return
     client_ip = request.client.host if request.client else "unknown"
     logger.warning("API 鉴权失败: 客户端=%s, API Key 无效", client_ip)

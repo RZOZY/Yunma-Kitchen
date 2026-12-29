@@ -9,7 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from gateway import gateway as gw
-from gateway.zy import db
+from gateway.zy import db, local_login_script
 
 
 ROOT = "/__zy/admin/accounts"
@@ -35,7 +35,7 @@ def gateway(tmp_path, monkeypatch):
     client = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
     monkeypatch.setattr(gw, "_client", client)
     # Avoid the gateway lifespan, which starts background workers and replaces the client.
-    with closing(TestClient(gw.app, base_url="https://admin.yunmaomao.org", follow_redirects=False)) as api:
+    with closing(TestClient(gw.app, base_url="http://127.0.0.1:3001", follow_redirects=False)) as api:
         yield api, responses, requests
     asyncio.run(client.aclose())
 
@@ -107,3 +107,18 @@ def test_unauthenticated_probes_never_reach_upstream(gateway, path, body):
     api, _, requests = gateway
     assert api.post(ROOT + path, json=body).status_code == 401
     assert not requests
+
+
+def test_account_sync_accepts_sync_token_header_and_rotates_token(admin):
+    api, responses, requests = admin
+    token = local_login_script.issue_sync_token(store=db._GLOBAL_STORE)["token"]
+    responses["POST", "/api/accounts/probe-import"] = (200, {"ok": True, "imported_count": 1})
+    result = api.post(
+        "/api/portal/account-sync",
+        headers={"X-Zy-Sync-Token": token},
+        json={"cookies": "[{\"name\":\"SID\",\"value\":\"x\"}]"},
+    )
+    assert result.status_code == 200
+    assert result.json()["ok"] and result.json()["next_sync_token"].startswith("zysync_")
+    request, = requests
+    assert request.method == "POST" and request.url.path == "/api/accounts/probe-import"

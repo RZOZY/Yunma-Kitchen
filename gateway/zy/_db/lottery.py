@@ -44,6 +44,10 @@ class LotteryMixin(_LotteryScheduleMixin, _LotterySettlementMixin, _LotteryOpsMi
                     (ts,),
                 ).fetchall()
                 primary = self.peer.is_draw_primary() and not self.peer.is_fenced
+                expired_comp = primary and conn.execute("""UPDATE quota_grants
+                    SET status='expired', audit_status='exempt_manual', updated_at=?
+                    WHERE window_idx<0 AND status='active' AND expires_at>0 AND expires_at<=?""",
+                    (ts, ts)).rowcount
                 ready = [
                     w for w in due_rows
                     if (primary or self.peer.can_take_over_draw(ts, w["end_ts"]))
@@ -58,7 +62,7 @@ class LotteryMixin(_LotteryScheduleMixin, _LotterySettlementMixin, _LotteryOpsMi
                 conn.commit()
             finally:
                 conn.close()
-        if swept or settled_windows or audited:
+        if swept or settled_windows or audited or expired_comp:
             self.peer.schedule_notify()
         return {"pt_date": pt_today, "bjt_date": bjt_date_key(ts),
                 "audited_grants": audited, "settled_windows": settled_windows}

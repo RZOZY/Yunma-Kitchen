@@ -29,17 +29,26 @@ Discord 登录使用 `identify` 和 `guilds.members.read` 核验成员资格，�
 
 ## 账号调度与流式请求
 
-- 在 Windows 本机运行「账号蓄池」生成的 `.bat`，用临时浏览器逐个登录授权账号。凭据失效时可用同一邮箱重新登录。`quota_balanced` 按各账号的模型余量分配请求。
+- 在 Windows 本机运行「账号蓄池」生成的 `yunma-kitchen-local-login.bat`，逐个登录授权账号。脚本向主域 `POST /api/portal/account-sync`，用 `X-Zy-Sync-Token` 传递可复用的 2h 签名令牌，每次成功后自动换用 `next_sync_token`。令牌缺失或无效时，网关在读请求体前返回不带 `Set-Cookie` 的 21B `404`。
+- `quota_balanced` 按账号的模型余量分配请求。网关以 `GATEWAY_UPSTREAM_API_KEY` 对接引擎 `AISTUDIO_API_KEY`，仅供 `/v1`、`/v1beta` 推理。`AISTUDIO_WEB_PASSWORD` 仅供内部管理，配置专用推理密钥后禁止密码回退。
 - 网关默认等待上游首响应 `60s`（`GATEWAY_GRACE`），进入流式转发后，空闲时每 `10s`（`GATEWAY_INTERVAL`）发送一次 SSE 心跳。环境变量以秒为单位，填写 `GATEWAY_GRACE=60` 和 `GATEWAY_INTERVAL=10`。
 - 引擎用 `HTTP/2 PING` 维持上游连接。流式生成总期限默认 `600s`（`AISTUDIO_STREAM_TIMEOUT_SEC=600`），心跳不会延长这一期限。
 
 ## 网络、安全边界与热备
 
-「FLClash」管理本机 Mihomo 出口（`127.0.0.1:7890`）。通过 Cloudflare Tunnel 将主域与专用管理域隔离接入网关：
+V3.0 模板默认 `PUBLIC_BASE_URL=`（留空，供本地或 Quick Tunnel 开箱启动；固定主域 Named Tunnel 生产部署时设为 `PUBLIC_BASE_URL=https://charity.example.org`）、`GATEWAY_ADMIN_HOST=`（留空）、`GATEWAY_PUBLIC_SAME_ORIGIN_ADMIN=1`。公网仅发布主域，管理域配置只用于可选的双域回滚。
 
-- **主域四态隐身门禁与同源管理端**：未登录或普通成员请求主域管理路径（`/login`、`/admin`、`/admin/zy`、`/__zy/admin/*`）严格返回无特征 `404`（无 CSP、无 `Set-Cookie`）。默认 `GATEWAY_PUBLIC_SAME_ORIGIN_ADMIN=1` 时，已在 `/portal` 登录的管理员可通过左上角单点树菜单完成 2FA（TOTP 或父域 Passkey）解锁并同源进入 `/admin/zy`（支持手动锁定与 30 分钟闲置自动锁屏）；`GATEWAY_ADMIN_HOST` 专用管理域永久保留为独立应急登录入口，兼容父域与旧管理域双 RP Passkey。
-- **零内联与严格 Nonce CSP**：全站清零 HTML 内联 `on*=` 事件属性，全部有效 HTML 页面按逐响应密码学随机 `nonce` 下发严格 CSP 与 `Cache-Control: no-store`。
-- **双机热备同步**：双机通过私有隧道同步账本、摇号状态、账号目录与墓碑。`PeerConfig` 源码默认同步间隔 `15s`（循环休眠 `min(10, max(3, interval))`），`.env.example` 推荐设为 `10s`；连续 `3` 次探活失败约 `30s` 触发热备接管。公网恢复还需等待隧道建连；若仅同步链路中断，先隔离异常节点再对账。
+- **日常管理** 在 `/portal` 用 Discord 登录，从单点树菜单用 TOTP 或主域 Passkey（`rp_id="charity.example.org"`）完成 2FA，进入第四态同源 `/admin/zy`。`last_2fa_protected` 只统计 TOTP 和 `rp_id == parent` 的可用通行密钥，禁止删除最后一种。
+- **Discord 故障** 仅用 SSH 回环转发 `ssh -N -L 127.0.0.1:3001:127.0.0.1:3001 node-primary`，在本机打开 `http://127.0.0.1:3001/__zy/admin/ssh-sso?t=<ticket>` 或 `http://127.0.0.1:3001/login`。
+- **Host 白名单** 最外层 ASGI 守卫只认 `Public`、`Peer`、`Loopback`。未知 Host、非回环裸 IP 和带伪造 `CF-*` 头的回环请求均返回 21B `404 {"error":"not found"}`，无 `Set-Cookie`，WebSocket 以 `1008` 关闭。Cloudflare 与应用层对 Peer 仅放行 `GET/POST /__zy/peer/*`。Public 封锁该路径，非管理员请求 `/api/portal/admin/*` 时在路由前返回同一隐身响应。退出仅支持同源 `POST /auth/discord/logout`，`GET /auth/discord/logout` 返回 `404`。
+- **响应头** 不缓冲 SSE。全局设置 `X-Content-Type-Options: nosniff`、`Referrer-Policy` 和 `Permissions-Policy`，HTTPS 加 HSTS，HTML 加 COOP、逐响应随机 Nonce CSP 和 `Cache-Control: no-store`。
+- **双机热备同步** 双机通过私有隧道同步账本、摇号状态、账号目录与墓碑。`PeerConfig` 源码默认同步间隔 `15s`（循环休眠 `min(10, max(3, interval))`），`.env.example` 推荐设为 `10s`；连续 `3` 次探活失败约 `30s` 触发热备接管。公网恢复还需等待隧道建连；若仅同步链路中断，先隔离异常节点再对账。
+
+### 停机与账本恢复
+
+网关用 `55s` 排空在途请求，再留最多 `5s` 收尾结算，`run_stack.sh` 等待 `65s`，systemd 设 `TimeoutStopSec=75s`。排空期间新 `/v1*`、`/v1beta*` 请求在预冻前收到 `503` 和 `Retry-After: 5`。
+
+恢复时先核对 `pending_settlements` 和对端待结算清单，再自动释放中断且未结算的 `reserved` 租约并退票。截止水位内的历史 `orphaned_locked` 用户票按租约只退一次，优先恢复原票，符合补发条件时另发 24h 补偿票。终态数据按 30 天 TTL 归档清理，保留汇总、终身计数和未确认同步的墓碑。
 
 ---
 
@@ -81,8 +90,7 @@ Yunma-Kitchen/
 ### 方式 B · Linux VPS 原生单机部署
 
 ```bash
-git clone https://github.com/RZOZY/Yunma-Kitchen.git /opt/Yunma-Kitchen
-cd /opt/Yunma-Kitchen
+# 在已检出的仓库根目录执行
 umask 077
 
 # 1. 安装依赖和本机工具，首次安装时生成初始密码
@@ -91,7 +99,7 @@ chmod 600 .env
 test -x bin/mihomo && test -x bin/cloudflared && test -x aistudio-api/.venv/bin/python
 
 # 2. 按部署手册设置域名和独立密钥，核对 EGG_INTERNAL_RELAY_SECRET
-#    生产环境设置 AUTO_QUICK_TUNNEL=0、GATEWAY_PUBLIC_REQUIRE_PORTAL=1 和 GATEWAY_ADMIN_HOST
+#    生产环境设置 AUTO_QUICK_TUNNEL=0、GATEWAY_PUBLIC_REQUIRE_PORTAL=1 和 GATEWAY_ADMIN_HOST=（留空）
 nano .env
 
 # 3. 启动全栈服务与后台健康守护进程（含每日自动滚动热备份）
@@ -99,7 +107,7 @@ bash scripts/linux/run_stack.sh start
 bash scripts/linux/run_stack.sh status
 ```
 
-账号导入、域名隔离与迁机见[人工部署手册](docs/DEPLOYMENT_GUIDE_ZY.md)。Compose 和分机部署见[部署与管理手册](docs/DEPLOY_AND_ADMIN_GUIDE.md)。
+账号导入、主域接入与迁机见[人工部署手册](docs/DEPLOYMENT_GUIDE_ZY.md)。Compose 和分机部署见[部署与管理手册](docs/DEPLOY_AND_ADMIN_GUIDE.md)。
 
 ---
 
@@ -118,4 +126,4 @@ python -m pytest -q gateway/zy/tests/test_v21_carbon_inflight_and_guard.py
 
 1. 仅限非商业公益用途，禁止商业售卖、按量计费、代充转售或黑灰产用途。
 2. 提交前用 `git status` 和 `git diff` 复核。禁止提交 `.env`、`data/`、`egg_relay.db`、`.portal_secret`、账号 Cookie 或代理订阅链接。
-3. 上游协议签名与配额目录设计参考了 [GoldenglowMeow/GGGateway](https://github.com/GoldenglowMeow/GGGateway)，感谢社区贡献者。
+3. 上游协议签名与配额目录设计参考了 `GoldenglowMeow/GGGateway`，感谢社区贡献者。

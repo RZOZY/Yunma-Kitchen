@@ -1,3 +1,4 @@
+import secrets
 from unittest.mock import MagicMock
 
 import httpx
@@ -5,8 +6,19 @@ import pytest
 from fastapi import Depends, FastAPI, HTTPException, Request
 
 from aistudio_api.api.app import app as engine_app
-from aistudio_api.api.dependencies import require_api_key, require_web_auth
-from aistudio_api.config import settings
+from aistudio_api.api import dependencies
+from aistudio_api.api.dependencies import require_api_key, require_web_auth, trusted_caller
+from aistudio_api.config import Settings, settings
+from aistudio_api.infrastructure.gateway import model_defaults
+
+
+@pytest.fixture(autouse=True)
+def isolated_auth(monkeypatch):
+    monkeypatch.delenv("AISTUDIO_API_KEY", raising=False)
+    monkeypatch.delenv("AISTUDIO_API_KEYS", raising=False)
+    monkeypatch.setattr(model_defaults, "get_configured_api_keys", set)
+    monkeypatch.setattr(settings, "api_keys", frozenset())
+    monkeypatch.setattr(settings, "web_password", None)
 
 
 def _build_client() -> httpx.AsyncClient:
@@ -16,18 +28,92 @@ def _build_client() -> httpx.AsyncClient:
     async def protected():
         return {"ok": True}
 
+    @app.get("/management", dependencies=[Depends(require_web_auth)])
+    async def management():
+        return {"ok": True}
+
     return httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     )
 
 
 @pytest.mark.asyncio
-async def test_auth_is_disabled_when_no_api_key_is_configured(monkeypatch):
-    monkeypatch.setattr(settings, "api_keys", frozenset())
+async def test_auth_is_disabled_without_keys_or_password():
     async with _build_client() as client:
         response = await client.get("/protected")
         assert response.status_code == 200
         assert response.json() == {"ok": True}
+
+
+def test_settings_parse_env_api_keys(monkeypatch):
+    monkeypatch.setenv("AISTUDIO_API_KEY", " single,key ")
+    monkeypatch.setenv("AISTUDIO_API_KEYS", " first, ,second,first,, ")
+    keys = Settings().api_keys
+    assert isinstance(keys, frozenset)
+    assert keys == {"single,key", "first", "second"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["yaml", "settings", "AISTUDIO_API_KEY", "AISTUDIO_API_KEYS"])
+async def test_dedicated_key_disables_password_fallback(monkeypatch, source):
+    monkeypatch.setattr(settings, "web_password", "admin")
+    if source == "yaml":
+        monkeypatch.setattr(model_defaults, "get_configured_api_keys", lambda: {"inference"})
+    elif source == "settings":
+        monkeypatch.setattr(settings, "api_keys", frozenset({"inference"}))
+    elif source == "AISTUDIO_API_KEY":
+        monkeypatch.setenv(source, " inference ")
+    else:
+        monkeypatch.setenv(source, " other, , inference ,")
+
+    async with _build_client() as client:
+        assert (await client.get("/protected?key=inference")).status_code == 200
+        assert (await client.get("/protected?key=admin")).status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_password_only_fallback_requires_valid_password(monkeypatch):
+    monkeypatch.setattr(settings, "web_password", "admin")
+    monkeypatch.setenv("AISTUDIO_API_KEY", "  ")
+    monkeypatch.setenv("AISTUDIO_API_KEYS", " , ,")
+    async with _build_client() as client:
+        assert (await client.get("/protected")).status_code == 401
+        assert (await client.get("/protected?key=wrong")).status_code == 401
+        assert (await client.get("/protected?key=admin")).status_code == 200
+        assert (await client.get("/management?key=admin")).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_plural_env_only_keeps_web_and_inference_keys_separate(monkeypatch):
+    monkeypatch.setattr(settings, "web_password", "admin")
+    monkeypatch.setenv("AISTUDIO_API_KEYS", " first, ,second,first ")
+    assert Settings().api_keys == {"first", "second"}
+    async with _build_client() as client:
+        for key in ("first", "second"):
+            assert (await client.get("/protected?key=" + key)).status_code == 200
+            assert (await client.get("/management?key=" + key)).status_code == 401
+        assert (await client.get("/protected?key=admin")).status_code == 401
+        assert (await client.get("/management?key=admin")).status_code == 200
+
+
+@pytest.mark.parametrize("keys", ["shared-secret", "other, shared-secret"])
+def test_colliding_key_is_rejected_for_both_roles(monkeypatch, keys):
+    monkeypatch.setattr(settings, "web_password", "shared-secret")
+    monkeypatch.setenv("AISTUDIO_API_KEYS", keys)
+    warn = MagicMock()
+    monkeypatch.setattr(dependencies.logger, "warning", warn)
+    request = Request({"type": "http", "query_string": b"",
+                       "headers": [(b"authorization", b"Bearer shared-secret")]})
+    for verify in (require_web_auth, require_api_key):
+        warn.reset_mock()
+        with pytest.raises(HTTPException) as exc:
+            verify(request)
+        assert exc.value.status_code == 401
+        assert "安全警告" in str(warn.call_args_list)
+        assert "shared-secret" not in str(warn.call_args_list)
+    assert trusted_caller(request) == (False, "")
+    if "other" in keys:
+        require_api_key(Request({"type": "http", "query_string": b"key=other", "headers": []}))
 
 
 @pytest.mark.asyncio
@@ -100,11 +186,15 @@ def test_dependencies_timing_safe_auth(monkeypatch):
         require_web_auth(req_bad)
     assert exc_info.value.status_code == 401
 
-    # require_api_key matching admin web_password
-    req_admin_api = MagicMock(spec=Request)
-    req_admin_api.headers = {"x-api-key": "super_secret_admin_pass"}
-    req_admin_api.query_params = {}
-    require_api_key(req_admin_api)
+    # The same admin credential cannot authorize inference with a dedicated key.
+    with pytest.raises(HTTPException) as exc_info:
+        require_api_key(req_good)
+    assert exc_info.value.status_code == 401
+    compare = MagicMock(wraps=secrets.compare_digest)
+    monkeypatch.setattr(secrets, "compare_digest", compare)
+    req_good.headers = {"x-api-key": "key123"}
+    require_api_key(req_good)
+    compare.assert_called_once_with(b"key123", b"key123")
 
     # Empty web_password guard
     monkeypatch.setattr(settings, "web_password", "")

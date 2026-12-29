@@ -163,9 +163,28 @@ class AdminSettingsMixin:
             row = conn.execute("SELECT * FROM admin_passkeys WHERE id=?", (cred_id,)).fetchone()
             return dict(row) if row else None
 
+    @staticmethod
+    def _consume_nonce_locked(conn, nonce, exp, now):
+        if exp <= now or not conn.execute(
+            "INSERT OR IGNORE INTO admin_auth_nonces VALUES(?,?,?)", (nonce, exp, now)
+        ).rowcount:
+            raise ValueError("expired or consumed ticket")
+
+    def redeem_ssh_sso(self, *, nonce: str, saved_exp: float, browser_bind_hash: str) -> dict:
+        """Claim the SSH ticket and create its browser-bound lease in one authority transaction."""
+        with self._lock, db.closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            now = db.time.time()
+            if not nonce.startswith("ssh_sso:") or not db.math.isfinite(saved_exp) or saved_exp <= now:
+                raise ValueError("invalid SSH ticket")
+            conn.execute("DELETE FROM admin_auth_nonces WHERE expires_at<=?", (now,))
+            self._consume_nonce_locked(conn, nonce, max(now + 600, saved_exp + 300), now)
+            ver = int(self._admin_state_locked(conn)["admin_sessions_ver"])
+            return self._insert_lease_locked(conn, now, ver, "", 0, browser_bind_hash, "ssh_sso")
+
     def admin_change(self, ver: int, updates: dict[str, str] | None = None, *, bump=False,
                      ticket=None, pre_ticket=None, otp=None, add_key=None, remove_key=None, assertion=None,
-                     portal_refresh=None) -> int | dict:
+                     portal_refresh=None, usable_rp_ids=None) -> int | dict:
         """Commit a verified operation with its replay guards under the same writer lock."""
         with self._lock, db.closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -183,9 +202,14 @@ class AdminSettingsMixin:
             had_totp = bool(state.get("admin_totp_secret_enc", "").strip())
             has_totp = bool(changes.get("admin_totp_secret_enc", state.get("admin_totp_secret_enc", "")).strip())
             disabling_totp = had_totp and not has_totp
-            protect_last = disabling_totp or (remove_key and conn.execute(
-                "SELECT 1 FROM admin_passkeys LIMIT 1"
-            ).fetchone() is not None)
+            remove_is_usable = True
+            if remove_key and usable_rp_ids is not None:
+                row = conn.execute("SELECT rp_id FROM admin_passkeys WHERE id=?", (remove_key,)).fetchone()
+                remove_is_usable = bool(row and row["rp_id"] in usable_rp_ids)
+            protect_last = disabling_totp or (remove_key and (
+                remove_is_usable if usable_rp_ids is not None else conn.execute(
+                    "SELECT 1 FROM admin_passkeys LIMIT 1"
+                ).fetchone() is not None))
             invalidate = bump or disabling_totp or bool(remove_key) or any(
                 k in changes and changes[k] != state.get(k, "")
                 for k in ("admin_password_hash", "admin_discord_id")
@@ -193,13 +217,8 @@ class AdminSettingsMixin:
             if ticket or pre_ticket:
                 conn.execute("DELETE FROM admin_auth_nonces WHERE expires_at<=?", (now,))
             for proof in (ticket, pre_ticket):
-                if not proof:
-                    continue
-                if proof["exp"] <= now or not conn.execute(
-                    "INSERT OR IGNORE INTO admin_auth_nonces VALUES(?,?,?)",
-                    (proof["nonce"], proof["exp"], now)
-                ).rowcount:
-                    raise ValueError("expired or consumed ticket")
+                if proof:
+                    self._consume_nonce_locked(conn, proof["nonce"], proof["exp"], now)
             if otp:
                 field, encrypted, step = otp
                 previous = int(state.get("admin_totp_last_step", "0"))
@@ -219,10 +238,18 @@ class AdminSettingsMixin:
                 if not conn.execute("DELETE FROM admin_passkeys WHERE id=?", (remove_key,)).rowcount:
                     raise ValueError("unknown credential")
                 self.peer.tombstone(conn, "admin_passkey", remove_key, now)
-            if protect_last and not has_totp and not conn.execute(
-                "SELECT 1 FROM admin_passkeys LIMIT 1"
-            ).fetchone():
-                raise Last2FAProtected()
+            if protect_last and not has_totp:
+                if usable_rp_ids is None:
+                    remaining = conn.execute("SELECT 1 FROM admin_passkeys LIMIT 1").fetchone()
+                elif usable_rp_ids:
+                    marks = ",".join("?" for _ in usable_rp_ids)
+                    remaining = conn.execute(
+                        f"SELECT 1 FROM admin_passkeys WHERE rp_id IN ({marks}) LIMIT 1", usable_rp_ids
+                    ).fetchone()
+                else:
+                    remaining = None
+                if not remaining:
+                    raise Last2FAProtected()
             if assertion:
                 key, count = assertion
                 rp_id, attachment = _passkey_metadata(key, ticket)

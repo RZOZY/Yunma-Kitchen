@@ -119,6 +119,7 @@ def test_inbound_x_egg_header_spoofing_is_stripped(chat_key: str, monkeypatch) -
 
 def test_csrf_same_origin_and_tls_terminated_proxy_policy(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("EGG_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://yunma.example.com")
     store = zy_db.reset_store_for_test(tmp_path / "sec_csrf.db")
     user, _ = store.issue_or_get_discord_key(
         discord_id="700222",
@@ -1160,7 +1161,7 @@ def test_csp_does_not_buffer_chat_sse(chat_key: str, monkeypatch) -> None:
             monkeypatch.setattr(gw, "_client", mock)
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=observe)) as client:
                 resp = await client.post(
-                    "http://testserver/v1/chat/completions",
+                    "http://127.0.0.1:3001/v1/chat/completions",
                     headers={"Authorization": f"Bearer {chat_key}"},
                     json={
                         "model": "pg-gemini-4-carbon", "stream": True,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -20,6 +21,7 @@ class TierReferenceCache:
     live_ids: frozenset[str] = frozenset()
     refresh_after: float = 0.0
     task: asyncio.Task[None] | None = None
+    api_key: str = ""
 
 
 @dataclass(frozen=True)
@@ -156,7 +158,7 @@ class RouteContext:
                 return None, self.gate_401(store, reason="account_banned", clear_cookie=True)
             if (request.method, request.url.path) not in {
                 ("GET", "/api/portal/me"), ("POST", "/api/portal/appeals"),
-                ("GET", "/auth/discord/logout"), ("POST", "/auth/discord/logout"),
+                ("POST", "/auth/discord/logout"),
             }:
                 return None, routes.JSONResponse({"ok": False, "error": "account_banned"}, status_code=403)
             user["ban_info"] = info
@@ -235,8 +237,16 @@ class RouteContext:
         return self._tier_cache.setdefault(key, TierReferenceCache())
 
     def upstream_headers(self) -> dict[str, str]:
+        return self._relay_headers(self.get_upstream_admin_token())
+
+    def inference_headers(self, api_key: str = "") -> dict[str, str]:
+        token = (os.getenv("GATEWAY_UPSTREAM_API_KEY", "").strip() or api_key.strip()
+                 or os.getenv("UPSTREAM_API_KEY", "").strip() or self.get_upstream_admin_token())
+        return self._relay_headers(token)
+
+    @staticmethod
+    def _relay_headers(token: str) -> dict[str, str]:
         headers = {"X-Relay-Source": "yunma-kitchen"}
-        token = self.get_upstream_admin_token()
         if token:
             headers["Authorization"] = f"Bearer {token}"
         return headers
@@ -271,7 +281,7 @@ class RouteContext:
     async def _refresh_tiers(self, client, store, base: str, entry: TierReferenceCache) -> None:
         async def fetch_models() -> None:
             response = await client.get(
-                f"{base}/v1beta/models", headers=self.upstream_headers(), timeout=2.5
+                f"{base}/v1beta/models", headers=self.inference_headers(entry.api_key), timeout=2.5
             )
             if response.status_code == 200:
                 models = response.json().get("models")
@@ -294,13 +304,14 @@ class RouteContext:
             entry.refresh_after = time.monotonic() + 45.0
             entry.task = None
 
-    async def tier_reference(self, store, *, refresh: bool) -> TierReferenceCache:
+    async def tier_reference(self, store, *, refresh: bool, api_key: str = "") -> TierReferenceCache:
         base = self.get_upstream_url().rstrip("/")
         entry = self._tier_entry(store, base)
         client = self.get_http_client()
         if client is not None and (refresh or time.monotonic() >= entry.refresh_after):
             # No await before publishing the task. All callers on this loop share one refresh.
             if entry.task is None or entry.task.done():
+                entry.api_key = api_key
                 entry.task = asyncio.create_task(self._refresh_tiers(client, store, base, entry))
             if refresh:
                 await asyncio.shield(entry.task)

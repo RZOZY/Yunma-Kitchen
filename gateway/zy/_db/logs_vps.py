@@ -393,9 +393,10 @@ class LogsVpsMixin:
                        WHERE a.discord_id=?
                        UNION ALL
                        SELECT id, created_at, pt_date, window_idx, bucket_id, granted_quota, granted_quota,
-                           'direct', '管理员直发', created_at, updated_at, used_valid, returned_quota, status,
+                           'direct', CASE WHEN window_idx < 0 THEN '系统退票补偿' ELSE '管理员直发' END,
+                           created_at, updated_at, used_valid, returned_quota, status,
                            audit_status, calls_valid, orphaned_locked_quota
-                       FROM quota_grants WHERE discord_id=? AND window_idx=0
+                       FROM quota_grants WHERE discord_id=? AND window_idx<=0
                        ORDER BY ts DESC, id DESC LIMIT 60""", (did, did),
                 )]
             finally:

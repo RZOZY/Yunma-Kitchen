@@ -1,7 +1,9 @@
 """Offline gateway contract checks for two signed peers, service probes and user actions."""
 import asyncio
+import hashlib
 import json
 import re
+import secrets
 from contextlib import closing
 import time
 from urllib.parse import parse_qs, urlsplit
@@ -45,6 +47,7 @@ def pair(tmp_path, monkeypatch):
         nodes.append(db.ZyStore(root/"gateway/egg_relay.db", data_dir=root, peer_config=config))
     a, b = nodes
     for local, remote in ((a, b), (b, a)):
+        local.set_settings({"public_base_url": "https://charity.example.org"})
         app = FastAPI()
         peer_sync.register_peer_routes(app, lambda other=remote: other)
         local.peer.client = httpx.AsyncClient(base_url=local.peer.config.url, transport=httpx.ASGITransport(app=app))
@@ -59,6 +62,53 @@ def admin():
     assert client.post("/__gateway/login", json={"password": "test-password"}).status_code == 200
     client.headers["X-CSRF-Token"] = client.cookies["gw_csrf"]
     return client
+
+
+@pytest.mark.parametrize("first,lifetime", [(0, 45), (1, 450)])
+def test_ssh_ticket_is_single_use_across_nodes(pair, monkeypatch, first, lifetime):
+    ticket = secrets.token_urlsafe(32)
+    exp = time.time() + lifetime
+    saved = json.dumps({"ticket": ticket, "exp": exp})
+    for store in pair:
+        (store.db_path.parent / ".ssh_sso_ticket.json").write_text(saved, encoding="utf-8")
+
+    def redeem(store):
+        monkeypatch.setattr(db, "_GLOBAL_STORE", store)
+        monkeypatch.setenv("GATEWAY_DB_PATH", str(store.db_path))
+        client = TestClient(gw.app, base_url="https://" + HOST, follow_redirects=False)
+        return client.get(ROOT + "ssh-sso", params={"t": ticket})
+
+    ok = redeem(pair[first])
+    assert ok.status_code == 302 and ok.headers["location"] == "/admin"
+    assert {"gw_admin", "gw_stepup"} <= set(ok.cookies)
+    replay = redeem(pair[1-first])
+    assert replay.status_code == 302 and replay.headers["location"] == "/login"
+    assert not {"gw_admin", "gw_stepup"}.intersection(replay.cookies)
+    nonce = "ssh_sso:" + hashlib.sha256(ticket.encode()).hexdigest()
+    for store in pair:
+        snapshot = store.peer.admin_snapshot()
+        claim, = snapshot["admin_auth_nonces"]
+        assert claim["nonce"] == nonce
+        assert claim["expires_at"] == max(claim["updated_at"] + 600, exp + 300)
+        assert len(snapshot["admin_unlock_leases"]) == 1
+
+
+def test_ssh_ticket_fails_closed_without_authority(pair, monkeypatch):
+    standby, _ = pair
+    monkeypatch.setenv("GATEWAY_DB_PATH", str(standby.db_path))
+    ticket = secrets.token_urlsafe(32)
+    (standby.db_path.parent / ".ssh_sso_ticket.json").write_text(
+        json.dumps({"ticket": ticket, "exp": time.time() + 45}), encoding="utf-8")
+
+    async def offline(*args, **kwargs):
+        raise httpx.ConnectError("offline")
+
+    monkeypatch.setattr(standby.peer, "_post_peer", offline)
+    client = TestClient(gw.app, base_url="https://" + HOST, follow_redirects=False)
+    response = client.get(ROOT + "ssh-sso", params={"t": ticket})
+    assert response.status_code == 302 and response.headers["location"] == "/login"
+    assert not {"gw_admin", "gw_stepup"}.intersection(response.cookies)
+    assert not standby.peer.admin_snapshot()["admin_unlock_leases"]
 
 
 def test_history_buckets_counts_and_retention(pair):
@@ -135,6 +185,54 @@ def test_standalone_first_load(pair, monkeypatch, tmp_path):
     s.record_vps_metrics_sample("other", {"cpu_percent": 20})
     fallback = c.get(ROOT+"overview").json()["nodes"][1]
     assert fallback["node_id"] == "other" and fallback["vps"]["cpu_percent"] == 20 and not fallback["online"]
+
+
+def test_transient_tombstone_ttl_requires_bidirectional_confirmation(pair):
+    standby, primary = pair
+    now = time.time()
+    cutoff = now - 30 * 86400
+    permanent = {"member_purge", "admin_passkey", "pre_blacklist", "discord_user", "api_key", "file"}
+    transient = {"lottery_app", "observed_ua"}
+    with closing(primary._connect()) as conn, conn:
+        for kind in permanent | transient:
+            primary.peer.tombstone(conn, kind, "old", cutoff - 60)
+        primary.peer.tombstone(conn, "observed_ua", "boundary", cutoff)
+
+    def old_kinds():
+        with closing(primary._connect()) as conn:
+            return {r[0] for r in conn.execute("SELECT entity_type FROM peer_tombstones WHERE entity_key='old'")}
+
+    standby.peer.prune_terminal_tables(now)
+    assert not standby.get_setting("shard_archive_cutoff_pt", "")
+    assert asyncio.run(primary.peer.pull())
+    primary.peer.prune_terminal_tables(now)
+    assert old_kinds() == permanent | transient
+    assert asyncio.run(standby.peer.pull())
+    # The standby's next signed response acknowledges applying the primary's snapshot.
+    assert asyncio.run(primary.peer.pull())
+    primary.peer.prune_terminal_tables(now)
+    assert old_kinds() == permanent
+    with closing(primary._connect()) as conn:
+        assert conn.execute("SELECT 1 FROM peer_tombstones WHERE entity_key='boundary'").fetchone()
+    primary.peer.merge(standby.peer.snapshot())
+    assert old_kinds() == permanent
+
+
+def test_standalone_tick_prunes_transient_tombstones_and_preserves_unsharded_totals(tmp_path):
+    solo = db.ZyStore(tmp_path/"solo.db", peer_config=peer_sync.PeerConfig("solo", "primary", "", ""),
+                      data_dir=tmp_path)
+    now = time.time()
+    old = now - 32 * 86400
+    with closing(solo._connect()) as conn, conn:
+        solo.peer.tombstone(conn, "observed_ua", "old", old, persist=True)
+        solo.peer.tombstone(conn, "admin_passkey", "old", old)
+        conn.execute("""INSERT INTO quota_grants
+            (pt_date,window_idx,discord_id,bucket_id,granted_quota,status,audit_status,used_valid,calls_valid,junk_strikes)
+            VALUES (?,1,'42','pg-gemini-4-carbon',8,'expired','done',4,3,2)""", (db.pt_date_key(old),))
+    asyncio.run(solo.peer.tick(now=now))
+    with closing(solo._connect()) as conn:
+        assert [r[0] for r in conn.execute("SELECT entity_type FROM peer_tombstones")] == ["admin_passkey"]
+        assert tuple(conn.execute("SELECT used_valid,calls_valid,junk_strikes FROM quota_grants").fetchone()) == (4, 3, 2)
 
 
 def test_oauth_handoff_replay_and_restart(pair, monkeypatch):
@@ -457,7 +555,8 @@ def test_cross_node_stateless_sync_token_and_retry_resilience(pair, monkeypatch)
     # 1. Issued on Node A, pushed to Node B across Cloudflare load balancer -> succeeds (no false 401!)
     monkeypatch.setattr(db, "_GLOBAL_STORE", a)
     tok = local_login_script.issue_sync_token(name_prefix="ProPool")["token"]
-    ps1 = local_login_script.render_windows_ps1(gateway_url="https://admin.charity.example.org", sync_token=tok)
+    public = a.get_setting("public_base_url")
+    ps1 = local_login_script.render_windows_ps1(gateway_url=public, sync_token=tok)
     assert "Network.getCookies" in ps1 and "Storage.getCookies" in ps1 and "next_sync_token" in ps1
 
     # Switch active store to sister Node B (simulating cross-node POST)
@@ -476,13 +575,13 @@ def test_cross_node_stateless_sync_token_and_retry_resilience(pair, monkeypatch)
 
     uclient = httpx.AsyncClient(transport=httpx.MockTransport(upstream_handler))
     monkeypatch.setattr(gw, "_client", uclient)
-    c = TestClient(gw.app, base_url="https://" + HOST)
-
-    r_fail = c.post(ROOT + "accounts/sync-by-token", json={"sync_token": tok, "cookies": "[{}]"})
+    c = TestClient(gw.app, base_url=public, headers={"X-Zy-Sync-Token": tok})
+    path = "/api/portal/account-sync"
+    r_fail = c.post(path, json={"cookies": "[{}]"})
     assert r_fail.status_code == 400
 
     # Retry with the EXACT SAME token succeeds because failed import didn't burn it!
-    r_ok = c.post(ROOT + "accounts/sync-by-token", json={"sync_token": tok, "cookies": "[{\"name\":\"SID\"}]"})
+    r_ok = c.post(path, json={"cookies": "[{\"name\":\"SID\"}]"})
     assert r_ok.status_code == 200
     body_ok = r_ok.json()
     assert body_ok["imported_count"] == 1
@@ -490,16 +589,16 @@ def test_cross_node_stateless_sync_token_and_retry_resilience(pair, monkeypatch)
 
     # Multi-account reuse: replaying the SAME 2h sync_token for a 2nd account succeeds without 401!
     r_second = c.post(
-        ROOT + "accounts/sync-by-token",
-        json={"sync_token": tok, "cookies": "[{\"name\":\"SID\"}]", "email": "u2@g.co", "auth_user": "0"},
+        path, json={"cookies": "[{\"name\":\"SID\"}]", "email": "u2@g.co", "auth_user": "0"},
     )
     assert r_second.status_code == 200
     assert local_login_script.consume_sync_token(body_ok["next_sync_token"], burn=False, store=b) is not None
 
     # Revoking admin_sync_ver immediately invalidates previously downloaded .bat tokens
     local_login_script.revoke_all_sync_tokens(b)
-    r_revoked = c.post(ROOT + "accounts/sync-by-token", json={"sync_token": tok, "cookies": "[{\"name\":\"SID\"}]"})
-    assert r_revoked.status_code == 401
+    r_revoked = c.post(path, json={"cookies": "[{\"name\":\"SID\"}]"})
+    assert r_revoked.status_code == 404 and r_revoked.content == b'{"error":"not found"}'
+    assert attempt == 3
     asyncio.run(uclient.aclose())
 
 
@@ -665,6 +764,68 @@ def test_seven_day_ban_appeals_and_permanent_oauth_denial(pair):
     result = asyncio.run(login())
     assert not result.ok and result.reason_code == "permanent_banned"
     assert a.get_discord_user(did) is None and a.get_discord_key(did) is None
+
+
+def test_tick_rotates_failed_settlements_while_probing_for_failover(pair, monkeypatch):
+    standby, _ = pair
+    peer = standby.peer
+    limit = peer_sync._TICK_RETRY_LIMIT
+    ids = [f"lease-{i:03}" for i in range(2 * limit + 1)]
+    with closing(standby._connect()) as conn, conn:
+        conn.executemany("INSERT INTO pending_settlements VALUES(?,json_object('lease_id',?))",
+                         [(key, key) for key in ids])
+    attempts = []
+
+    async def unavailable():
+        raise httpx.ConnectTimeout("offline")
+
+    async def fail(payload):
+        attempts.append(payload["lease_id"])
+        raise TimeoutError
+
+    monkeypatch.setattr(peer, "fetch_remote_telemetry", unavailable)
+    monkeypatch.setattr(peer, "_deliver", fail)
+    monkeypatch.setattr(standby, "tick_lottery_and_audits", lambda **kw: None)
+    now = time.time()
+    for i in range(3):
+        asyncio.run(peer.tick(now=now + 10 * i))
+        assert peer.primary_failures == i + 1
+        assert len(attempts) == (i + 1) * limit
+    assert peer.tunnel_state == "failover"
+    assert attempts == ids + ids[:limit - 1]
+    assert peer.pending_lease_ids() == set(ids)
+
+
+def test_tick_deadline_advances_past_blocked_delivery_and_releases_lock(pair, monkeypatch):
+    standby, _ = pair
+    peer = standby.peer
+    for key in ("a", "b"):
+        peer._enqueue(dict(lease_id=key, state="committed"))
+    attempts = []
+    started = asyncio.Event()
+
+    async def deliver(payload):
+        attempts.append(payload["lease_id"])
+        if len(attempts) == 1:
+            started.set()
+            await asyncio.Event().wait()
+
+    async def run():
+        async with asyncio.timeout(1):
+            tick = asyncio.create_task(peer.tick())
+            await started.wait()
+            await peer.retry_settlements()  # A concurrent pass must skip the busy queue.
+            await tick
+            assert attempts == ["a"]
+            assert peer.pending_lease_ids() == {"a", "b"}
+            await peer.tick()
+            assert attempts == ["a", "b", "a"]
+
+    assert 0 < peer_sync._TICK_RETRY_SECONDS <= 3.0
+    monkeypatch.setattr(peer_sync, "_TICK_RETRY_SECONDS", 0.1)
+    monkeypatch.setattr(peer, "_deliver", deliver)
+    monkeypatch.setattr(standby, "tick_lottery_and_audits", lambda **kw: None)
+    asyncio.run(run())
 
 
 def test_cluster_health_and_manual_handoff(pair, monkeypatch):
@@ -930,6 +1091,76 @@ def test_v23_standing_clock_archive_and_portal(pair):
         required = [dict(role_id="8", name="Verified", priority=1, access="whitelist")]
         node.save_role_gate({"roles": required})
         assert node.keys_overview(state="expired")["items"][0]["member_ref"] == "@tester"
+
+
+def test_orphan_refund_cross_generation_and_compensation_consumption(pair):
+    standby, store = pair
+    did, bid = "246813579123456789", "pg-gemini-4-carbon"
+    _, key = store.issue_or_get_discord_key(discord_id=did, username="tester")
+    sample_capacity(store)
+    ts = time.time()
+    original = store.grant_direct_ticket(did, bid, 1, now=ts, duration_minutes=60)
+
+    def reserve(budget):
+        decision = store.acquire_quota_slot(key["key_value"], bid, check_rpm=False, _budget=budget, now=ts)
+        assert decision.allowed, decision.message
+        return decision.reservation
+
+    orphan = reserve((1, 0))
+    store.settle_lease(orphan.lease_id, "orphaned_locked")
+    manual = store.grant_direct_ticket(did, bid, 5, now=ts, duration_minutes=3000)
+    assert manual["id"] == original["id"]
+    stale = store.peer.snapshot()
+    standby.peer.merge(stale)
+    assert store.refund_orphaned_locked_leases(now=ts) == 1
+    assert store.refund_orphaned_locked_leases(now=ts+10) == 0
+    corrected, = [r for r in store.peer.snapshot()["quota_grants"] if r["window_idx"] == 0]
+    standby.peer.merge({"quota_grants": [dict(corrected, updated_at=ts+1)]})
+    standby.peer.merge(store.peer.snapshot())
+    stale["quota_grants"][0]["updated_at"] = ts+2
+    standby.peer.merge(stale)
+    for node in pair:
+        with closing(node._connect()) as conn:
+            comp, replacement = node.active_grants(conn, ts, did)
+            entry, = conn.execute("SELECT * FROM quota_lease_refunds")
+            assert (replacement["window_idx"], replacement["grant_gen"], replacement["granted_quota"],
+                    replacement["orphaned_locked_quota"], replacement["expires_at"]) == (0, 2, 5, 0, manual["expires_at"])
+            assert comp["window_idx"] < 0 and comp["pt_date"] == db.pt_date_key(ts)
+            assert (comp["expires_at"], comp["granted_quota"], comp["audit_status"]) == (ts+86400, 1, "exempt_manual")
+            assert (entry["resolution"], entry["comp_natural_key"]) == ("compensated_24h", node.grant_key(comp))
+
+    status = store.get_portal_lottery_state(did, now=ts)["my_status"]
+    assert status["active_grant"]["label_bjt"] == status["latest_win_notice"]["label_bjt"] == "系统退票补偿"
+    store.grant_direct_ticket(did, bid, 4, now=ts, duration_minutes=3000)
+    large = reserve((60001, 0))
+    assert large.grant_id == manual["id"] and large.reserve_cost == 2
+    store.commit_quota_slot(large, total_tokens=80001)
+    small = reserve((1, 0))
+    assert small.grant_id == comp["id"] and small.reserve_cost == 1
+    store.commit_quota_slot(small)
+    with closing(store._connect()) as conn:
+        assert [tuple(r) for r in conn.execute("SELECT status,used_valid FROM quota_grants ORDER BY id")] == [
+            ("active", 2), ("exhausted", 1)]
+
+
+def test_compensation_expiry_order_and_sweep(pair):
+    _, store = pair
+    did, bid, ts = "246813579123456789", "pg-gemini-4-carbon", time.time()
+    store.issue_or_get_discord_key(discord_id=did, username="tester")
+    manual = store.grant_direct_ticket(did, bid, 2, now=ts, duration_minutes=60)
+    expiry = db.next_pt_midnight_ts(ts) + 60
+    for idx in (-1, -2):
+        store.grant_direct_ticket(did, bid, 1, window_idx=idx, now=ts, expires_at=expiry)
+    with closing(store._connect()) as conn, conn:
+        conn.execute("UPDATE quota_grants SET expires_at=0 WHERE id=?", (manual["id"],))
+        active = store.active_grants(conn, ts, did)
+        assert [row["window_idx"] for row in active] == [0, -1, -2]
+        assert store.release_preview(active[1], ts+10801)["is_exempt"]
+    store.tick_lottery_and_audits(now=expiry)
+    with closing(store._connect()) as conn:
+        assert [tuple(r) for r in conn.execute("""SELECT status,audit_status,updated_at FROM quota_grants
+            WHERE window_idx<0""")] == [("expired", "exempt_manual", expiry)] * 2
+        assert not conn.execute("SELECT 1 FROM penalty_events").fetchone()
 
 
 @pytest.mark.parametrize("elapsed,used,allowed", [(10800, 0, True), (10801, 3, False), (10801, 4, True)])

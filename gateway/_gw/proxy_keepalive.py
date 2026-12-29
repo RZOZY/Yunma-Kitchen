@@ -2,15 +2,20 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
+import sqlite3
 import tempfile
+import uuid
 from typing import Any
 
 import httpx
 from fastapi import Request
 from fastapi.responses import Response, StreamingResponse
+from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 
+from gateway.zy.lease_rpc import await_settlement
 from gateway.zy.token_estimator import governed_model, request_budget
 
 from .facade import gw
@@ -18,12 +23,12 @@ from .facade import gw
 # Keep postponed annotations resolvable by typing.get_type_hints.
 zy_db = gw().zy_db
 
-__all__ = (
-    '_QuotaStream', '_sse_with_ping', 'proxy',
-)
+__all__ = ('_QuotaStream', '_sse_with_ping', 'proxy')
 
 
 async def proxy(request: Request, path: str) -> Response:
+    if gw()._shutting_down and path.lstrip("/").startswith("v1"):
+        return gw()._drain_response()
     # Registered gateway routes run first. Unmatched internal paths never need an upstream.
     if path.lstrip("/").startswith("upstream") and gw().edge_check.is_public_host(request):
         return gw().admin_auth.missing()
@@ -36,7 +41,7 @@ async def proxy(request: Request, path: str) -> Response:
     try:
         body = await request.body()
     except ClientDisconnect:
-        return Response(status_code=499)
+        return Response(status_code=499, headers=gw().admin_auth.NO_STORE)
     headers = gw()._fwd_headers(request)
     url = gw()._target(path, request)
     method = request.method
@@ -75,8 +80,8 @@ async def proxy(request: Request, path: str) -> Response:
     if not is_api_route:
         if gw()._is_admin_entry(request) and method in ("GET", "HEAD") and normalized == "":
             if gw()._admin_cookie_ok(request):
-                return gw().RedirectResponse(url="/admin", status_code=302)
-            return gw().RedirectResponse(url="/login", status_code=302)
+                return gw().RedirectResponse(url="/admin", status_code=302, headers={"Cache-Control": "no-store"})
+            return gw().RedirectResponse(url="/login", status_code=302, headers={"Cache-Control": "no-store"})
         return gw().JSONResponse({"error": "not found"}, status_code=404)
 
     if is_gemini_gen and not gemini_model:
@@ -141,9 +146,7 @@ async def proxy(request: Request, path: str) -> Response:
     _req_client_ip = gw()._client_ip(request)
     if _zkey is not None and (not is_gen_call or (is_chat and model == "查询额度")):
         _ok_acc, _acc_code, _acc_type, _acc_msg, _zp = store.check_non_gen_key_access(
-            _zkey,
-            client_ua=_req_client_ua,
-            client_ip=_req_client_ip,
+            _zkey, client_ua=_req_client_ua, client_ip=_req_client_ip,
         )
         if not _ok_acc:
             return gw()._oa_error(_acc_code, _acc_msg, _acc_type)
@@ -155,9 +158,7 @@ async def proxy(request: Request, path: str) -> Response:
                     extra_headers={"Retry-After": str(retry_after)},
                 )
         gw().zy_discord_auth.maybe_schedule_background_reverify(
-            client=gw()._client,
-            store=store,
-            discord_id=_zkey.get("discord_id"),
+            client=gw()._client, store=store, discord_id=_zkey.get("discord_id"),
         )
     if not is_gen_call:
         gw()._stats["passthrough"] += 1
@@ -167,11 +168,7 @@ async def proxy(request: Request, path: str) -> Response:
             return gw()._oa_error(502, "网关连接上游失败，请稍后重试", "api_error")
         if resp.status_code == 429:
             store.refresh_after_429()
-        return gw().Response(
-            content=resp.content,
-            status_code=resp.status_code,
-            headers=gw()._back_headers(resp),
-        )
+        return gw().Response(content=resp.content, status_code=resp.status_code, headers=gw()._back_headers(resp))
 
     _t0 = gw().time.time()
     assert _zkey is not None
@@ -181,20 +178,34 @@ async def proxy(request: Request, path: str) -> Response:
     if is_chat and model == "查询额度":
         q_resp = await gw()._serve_quota_query_model(api_key, _zkey, wants_stream)
         gw().log_store.record(
-            key_id=_kid, key_name=_kname, model=model,
-            status=200, duration_ms=(gw().time.time() - _t0) * 1000,
-            is_cache=True, is_stream=wants_stream,
+            key_id=_kid, key_name=_kname, model=model, status=200,
+            duration_ms=(gw().time.time() - _t0) * 1000, is_cache=True, is_stream=wants_stream,
         )
         return q_resp
 
-    dec = await store.peer.reserve_request(
-        api_key,
-        model,
-        client_ua=_req_client_ua,
-        client_ip=_req_client_ip,
-        request_body=body,
-        protocol=protocol_name,
-    )
+    # Authentication and body reads may have yielded to the shutdown signal.
+    if gw()._shutting_down:
+        return gw()._drain_response()
+    # The primary may already have inserted the lease while replication is awaiting an ACK.
+    op = object()
+    lease_id = uuid.uuid4().hex
+    gw()._inflight_ops[op] = lease_id
+    settlement = None
+    try:
+        dec = await store.peer.reserve_request(
+            api_key, model, lease_id=lease_id,
+            client_ua=_req_client_ua, client_ip=_req_client_ip,
+            request_body=body, protocol=protocol_name,
+        )
+        if dec.allowed:
+            zy_res = dec.reservation
+            gw()._inflight_ops[op] = zy_res.lease_id
+            settlement = _ProxySettlement(
+                store, zy_res, model, _kid, _kname, _t0, body, protocol_name, wants_stream, op=op,
+            )
+    finally:
+        if settlement is None:
+            gw()._inflight_ops.pop(op, None)
     if not dec.allowed:
         extra_hdrs: dict[str, str] = {}
         if dec.retry_after > 0:
@@ -203,43 +214,25 @@ async def proxy(request: Request, path: str) -> Response:
             extra_hdrs["X-Gateway-Quota-Used"] = str(dec.used)
             extra_hdrs["X-Gateway-Quota-Limit"] = str(dec.limit)
         store.record_log(
-            key_id=_kid,
-            key_name=_kname,
-            discord_id=_zkey.get("discord_id"),
-            protocol=protocol_name,
-            model=model,
-            bucket_id=dec.bucket_id,
-            status_code=dec.status_code,
-            duration_ms=(gw().time.time() - _t0) * 1000,
-            is_stream=wants_stream,
-            error_type=dec.error_type,
-            error_message=dec.message,
-            save_payload=False,
-            client_ua=gw().zy_db.normalize_ua(_req_client_ua),
-            client_ip=_req_client_ip,
-            ua_flagged=dec.ua_flagged,
+            key_id=_kid, key_name=_kname, discord_id=_zkey.get("discord_id"),
+            protocol=protocol_name, model=model, bucket_id=dec.bucket_id,
+            status_code=dec.status_code, duration_ms=(gw().time.time() - _t0) * 1000,
+            is_stream=wants_stream, error_type=dec.error_type, error_message=dec.message,
+            save_payload=False, client_ua=gw().zy_db.normalize_ua(_req_client_ua),
+            client_ip=_req_client_ip, ua_flagged=dec.ua_flagged,
             est_input_tokens=request_budget(body, protocol_name)[0], ticket_cost=0,
         )
         return gw()._oa_error(
-            dec.status_code,
-            dec.message,
-            dec.error_type or "rate_limit_error",
+            dec.status_code, dec.message, dec.error_type or "rate_limit_error",
             extra_headers=extra_hdrs or None,
         )
-    zy_res = dec.reservation
-    with gw().contextlib.suppress(Exception):
-        gw().zy_discord_auth.maybe_schedule_background_reverify(
-            client=gw()._client,
-            store=store,
-            discord_id=_zkey.get("discord_id"),
-        )
-
-    settlement = _ProxySettlement(
-        store, zy_res, model, _kid, _kname, _t0, body, protocol_name, wants_stream,
-    )
     handed_off = False
     task = spool = None
     try:
+        with gw().contextlib.suppress(Exception):
+            gw().zy_discord_auth.maybe_schedule_background_reverify(
+                client=gw()._client, store=store, discord_id=_zkey.get("discord_id"),
+            )
         # ---------- 虚拟缓存模型：<model>-缓存 直接回放，不打上游 ----------
         if is_chat and model:
             base = gw()._cache_base_model(model)
@@ -247,10 +240,8 @@ async def proxy(request: Request, path: str) -> Response:
                 await settlement.settle_once(200, cached=True)
                 cached_resp = await gw()._serve_cached_model(api_key, base, model, wants_stream)
                 gw().log_store.record(
-                    key_id=_kid, key_name=_kname, model=model,
-                    status=cached_resp.status_code,
-                    duration_ms=(gw().time.time() - _t0) * 1000,
-                    is_cache=True, is_stream=wants_stream,
+                    key_id=_kid, key_name=_kname, model=model, status=cached_resp.status_code,
+                    duration_ms=(gw().time.time() - _t0) * 1000, is_cache=True, is_stream=wants_stream,
                     error_type="" if cached_resp.status_code == 200 else "invalid_request_error",
                 )
                 return cached_resp
@@ -262,9 +253,8 @@ async def proxy(request: Request, path: str) -> Response:
                 await settlement.settle_once(200, cached=True)
                 gw()._stats["cache_replay"] += 1
                 gw().log_store.record(
-                    key_id=_kid, key_name=_kname, model=model,
-                    status=200, duration_ms=(gw().time.time() - _t0) * 1000,
-                    is_cache=True, is_stream=False,
+                    key_id=_kid, key_name=_kname, model=model, status=200,
+                    duration_ms=(gw().time.time() - _t0) * 1000, is_cache=True, is_stream=False,
                 )
                 return gw()._cache_replay_response(model, replay)
 
@@ -288,11 +278,7 @@ async def proxy(request: Request, path: str) -> Response:
                 ),
                 settlement=settlement, api_key=api_key, task=task,
                 media_type="text/event-stream",
-                headers={
-                    "Cache-Control": "no-cache",
-                    "X-Accel-Buffering": "no",
-                    "X-Gateway-Mode": "sse-ping",
-                },
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "X-Gateway-Mode": "sse-ping"},
             )
             handed_off = True
             return response
@@ -344,7 +330,7 @@ async def proxy(request: Request, path: str) -> Response:
         handed_off = True
         return result
     except _Disconnected:
-        return Response(status_code=499)
+        return Response(status_code=499, headers=gw().admin_auth.NO_STORE)
     finally:
         if not handed_off:
             try:
@@ -352,24 +338,24 @@ async def proxy(request: Request, path: str) -> Response:
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
             finally:
-                if spool is not None:
-                    spool.close()
-                await settlement.settle_once()
+                try:
+                    if spool is not None:
+                        spool.close()
+                finally:
+                    await settlement.settle_once()
 
 
 def _part_bytes(part):
     if not isinstance(part, dict):
         return 0
     size = 0
-    for key in ("text", "content", "reasoning_content", "reasoning", "thinking"):
+    for key in _TEXT_KEYS:
         value = part.get(key)
         if isinstance(value, str) and value.strip():
             size += len(value.encode("utf-8", "replace"))
         elif isinstance(value, list):
             size += sum(_part_bytes(item) for item in value)
-    for key in ("tool_calls", "function_call", "functionCall", "inlineData", "inline_data",
-                "executableCode", "executable_code", "codeExecutionResult", "code_execution_result",
-                "audio", "image_url", "images"):
+    for key in _MEDIA_KEYS:
         if value := part.get(key):
             size += len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "replace"))
     return size
@@ -392,13 +378,147 @@ def _include_separate_reasoning(raw, usage):
         usage["completion_tokens"] = max(usage["completion_tokens"], completion + reasoning)
 
 
-def _observe_generation(payload, usage):
+_WS_RE = re.compile(r"[ \t\r\n]*")
+_TEXT_KEYS = ("text", "content", "reasoning_content", "reasoning", "thinking")
+_MEDIA_KEYS = (
+    "tool_calls", "function_call", "functionCall", "inlineData", "inline_data",
+    "executableCode", "executable_code", "codeExecutionResult", "code_execution_result",
+    "audio", "image_url", "images",
+)
+
+
+def _first_non_ws_end(text: str, pos: int) -> int | None:
+    i, n = pos + 1, len(text)
+    while i < n and text[i] != '"':
+        if text[i] == "\\":
+            if i + 1 >= n:
+                return None
+            esc = text[i + 1]
+            if esc == "u" and i + 6 <= n:
+                code, end = int(text[i + 2:i + 6], 16), i + 6
+                if 0xD800 <= code <= 0xDBFF and end + 6 <= n and text[end:end + 2] == "\\u":
+                    return end + 6
+                if not chr(code).isspace():
+                    return end
+                i = end
+                continue
+            if esc in ("n", "r", "t", "f"):
+                i += 2
+                continue
+            return i + 2
+        if not text[i].isspace():
+            return i + 1
+        i += 1
+    return None
+
+
+def _json_dict_spans(text: str, pos: int, dec: json.JSONDecoder) -> dict[str, tuple[int, int]]:
+    pos = _WS_RE.match(text, pos).end()
+    if pos >= len(text) or text[pos] != "{":
+        return {}
+    pos, spans = _WS_RE.match(text, pos + 1).end(), {}
+    while pos < len(text) and text[pos] != "}":
+        key, pos = dec.raw_decode(text, _WS_RE.match(text, pos).end())
+        start = _WS_RE.match(text, _WS_RE.match(text, pos).end() + 1).end()
+        _, end = dec.raw_decode(text, start)
+        spans[key] = (start, end)
+        pos = _WS_RE.match(text, end).end()
+        if pos < len(text) and text[pos] == ",":
+            pos += 1
+    return spans
+
+
+def _json_list_spans(text: str, pos: int, dec: json.JSONDecoder) -> list[tuple[int, int]]:
+    pos = _WS_RE.match(text, pos).end()
+    if pos >= len(text) or text[pos] != "[":
+        return []
+    pos, items = _WS_RE.match(text, pos + 1).end(), []
+    while pos < len(text) and text[pos] != "]":
+        start = _WS_RE.match(text, pos).end()
+        _, end = dec.raw_decode(text, start)
+        items.append((start, end))
+        pos = _WS_RE.match(text, end).end()
+        if pos < len(text) and text[pos] == ",":
+            pos += 1
+    return items
+
+
+def _media_first_end(text: str, start: int, end: int, dec: json.JSONDecoder) -> int:
+    if text[start] == "[":
+        for item_s, item_e in _json_list_spans(text, start, dec):
+            if dec.raw_decode(text, item_s)[0]:
+                return _media_first_end(text, item_s, item_e, dec)
+    elif text[start] == "{":
+        for val_s, val_e in _json_dict_spans(text, start, dec).values():
+            if dec.raw_decode(text, val_s)[0]:
+                return _media_first_end(text, val_s, val_e, dec)
+    elif text[start] == '"':
+        if (hit := _first_non_ws_end(text, start)) is not None:
+            return hit
+    return end
+
+
+def _meaningful_byte_offset(payload: bytes) -> int:
+    """Return byte offset in payload where the first meaningful generated content ends."""
+    bom = 3 if payload.startswith(b"\xef\xbb\xbf") else 0
+    text, dec, hits = payload[bom:].decode("utf-8", "replace"), json.JSONDecoder(), []
+
+    def scan_part(pos: int) -> None:
+        part = _json_dict_spans(text, pos, dec)
+        for key in _TEXT_KEYS:
+            if key not in part:
+                continue
+            s, _ = part[key]
+            if text[s] == '"':
+                if (hit := _first_non_ws_end(text, s)) is not None:
+                    hits.append(hit)
+            elif text[s] == "[":
+                for item_s, _ in _json_list_spans(text, s, dec):
+                    scan_part(item_s)
+        for key in _MEDIA_KEYS:
+            if key in part:
+                s, e = part[key]
+                if dec.raw_decode(text, s)[0]:
+                    hits.append(_media_first_end(text, s, e, dec))
+
+    try:
+        top = _json_dict_spans(text, 0, dec)
+        if "choices" in top:
+            for c_s, _ in _json_list_spans(text, top["choices"][0], dec):
+                choice = _json_dict_spans(text, c_s, dec)
+                target = c_s
+                for field in ("delta", "message"):
+                    if field in choice and dec.raw_decode(text, choice[field][0])[0]:
+                        target = choice[field][0]
+                        break
+                scan_part(target)
+        if "candidates" in top:
+            for cand_s, _ in _json_list_spans(text, top["candidates"][0], dec):
+                cand = _json_dict_spans(text, cand_s, dec)
+                if "content" in cand:
+                    content = _json_dict_spans(text, cand["content"][0], dec)
+                    if "parts" in content:
+                        for p_s, _ in _json_list_spans(text, content["parts"][0], dec):
+                            scan_part(p_s)
+    except (ValueError, RecursionError):
+        return len(payload)
+    return (bom + len(text[:min(hits)].encode("utf-8"))) if hits else len(payload)
+
+
+def _observe_generation(payload, usage, *, sse=False, strip_bom: bool = True):
     """Count generated bytes and complete normalized usage in one pass."""
     size = 0
-    lines = payload.splitlines() if payload.lstrip().startswith((b"data:", b":", b"event:")) else [payload]
-    for line in lines:
+    if not sse:
         try:
-            obj = json.loads(line.removeprefix(b"data:").strip())
+            objs = [json.loads(payload.decode("utf-8-sig" if strip_bom else "utf-8"))]
+        except (ValueError, TypeError, RecursionError):
+            sse = True
+    if sse:
+        objs = gw().cache_store._iter_sse_json(payload.decode("utf-8", "replace"), strip_bom=strip_bom)
+    for obj in objs:
+        if not isinstance(obj, dict):
+            continue
+        try:
             for choice in obj.get("choices") or []:
                 size += _part_bytes(choice.get("delta") or choice.get("message") or choice)
             for candidate in obj.get("candidates") or []:
@@ -413,23 +533,26 @@ def _observe_generation(payload, usage):
 class _ProxySettlement:
     """Keep upstream observations separate from successful ASGI writes."""
 
-    def __init__(self, store, zy_res, model, kid, kname, t0, body, protocol, stream):
-        self.store = store
-        self.zy_res = zy_res
+    def __init__(self, store, zy_res, model, kid, kname, t0, body, protocol, stream, *, op=None):
+        self.store, self.zy_res, self.op = store, zy_res, op
         self.model, self.kid, self.kname = model, kid, kname
         self.t0, self.body = t0, body
         self.protocol, self.stream = protocol, stream
         self.client_received_meaningful_output = False
         self.meaningful_output_bytes = 0
-        self.saw_upstream_error = False
-        self.stream_interrupted = False
+        self.saw_upstream_error = self.stream_interrupted = False
         self.usage = None
-        self.pending_output_bytes = 0
+        self.pending_output_bytes = self.meaningful_offset = 0
         self.payload = bytearray()
         self.stream_result = None
         self.cache_reply = None
         self._refreshed = False
-        self._task = None
+        self._task = self._complete_tail = None
+
+    def begin_tail(self, api_key):
+        # SSE [DONE] and the final ASGI frame share one event.
+        if self.zy_res is not None and self._complete_tail is None and self._task is None:
+            self._complete_tail = self.store.peer.begin_settlement(api_key)
 
     def mark_forwarded(self):
         if self.zy_res is not None:
@@ -456,6 +579,8 @@ class _ProxySettlement:
             self.pending_output_bytes = _observe_generation(payload, usage)
             if not self.pending_output_bytes:
                 failure = 502, "empty_response", "Empty upstream response"
+            else:
+                self.meaningful_offset = _meaningful_byte_offset(payload)
         if failure:
             self.observe_status(failure[0])
         self.observe_payload(payload, usage)
@@ -499,28 +624,50 @@ class _ProxySettlement:
                 kind = "client_closed_after_output" if self.client_received_meaningful_output else "client_closed"
                 message = "Client disconnected"
             self._task = asyncio.create_task(self._finish(status, kind, message, cached))
-        try:
-            await asyncio.shield(self._task)
-        except asyncio.CancelledError:
-            await self._task
-            raise
+            # Cancellation can precede the first step of _finish.
+            self._task.add_done_callback(self._release)
+        await await_settlement(self._task)
+
+    def _release(self, task=None):
+        res = self.zy_res
+        if (task is not None and (task.cancelled() or task.exception() is not None)
+                and res is not None and not (res.committed or res.released)):
+            peer = self.store.peer
+            intent = peer.settlement_intent(
+                res, self.client_received_meaningful_output, self.saw_upstream_error, self._settled_tokens())
+            peer.retain_unsettled(intent)
+        if self._complete_tail is not None:
+            self._complete_tail()
+            self._complete_tail = None
+        if self.op is not None:
+            gw()._inflight_ops.pop(self.op, None)
+            self.op = None
+
+    def _record_log(self, **fields):
+        res = self.zy_res
+        # Replay either publishes the actual cost first or finds a linked row to repair.
+        with self.store._lock:
+            log_id = self.store.record_log(**fields, ticket_cost=res.ticket_cost if res.committed else 0)
+            if not (res.committed or res.released):
+                self.store.peer.link_pending_log(res.lease_id, log_id)
+
+    def _settled_tokens(self):
+        usage = self.usage or {}
+        total = int(usage.get("total_tokens") or 0)
+        if self.client_received_meaningful_output and (not total or self.stream_interrupted):
+            prompt = max(int(usage.get("prompt_tokens") or 0), (5 * self.zy_res.est_input_tokens + 3) // 4)
+            completion = max(int(usage.get("completion_tokens") or 0), 1, (self.meaningful_output_bytes + 2) // 3)
+            total = max(total, prompt + completion)
+            self.usage = dict(prompt_tokens=prompt, completion_tokens=completion, total_tokens=total)
+        return total
 
     async def _finish(self, status, kind, message, cached):
         zy_res = self.zy_res
         if zy_res is not None:
-            commit = self.client_received_meaningful_output
-            usage = self.usage or {}
-            settled_tokens = int(usage.get("total_tokens") or 0)
-            if commit and (not settled_tokens or self.stream_interrupted):
-                prompt = max(int(usage.get("prompt_tokens") or 0), (5 * zy_res.est_input_tokens + 3) // 4)
-                completion = max(int(usage.get("completion_tokens") or 0), 1,
-                                 (self.meaningful_output_bytes + 2) // 3)
-                settled_tokens = max(settled_tokens, prompt + completion)
-                self.usage = dict(prompt_tokens=prompt, completion_tokens=completion, total_tokens=settled_tokens)
             await self.store.peer.finish_request(
-                zy_res, commit=commit,
-                record_error=self.saw_upstream_error, total_tokens=settled_tokens,
-            )
+                zy_res, commit=self.client_received_meaningful_output,
+                record_error=self.saw_upstream_error, total_tokens=self._settled_tokens())
+        self._release()
         if cached or not self.model:
             return
         elapsed = (gw().time.time() - self.t0) * 1000 if self.t0 else 0
@@ -530,35 +677,70 @@ class _ProxySettlement:
         }
         if zy_res is not None:
             save = zy_res.save_payload
-            log_id = self.store.record_log(
-                **fields, discord_id=zy_res.discord_id, protocol=self.protocol,
-                bucket_id=zy_res.bucket_id, status_code=status,
-                est_input_tokens=zy_res.est_input_tokens,
-                ticket_cost=zy_res.ticket_cost if zy_res.committed else 0,
-                save_payload=save,
-                request_payload=self.body[:131072].decode("utf-8", "ignore") if save else None,
-                response_payload=self.payload.decode("utf-8", "ignore")[:65536] if save else None,
-                client_ua=zy_res.client_ua, client_ip=zy_res.client_ip, ua_flagged=zy_res.ua_flagged,
-            )
-            if not (zy_res.committed or zy_res.released):
-                self.store.peer.link_pending_log(zy_res.lease_id, log_id)
+            try:
+                await run_in_threadpool(
+                    self._record_log, **fields, discord_id=zy_res.discord_id, protocol=self.protocol,
+                    bucket_id=zy_res.bucket_id, status_code=status,
+                    est_input_tokens=zy_res.est_input_tokens, save_payload=save,
+                    request_payload=self.body[:131072].decode("utf-8", "ignore") if save else None,
+                    response_payload=self.payload.decode("utf-8", "ignore")[:65536] if save else None,
+                    client_ua=zy_res.client_ua, client_ip=zy_res.client_ip, ua_flagged=zy_res.ua_flagged,
+                )
+            except sqlite3.Error:
+                # Logging must not turn a delivered, durably queued response into an ASGI error.
+                logging.getLogger(__name__).warning("SQLite request log unavailable for %s", zy_res.lease_id)
         gw().log_store.record(**fields, status=status, is_cache=False)
 
 
-async def _send_until_disconnect(coro, receive, reader=None):
+def _response_cycle(send):
+    """Find a Uvicorn cycle behind bound methods and ASGI middleware wrappers."""
+    pending, seen = [send], set()
+    while pending:
+        obj = pending.pop()
+        if obj is None or id(obj) in seen:
+            continue
+        seen.add(id(obj))
+        if (isinstance(getattr(obj, "disconnected", None), bool)
+                and isinstance(getattr(obj, "response_complete", None), bool)):
+            return obj
+        if callable(obj):
+            pending.extend((getattr(obj, "__wrapped__", None), getattr(obj, "__self__", None)))
+            for cell in getattr(obj, "__closure__", None) or ():
+                try:
+                    pending.append(cell.cell_contents)
+                except ValueError:
+                    pass  # Empty closure cell.
+
+
+async def _send_until_disconnect(deliver, receive, send, reader=None):
     """Race ASGI delivery against disconnect, including a blocked response start."""
+    cycle = _response_cycle(send)
+
     async def disconnected():
         while (await receive())["type"] != "http.disconnect":
             pass
 
-    sender = asyncio.create_task(coro)
+    async def checked_send(message):
+        if watcher.done() or (cycle is not None and cycle.disconnected):
+            raise _Disconnected
+        await send(message)
+        # Uvicorn may return from drain without writing. A completed final write
+        # also wakes receive() with http.disconnect, even on a healthy connection.
+        final = message["type"] == "http.response.body" and not message.get("more_body", False)
+        completed = cycle is not None and final and cycle.response_complete
+        if not completed and ((cycle is not None and cycle.disconnected) or watcher.done()):
+            raise _Disconnected
+
     watcher = asyncio.create_task(disconnected())
+    sender = asyncio.create_task(deliver(checked_send))
     try:
         done, _ = await asyncio.wait((sender, watcher), return_when=asyncio.FIRST_COMPLETED)
         if sender in done:
             sender.result()
             return True
         watcher.result()
+        return False
+    except _Disconnected:
         return False
     finally:
         tasks = [watcher, sender]
@@ -580,21 +762,30 @@ class _DeliveredResponse(Response):
     async def __call__(self, scope, receive, send):
         settlement = self.settlement
 
-        async def deliver():
+        async def deliver(send):
             await send({"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers})
             self.spool.seek(0)
-            while chunk := self.spool.read(65536):
+            sent = 0
+            chunk = self.spool.read(65536)
+            while following := self.spool.read(65536):
                 await send({"type": "http.response.body", "body": chunk, "more_body": True})
+                sent += len(chunk)
+                if sent >= settlement.meaningful_offset:
+                    settlement.delivered()
+                chunk = following
+            settlement.begin_tail(self.api_key)
+            await send({"type": "http.response.body", "body": chunk, "more_body": False})
             settlement.delivered()
-            await send({"type": "http.response.body", "body": b"", "more_body": False})
 
         try:
-            if await _send_until_disconnect(deliver(), receive):
+            if await _send_until_disconnect(deliver, receive, send):
                 await settlement.settle_once(*(self.failure or (self.status_code, "", "")))
                 settlement.save_reply(self.api_key)
         finally:
-            self.spool.close()
-            await settlement.settle_once()
+            try:
+                self.spool.close()
+            finally:
+                await settlement.settle_once()
 
 
 class _Disconnected(Exception):
@@ -625,13 +816,18 @@ class _QuotaStream(StreamingResponse):
         self.task = task
 
     async def __call__(self, scope, receive, send):
-        async def deliver(message):
-            await send(message)
-            if message.get("body"):
-                self.settlement.delivered()
+        async def deliver(write):
+            async def send_frame(message):
+                if message["type"] == "http.response.body" and not message.get("more_body", False):
+                    self.settlement.begin_tail(self.api_key)
+                await write(message)
+                if message.get("body"):
+                    self.settlement.delivered()
+
+            await self.stream_response(send_frame)
 
         try:
-            if await _send_until_disconnect(self.stream_response(deliver), receive, self.task):
+            if await _send_until_disconnect(deliver, receive, send, self.task):
                 await self.settlement.settle_once(*self.settlement.stream_result)
                 self.settlement.save_reply(self.api_key)
         finally:
@@ -648,6 +844,8 @@ class _Events:
         self.queue = asyncio.Queue(maxsize=16)
         self.buffer = bytearray()
         self.http_status = None
+        self._seen_block = False
+        self._skip_lf = False
 
     async def put(self, block=None, error=None):
         # The queue may block or the consumer may never start. Observe first.
@@ -655,8 +853,13 @@ class _Events:
         if error:
             self.settlement.observe_status(error[0])
         if block is not None:
-            frame = gw()._stream_outcome(block)
-            frame["output_bytes"] = _observe_generation(block, frame["usage"]) if frame["kind"] != "error" else 0
+            if not self._seen_block:
+                self._seen_block = True
+                block = block.removeprefix(b"\xef\xbb\xbf")
+            frame = gw()._stream_outcome(block, strip_bom=False)
+            frame["is_done"] = gw().cache_store.is_sse_done(block, strip_bom=False)
+            frame["output_bytes"] = 0 if frame["is_done"] or frame["kind"] == "error" else _observe_generation(
+                block, frame["usage"], sse=True, strip_bom=False)
             self.settlement.observe_payload(block, frame["usage"])
             if frame["kind"] == "error":
                 self.settlement.observe_status(frame["status"])
@@ -665,15 +868,27 @@ class _Events:
             else:
                 frame["kind"] = "empty"
         if not self.first.done():
-            self.first.set_result(error)
+            # Report a partial first event's error in-band.
+            self.first.set_result(None if error and self.buffer.strip() else error)
         await self.queue.put((block, error, frame))
 
     async def feed(self, chunk):
-        self.buffer.extend(chunk)
-        while match := gw().re.search(rb"\r?\n\r?\n", self.buffer):
+        if chunk:
+            self.buffer.extend(chunk.removeprefix(b"\n") if self._skip_lf else chunk)
+            self._skip_lf = False
+        start = 0
+        for match in re.finditer(rb"(?:\r\n|\n|\r){2}", self.buffer):
+            if match[0] == b"\r\n":  # Backtracking can match one CRLF as two line endings.
+                continue
             end = match.end()
-            await self.put(bytes(self.buffer[:end]))
-            del self.buffer[:end]
+            block = bytes(self.buffer[start:end])
+            if end == len(self.buffer) and block.endswith(b"\r\n\r"):
+                block += b"\n"
+            await self.put(block)
+            start = end
+        if start == len(self.buffer) and self.buffer.endswith(b"\r"):
+            self._skip_lf = True
+        del self.buffer[:start]
         if len(self.buffer) > 8 * 1024 * 1024:
             raise ValueError("SSE frame exceeds limit")
 
@@ -697,16 +912,11 @@ class _Events:
                     await self.feed((unwrapper.feed(chunk) if unwrapper else chunk) or b"")
                 if unwrapper:
                     await self.feed(unwrapper.finish() or b"")
-            # A partial tail must be reported in-band, even if it was the only frame.
             if self.buffer.strip():
-                if not self.first.done():
-                    self.first.set_result(None)
                 await self.put(error=(502, "api_error", "Truncated upstream SSE event"))
             else:
                 await self.put()
         except Exception:  # noqa: BLE001 - always wake the SSE consumer
-            if self.buffer.strip() and not self.first.done():
-                self.first.set_result(None)
             await self.put(error=(502, "api_error", "Upstream stream interrupted"))
 
 
@@ -745,11 +955,13 @@ async def _sse_with_ping(
                 for key in ("kind", "status", "type", "msg"):
                     stats[key] = frame[key]
             stats["finish"] = frame.get("finish") or stats.get("finish")
-            if block.strip() in (b"data: [DONE]", b"data:[DONE]"):
+            if frame["is_done"]:
                 pending_done = block
             else:
                 # Only the consumer sets this, never the read-ahead producer.
                 settlement.pending_output_bytes = frame["output_bytes"]
+                if frame.get("finish") or frame["kind"] == "error":
+                    settlement.begin_tail(api_key)
                 yield block
         outcome = stats
         text.seek(0)
@@ -761,8 +973,11 @@ async def _sse_with_ping(
             settlement.observe_status(code)
             outcome.update(kind="error", status=code, type=kind, msg=msg)
             frame = gw().json.dumps({"error": {"message": msg, "type": kind, "code": code}}, ensure_ascii=False)
+            settlement.begin_tail(api_key)
             yield b"data: " + frame.encode() + b"\n\n"
         if pending_done or outcome["kind"] != "ok":
+            settlement.pending_output_bytes = 0
+            settlement.begin_tail(api_key)
             yield pending_done or b"data: [DONE]\n\n"
         # Under ASGI the final empty body can still fail after iterator exhaustion.
         settlement.stream_result = outcome["status"], outcome["type"], outcome["msg"]
@@ -772,7 +987,9 @@ async def _sse_with_ping(
             await settlement.settle_once(*settlement.stream_result)
             settlement.save_reply(api_key)
     finally:
-        rt.cancel()
-        text.close()
-        if settlement.stream_result is None:
-            await settlement.settle_once()
+        try:
+            rt.cancel()
+            text.close()
+        finally:
+            if settlement.stream_result is None:
+                await settlement.settle_once()

@@ -107,7 +107,8 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
     async def portal_home(request: Request) -> Response:
         if request.url.path == "/" and deps.is_admin_host(request):
             # The destination verifies the lease. Root navigation never performs an RPC.
-            return routes.RedirectResponse("/admin" if request.cookies.get("gw_admin") else "/login", 302)
+            return routes.RedirectResponse("/admin" if request.cookies.get("gw_admin") else "/login", 302,
+                                            headers={"Cache-Control": "no-store"})
         resp = routes.csp_html_response(routes.PORTAL_HTML)
         _ensure_portal_oauth_ctx(request, resp)
         return resp
@@ -165,10 +166,12 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         auth = request.app.state.admin_auth
         parent, legacy = auth.key_groups(request, routes.get_store().list_admin_passkeys())
         available = admin_auth.methods(state)
+        admin_origin = auth.domains(request)[3]
+        admin_login_url = (admin_origin + "/login") if admin_origin else ""
         return dict(eligible=True, unlocked=bool(lease), unlock_expires_at=lease["expires_at"] if lease else 0.0,
                     two_fa_configured=bool(available), has_legacy_only_passkey=bool(legacy and not parent),
                     methods=[m for m in available if m != "passkey" or parent],
-                    admin_login_url=auth.domains(request)[3] + "/login")
+                    admin_login_url=admin_login_url)
 
     @router.post("/api/portal/admin/unlock/totp")
     @router.post("/api/portal/admin/unlock/passkey/options")
@@ -258,7 +261,7 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             if target:
                 url = f"/admin/zy?tab={target}"
                 result.update(admin_url=url, bridge_url=url)
-        elif target:
+        elif target and admin_origin:
             ticket = routes.discord_auth.issue_portal_bridge_ticket(did, direction="portal_to_admin",
                                                                     lease=lease, target=target)
             result.update(bridge_url=f"{admin_origin}/__zy/admin/auth/bridge-redeem?ticket={routes.quote(ticket)}",
@@ -582,7 +585,8 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         )
         if not rl_ok:
             msg = routes.quote(f"登录请求过于频繁，请 {retry_after} 秒后再试。")
-            return routes.RedirectResponse(url=f"/portal?reason=rate_limited&error={msg}", status_code=302)
+            return routes.RedirectResponse(url=f"/portal?reason=rate_limited&error={msg}", status_code=302,
+                                            headers={"Cache-Control": "no-store"})
 
         store = routes.get_store()
         client_id = store.get_setting("discord_client_id", "").strip()
@@ -635,7 +639,8 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             )
         )
         msg = routes.quote("登录状态已过期或已使用，请重新点击 Discord 登录。")
-        invalid = routes.RedirectResponse(url=f"/portal?reason=invalid_oauth_state&error={msg}", status_code=302)
+        invalid = routes.RedirectResponse(url=f"/portal?reason=invalid_oauth_state&error={msg}", status_code=302,
+                                                 headers={"Cache-Control": "no-store"})
         if not cookie_bound or not (error or code.strip()):
             return invalid
         store = routes.get_store()
@@ -690,10 +695,6 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         resp.delete_cookie(cookie_name, path="/")
         return resp
 
-    @router.get("/auth/discord/logout")
-    async def discord_logout_get() -> Response:
-        return Response(status_code=405, headers={"Allow": "POST"})
-
     @router.post("/auth/discord/logout")
     async def discord_logout(request: Request) -> Response:
         if not deps.same_origin_write(request):
@@ -705,6 +706,6 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         if "application/json" in accept:
             resp: Response = routes.JSONResponse({"ok": True})
         else:
-            resp = routes.RedirectResponse(url="/portal", status_code=302)
+            resp = routes.RedirectResponse(url="/portal", status_code=302, headers={"Cache-Control": "no-store"})
         resp.delete_cookie(routes.discord_auth.PORTAL_COOKIE_NAME, path="/")
         return admin_auth.clear_admin_cookies(resp, deps.is_https_request(request))

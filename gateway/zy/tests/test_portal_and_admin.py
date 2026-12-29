@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import httpx
@@ -159,6 +160,17 @@ proxies:
     migrated_store = zy_db.ZyStore(new_data / "gateway" / "egg_relay.db")
     assert migrated_store.get_key_by_value(key_row["key_value"]) is not None
     assert migrated_store.get_discord_user("555111") is not None
+
+
+def test_portal_records_include_compensation_and_manual_grants(tmp_path: Path) -> None:
+    store = zy_db.ZyStore(tmp_path / "egg_relay.db", data_dir=tmp_path)
+    with closing(store._connect()) as conn, conn:
+        conn.executemany("""INSERT INTO quota_grants
+            (pt_date,window_idx,discord_id,bucket_id,granted_quota,status)
+            VALUES ('2026-12-01',?,'42','pg-gemini-4-carbon',2,'active')""", [(-3,), (0,), (1,)])
+    history = store.get_portal_user_records("42")["lottery_history"]
+    assert sorted((r["window_idx"], r["status"], r["note"]) for r in history) == [
+        (-3, "direct", "系统退票补偿"), (0, "direct", "管理员直发")]
 
 
 def test_local_login_sync_token_and_bat_generation() -> None:

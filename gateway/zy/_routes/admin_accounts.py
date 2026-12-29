@@ -2,8 +2,10 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Request, UploadFile, WebSocket
+from fastapi import APIRouter, Request, WebSocket
 from fastapi.responses import Response
+from starlette.datastructures import UploadFile
+from starlette.requests import ClientDisconnect
 
 from .. import admin_auth, routes
 from ..token_estimator import THRESHOLDS
@@ -379,9 +381,9 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         host = request.headers.get("host") or request.url.netloc
         gw_url = f"{proto}://{host}".rstrip("/")
         auth = request.app.state.admin_auth
-        _, admin_host, public, admin_origin = auth.domains(request)
-        if admin_origin and admin_origin != public and admin_host not in admin_auth.LOOPBACK:
-            gw_url = admin_origin
+        _, _, public, _ = auth.domains(request)
+        if public and request.url.hostname not in admin_auth.LOOPBACK:
+            gw_url = public
         bat_content = local_login_script.render_windows_bat(
             gateway_url=gw_url,
             sync_token=tok_info["token"],
@@ -396,36 +398,45 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             },
         )
 
-    @router.post("/__zy/admin/accounts/sync-by-token")
-    async def admin_sync_accounts_by_token(request: Request) -> Any:
+    async def _sync_accounts(request: Request, *, legacy: bool = False) -> Any:
+        tok_info = getattr(request.state, "verified_sync_token", None)
+        if not isinstance(tok_info, dict):
+            if getattr(request.state, "host_class", None) != "loopback" or "x-zy-sync-token" in request.headers:
+                return admin_auth.missing()
+            tok_info = None
         allowed, _, retry = routes.discord_auth.LOGIN_IP_LIMITER.check_and_hit(
             f"sync:{deps.resolve_ip(request)}", routes.discord_auth.DEFAULT_LOGIN_RPM_PER_IP,
         )
         if not allowed:
             return routes.JSONResponse({"detail": "同步请求过于频繁"}, status_code=429,
                                 headers={"Retry-After": str(retry)})
-        client = deps.get_http_client()
-        if client is None:
-            return routes.JSONResponse({"detail": "client not ready"}, status_code=503)
-        try:
-            body = await request.json()
-        except Exception:
-            return routes.JSONResponse({"detail": "无效的 JSON 请求"}, status_code=400)
-        if not isinstance(body, dict):
-            return routes.JSONResponse({"detail": "无效的 JSON 请求"}, status_code=400)
-        sync_token = str((body or {}).get("sync_token") or "").strip()
-        cookies_raw = str((body or {}).get("cookies") or "").strip()
-        store = routes.get_store()
         from .. import local_login_script
 
-        tok_info = local_login_script.consume_sync_token(sync_token, burn=False, store=store)
+        store = routes.get_store()
+        try:
+            body = await request.json()
+        except ClientDisconnect:
+            raise
+        except Exception:
+            body = None
+        if not isinstance(body, dict):
+            return routes.JSONResponse({"detail": "无效的 JSON 请求"}, status_code=400) if legacy else admin_auth.missing()
         if tok_info is None:
+            sync_token = str(body.get("sync_token") or "").strip()
+            tok_info = local_login_script.consume_sync_token(sync_token, burn=False, store=store)
+        cookies_raw = str((body or {}).get("cookies") or "").strip()
+        if tok_info is None:
+            if not legacy:
+                return admin_auth.missing()
             return routes.JSONResponse(
                 {"detail": "同步令牌无效或已过期（有效期 2 小时），请回到后台重新下载一次抓号器。"},
                 status_code=401,
             )
         if not cookies_raw:
             return routes.JSONResponse({"detail": "缺少 Cookie 数据"}, status_code=400)
+        client = deps.get_http_client()
+        if client is None:
+            return routes.JSONResponse({"detail": "client not ready"}, status_code=503)
         name_prefix = str((body or {}).get("name_prefix") or tok_info.get("name_prefix") or "Google").strip()
         auth_user = str((body or {}).get("auth_user") or "").strip()
         email = str((body or {}).get("email") or "").strip()
@@ -450,6 +461,14 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             return routes.JSONResponse(data, status_code=r.status_code)
         except Exception:
             return routes.JSONResponse({"detail": "上游导入探测失败"}, status_code=502)
+
+    @router.post("/api/portal/account-sync")
+    async def admin_sync_accounts_public(request: Request) -> Any:
+        return await _sync_accounts(request)
+
+    @router.post("/__zy/admin/accounts/sync-by-token")
+    async def admin_sync_accounts_by_token(request: Request) -> Any:
+        return await _sync_accounts(request, legacy=True)
 
     @router.get("/__zy/admin/extension/download")
     @router.get("/__zy/admin/weblogin/status")
@@ -476,7 +495,8 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         if deny is not None:
             return deny
         store = routes.get_store()
-        cached = await deps.tier_reference(store, refresh=refresh)
+        get_api_key = getattr(request.app.state, "get_upstream_api_key", None)
+        cached = await deps.tier_reference(store, refresh=refresh, api_key=get_api_key() if get_api_key else "")
         matrix = cached.matrix
         live_rows = _reference_rows(matrix.get("tier_quotas") or {})
         live_ids = cached.live_ids
@@ -519,13 +539,16 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         )
 
     @router.post("/__zy/admin/backup/import")
-    async def admin_backup_import(request: Request, file: UploadFile | None = routes.File(None)) -> Any:
+    async def admin_backup_import(request: Request) -> Any:
         deny = deps.require_admin_api(request) or deps.require_stepup(request)
         if deny is not None:
             return deny
-        if file is None:
-            return routes.JSONResponse({"detail": "缺少备份文件"}, status_code=422)
-        raw = await file.read()
+        # Parse after both guards and let ClientDisconnect reach the ASGI middleware.
+        async with request.form() as form:
+            file = form.get("file")
+            if not isinstance(file, UploadFile):
+                return routes.JSONResponse({"detail": "缺少备份文件"}, status_code=422)
+            raw = await file.read()
         try:
             res = routes.backup_mgr.import_migration_tar_bytes(raw)
             return res

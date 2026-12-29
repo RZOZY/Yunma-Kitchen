@@ -335,6 +335,133 @@ def seed_legacy_key(store):
     return key
 
 
+def _request_for_host(host):
+    return auth.HTTPConnection({
+        "type": "http", "scheme": "https", "method": "GET", "path": "/",
+        "raw_path": b"/", "query_string": b"", "headers": [(b"host", host.encode())],
+        "client": ("127.0.0.1", 42000), "server": (host, 443),
+    })
+
+
+def test_single_main_domain_domains_and_host_only_browser_cookie(store, monkeypatch):
+    monkeypatch.setattr(gw, "GATEWAY_ADMIN_HOST", "")
+    request = _request_for_host(PARENT)
+    admin = gw.app.state.admin_auth
+    assert admin.domains(request) == (PARENT, "", PUBLIC, "")
+    assert admin.usable_rp_ids(request) == [PARENT]
+    response = browser(PUBLIC).get("/portal")
+    browser_cookie = next(value for value in response.headers.get_list("set-cookie")
+                          if value.startswith("zy_browser_id="))
+    assert "Domain=" not in browser_cookie
+
+
+def test_single_main_domain_legacy_passkey_is_not_usable_2fa(store, monkeypatch):
+    monkeypatch.setattr(gw, "GATEWAY_ADMIN_HOST", "")
+    legacy = seed_legacy_key(store)
+    request = _request_for_host(PARENT)
+    admin = gw.app.state.admin_auth
+    assert admin.request_methods(request, store.admin_state()) == []
+    store.set_settings({"admin_totp_secret_enc": token_crypto.encrypt_secret(TOTP_SECRET, aad=auth.TOTP_AAD)})
+    assert admin.request_methods(request, store.admin_state()) == ["totp"]
+    with pytest.raises(auth.Last2FAProtected):
+        store.admin_change(int(store.get_setting("admin_sessions_ver")),
+                           {"admin_totp_secret_enc": "", "admin_totp_pending_enc": ""},
+                           bump=True, usable_rp_ids=[PARENT])
+    store.admin_change(int(store.get_setting("admin_sessions_ver")), remove_key=auth.b64(legacy.id),
+                       bump=True, usable_rp_ids=[PARENT])
+    assert not store.list_admin_passkeys()
+
+
+@pytest.mark.parametrize("replacement", ["totp", "passkey"])
+def test_ssh_recovers_legacy_only_without_removing_last_factor(store, monkeypatch, replacement):
+    monkeypatch.setattr(gw, "GATEWAY_ADMIN_HOST", "")
+    legacy = seed_legacy_key(store)
+    origin = "http://127.0.0.1:3001"
+    client = browser(origin)
+    assert_error(login(client), 409, "no_usable_2fa_for_host")
+    assert "gw_admin" not in client.cookies and "gw_stepup" not in client.cookies
+
+    path = db.default_db_path().parent / ".ssh_sso_ticket.json"
+    ticket = "single-use-ssh-recovery-ticket"
+    path.write_text(json.dumps({"ticket": ticket, "exp": time.time() + 45}), encoding="utf-8")
+    url = "/__zy/admin/ssh-sso?t=" + ticket
+    assert browser(PUBLIC).get(url).status_code == 404
+    assert client.get(url).headers["location"] == "/admin"
+    exp = client.get(API + "config").json()["stepup_valid_until"]
+    assert time.time() < exp <= time.time() + 600
+    assert "gw_stepup" not in browser(origin).get(url).cookies
+    assert_error(delete_passkey(client, legacy), 409, "last_2fa_protected")
+    if replacement == "totp":
+        secret = post(client, "totp/setup").json()["secret"]
+        assert post(client, "totp/enable", code=auth.totp_code(secret)).status_code == 200
+        assert_error(post(client, "totp/disable"), 409, "last_2fa_protected")
+    else:
+        key = Authenticator()
+        assert key.use(client, "passkey/register", origin=origin, rp="127.0.0.1").status_code == 200
+        assert_error(delete_passkey(client, key), 409, "last_2fa_protected")
+    assert delete_passkey(client, legacy).status_code == 200
+    assert login(browser(origin)).json()["requires_2fa"]
+
+
+def test_standalone_admin_requires_exact_https_origin(store, monkeypatch):
+    monkeypatch.setattr(gw.edge_check, "public_base_url", lambda: "")
+    admin = gw.app.state.admin_auth
+    request = _request_for_host(HOST)
+    assert admin.domains(request) == (HOST, HOST, "", BASE)
+    assert admin.domains(_request_for_host(PARENT)) == ("", "", "", "")
+    insecure = _request_for_host(HOST)
+    insecure.scope["scheme"] = "http"
+    assert admin.domains(insecure) == ("", "", "", "")
+    monkeypatch.setattr(gw.edge_check, "public_base_url", lambda: "http://" + PARENT)
+    assert admin.domains(_request_for_host(HOST)) == ("", "", "", "")
+
+
+def test_loopback_passkey_only_login(store, monkeypatch):
+    monkeypatch.setattr(gw, "GATEWAY_ADMIN_HOST", "")
+    origin = "http://127.0.0.1:3001"
+    client = browser(origin)
+    assert login(client).status_code == 200
+    key = Authenticator()
+    registered = key.use(client, "passkey/register", origin=origin, rp="127.0.0.1")
+    assert registered.json()["passkey"]["rp_id"] == "127.0.0.1"
+
+    fresh = browser(origin)
+    assert not fresh.get(API + "public-options").json()["has_totp"]
+    assert login(fresh).json()["requires_2fa"]
+    assert post(fresh, "passkey/login/options", rp_scope="admin_host").status_code == 400
+    assert key.use(fresh, origin=origin, rp="127.0.0.1", count=1).status_code == 200
+    assert session_claims(fresh)["mfa"] == 1
+    assert not gw.app.state.admin_auth.valid_rp(PUBLIC, PUBLIC, "", "wa_login", "parent")
+
+
+def test_loopback_cannot_bypass_parent_passkey(store):
+    admin = browser()
+    check_session(login(admin))
+    registered = Authenticator().use(admin, "passkey/register")
+    assert registered.json()["passkey"]["rp_id"] == PARENT
+    assert session_claims(admin)["mfa"] == 1
+
+    local = browser("http://127.0.0.1:3001")
+    denied = login(local)
+    assert_error(denied, 409, "no_usable_2fa_for_host")
+    assert denied.headers["cache-control"] == "no-store"
+    assert "gw_admin" not in local.cookies
+    options = local.get(API+"public-options").json()
+    assert options["two_fa_enabled"] and not options["has_passkey"] and not options["has_totp"]
+
+    # Present a valid browser-bound MFA session without its step-up cookie.
+    for name in ("zy_browser_id", "gw_admin", "gw_csrf"):
+        local.cookies.set(name, admin.cookies[name], domain="127.0.0.1")
+    assert "gw_stepup" not in local.cookies
+    assert local.get(API+"config").json()["two_fa_active"]
+    denied = post(local, "password", new_password="password-change")
+    assert denied.status_code == 428
+    assert denied.json()["error"] == "stepup_required"
+    assert denied.json()["methods"] == []
+    assert post(local, "revoke-sessions").status_code == 200
+    assert session_claims(local)["mfa"] == 1
+
+
 def test_multi_rp_login_backfill_and_independent_tab_tickets(store):
     store.set_settings({"admin_discord_id": DID})
     legacy = seed_legacy_key(store)
@@ -494,7 +621,7 @@ def test_portal_terminal_eligibility_and_setup(store, portal):
     store.set_settings({"admin_discord_id": ""})
     member = portal.get("/api/portal/me").json()
     assert not member["user"]["is_admin"] and "admin_terminal" not in member
-    assert portal.post(PORTAL+"unlock/totp", json={}).status_code == 403
+    assert portal.post(PORTAL+"unlock/totp", json={}).status_code == 404
     store.set_settings({"admin_discord_id": DID})
     terminal = portal.get("/api/portal/me").json()["admin_terminal"]
     assert terminal["eligible"] and not terminal["unlocked"] and terminal["unlock_expires_at"] == 0
@@ -508,7 +635,7 @@ def test_portal_terminal_eligibility_and_setup(store, portal):
     store.update_discord_user(DID, {"is_banned": True})
     banned = portal.get("/api/portal/me").json()
     assert banned["user"]["is_banned"] and "admin_terminal" not in banned
-    assert portal.post(PORTAL+"unlock/totp", json={}).status_code == 403
+    assert portal.post(PORTAL+"unlock/totp", json={}).status_code == 404
 
 
 ADMIN_COOKIES = {"gw_admin", "gw_csrf", "gw_stepup", auth.PORTAL_LEASE}
@@ -679,6 +806,12 @@ def test_discord(store, monkeypatch, base):
     assert "discord_bound=1" in c.get(callback(c, "bind")).headers["location"]
     assert store.get_setting("admin_discord_id") == DID
     assert store.get_setting("admin_discord_username") == "yunma"
+    if base != BASE:
+        seed_legacy_key(store)
+        c = browser(base)
+        denied = c.get(callback(c))
+        assert "当前访问域名无可用的二步验证凭据" in unquote(denied.headers["location"])
+        assert "gw_admin" not in c.cookies and "gw_pre2fa" not in c.cookies
     store.set_settings({"admin_totp_secret_enc": token_crypto.encrypt_secret("A"*32, aad=auth.TOTP_AAD)})
     c = browser(base)
     url = callback(c)
@@ -710,6 +843,26 @@ def peers(store, tmp_path):
     yield a, b
     for node in nodes:
         asyncio.run(node.peer.client.aclose())
+
+
+def test_loopback_rejects_password_only_session_on_both_nodes(peers, monkeypatch):
+    primary, secondary = peers
+    monkeypatch.setattr(db, "_GLOBAL_STORE", primary)
+    local = browser("http://127.0.0.1:3001")
+    assert login(local).status_code == 200
+    claims = session_claims(local)
+    assert claims["mfa"] == 0
+    assert asyncio.run(secondary.peer.pull(quick=True))
+    monkeypatch.setattr(db, "_GLOBAL_STORE", secondary)
+    assert local.get(API+"session").status_code == 200
+
+    # Keep the lease version valid so rejection depends on the primary's MFA state.
+    seed_legacy_key(primary)
+    assert int(primary.get_setting("admin_sessions_ver")) == claims["ver"]
+    for node in (secondary, primary):
+        monkeypatch.setattr(db, "_GLOBAL_STORE", node)
+        assert session_claims(local) == claims
+        assert_error(local.get(API+"session"), 401, "admin_locked")
 
 
 def test_cold_secondary_never_self_authorizes(peers, monkeypatch):
