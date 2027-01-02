@@ -4,6 +4,8 @@ from __future__ import annotations
 import sqlite3
 from typing import Any
 
+from .lottery_schedule import draw_deadline
+
 
 class LotterySettlementMixin:
     def _apply_penalty_delta_locked(
@@ -241,41 +243,33 @@ class LotterySettlementMixin:
         return audited_count
 
     @staticmethod
-    def _remaining_pots_locked(conn, draw_ts, ts):
+    def _remaining_pots_locked(conn, draw_ts):
         from . import lottery as _lottery
 
         count = conn.execute("""SELECT COUNT(*) FROM lottery_windows
-            WHERE is_bonus=0 AND status='pending' AND end_ts>=? AND end_ts<?""",
-            (draw_ts, _lottery.db.next_pt_midnight_ts(ts))).fetchone()[0]
+            WHERE is_bonus=0 AND status IN ('pending','awaiting_snapshot') AND end_ts>=? AND end_ts<?""",
+            (draw_ts, _lottery.db.next_pt_midnight_ts(draw_ts))).fetchone()[0]
         return max(1, count)
 
-    def _compute_window_bucket_pools_locked(self, conn, *, draw_ts, buckets, safety_ratio, ts):
-        from . import lottery as _lottery
+    def _compute_window_bucket_pools_locked(self, conn, *, draw_ts, buckets, ts):
+        from .capacity import HELIUM, NEON
 
-        rem_pots = self._remaining_pots_locked(conn, draw_ts, ts)
-        manual = dict(conn.execute(f"""SELECT bucket_id,
-            SUM(MAX(0,granted_quota-returned_quota-reclaimed_quota-orphaned_locked_quota-used_valid))
-            FROM quota_grants WHERE window_idx=0 AND {self._ACTIVE_GRANT}
-            AND (expires_at<=0 OR expires_at>?) GROUP BY bucket_id""", (_lottery.db.pt_date_key(ts), ts, draw_ts)))
+        rem_pots = self._remaining_pots_locked(conn, draw_ts)
         out = {}
+        shared = {}
         for b in buckets:
             if not b.get("enabled", True):
                 continue
             bid = b["id"]
-            capacity = self.pool_capacity(conn, bid, ts, safety_ratio, draw_ts=draw_ts)
+            if bid in (NEON, HELIUM) and not shared:
+                shared = self._joint_capacity(conn, ts, draw_ts)
+            capacity = shared.get(bid) or self.pool_capacity(conn, bid, ts, draw_ts=draw_ts)
             headroom = capacity["physical_headroom"]
             available = headroom // rem_pots
             out[bid] = {
                 "capacity": capacity,
-                "raw_daily": capacity["settled_effective_remaining"],
-                "manual_reserved": manual.get(bid, 0),
-                "daily_total": headroom + capacity["outstanding_committed"],
-                "daily_pool_remaining": headroom,
-                "daily_remaining": headroom,
-                "base_share": available,
                 "available": available,
                 "rem_pots": rem_pots,
-                "rollover": 0,
             }
         return out
 
@@ -287,7 +281,7 @@ class LotterySettlementMixin:
         cfg: dict[str, Any],
         buckets: list[dict[str, Any]],
         ts: float,
-    ) -> dict[str, Any]:
+    ) -> str:
         from . import lottery as _lottery
 
         w_day = str(w_row["pt_date"])
@@ -296,29 +290,36 @@ class LotterySettlementMixin:
         seed = str(w_row["server_seed"])
 
         draw_ts = float(w_row["end_ts"])
-        expires_at = self._next_regular_end_locked(conn, draw_ts)
-        if ts >= expires_at:
-            conn.execute(
-                "UPDATE lottery_applications SET status='lost', note='使用周期已过', updated_at=? WHERE pt_date=? AND window_idx=? AND status='pending'",
-                (ts, w_day, w_idx),
-            )
-            conn.execute(
-                "UPDATE lottery_windows SET status='settled', settled_at=?, summary_json='{}' WHERE pt_date=? AND window_idx=?",
-                (ts, w_day, w_idx),
-            )
-            return {}
-
-        pools = self._compute_window_bucket_pools_locked(
-            conn, draw_ts=draw_ts, buckets=buckets, safety_ratio=cfg["pool_safety_ratio"], ts=ts,
-        )
+        # pt_date on a window is its Beijing schedule key. Only the close
+        # instant determines which Pacific inventory and reset apply.
+        quota_day = _lottery.db.pt_date_key(draw_ts)
+        deadline = draw_deadline(draw_ts)
+        summary = _lottery.db._json_loads(w_row["summary_json"], {})
         buckets_by_id = {b["id"]: b for b in buckets}
+        unresolved = [b for b in buckets if b["id"] not in summary]
+        ready = set()
+        if ts < deadline:
+            ready = {r[0] for r in conn.execute("""
+                SELECT bucket_id FROM matrix_snapshots
+                WHERE pt_date=? AND sampled_at BETWEEN ? AND ?
+            """, (quota_day, draw_ts - 2.0, ts))}
+        ready_buckets = [b for b in unresolved if b["id"] in ready]
+        pools = self._compute_window_bucket_pools_locked(
+            conn, draw_ts=draw_ts, buckets=ready_buckets, ts=ts,
+        ) if ready_buckets else {}
+        if not pools and ts < deadline and unresolved and w_row["status"] == "awaiting_snapshot":
+            return "awaiting_snapshot"
+        expires_at = self._next_regular_end_locked(conn, draw_ts) if pools else 0
+        if ts >= deadline:
+            for b in unresolved:
+                summary[b["id"]] = {"void_outage": True, "winners": 0, "granted_sum": 0}
 
         pending_apps = conn.execute(
             "SELECT * FROM lottery_applications WHERE pt_date=? AND window_idx=? AND status='pending' ORDER BY id ASC",
             (w_day, w_idx),
         ).fetchall()
 
-        is_final_regular = not is_bonus and self._remaining_pots_locked(conn, draw_ts, ts) == 1
+        is_final_regular = not is_bonus and any(p["rem_pots"] == 1 for p in pools.values())
         active_grant_map: dict[str, tuple[int, str]] = {
             str(r["discord_id"]): (int(r["id"]), r["bucket_id"])
             for r in self.active_grants(conn, ts, draw_ts=draw_ts)
@@ -333,7 +334,7 @@ class LotterySettlementMixin:
             b_spec = buckets_by_id.get(bid)
             if (
                 urow is None
-                or b_spec is None or bid not in pools
+                or b_spec is None
                 or bool(urow["is_banned"])
                 or str(urow["guild_status"] or "active") != "active"
                 or bool(urow["application_frozen"])
@@ -344,6 +345,15 @@ class LotterySettlementMixin:
                     "UPDATE lottery_applications SET status='disqualified', note='结算时账号不符合申领条件或已持有有效额度', updated_at=? WHERE id=?",
                     (ts, app_id),
                 )
+                continue
+            if bid not in pools:
+                if ts >= deadline:
+                    conn.execute("""UPDATE lottery_applications SET status='cancelled_outage',
+                        note='开奖快照超时免责流局', updated_at=? WHERE id=? AND status='pending'""", (ts, app_id))
+                continue
+            if ts >= expires_at:
+                conn.execute("""UPDATE lottery_applications SET status='lost', note='使用周期已过',
+                    updated_at=? WHERE id=?""", (ts, app_id))
                 continue
             if pools[bid]["capacity"]["block_reason"] or pools[bid]["available"] < b_spec["min_claim"]:
                 conn.execute("""UPDATE lottery_applications SET status='lost', note='开奖时可发容量不足',
@@ -371,13 +381,13 @@ class LotterySettlementMixin:
                 }
             )
 
-        summary: dict[str, Any] = {}
+        # Only this attempt’s ready buckets may give or receive final-pot gifts.
         all_valid_cands = {}
         rem_by_bucket = {}
         for bid, pinfo in pools.items():
             cands = by_bucket_apps.get(bid, [])
             available = pinfo["available"]
-            if pinfo["capacity"]["block_reason"] or available < buckets_by_id[bid]["min_claim"]:
+            if ts >= expires_at or pinfo["capacity"]["block_reason"] or available < buckets_by_id[bid]["min_claim"]:
                 available = 0  # No cross-pool gifts from an unavailable bucket either.
             drawn, rem_pool = _lottery.db.run_weighted_bucket_draw(
                 server_seed=seed,
@@ -514,8 +524,14 @@ class LotterySettlementMixin:
                                     easter_egg_awards=awards)
                 summary[bid]["granted_sum"] += gifted
 
+        if buckets_by_id.keys() - summary.keys():
+            status = "awaiting_snapshot"
+        elif summary and all(result.get("void_outage") for result in summary.values()):
+            status = "void_unsettled"
+        else:
+            status = "settled"
         conn.execute(
-            "UPDATE lottery_windows SET status='settled', settled_at=?, summary_json=? WHERE pt_date=? AND window_idx=?",
-            (ts, _lottery.db._json_dumps(summary), w_day, w_idx),
+            "UPDATE lottery_windows SET status=?, settled_at=?, summary_json=? WHERE pt_date=? AND window_idx=?",
+            (status, 0 if status == "awaiting_snapshot" else ts, _lottery.db._json_dumps(summary), w_day, w_idx),
         )
-        return summary
+        return status

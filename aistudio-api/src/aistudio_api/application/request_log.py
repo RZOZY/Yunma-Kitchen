@@ -24,6 +24,8 @@ import re
 import threading
 import time
 from collections import deque
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -36,6 +38,17 @@ from aistudio_api.infrastructure.utils.logger import get_logger
 logger = get_logger("request_log")
 
 DEFAULT_MAX_ENTRIES = 1000
+
+request_lease_id = contextvars.ContextVar("aistudio_request_lease_id", default="")
+
+
+@contextmanager
+def bind_request_lease(lease_id: str) -> Iterator[None]:
+    token = request_lease_id.set(lease_id.strip())
+    try:
+        yield
+    finally:
+        request_lease_id.reset(token)
 
 
 def detect_request_source(headers: Any) -> str:

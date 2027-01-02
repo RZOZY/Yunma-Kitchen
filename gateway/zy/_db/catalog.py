@@ -25,7 +25,6 @@ class CatalogMixin:
                         "default_daily_limit": int(r["default_daily_limit"]),
                         "min_claim": int(r["min_claim"]),
                         "max_claim": int(r["max_claim"]),
-                        "daily_pool_override": int(r["daily_pool_override"]),
                         "enabled": bool(r["enabled"]),
                         "sort_order": int(r["sort_order"]),
                         "updated_at": float(r["updated_at"]),
@@ -44,7 +43,7 @@ class CatalogMixin:
         default_daily_limit: int | None = None,
         min_claim: int | None = None,
         max_claim: int | None = None,
-        daily_pool_override: int | None = None,
+        daily_pool_override: int | None = None,  # Ignored for older admin clients.
         enabled: bool | None = None,
         sort_order: int | None = None,
     ) -> dict[str, Any]:
@@ -90,11 +89,6 @@ class CatalogMixin:
                     if max_claim is not None
                     else max(min_c, int(existing["max_claim"]) if existing else default_max)
                 )
-                pool_ov = (
-                    int(daily_pool_override)
-                    if daily_pool_override is not None
-                    else (int(existing["daily_pool_override"]) if existing else -1)
-                )
                 en_val = (
                     (1 if enabled else 0)
                     if enabled is not None
@@ -109,20 +103,19 @@ class CatalogMixin:
                     """
                     INSERT INTO model_buckets
                     (id, display_name, match_patterns_json, default_daily_limit, min_claim, max_claim,
-                     daily_pool_override, enabled, sort_order, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     enabled, sort_order, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
                         display_name=excluded.display_name,
                         match_patterns_json=excluded.match_patterns_json,
                         default_daily_limit=excluded.default_daily_limit,
                         min_claim=excluded.min_claim,
                         max_claim=excluded.max_claim,
-                        daily_pool_override=excluded.daily_pool_override,
                         enabled=excluded.enabled,
                         sort_order=excluded.sort_order,
                         updated_at=excluded.updated_at
                     """,
-                    (bid, d_name, db._json_dumps(patterns), limit_val, min_c, max_c, pool_ov, en_val, order_val, now),
+                    (bid, d_name, db._json_dumps(patterns), limit_val, min_c, max_c, en_val, order_val, now),
                 )
                 # Keep default tier synced when its bucket limit wasn't explicitly removed
                 trow = conn.execute(

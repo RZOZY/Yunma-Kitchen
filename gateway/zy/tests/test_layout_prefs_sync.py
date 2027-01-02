@@ -1,13 +1,10 @@
-"""V2.8.2 layouts, peer ordering, and the destructive member lifecycle."""
+"""Local layout persistence, stale writes and the destructive member lifecycle."""
 import asyncio
 import re
 import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from pathlib import Path
-from tempfile import TemporaryDirectory
-from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import FastAPI
@@ -18,7 +15,6 @@ from gateway.zy import discord_auth, routes, vps_monitor
 from gateway.zy._db.layout_prefs import VALID_LAYOUT_PAGES
 from gateway.zy.db import ZyStore
 from gateway.zy.identity import member_token
-from gateway.zy.peer_sync import PeerConfig
 
 DID = "123456789012345678"
 OTHER = "234567890123456789"
@@ -28,29 +24,21 @@ PORTAL_URL = "/api/portal/layout-prefs"
 ADMIN_URL = "/__zy/admin/layout-prefs"
 BATCH = "/__zy/admin/discord-users/batch"
 BASE = {"base_subject_gen": 1, "base_reset_epoch": 0}
-CAP = "v2.8.2_layout_purge"
 SUBJECTS = "ui_layout_subjects"
 PREFS = "ui_layout_prefs"
 
 
 @pytest.fixture
-def node(monkeypatch):
+def store(tmp_path, monkeypatch):
     monkeypatch.setenv("GATEWAY_PORTAL_SECRET", "layout-tests-only")
+    monkeypatch.setenv("EGG_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("SITE_MAINTENANCE_CLOSED", "0")
     monkeypatch.setattr(vps_monitor, "get_vps_metrics", lambda: {})
-
-    def make(name):
-        return ZyStore(tmp_path / (name + ".db"), data_dir=tmp_path,
-                       peer_config=PeerConfig(name, "primary", "", ""))
-
-    with TemporaryDirectory() as directory:
-        tmp_path = Path(directory)
-        monkeypatch.setenv("EGG_DATA_DIR", directory)
-        yield make
+    return ZyStore(tmp_path / "gateway.db", data_dir=tmp_path)
 
 
-@pytest.fixture
-def store(node):
-    return node("a")
+def reopen(store):
+    return ZyStore(store.db_path, data_dir=store.db_path.parent)
 
 
 def login(store, did=DID):
@@ -135,8 +123,7 @@ def test_schema_and_registry(store):
             with pytest.raises(sqlite3.IntegrityError):
                 conn.execute("INSERT INTO ui_layout_prefs VALUES(?,'portal','profile','aa',1,0,?,?,'',0)",
                              (KEY, value, rev))
-    assert not {SUBJECTS, PREFS}.intersection(store.peer.admin_snapshot())
-    assert CAP in store.peer.snapshot()["telemetry"]["capabilities"]
+    assert not {SUBJECTS, PREFS}.intersection(store.admin_state())
 
 
 @pytest.mark.parametrize("url", [PORTAL_URL, ADMIN_URL])
@@ -257,130 +244,36 @@ def test_http_validation_and_atomic_capacity(client, store):
     assert snapshot(client.put(PORTAL_URL, json=dict(body, items=[panels[0]])))["items"][0]["revision"] == 3
 
 
-def pref(**fields):
-    return {**item(), "subject_key": KEY, "surface": "portal", "subject_gen": 1, "reset_epoch": 0,
-            "origin_node": "a", "revision": 2, "updated_at": 10.0, **fields}
+def test_stale_seed_explicit_and_reset_across_restart(store):
+    login(store)
+    write(store, item(0), seed_only=True, now=4)
+    second = reopen(store)
+    write(second, item(1), seed_only=True, now=5)
+    first, = rows(store, PREFS)
+    assert (first["pin_mode"], first["revision"], first["updated_at"]) == (0, 1, 4)
+    write(store, item(-1), now=8)
+    write(second, item(1), now=8)
+    changed, = rows(store, PREFS)
+    assert (changed["pin_mode"], changed["revision"]) == (1, 3)
+    store.write_layout_prefs(KEY, "portal", {}, reset=True, session_ver=1, now=9)
+    assert write(second, item(0), item(panel="new"), now=100)[1] is True
+    assert not rows(store, PREFS)
+    snap, conflict = write(second, item(0), base_reset_epoch=1, now=11)
+    assert not conflict and reopen(store).get_layout_prefs(KEY, "portal") == snap
 
 
-def subject(**fields):
-    return {"subject_key": KEY, "surface": "portal", "subject_gen": 1, "reset_epoch": 0,
-            "origin_node": "a", "purged": 0, "updated_at": 10.0, **fields}
-
-
-def test_partition_seed_explicit_and_reset(node):
-    a, b = node("a"), node("b")
-    for store in (a, b):
-        login(store)
-    write(a, item(0), seed_only=True, now=4)
-    write(b, item(1), seed_only=True, now=5)
-    left, right = a.peer.snapshot(), b.peer.snapshot()
-    a.peer.merge(right)
-    b.peer.merge(left)
-    assert rows(a, PREFS) == rows(b, PREFS) == [pref(pin_mode=0, revision=1, updated_at=4)]
-    write(a, item(-1), now=8)
-    write(b, item(1), now=8)
-    left, right = a.peer.snapshot(), b.peer.snapshot()
-    a.peer.merge(right)
-    b.peer.merge(left)
-    assert rows(a, PREFS) == rows(b, PREFS) == [pref(origin_node="b", updated_at=8)]
-    a.write_layout_prefs(KEY, "portal", {}, reset=True, session_ver=1, now=9)
-    write(b, item(0), item(panel="new"), now=100)
-    left, right = a.peer.snapshot(), b.peer.snapshot()
-    a.peer.merge(right)
-    b.peer.merge(left)
-    for store in (a, b):
-        assert not rows(store, PREFS)
-        assert write(store, item())[1] is True
-    write(a, item(0), base_reset_epoch=1, now=11)
-    b.peer.merge(a.peer.snapshot(since=10))
-    assert rows(b, PREFS) == rows(a, PREFS)
-
-
-def test_simultaneous_seed_and_independent_admin_replication(node):
-    a, b = node("a"), node("b")
-    login(a)
+def test_simultaneous_seed_and_independent_admin_reset(store):
+    login(store)
     with ThreadPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(lambda mode: write(a, item(mode), seed_only=True), (0, 1)))
+        results = list(pool.map(lambda mode: write(store, item(mode), seed_only=True), (0, 1)))
     assert results[0] == results[1] and results[0][0]["items"][0]["revision"] == 1
-    admin_snap, _ = a.write_layout_prefs(ADMIN, "admin", {**BASE, "items": [
+    admin_snap, _ = store.write_layout_prefs(ADMIN, "admin", {**BASE, "items": [
         item(page=page) for page in sorted(VALID_LAYOUT_PAGES["admin"])]})
-    b.peer.merge(a.peer.snapshot())
+    b = reopen(store)
     assert len(admin_snap["items"]) == 9 and b.get_layout_prefs(ADMIN, "admin") == admin_snap
     b.write_layout_prefs(ADMIN, "admin", {}, reset=True)
-    a.peer.merge(b.peer.snapshot())
-    assert a.get_layout_prefs(ADMIN, "admin")["reset_epoch"] == 1
-    assert a.get_layout_prefs(KEY, "portal") == results[0][0]
-
-
-def test_total_order_and_out_of_order_promotion(node):
-    panels = [
-        pref(panel_id="seed", revision=1, updated_at=20),
-        pref(panel_id="seed", revision=1, updated_at=15, pin_mode=0),
-        pref(panel_id="seed", revision=1, updated_at=15, origin_node="b"),
-        pref(panel_id="seed", revision=1, updated_at=15, origin_node="b", pin_mode=0),
-        pref(panel_id="manual", revision=1, updated_at=100), pref(panel_id="manual", pin_mode=-1),
-        pref(panel_id="rev", revision=5, updated_at=1), pref(panel_id="rev", revision=4, updated_at=99),
-        pref(panel_id="pin", pin_mode=0), pref(panel_id="pin", pin_mode=1),
-        pref(panel_id="time", updated_at=9, origin_node="b"), pref(panel_id="time"),
-    ]
-    subjects = [subject(), subject(updated_at=9), subject(origin_node="b")]
-    for name, reverse in (("a", False), ("b", True)):
-        store = node(name)
-        store.peer.merge({PREFS: panels[::-1] if reverse else panels,
-                          SUBJECTS: subjects[::-1] if reverse else subjects})
-        assert rows(store, SUBJECTS) == [subjects[-1]]
-        assert sorted(rows(store, PREFS), key=lambda i: i["panel_id"]) == [
-            panels[i] for i in (5, 9, 6, 2, 11)]
-        newer = pref(panel_id="manual", reset_epoch=2, updated_at=1)
-        store.peer.merge({PREFS: [newer]})
-        assert rows(store, SUBJECTS)[0]["reset_epoch"] == 2 and rows(store, PREFS) == [newer]
-        store.peer.merge({SUBJECTS: [subject(purged=1), subject(reset_epoch=5, updated_at=500)],
-                          PREFS: [pref(reset_epoch=9)]})
-        assert not rows(store, PREFS) and rows(store, SUBJECTS)[0]["purged"] == 1
-        store.peer.merge({PREFS: [pref(subject_gen=2)]})
-        assert rows(store, PREFS) == [pref(subject_gen=2)]
-        assert rows(store, SUBJECTS) == [subject(subject_gen=2)]
-
-
-def test_peer_trims_after_merge_by_full_sort_key(node):
-    panels = [pref(page_id=page, panel_id=f"p{i:02}", revision=2+i%3, updated_at=i%5)
-              for page in ("profile", "arena") for i in range(96)]
-    expected = sorted(panels, key=lambda p: (p["updated_at"], p["revision"], p["page_id"], p["panel_id"]))[-128:]
-    for name, first, last in (("a", panels[:96], panels[96:]), ("b", panels[96:], panels[:96])):
-        store = node(name)
-        store.peer.merge({PREFS: first})
-        store.peer.merge({PREFS: last})
-        store.peer.merge({PREFS: first[::-1]})
-        def by_panel(p):
-            return p["page_id"], p["panel_id"]
-        assert sorted(rows(store, PREFS), key=by_panel) == sorted(expected, key=by_panel)
-
-
-def test_malformed_layout_isolated_from_other_tables(node):
-    a, b = node("a"), node("b")
-    login(a)
-    data = a.peer.snapshot()
-    for table, factory in ((SUBJECTS, subject), (PREFS, pref)):
-        bad = [None, 1, {}, [], *[{k: v for k, v in factory().items() if k != missing} for missing in factory()]]
-        for field, values in {
-            "updated_at": [float("nan"), float("inf"), "1", 10**400, True],
-            "subject_gen": [0, -1, True, 1.0, 2**53], "reset_epoch": [False, -1, 2**53],
-            "origin_node": [[], None], "surface": [[], "other", "admin"],
-            "subject_key": ["user:1", "user:1bad", ADMIN, None],
-        }.items():
-            bad.extend(factory(**{field: value}) for value in values)
-        data[table] = bad
-    data[SUBJECTS].extend([subject(purged=True), subject(purged=2),
-                           subject(surface="admin", subject_key=ADMIN, purged=1)])
-    data[PREFS].extend([pref(revision=0), pref(revision=True), pref(revision=2**53),
-                        pref(pin_mode=-2), pref(pin_mode=True), pref(panel_id="!"), pref(page_id="keys")])
-    b.peer.merge(data)
-    assert b.get_discord_user(DID) and b.get_discord_key(DID)
-    assert not rows(b, PREFS) and not rows(b, SUBJECTS)
-    b.peer.merge({SUBJECTS: [subject()], PREFS: [pref()]})
-    with closing(b._connect()) as conn:
-        a.peer.merge({table: conn.execute(f"SELECT * FROM {table}").fetchall() for table in (PREFS, SUBJECTS)})
-    assert rows(a, PREFS) == [pref()]
+    assert store.get_layout_prefs(ADMIN, "admin")["reset_epoch"] == 1
+    assert store.get_layout_prefs(KEY, "portal") == results[0][0]
 
 
 def member_data(store):
@@ -389,9 +282,6 @@ def member_data(store):
     with closing(store._connect()) as conn, conn:
         conn.execute("""INSERT INTO quota_grants(pt_date,window_idx,discord_id,bucket_id,granted_quota,used_valid)
                      VALUES('2026-01-02',1,?,'test',9,2)""", (DID,))
-        # Peers materialize used_valid from per-node counters.
-        conn.execute("""INSERT INTO peer_usage_shards VALUES(?,'quota_grant',?,2,0,1)""",
-                     (store.peer.config.node_id, f"2026-01-02|1|{DID}|test"))
         conn.execute("""INSERT INTO lottery_applications(pt_date,window_idx,discord_id,bucket_id,requested_quota)
                      VALUES('2026-01-02',2,?,'test',9)""", (DID,))
         conn.execute("""INSERT INTO penalty_events(uid,discord_id,pt_date,reason_code,delta_stacks,stacks_after)
@@ -410,7 +300,7 @@ def assert_purged(store):
     assert (state["subject_gen"], state["purged"], state["reset_epoch"]) == (2, 1, 0)
 
 
-def test_purge_mfa_stepup_peer_and_target_gates(client, store, monkeypatch):
+def test_purge_mfa_stepup_and_target_gates(client, store, monkeypatch):
     member_data(store)
     ref = store.keys_overview()["items"][0]["purge_ref"]
     assert ref == member_token(DID) and re.fullmatch(r"m_[0-9a-f]{12}", ref)
@@ -433,48 +323,23 @@ def test_purge_mfa_stepup_peer_and_target_gates(client, store, monkeypatch):
     store.set_settings({"admin_discord_id": ""})
     notifications = []
     monkeypatch.setattr(store.peer, "schedule_notify", lambda: notifications.append(asyncio.get_running_loop()))
-    monkeypatch.setattr(store.peer, "enabled", True)
-    fetch = AsyncMock(side_effect=[{}, TimeoutError(), {"captured_at": 1, "capabilities": [CAP]},
-                                   {"capabilities": [CAP]}])
-    monkeypatch.setattr(store.peer, "fetch_remote_telemetry", fetch)
-    for cache in ({"captured_at": time.time(), "capabilities": []}, {},
-                  {"captured_at": 1, "capabilities": [CAP]}, {}):
-        store.peer.remote_telemetry = cache
-        res = client.post(BATCH, json=payload)
-        assert res.status_code == 409 and res.json() == {
-            "code": "peer_upgrade_pending", "detail": "集群对端节点尚未完成 V2.8.2 升级同步，请待双机版本对齐后再执行彻底删档"}
     assert store.get_discord_user(DID) and not notifications
     res = client.post(BATCH, json=dict(payload, targets=[ref, DID]))
     assert res.status_code == 200 and res.json()["succeeded"] == 1 and DID not in res.text
-    assert fetch.await_count == 4 and len(notifications) == 1
+    assert len(notifications) == 1
     assert_purged(store)
 
 
-def test_purge_replication_blocks_all_seven_tables_and_allows_relogin(node):
-    a, b, c = node("a"), node("b"), node("c")
-    member_data(a)
-    before = a.peer.snapshot()
-    b.peer.merge(before)
-    kid = before["api_keys"][0]["key_id"]
+def test_purge_survives_restart_and_allows_fresh_login(store):
+    member_data(store)
+    kid = store.get_discord_key(DID)["key_id"]
     ts = time.time() + 60
-    assert a.purge_member(DID, now=ts)
-    assert_purged(a)
-    gone = {(r["entity_type"], r["entity_key"]) for r in rows(a, "peer_tombstones")}
+    assert store.purge_member(DID, now=ts)
+    assert_purged(store)
+    gone = {(r["entity_type"], r["entity_key"]) for r in rows(store, "peer_tombstones")}
     assert {("api_key", kid), ("discord_user", DID), ("member_purge", DID)} <= gone
-    purge = a.peer.snapshot()
-    # Isolate the member tombstone from both the compatibility tombstones and status updates.
-    barrier = {SUBJECTS: purge[SUBJECTS], "peer_tombstones": [
-        t for t in purge["peer_tombstones"] if t["entity_type"] == "member_purge"]}
-    b.peer.merge(barrier)
-    assert_purged(b)
-    c.peer.merge(barrier)
-    for store in (a, b, c):
-        store.peer.merge(before)
+    a = reopen(store)
     assert_purged(a)
-    assert_purged(b)
-    for table in ("discord_users", "api_keys", "user_standing_ledger", "penalty_events",
-                  "penalty_appeals", "quota_grants", "lottery_applications", PREFS):
-        assert not rows(c, table)
     with pytest.raises(ValueError):
         a.issue_or_get_discord_key(discord_id=DID, username="member", activate_lease=False)
     assert rows(a, SUBJECTS)[0]["purged"] == 1
@@ -488,32 +353,15 @@ def test_purge_replication_blocks_all_seven_tables_and_allows_relogin(node):
     snap, conflict = write(a, item(0), sv=sv, base_subject_gen=3)
     assert not conflict and snap["items"][0]["revision"] == 2
     assert login(a)["session_ver"] == sv
-    b.peer.merge(a.peer.snapshot())
-    b.peer.merge(purge)
-    b.peer.merge(before)
-    for store in (a, b):
-        assert store.get_layout_prefs(KEY, "portal") == snap
-        assert store.get_discord_user(DID)["session_ver"] == sv
-        assert store.get_discord_key(DID)["key_id"] != kid
-    # Appeal resolution is a separate clock and can be newer than the purge.
-    appeal = dict(before["penalty_appeals"][0], resolved_at=ts+1, status="approved")
-    b.peer.merge({"penalty_appeals": [appeal]})
-    b.peer.merge(barrier)
-    assert rows(b, "penalty_appeals")[0]["resolved_at"] == ts+1
-    c.peer.merge({
-        "quota_grants": [dict(before["quota_grants"][0], created_at=ts+1, updated_at=ts+1)],
-        "lottery_applications": [dict(before["lottery_applications"][0], updated_at=ts+1)],
-        "penalty_events": [dict(before["penalty_events"][0], created_at=ts+1)],
-    })
-    c.peer.merge(barrier)
-    assert rows(c, "quota_grants")[0]["status"] == "active"
-    assert rows(c, "lottery_applications")[0]["status"] == "pending"
-    assert rows(c, "penalty_events")[0]["created_at"] == ts+1
+    restored = reopen(a)
+    assert restored.get_layout_prefs(KEY, "portal") == snap
+    assert restored.get_discord_user(DID)["session_ver"] == sv
+    assert restored.get_discord_key(DID)["key_id"] != kid
 
 
 def test_tombstone_only_reopen_once(store):
-    store.peer.merge({"peer_tombstones": [{"entity_type": "member_purge", "entity_key": DID,
-                                          "deleted_at": time.time(), "origin_node": "b"}]})
+    with closing(store._connect()) as conn, conn:
+        store.peer.tombstone(conn, "member_purge", DID, time.time(), persist=True)
     sv = login(store)["session_ver"]
     assert sv != 1
     snap, conflict = write(store, item(), sv=sv, base_subject_gen=2)

@@ -243,7 +243,8 @@ def test_init_db_retires_pg_general(tmp_path: Path) -> None:
         ).fetchone() == ("cancelled",)
 
 
-def test_discord_key_rotation_preserves_daily_usage(tmp_path: Path) -> None:
+def test_discord_key_rotation_preserves_daily_usage(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("SITE_MAINTENANCE_CLOSED", "0")
     store = ZyStore(tmp_path / "egg.db")
     user, key1 = store.issue_or_get_discord_key(
         discord_id="123456789",
@@ -282,7 +283,8 @@ def test_discord_key_rotation_preserves_daily_usage(tmp_path: Path) -> None:
     assert b4n["used"] == 0 and b4n["remaining"] == 0 and b4n["claimed"] is False
 
 
-def test_failure_does_not_deduct_and_concurrency_never_overspends(tmp_path: Path) -> None:
+def test_failure_does_not_deduct_and_concurrency_never_overspends(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("SITE_MAINTENANCE_CLOSED", "0")
     store = ZyStore(tmp_path / "egg.db")
     _, mk = store.issue_or_get_discord_key(discord_id="10002", username="burst-test")
     sample_capacity(store)
@@ -320,7 +322,8 @@ def test_failure_does_not_deduct_and_concurrency_never_overspends(tmp_path: Path
     assert next(b for b in snap_final["buckets"] if b["id"] == "pg-gemini-4-neon")["used"] == 2
 
 
-def test_pt_midnight_automatic_reset(tmp_path: Path) -> None:
+def test_pt_midnight_automatic_reset(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("SITE_MAINTENANCE_CLOSED", "0")
     store = ZyStore(tmp_path / "egg.db")
     _, mk = store.issue_or_get_discord_key(discord_id="10003", username="pt-test")
     kv = mk["key_value"]
@@ -353,7 +356,8 @@ def test_pt_midnight_automatic_reset(tmp_path: Path) -> None:
     store.commit_quota_slot(d3.reservation)
 
 
-def test_rpm_limit_and_privacy_isolation_and_hot_backup(tmp_path: Path) -> None:
+def test_rpm_limit_and_privacy_isolation_and_hot_backup(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("SITE_MAINTENANCE_CLOSED", "0")
     store = ZyStore(tmp_path / "egg.db")
     _, mk = store.issue_or_get_discord_key(discord_id="10004", username="rpm-priv")
     store.update_discord_user("10004", {"custom_rpm_limit": 2})

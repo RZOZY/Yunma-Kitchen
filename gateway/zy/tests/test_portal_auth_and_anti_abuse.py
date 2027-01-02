@@ -21,6 +21,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from gateway.zy.tests.matrix_samples import allow_tw_egress, sample_capacity  # noqa: E402
 from gateway import gateway as gw  # noqa: E402
 from gateway.zy import backup_mgr, db as zy_db, discord_auth, token_crypto  # noqa: E402
 
@@ -137,6 +138,7 @@ def test_token_crypto_aead_and_migration_roundtrip(tmp_path: Path, monkeypatch) 
     assert token_crypto.decrypt_secret(tampered, aad="discord:1001") is None
 
     # Migration tar.gz preserves `.portal_secret` so encrypted OAuth tokens survive VPS migration!
+    monkeypatch.setenv("SITE_MAINTENANCE_CLOSED", "0")
     store = zy_db.reset_store_for_test(tmp_path / "data" / "gateway" / "egg_relay.db")
     store.issue_or_get_discord_key(
         discord_id="1001",
@@ -159,6 +161,7 @@ def test_token_crypto_aead_and_migration_roundtrip(tmp_path: Path, monkeypatch) 
 def test_oauth_guilds_members_read_roles_single_use_state_and_tier_mapping(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("EGG_DATA_DIR", str(tmp_path / "data"))
     discord_auth.LOGIN_IP_LIMITER.reset()
+    monkeypatch.setenv("SITE_MAINTENANCE_CLOSED", "0")
     store = zy_db.reset_store_for_test(tmp_path / "data" / "gateway" / "egg_relay.db")
     store.set_settings(
         {
@@ -260,16 +263,19 @@ def test_oauth_guilds_members_read_roles_single_use_state_and_tier_mapping(tmp_p
 
 def test_periodic_lease_expiry_renewal_and_manual_key_exemption(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("EGG_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("SITE_MAINTENANCE_CLOSED", "0")
     store = zy_db.reset_store_for_test(tmp_path / "data" / "gateway" / "egg_relay.db")
-    store.set_settings({"admin_discord_id": "888001", "mihomo_proxy_enabled": "0"})
+    store.set_settings({"admin_discord_id": "888001"})
     models = ["pg-gemini-4-carbon", "pg-gemini-4-neon", "pg-gemini-helium"]
 
     def grant_row(grant_id):
         with closing(store._connect()) as conn:
             return dict(conn.execute("SELECT * FROM quota_grants WHERE id=?", (grant_id,)).fetchone())
 
-    with TestClient(gw.app) as client:
+    with closing(TestClient(gw.app)) as client:
         monkeypatch.setattr(gw, "_client", _MockDiscordAndUpstreamClient())
+        allow_tw_egress(store)
+        sample_capacity(store)
         for did, path in (("70001", "/v1/chat/completions"), ("70002", "/v1/models"), ("70003", "/api/portal/me")):
             user, key = store.issue_or_get_discord_key(discord_id=did, username="member")
             assert user["activated_until"] == user["activated_at"] + 7 * 86400
@@ -313,6 +319,7 @@ def test_periodic_lease_expiry_renewal_and_manual_key_exemption(tmp_path: Path, 
 
 def test_silent_refresh_token_reverification_revocation_and_fail_open(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("EGG_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("SITE_MAINTENANCE_CLOSED", "0")
     store = zy_db.reset_store_for_test(tmp_path / "data" / "gateway" / "egg_relay.db")
     store.set_settings(
         {
@@ -399,8 +406,9 @@ def test_silent_refresh_token_reverification_revocation_and_fail_open(tmp_path: 
 
 def test_v1_user_agent_audit_denylist_allowlist_and_admin_security_console(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("EGG_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("SITE_MAINTENANCE_CLOSED", "0")
     store = zy_db.reset_store_for_test(tmp_path / "gateway" / "egg_relay.db")
-    store.set_settings({"mihomo_proxy_enabled": "0"})
+    sample_capacity(store)
     did = "801001"
     _, key = store.issue_or_get_discord_key(discord_id=did, username="member")
     model = "pg-gemini-4-carbon"
@@ -421,6 +429,7 @@ def test_v1_user_agent_audit_denylist_allowlist_and_admin_security_console(tmp_p
     ):
         with monkeypatch.context() as clock:
             clock.setattr(time, "time", lambda: base + offset)
+            allow_tw_egress(store)
             body = {"model": model, "messages": [{"role": "user", "content": "hello"}], **extra}
             result = zy_db.inspect_coding_and_client_risk(ua, body)
             assert result.blocked and result.signal_type == signal

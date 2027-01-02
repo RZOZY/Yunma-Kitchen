@@ -10,7 +10,7 @@
 
         <div id="recCallsPane" class="zy-deck-host">
           <div class="zy-deck" data-surface="portal" data-page-id="records">
-            <!-- ① 筛选与检索 -->
+            <!-- ① 筛选检索与周期统计 -->
             <div class="card zy-panel" data-panel-id="rec-filters" data-panel-code="portal.records.01" data-default-pin="0">
               <div class="zy-panel-head"><h3 class="sec-title">筛选</h3></div>
               <div class="zy-panel-body">
@@ -24,22 +24,13 @@
                   <div class="rec-filter-row"><span class="rec-filter-lbl">时间</span><div class="rec-pills" id="recRangePills"></div></div>
                   <div class="rec-filter-row hidden" id="recModelRow"><span class="rec-filter-lbl">模型</span><div class="rec-pills" id="recModelPills"></div></div>
                   <div class="rec-active" id="recActiveChips"></div>
+                  <div class="rec-stats" id="recStats" role="group" aria-label="周期调用统计"></div>
                 </div>
               </div>
             </div>
 
-            <!-- ② 周期调用统计 -->
-            <div class="card zy-panel" data-panel-id="rec-overview" data-panel-code="portal.records.02" data-default-pin="0">
-              <div class="zy-panel-head"><h3 class="sec-title">统计</h3></div>
-              <div class="zy-panel-body">
-                <div class="zy-panel-flow">
-                  <div class="rec-stats" id="recStats"></div>
-                </div>
-              </div>
-            </div>
-
-            <!-- ③ 调用明细流水：默认固定横排 -->
-            <div class="card zy-panel" data-panel-id="rec-call-list" data-panel-code="portal.records.03" data-default-pin="1">
+            <!-- ② 调用明细流水：默认固定横排 -->
+            <div class="card zy-panel" data-panel-id="rec-call-list" data-panel-code="portal.records.02" data-default-pin="1">
               <div class="zy-panel-head"><h3 class="sec-title">明细</h3></div>
               <div class="zy-panel-body">
                 <div id="recList"><div class="rec-loading">正在加载调用记录...</div></div>

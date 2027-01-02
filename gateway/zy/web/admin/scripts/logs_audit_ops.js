@@ -6,9 +6,12 @@ function admClean(v) {
   const s = String(v == null ? '' : v).trim();
   return ADM_RAW_ID_RE.test(s) ? '' : s;
 }
-/* 兜底：把任意文本中夹带的 15~22 位纯数字串遮蔽，防止后端旧文案透出真实 ID */
+/* 兜底：先遮蔽邮箱前缀，再遮蔽任意文本中夹带的 15~22 位纯数字串，防止后端旧文案透出真实邮箱与 ID */
+const ADM_EMAIL_INLINE_RE = /([A-Za-z0-9._%+-]+)@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)/g;
 function admScrubText(s) {
-  return String(s == null ? '' : s).replace(ADM_RAW_ID_INLINE_RE, (m, pre) => `${pre}***`);
+  return String(s == null ? '' : s)
+    .replace(ADM_EMAIL_INLINE_RE, (m, local, domain) => `${local.slice(0, local.length <= 2 ? 1 : 2)}***@${domain}`)
+    .replace(ADM_RAW_ID_INLINE_RE, (m, pre) => `${pre}***`);
 }
 function admDisplayName(u) {
   if (!u) return '未命名成员';
@@ -188,6 +191,184 @@ document.addEventListener('click', e => {
   admReasonSyncPills();
 });
 
+/* ==================== 6.4. 用户审计 · 申诉工单（复合筛选 + 多选 + 批量审批） ==================== */
+const APPEAL = { status: 'pending', type: '', q: '', page: 1, pageSize: 100, items: new Map(), sel: new Set(), replySig: '', busy: false, seq: 0 };
+const APPEAL_ST_MAP = {
+  pending: ['b-warn', '待审核'], approved: ['b-ok', '已通过'], cleared: ['b-ok', '已清零'],
+  unbanned: ['b-ok', '已解封'], reduced: ['b-info', '已减免'], rejected: ['b-err', '已驳回'],
+};
+function appealTypeOf(a) { return a && a.appeal_type === 'ban' ? 'ban' : 'penalty'; }
+/* 工单编号：后端只受理纯数字，其余视为不可选 */
+function appealKey(a) {
+  const id = String((a && (a.id ?? a.appeal_id)) ?? '');
+  return /^\d+$/.test(id) ? id : '';
+}
+function appealIsOpen(a) { return !!a && a.status === 'pending' && !!appealKey(a); }
+function renderAppealsList(list) {
+  const box = document.getElementById('secAppealsBox');
+  if (!box) return;
+  APPEAL.items = new Map(list.filter(a => appealKey(a)).map(a => [appealKey(a), a]));
+  APPEAL.sel.forEach(k => { if (!appealIsOpen(APPEAL.items.get(k))) APPEAL.sel.delete(k); });
+  const text = v => escHtml(admScrubText(v));
+  box.innerHTML = list.map(a => {
+    const key = appealKey(a), open = appealIsOpen(a), on = open && APPEAL.sel.has(key);
+    const isBan = appealTypeOf(a) === 'ban';
+    const st = String(a.status || '');
+    const [cls, label] = Object.hasOwn(APPEAL_ST_MAP, st) ? APPEAL_ST_MAP[st] : ['b-dim', st || '--'];
+    const stacks = isBan ? null : logsOptNum(a.current_stacks ?? a.stacks_at_submit ?? a.penalty_stacks);
+    const subStacks = isBan ? null : logsOptNum(a.stacks_at_submit);
+    const evSnaps = (Array.isArray(a.events_snapshot) ? a.events_snapshot : []).slice(0, 4).map(ev => {
+      const code = ev && (ev.reason_code || ev.reason || 'event');
+      const det = ev && ev.snapshot ? (typeof ev.snapshot === 'string' ? ev.snapshot : JSON.stringify(ev.snapshot)) : '';
+      /* 先脱敏再截断，避免邮箱或 ID 被截成无法识别的残段 */
+      return `[${text(code)}] ${text(admScrubText(det).slice(0, 140))}`;
+    });
+    const snaps = [
+      isBan && a.ban_reason_snapshot ? `封禁原因：${text(a.ban_reason_snapshot)}` : '',
+      stacks != null ? `DEBUFF：${subStacks != null ? `提交时 ${subStacks} 层 · ` : ''}当前 ${stacks}/${SEC_PEN_CAP} 层${a.frozen_at_submit ? ' · 已冻结' : ''}` : '',
+      ...evSnaps,
+    ].filter(Boolean);
+    return `<div class="appeal-item${open ? '' : ' is-closed'}${on ? ' selected' : ''}" data-appeal-id="${escAttr(key)}">
+      <div class="appeal-head">
+        <div class="appeal-head-main">${open ? `<input type="checkbox" class="du-cb appeal-cb" aria-label="选择 ${escAttr(admDisplayName(a))} 的申诉"${on ? ' checked' : ''} />` : ''}${admMemberHtml(a, '', 'appeal-member')}</div>
+        <div class="row-flex"><span class="badge ${isBan ? 'b-err' : 'b-dim'}">${isBan ? '封禁申诉' : 'DEBUFF 申诉'}</span><span class="badge ${cls}">${text(label)}</span><span class="muted tnum appeal-time">${escHtml(fmtBjtTs(a.created_at))}</span></div>
+      </div>
+      <div class="appeal-line">申诉理由：${text(a.user_reason || '--')}</div>
+      ${snaps.length ? `<div class="appeal-snaps">${snaps.map(s => `<div class="muted appeal-snap">${s}</div>`).join('')}</div>` : ''}
+      ${a.admin_reply ? `<div class="muted appeal-line">审核备注：${text(a.admin_reply)}</div>` : ''}
+    </div>`;
+  }).join('') || '<div class="muted tc" style="padding:10px 0;">当前筛选下无申诉工单</div>';
+  syncAppealActionBar();
+}
+function appealSelected() { return [...APPEAL.sel].map(k => APPEAL.items.get(k)).filter(appealIsOpen); }
+/* 备注草稿只属于录入时的那组工单：选择清空或变化后立即作废，避免误发给其他成员 */
+function appealSelSig() { return [...APPEAL.sel].sort().join(','); }
+function appealSyncReplyDraft() {
+  const sig = appealSelSig();
+  if (sig && sig === APPEAL.replySig) return;
+  const reply = document.getElementById('appealReplyInput');
+  if (reply) reply.value = '';
+  APPEAL.replySig = '';
+}
+/* 所有选择变更都汇总到这里，备注草稿随之校验 */
+function syncAppealActionBar() {
+  appealSyncReplyDraft();
+  const list = appealSelected(), n = list.length;
+  document.querySelectorAll('#secAppealsBox .appeal-item').forEach(el => {
+    const on = APPEAL.sel.has(el.dataset.appealId);
+    el.classList.toggle('selected', on);
+    const cb = el.querySelector('.appeal-cb');
+    if (cb) cb.checked = on;
+  });
+  const all = document.getElementById('appealSelectAll');
+  if (all) {
+    const total = [...APPEAL.items.values()].filter(appealIsOpen).length;
+    all.disabled = !total;
+    all.checked = total > 0 && n === total;
+    all.indeterminate = n > 0 && n < total;
+  }
+  document.getElementById('auditAppealActionBar')?.classList.toggle('active', n > 0);
+  syncAuditActionBars();
+  ['appealSelText', 'appealClearBtn', 'appealReplyInput'].forEach(id => document.getElementById(id)?.classList.toggle('hidden', !n));
+  const txt = document.getElementById('appealSelText');
+  if (txt) txt.innerHTML = n === 1 ? `已选 <b>${escHtml(admDisplayName(list[0]))}</b>` : (n ? `已选 <b class="tnum">${n}</b> 单` : '');
+  /* 减免层数仅适用于单张 DEBUFF 申诉 */
+  document.querySelectorAll('#auditAppealActionBar [data-appeal-act]').forEach(b => {
+    b.disabled = APPEAL.busy || !n || (b.dataset.appealAct === 'reduce' && (n !== 1 || appealTypeOf(list[0]) === 'ban'));
+  });
+}
+function appealToggle(key, on = !APPEAL.sel.has(key)) {
+  if (on && appealIsOpen(APPEAL.items.get(key))) APPEAL.sel.add(key); else APPEAL.sel.delete(key);
+  syncAppealActionBar();
+}
+function appealClearSelection() {
+  APPEAL.sel.clear();
+  syncAppealActionBar();
+}
+(function bindAppealsBox() {
+  const box = document.getElementById('secAppealsBox');
+  if (box) {
+    box.addEventListener('change', e => {
+      const item = e.target.classList.contains('appeal-cb') ? e.target.closest('.appeal-item') : null;
+      if (item) appealToggle(item.dataset.appealId, e.target.checked);
+    });
+    box.addEventListener('click', e => {
+      if (e.target.closest('input, button, a, label')) return;
+      const item = e.target.closest('.appeal-item:not(.is-closed)');
+      if (item) appealToggle(item.dataset.appealId);
+    });
+  }
+  const reply = document.getElementById('appealReplyInput');
+  if (reply) reply.addEventListener('input', () => { APPEAL.replySig = reply.value ? appealSelSig() : ''; });
+  const all = document.getElementById('appealSelectAll');
+  if (all) all.addEventListener('change', () => {
+    APPEAL.sel.clear();
+    if (all.checked) APPEAL.items.forEach((a, k) => { if (appealIsOpen(a)) APPEAL.sel.add(k); });
+    syncAppealActionBar();
+  });
+})();
+async function loadAppealsList(page) {
+  if (page) APPEAL.page = page;
+  APPEAL.status = document.getElementById('appealFilterSel')?.value || 'pending';
+  APPEAL.type = document.getElementById('appealTypeSel')?.value || '';
+  const qs = new URLSearchParams({ status: APPEAL.status, page: String(APPEAL.page), page_size: String(APPEAL.pageSize) });
+  if (APPEAL.type) qs.set('appeal_type', APPEAL.type);
+  if (APPEAL.q) qs.set('q', APPEAL.q);
+  /* 徽标恒为全站待审总数：列表带其他筛选时另取一次计数 */
+  const allPending = APPEAL.status === 'pending' && !APPEAL.type && !APPEAL.q;
+  const seq = ++APPEAL.seq;
+  try {
+    const [r, p] = await Promise.all([
+      api(`/__zy/admin/appeals?${qs}`),
+      allPending ? null : api('/__zy/admin/appeals?status=pending&page=1&page_size=1').catch(() => null),
+    ]);
+    if (seq !== APPEAL.seq) return;
+    const list = (Array.isArray(r && r.items) ? r.items : (Array.isArray(r && r.appeals) ? r.appeals : [])).filter(Boolean);
+    const meta = admPageMeta(r && r.pagination, APPEAL.pageSize);
+    if (!r || !r.pagination) meta.total = list.length;
+    /* 末页工单处理完后回退到仍有数据的页 */
+    if (!list.length && APPEAL.page > meta.pages) return loadAppealsList(meta.pages);
+    APPEAL.page = meta.page;
+    renderAppealsList(list);
+    renderAdmPager('appealPager', 'appeals', meta, pg => loadAppealsList(pg));
+    const badge = document.getElementById('secPendingAppealsBadge');
+    const pending = allPending ? meta.total : (p && p.pagination ? admPageMeta(p.pagination).total : null);
+    if (badge && pending != null) badge.textContent = `${pending} 待审`;
+  } catch (e) { if (seq === APPEAL.seq) toast(e.message); }
+}
+function onAppealFilterChange() { appealClearSelection(); return loadAppealsList(1); }
+const onAppealSearchInput = admDebounce(v => {
+  APPEAL.q = String(v || '').trim();
+  onAppealFilterChange();
+}, 300);
+async function appealSubmit(url, body, n, okText) {
+  APPEAL.busy = true;
+  syncAppealActionBar();
+  try {
+    toast(admBatchSummary(await admPostJson(url, body), n, okText));
+    appealClearSelection();
+    await loadAppealsList();
+  } catch (e) { toast(e.message); }
+  finally { APPEAL.busy = false; syncAppealActionBar(); }
+}
+function appealReplyText() { return String(document.getElementById('appealReplyInput')?.value || '').trim(); }
+async function batchResolveAppeals(decision) {
+  const list = appealSelected(), n = list.length;
+  if (!n || APPEAL.busy || !['approve', 'reject'].includes(decision)) return;
+  const verb = decision === 'approve' ? '通过' : '驳回';
+  const bans = list.filter(a => appealTypeOf(a) === 'ban').length;
+  const warn = !bans ? '' : `\n其中 ${bans} 单为封禁申诉，${decision === 'approve' ? '通过后将解除封禁。' : '驳回后将删除该成员与 Key，并累计 1 次封禁前科。'}`;
+  if (!confirm(`确认${verb}选中的 ${n} 单申诉？${warn}`)) return;
+  await appealSubmit('/__zy/admin/appeals/batch', { appeal_ids: list.map(a => Number(appealKey(a))), decision, admin_note: appealReplyText() }, n, `已${verb} ${n} 单申诉`);
+}
+/* 单张工单裁决：目前仅用于 DEBUFF 申诉减免 1 层 */
+async function resolveAppeal(decision) {
+  const list = appealSelected();
+  if (APPEAL.busy || decision !== 'reduce') return;
+  if (list.length !== 1 || appealTypeOf(list[0]) === 'ban') { toast('请选择 1 张 DEBUFF 申诉'); return; }
+  await appealSubmit(`/__zy/admin/appeals/${appealKey(list[0])}/resolve`, { decision, reduce_by: 1, admin_reply: appealReplyText(), appeal_type: 'penalty' }, 1, `已为「${admDisplayName(list[0])}」减免 1 层 DEBUFF`);
+}
+
 /* ==================== 6.5. 用户审计 · 违规调控（复合筛选 + 多选 + 底部浮动批量坞） ==================== */
 const SEC_PEN = { filter: 'all', q: '', page: 1, pageSize: 100, items: new Map(), sel: new Set(), busy: false, seq: 0 };
 const SEC_PEN_FILTERS = [['all', '全部'], ['has_debuff', '有 DEBUFF'], ['frozen', '已冻结'], ['has_code_strike', '防码告警'], ['banned', '已封禁']];
@@ -203,12 +384,6 @@ function syncAuditActionBars() {
     const bar = document.getElementById(id);
     if (bar) bar.classList.toggle('hidden', view !== key);
   });
-}
-async function loadSecurityTab() {
-  syncAuditActionBars();
-  const penaltyView = document.getElementById('auditPenaltyView');
-  const showPenalty = penaltyView && !penaltyView.classList.contains('hidden');
-  await Promise.all([loadAppealsList(), showPenalty ? loadPenaltiesList() : Promise.resolve()]);
 }
 function renderPenFilterSeg() {
   const seg = document.getElementById('penFilterSeg');
@@ -492,10 +667,17 @@ async function removePreBlacklist(entryId) {
   });
 })();
 
-/* ==================== 6. 调用日志：今日 + 近 7 天折叠历史 + 底部筛选栏 ==================== */
-const LOGS_STATE = { model: '', status: 'all', member: '', todayDate: '', openDays: new Set(), dayCache: new Map(), dayLoading: new Set(), memberTimer: null, seq: 0, groups: [] };
+/* ==================== 6. 调用日志：日期分段（今日 + 近 7 天）+ 底部筛选栏 ==================== */
+const LOGS_STATE = { model: '', status: 'all', member: '', todayDate: '', activeDate: '', loaded: false, memberTimer: null, seq: 0, groups: [] };
 const LOGS_DAY_LIMIT = 200;
 const LOGS_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const LOGS_ACTIVE_MODELS = new Set(['gemini-4-carbon', 'gemini-4-neon', 'gemini-helium'].flatMap(m => [m, 'pg-' + m]));
+/* 退役模型：以后端标注为准；旧接口未标注时，模型与桶均不在现役三主力内才算归档 */
+function logsIsRetired(l) {
+  if (l.is_retired_model != null) return l.is_retired_model === true;
+  const names = [l.model, l.bucket_id].map(v => String(v ?? '').trim()).filter(Boolean);
+  return names.length > 0 && !names.some(v => LOGS_ACTIVE_MODELS.has(v));
+}
 function logsFilterQs(extra) {
   const qs = new URLSearchParams();
   if (LOGS_STATE.model) qs.set('model', LOGS_STATE.model);
@@ -508,20 +690,11 @@ function logsReadFilters() {
   const m = document.getElementById('logsFilterModel');
   const s = document.getElementById('logsFilterStatus');
   const q = document.getElementById('logsFilterMember');
-  const next = {
-    model: m ? String(m.value || '').trim() : '',
-    status: s ? (String(s.value || 'all').trim() || 'all') : 'all',
-    member: q ? String(q.value || '').trim() : '',
-  };
-  const changed = next.model !== LOGS_STATE.model || next.status !== LOGS_STATE.status || next.member !== LOGS_STATE.member;
-  Object.assign(LOGS_STATE, next);
-  if (changed) {
-    LOGS_STATE.openDays.clear();
-    LOGS_STATE.dayCache.clear();
-  }
-  return changed;
+  LOGS_STATE.model = m ? String(m.value || '').trim() : '';
+  LOGS_STATE.status = s ? (String(s.value || 'all').trim() || 'all') : 'all';
+  LOGS_STATE.member = q ? String(q.value || '').trim() : '';
 }
-function logsIsOk(code) { const c = Number(code); return c >= 200 && c < 400; }
+function logsIsOk(code) { const c = Number(code); return c >= 200 && c < 300; }
 function logsSafeAvatar(url) { return admSafeAvatar(url); }
 function logsMemberCell(l) {
   /* 兜底链禁止回退到 l.discord_id；所有候选再过一遍纯数字 ID 清洗 */
@@ -565,11 +738,12 @@ function renderLogsTableHtml(items, emptyMsg) {
   const rows = (Array.isArray(items) ? items : []).map(l => {
     const ok = logsIsOk(l.status_code);
     const dur = logsOptNum(l.duration_ms);
+    const retired = logsIsRetired(l);
     const err = !ok && l.error_message ? ` title="${escAttr(admScrubText(l.error_message))}"` : '';
     return `<tr>
       <td class="tc muted nowrap tnum">${escAttr(fmtBjtTs(l.ts))}</td>
       <td class="tc">${logsMemberCell(l)}</td>
-      <td class="tc nowrap"><span class="mono">${escAttr(admScrubText(l.model || l.bucket_id || '--'))}</span></td>
+      <td class="tc${retired ? '' : ' nowrap'}"><span class="mono">${escAttr(admScrubText(l.model || l.bucket_id || '--'))}</span>${retired ? ' <span class="badge b-dim">历史归档</span>' : ''}</td>
       <td class="tc nowrap"><span class="badge ${ok ? 'b-ok' : 'b-err'}"${err}>${escAttr(l.status_code)}</span></td>
       <td class="tc nowrap">${logsBilledHtml(l)}</td>
       <td class="tc nowrap tnum">${dur != null ? Math.round(dur) + ' ms' : '--'}</td>
@@ -590,110 +764,73 @@ function logsSyncFilterSummary() {
   if (LOGS_STATE.member) parts.push(`成员「${admScrubText(LOGS_STATE.member)}」`);
   el.textContent = parts.length ? `筛选：${parts.join(' · ')}` : '未筛选';
 }
-function logsHistoryGroups() {
-  const todayDate = LOGS_STATE.todayDate;
-  return (LOGS_STATE.groups || []).filter(g => g && LOGS_DATE_RE.test(String(g.pt_date || '')) && g.pt_date !== todayDate).slice(0, 7);
-}
-function logsDayBodyHtml(day) {
-  if (LOGS_STATE.dayLoading.has(day)) return '<div class="muted tc logs-acc-loading">加载中...</div>';
-  const items = LOGS_STATE.dayCache.get(day);
-  if (!items) return '<div class="muted tc logs-acc-loading">加载中...</div>';
-  const note = items.length >= LOGS_DAY_LIMIT ? `<div class="muted tc" style="font-size:0.74rem;margin-top:6px;">仅显示当日最新 ${LOGS_DAY_LIMIT} 条</div>` : '';
-  return `<div class="logs-acc-scroll"><table>${renderLogsTableHtml(items, '当日暂无匹配记录')}</table></div>${note}`;
-}
-function renderLogsHistory() {
-  const box = document.getElementById('logsHistoryAccordion');
+/* 当前选中的日期：未指定时始终跟随服务端『今日』 */
+function logsActiveDay() { return LOGS_STATE.activeDate || LOGS_STATE.todayDate; }
+function logsDayGroup(day) { return LOGS_STATE.groups.find(g => g && g.pt_date === day) || { pt_date: day, total: 0, ok: 0, err: 0 }; }
+function renderLogsDatePills() {
+  const box = document.getElementById('logsDatePills');
   if (!box) return;
-  const groups = logsHistoryGroups();
-  const meta = document.getElementById('logsHistoryMeta');
-  if (meta) meta.textContent = groups.length ? `近 7 天 · ${groups.length} 天有记录` : '近 7 天';
-  [...LOGS_STATE.openDays].forEach(d => { if (!groups.some(g => g.pt_date === d)) LOGS_STATE.openDays.delete(d); });
-  box.innerHTML = groups.length ? groups.map(g => {
-    const day = String(g.pt_date);
-    const open = LOGS_STATE.openDays.has(day);
-    return `<div class="logs-acc-item${open ? ' open' : ''}" data-day="${day}">
-      <div class="logs-acc-head" role="button" tabindex="0" aria-expanded="${open}" data-log-action="day-toggle" data-log-keydown="day-toggle" data-log-day="${day}">
-        <svg class="ico logs-acc-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
-        <b class="mono tnum">${day}</b>
-        <span class="muted tnum">共 ${Number(g.total) || 0} 条（成功 ${Number(g.ok) || 0} / 异常 ${Number(g.err) || 0}）</span>
-        <span class="lot-gap" style="flex:1;"></span>
-        <button type="button" class="btn btn-ghost btn-sm logs-acc-del" data-log-action="day-delete" data-log-day="${day}">删除</button>
-      </div>
-      <div class="logs-acc-body"${open ? '' : ' hidden'}>${open ? logsDayBodyHtml(day) : ''}</div>
-    </div>`;
-  }).join('') : '<div class="muted tc" style="padding:10px 0;">近 7 天暂无历史调用记录</div>';
+  const today = LOGS_STATE.todayDate, active = logsActiveDay();
+  const days = LOGS_STATE.groups.map(g => String((g && g.pt_date) || '')).filter(d => LOGS_DATE_RE.test(d) && d !== today).sort().reverse().slice(0, 7);
+  /* 选中日期在当前筛选下无记录时仍保留胶囊，避免选择悄然跳走 */
+  if (active !== today && !days.includes(active)) days.push(active);
+  const focused = box.contains(document.activeElement);
+  box.innerHTML = [today, ...days].map(d => {
+    const g = logsDayGroup(d), on = d === active;
+    return `<button type="button" class="bl-pill tnum${on ? ' active' : ''}" aria-pressed="${on}" data-log-action="day-pick" data-log-day="${escAttr(d)}" title="${escAttr(`${d} 成功 ${logsCount(g.ok)} / 异常 ${logsCount(g.err)}`)}">${d === today ? '今日' : escHtml(d.slice(5))} · ${logsCount(g.total)}</button>`;
+  }).join('');
+  if (focused) box.querySelector('.active')?.focus();
 }
-function renderLogsDayBody(day) {
-  const item = [...document.querySelectorAll('#logsHistoryAccordion .logs-acc-item')].find(el => el.dataset.day === day);
-  if (!item) return;
-  const open = LOGS_STATE.openDays.has(day);
-  item.classList.toggle('open', open);
-  const head = item.querySelector('.logs-acc-head');
-  if (head) head.setAttribute('aria-expanded', open ? 'true' : 'false');
-  const body = item.querySelector('.logs-acc-body');
-  if (!body) return;
-  body.hidden = !open;
-  body.innerHTML = open ? logsDayBodyHtml(day) : '';
+/* shown 为表格已显示条数，null 表示加载中 */
+function syncLogsDayHead(shown) {
+  const day = logsActiveDay(), isToday = day === LOGS_STATE.todayDate;
+  renderLogsDatePills();
+  const g = logsDayGroup(day), total = Math.max(logsCount(g.total), shown || 0);
+  const meta = document.getElementById('logsTodayMeta');
+  if (meta) meta.textContent = !day ? '--' : `${day} · ` + (shown == null ? '加载中' : `${total} 条${total > shown ? ` · 显示最新 ${shown}` : ''}`);
+  const clr = document.getElementById('logsClearTodayBtn');
+  if (clr) { clr.disabled = !day; clr.textContent = isToday ? '清空今日' : `清空 ${day.slice(5)}`; }
 }
-async function loadLogsDay(day) {
-  if (!LOGS_DATE_RE.test(String(day || '')) || LOGS_STATE.dayLoading.has(day)) return;
-  const seq = LOGS_STATE.seq;
-  LOGS_STATE.dayLoading.add(day);
-  renderLogsDayBody(day);
-  try {
-    const d = await api(`/__zy/admin/logs?${logsFilterQs({ pt_date: day, limit: LOGS_DAY_LIMIT })}`);
-    if (seq !== LOGS_STATE.seq) return;
-    LOGS_STATE.dayCache.set(day, Array.isArray(d && d.items) ? d.items : []);
-  } catch (e) {
-    if (seq === LOGS_STATE.seq) { LOGS_STATE.openDays.delete(day); toast(e.message); }
-  } finally {
-    LOGS_STATE.dayLoading.delete(day);
-    if (seq === LOGS_STATE.seq) renderLogsDayBody(day);
-  }
+function setLogsTable(items, emptyMsg) {
+  const tbl = document.getElementById('logsTable');
+  if (tbl) tbl.innerHTML = renderLogsTableHtml(items, emptyMsg);
 }
-function toggleLogHistoryDay(date) {
+function selectLogsDate(date) {
   const day = String(date || '');
-  if (!LOGS_DATE_RE.test(day)) return;
-  if (LOGS_STATE.openDays.has(day)) LOGS_STATE.openDays.delete(day);
-  else LOGS_STATE.openDays.add(day);
-  renderLogsDayBody(day);
-  if (LOGS_STATE.openDays.has(day) && !LOGS_STATE.dayCache.has(day)) loadLogsDay(day);
+  if (day && !LOGS_DATE_RE.test(day)) return;
+  LOGS_STATE.activeDate = day === LOGS_STATE.todayDate ? '' : day;
+  /* 立即撤下上一日期的流水，避免与新选中的日期错配 */
+  LOGS_STATE.loaded = false;
+  setLogsTable([], '加载中...');
+  syncLogsDayHead(null);
+  return loadLogsTab();
 }
 async function loadLogsTab() {
   logsReadFilters();
   logsSyncFilterSummary();
   const seq = ++LOGS_STATE.seq;
-  LOGS_STATE.dayLoading.clear();
   try {
-    /* 先取服务端 today_date + daily_groups，再严格按 pt_date=today 拉取今日日志，避免混入历史记录 */
+    /* 先取服务端 today_date + daily_groups，再严格按 pt_date 拉取选中日期，避免混入其他日期的记录 */
     const head = await api(`/__zy/admin/logs?${logsFilterQs({ limit: 1 })}`);
     if (seq !== LOGS_STATE.seq) return;
     const today = String((head && head.today_date) || '');
     LOGS_STATE.todayDate = LOGS_DATE_RE.test(today) ? today : '';
     LOGS_STATE.groups = Array.isArray(head && head.daily_groups) ? head.daily_groups : [];
+    const day = logsActiveDay();
     let items = [];
-    if (LOGS_STATE.todayDate) {
-      const d = await api(`/__zy/admin/logs?${logsFilterQs({ pt_date: LOGS_STATE.todayDate, limit: LOGS_DAY_LIMIT })}`);
+    if (day) {
+      const d = await api(`/__zy/admin/logs?${logsFilterQs({ pt_date: day, limit: LOGS_DAY_LIMIT })}`);
       if (seq !== LOGS_STATE.seq) return;
       items = Array.isArray(d && d.items) ? d.items : [];
     }
-    const tbl = document.getElementById('logsTable');
-    if (tbl) tbl.innerHTML = renderLogsTableHtml(items, '今日暂无调用记录');
-    const g = LOGS_STATE.groups.find(x => x && x.pt_date === LOGS_STATE.todayDate);
-    const meta = document.getElementById('logsTodayMeta');
-    if (meta) {
-      const total = g ? Number(g.total) || 0 : items.length;
-      meta.textContent = LOGS_STATE.todayDate
-        ? `${LOGS_STATE.todayDate} · ${total} 条${total > items.length ? ` · 显示最新 ${items.length}` : ''}`
-        : '--';
-    }
-    const clr = document.getElementById('logsClearTodayBtn');
-    if (clr) clr.disabled = !LOGS_STATE.todayDate;
-    /* 刷新时丢弃旧缓存，已展开的日期重新按当前筛选拉取 */
-    LOGS_STATE.dayCache.clear();
-    renderLogsHistory();
-    [...LOGS_STATE.openDays].forEach(day => loadLogsDay(day));
-  } catch (e) { if (seq === LOGS_STATE.seq) toast(e.message); }
+    setLogsTable(items, day === LOGS_STATE.todayDate ? '今日暂无调用记录' : '当日暂无匹配记录');
+    LOGS_STATE.loaded = true;
+    syncLogsDayHead(items.length);
+  } catch (e) {
+    if (seq !== LOGS_STATE.seq) return;
+    if (!LOGS_STATE.loaded) setLogsTable([], '加载失败，请刷新重试');
+    toast(e.message);
+  }
 }
 function onLogsFilterChange() {
   clearTimeout(LOGS_STATE.memberTimer);
@@ -711,9 +848,8 @@ async function deleteLogsByDate(ptDate) {
   try {
     const r = await api(`/__zy/admin/logs?pt_date=${encodeURIComponent(day)}`, { method: 'DELETE' });
     toast(`已删除 ${day} 日志 ${Number(r && r.deleted) || 0} 条`);
-    LOGS_STATE.openDays.delete(day);
-    LOGS_STATE.dayCache.clear();
-    await loadLogsTab();
+    /* 删除的日期已无记录，回到今日 */
+    await selectLogsDate('');
   } catch (e) { toast(e.message); }
 }
 async function clearAllLogs() {
@@ -723,24 +859,20 @@ async function clearAllLogs() {
       method: 'POST', headers: {'Content-Type':'application/json'}, body: '{}'
     });
     toast(`已清空全部日志（${Number(r && r.deleted) || 0} 条）`);
-    LOGS_STATE.openDays.clear();
-    LOGS_STATE.dayCache.clear();
-    await loadLogsTab();
+    await selectLogsDate('');
   } catch (e) { toast(e.message); }
 }
 
 /* ---------- 页面事件委托 ---------- */
-/* 调用日志与用户审计页的静态控件及日志折叠模板：只认显式白名单动作。
-   closest 取最内层动作，日志折叠头内的『删除』不会连带触发展开；表格行、分段与分页仍由各自监听负责 */
+/* 调用日志与用户审计页的静态控件及日期胶囊：只认显式白名单动作；表格行、工单卡片、分段与分页仍由各自监听负责 */
 document.addEventListener('click', e => {
   const btn = e.target && e.target.closest ? e.target.closest('[data-log-action]') : null;
   if (!btn || btn.disabled) return;
   const d = btn.dataset;
   switch (d.logAction) {
-    case 'today-clear': deleteLogsByDate(LOGS_STATE.todayDate); break;
+    case 'today-clear': deleteLogsByDate(logsActiveDay()); break;
     case 'all-clear': clearAllLogs(); break;
-    case 'day-toggle': toggleLogHistoryDay(d.logDay); break;
-    case 'day-delete': deleteLogsByDate(d.logDay); break;
+    case 'day-pick': selectLogsDate(d.logDay); break;
     case 'audit-view': setAuditView(d.logKey); break;
     case 'appeal-clear': appealClearSelection(); break;
     case 'appeal-batch': batchResolveAppeals(d.logKey); break;
@@ -768,14 +900,3 @@ document.addEventListener('change', e => {
     case 'appeal-filter': onAppealFilterChange(); break;
   }
 });
-document.addEventListener('keydown', e => {
-  const el = e.target && e.target.closest ? e.target.closest('[data-log-keydown]') : null;
-  /* 焦点在内部按钮上时交还给按钮自身，否则 preventDefault 会吞掉它的键盘点击 */
-  if (!el || e.target.closest('button, [data-log-action]') !== el) return;
-  switch (el.dataset.logKeydown) {
-    case 'day-toggle':
-      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleLogHistoryDay(el.dataset.logDay); }
-      break;
-  }
-});
-

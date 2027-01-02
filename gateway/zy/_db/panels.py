@@ -1,8 +1,10 @@
 """Read-only paged views and transactional ticket actions."""
 import time
+from collections import deque
 from contextlib import closing
 
 from .. import db
+from ..time_utils import bjt_date_key
 
 
 def panel(store, kind, page, page_size, q="", status="", bucket_id="", source="", appeal_type="", risk="all"):
@@ -14,13 +16,15 @@ def panel(store, kind, page, page_size, q="", status="", bucket_id="", source=""
         a.last_decay_at,a.ua_flag_count,a.last_risk_reason,a.updated_at"""
     conditions, args = ["1"], []
     if kind in ("grants", "applications"):
-        conditions.append("a.pt_date=?")
-        args.append(db.pt_date_key())
+        now = time.time()
+        conditions.append("((a.window_idx>0 AND a.pt_date=?) OR (a.window_idx<=0 AND a.pt_date=?))")
+        args.extend((bjt_date_key(now), db.pt_date_key(now)))
         if bucket_id:
             conditions.append("a.bucket_id=?")
             args.append(bucket_id)
         if source:
-            conditions.append("a.window_idx=0" if source == "manual" else "a.window_idx>0")
+            conditions.append({"manual": "a.window_idx=0", "compensation": "a.window_idx<0",
+                               "lottery": "a.window_idx>0"}[source])
     elif kind == "appeals" and appeal_type:
         conditions.append("a.appeal_type=?")
         args.append(appeal_type)
@@ -63,31 +67,71 @@ def panel(store, kind, page, page_size, q="", status="", bucket_id="", source=""
             item["events_snapshot"] = db._json_loads(item.pop("events_snapshot_json"), [])
         if "window_idx" in item:
             item["is_manual"] = item["window_idx"] == 0
-            item["source"] = "manual" if item["is_manual"] else "lottery"
+            item["source"] = "compensation" if item["window_idx"] < 0 else "manual" if item["is_manual"] else "lottery"
             item["penalty_stacks"] = item["current_stacks"]
     return dict(ok=True, kind=kind, items=items, summary=dict(summary, total=total),
                 pagination=dict(page=page, page_size=size, total=total))
 
 
-def direct(store, did, body, source=None):
+def direct(store, did, body, source=None, *, batch=None, now=None):
     quota = int(body.get("quota", 10))
     if quota < 1:
         raise ValueError("额度必须大于零")
     return store.grant_direct_ticket(did, body.get("bucket_id") or "", quota,
         expire_mode=body.get("expire_mode", "cycle"), duration_minutes=body.get("duration_minutes"),
-        expires_at=body.get("expires_at") or 0, compensate_from=source)
+        expires_at=body.get("expires_at") or 0, compensate_from=source, _batch=batch, now=now)
+
+
+_BATCH_RESULTS = object()
+
+
+def _compensate_direct(store, body, item_id):
+    # The HTTP batch handler calls lottery_action once per valid ID with the
+    # same request dict. Execute once, then deliver each result in request order.
+    # An object key cannot be supplied by a JSON client.
+    if _BATCH_RESULTS not in body:
+        kind = body.get("kind", "grants")
+        table = {"applications": "lottery_applications", "grants": "quota_grants"}[kind]
+        results = deque()
+        with store._direct_batch() as batch:
+            conn, _ = batch
+            ts = time.time()
+            for raw in body.get("ids") or [item_id]:
+                if isinstance(raw, bool) or not str(raw).isdecimal():
+                    continue
+                try:
+                    source_id = int(raw)
+                except ValueError:
+                    continue
+                conn.execute("SAVEPOINT compensation")
+                try:
+                    row = conn.execute(f"SELECT discord_id,bucket_id FROM {table} WHERE id=?", (source_id,)).fetchone()
+                    if not row:
+                        raise ValueError("未找到记录")
+                    result = direct(store, row[0], {"bucket_id": row[1], **body}, (kind, source_id),
+                                    batch=batch, now=ts)
+                except (TypeError, ValueError, KeyError, OverflowError) as exc:
+                    conn.execute("ROLLBACK TO compensation")
+                    result = ValueError(str(exc))
+                conn.execute("RELEASE compensation")
+                results.append((source_id, result))
+        body[_BATCH_RESULTS] = results
+    results = body[_BATCH_RESULTS]
+    if not results or results[0][0] != item_id:
+        raise ValueError("记录编号无效")
+    _, result = results.popleft()
+    if not results:
+        del body[_BATCH_RESULTS]
+    if isinstance(result, ValueError):
+        raise result
+    return result
 
 
 def lottery_action(store, body, item_id):
     action, ts = body["action"], time.time()
+    if action == "compensate_direct":
+        return _compensate_direct(store, body, item_id)
     with store._lock, closing(store._connect()) as conn, conn:
-        if action == "compensate_direct":
-            kind = body.get("kind", "grants")
-            table = {"applications": "lottery_applications", "grants": "quota_grants"}[kind]
-            row = conn.execute(f"SELECT discord_id,bucket_id FROM {table} WHERE id=?", (item_id,)).fetchone()
-            if not row:
-                raise ValueError("未找到记录")
-            return direct(store, row[0], {"bucket_id": row[1], **body}, (kind, item_id))
         conn.execute("BEGIN IMMEDIATE")
         if action == "cancel_applications":
             return conn.execute("""UPDATE lottery_applications SET status='cancelled',updated_at=?

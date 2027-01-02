@@ -7,6 +7,7 @@ from .. import db
 from ..token_estimator import CARBON
 
 
+RETIRED_BUCKET_IDS = ("Argon", "Pro", "Flash", "Veo", "Image", "Gemma", "pg-general")
 DEFAULT_SITE_TITLE = "雲猫小锅饭"
 DEFAULT_GATE_LOGIN_BTN_TEXT = "用 Discord 验证类脑身份进入"
 DEFAULT_GATE_FOOT_HINT = "通过 OAuth2 安全授权进入"
@@ -19,6 +20,22 @@ DEFAULT_MAINTENANCE_MESSAGE = (
     f"{DEFAULT_SITE_TITLE}当前处于技术性闭站维护与号池调优中，期间暂停摇号与社区调用"
     "（已中签未用额度自动豁免违规审计），整备完成后重新开锅！"
 )
+
+
+class _GatewayConnection(sqlite3.Connection):
+    """Let the pre-V3.2 settlement writer omit the new lease_id column."""
+
+    def execute(self, sql, parameters=(), /):
+        # Only adapt the legacy positional INSERT ... SELECT. Explicit column
+        # lists (including the V3.2 lease-aware writer) pass through unchanged.
+        if sql.startswith("INSERT INTO upstream_attempt_events") and " ".join(sql.split()) == (
+            "INSERT INTO upstream_attempt_events SELECT ?,COALESCE(MAX(node_seq),0)+1,?,?,?,? "
+            "FROM upstream_attempt_events WHERE origin_node=?"
+        ):
+            sql = """INSERT INTO upstream_attempt_events
+                (origin_node,node_seq,pt_date,bucket_id,slots_bound,updated_at)
+                SELECT ?,COALESCE(MAX(node_seq),0)+1,?,?,?,? FROM upstream_attempt_events WHERE origin_node=?"""
+        return super().execute(sql, parameters)
 
 
 class SchemaMixin:
@@ -101,12 +118,37 @@ class SchemaMixin:
 
     def _connect(self) -> sqlite3.Connection:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = db.sqlite3.connect(str(self.db_path), timeout=10.0, check_same_thread=False)
+        conn = db.sqlite3.connect(str(self.db_path), timeout=10.0, check_same_thread=False,
+                                  factory=_GatewayConnection)
         conn.row_factory = db.sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA busy_timeout=5000")
         return conn
+
+    @staticmethod
+    def _migrate_merged_panels_locked(conn, node, now):
+        # Consuming each source row in this transaction makes inheritance one-shot.
+        for surface, page, old, survivor in (
+            ("admin", "mihomo", "flc-speed-wave", "flc-kernel"),
+            ("admin", "monitor", "mon-dual-nodes", "mon-kpis"),
+            ("admin", "logs", "log-history", "log-today"),
+            ("portal", "records", "rec-overview", "rec-filters"),
+        ):
+            conn.execute("""INSERT INTO ui_layout_prefs
+                (subject_key,surface,page_id,panel_id,subject_gen,reset_epoch,pin_mode,revision,origin_node,updated_at)
+                SELECT p.subject_key,p.surface,p.page_id,?,p.subject_gen,p.reset_epoch,1,p.revision+1,?,?
+                FROM ui_layout_prefs p LEFT JOIN ui_layout_subjects s USING(subject_key,surface)
+                WHERE p.surface=? AND p.page_id=? AND p.panel_id=? AND p.pin_mode=1
+                  AND (s.subject_key IS NULL OR (s.purged=0 AND s.subject_gen=p.subject_gen
+                       AND s.reset_epoch=p.reset_epoch))
+                ON CONFLICT(subject_key,surface,page_id,panel_id) DO UPDATE SET
+                    pin_mode=1, revision=revision+1, origin_node=excluded.origin_node, updated_at=excluded.updated_at,
+                    subject_gen=excluded.subject_gen, reset_epoch=excluded.reset_epoch
+                WHERE (subject_gen,reset_epoch)<=(excluded.subject_gen,excluded.reset_epoch)""",
+                         (survivor, node, now, surface, page, old))
+            conn.execute("DELETE FROM ui_layout_prefs WHERE surface=? AND page_id=? AND panel_id=?",
+                         (surface, page, old))
 
     def _init_db(self) -> None:
         with self._lock:
@@ -207,6 +249,7 @@ class SchemaMixin:
                     CREATE TABLE IF NOT EXISTS upstream_attempt_events (
                         origin_node TEXT, node_seq INTEGER, pt_date TEXT, bucket_id TEXT,
                         slots_bound INTEGER NOT NULL, updated_at REAL NOT NULL,
+                        lease_id TEXT NOT NULL DEFAULT '',
                         PRIMARY KEY(origin_node,node_seq));
                     CREATE INDEX IF NOT EXISTS idx_attempt_pool ON upstream_attempt_events(pt_date,bucket_id);
                     CREATE TABLE IF NOT EXISTS quota_grant_leases (
@@ -452,12 +495,9 @@ class SchemaMixin:
 
                 # Keep ALTER TABLE and the one-time backfill in the same transaction.
                 conn.execute("BEGIN IMMEDIATE")
-                if not self.peer.enabled:
-                    conn.execute("DELETE FROM gateway_local WHERE key='fenced'")
-                    conn.execute("""INSERT INTO system_settings(key,value,updated_at)
-                        VALUES('cluster_primary_node',?,?) ON CONFLICT(key) DO UPDATE SET
-                        value=excluded.value,updated_at=excluded.updated_at WHERE value<>excluded.value""",
-                        (self.peer.config.node_id, now))
+                conn.execute("DELETE FROM gateway_local WHERE key='fenced'")
+                self._ensure_columns(conn, "upstream_attempt_events", [("lease_id", "TEXT NOT NULL DEFAULT ''")])
+                self._migrate_merged_panels_locked(conn, self.peer.config.node_id, now)
                 self._migrate_pre_blacklist_locked(conn)
                 self._ensure_columns(conn, "admin_passkeys", [
                     ("rp_id", "TEXT NOT NULL DEFAULT ''"),
@@ -601,8 +641,7 @@ class SchemaMixin:
                     AND discord_id IN (SELECT discord_id FROM discord_users WHERE is_banned=1)""", (now,))
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_users_lease ON discord_users(is_banned, activated_until)")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_users_ban ON discord_users(is_banned, ban_expires_at)")
-                retired_bucket_ids = ("Argon", "Pro", "Flash", "Veo", "Image", "Gemma", "pg-general")
-                for retired_id in retired_bucket_ids:
+                for retired_id in RETIRED_BUCKET_IDS:
                     conn.execute("DELETE FROM model_buckets WHERE id = ?", (retired_id,))
 
                 # Seamlessly migrate legacy 7-series buckets & live user records to GGGateway 1:1 pg-* model entries
@@ -654,17 +693,21 @@ class SchemaMixin:
 
                 if legacy_grants:
                     conn.execute("UPDATE quota_grants SET calls_valid=used_valid")
-                # Collapse pre-V2.4 reissues once. Keep the newest balance and all billed calls.
+                # Pre-V2.4 reissues could share a natural key. Keep each older
+                # balance in the ledger without counting it against the live reissue.
                 if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='uq_grant_natural'").fetchone():
-                    for key in conn.execute("""SELECT pt_date,window_idx,discord_id,bucket_id
-                            FROM quota_grants GROUP BY 1,2,3,4 HAVING COUNT(*)>1""").fetchall():
-                        rows = conn.execute("""SELECT * FROM quota_grants WHERE pt_date=? AND window_idx=?
-                            AND discord_id=? AND bucket_id=? ORDER BY created_at DESC,id DESC""", tuple(key)).fetchall()
-                        prior = sum(r["used_valid"] for r in rows[1:])
-                        conn.execute("""UPDATE quota_grants SET granted_quota=granted_quota+?,
-                            gen_used_offset=gen_used_offset+?,used_valid=used_valid+?,calls_valid=calls_valid+?
-                            WHERE id=?""", (prior, prior, prior, sum(r["calls_valid"] for r in rows[1:]), rows[0]["id"]))
-                        conn.executemany("DELETE FROM quota_grants WHERE id=?", [(r["id"],) for r in rows[1:]])
+                    duplicates = conn.execute("""SELECT id FROM (
+                        SELECT id, ROW_NUMBER() OVER (PARTITION BY pt_date,window_idx,discord_id,bucket_id
+                            ORDER BY created_at DESC,id DESC) AS issue FROM quota_grants
+                        ) WHERE issue>1""").fetchall()
+                    if duplicates:
+                        self._ensure_columns(conn, "quota_grants", [("legacy_window_idx", "INTEGER")])
+                        # Reserve high positive IDs outside scheduled and compensation windows.
+                        last = max(2**52, conn.execute("SELECT MAX(window_idx) FROM quota_grants").fetchone()[0])
+                        conn.executemany("""UPDATE quota_grants SET legacy_window_idx=window_idx,
+                            window_idx=?,status=CASE WHEN status IN ('pending','active') THEN 'expired' ELSE status END,
+                            audit_status=CASE WHEN audit_status='pending' THEN 'exempt_reissue' ELSE audit_status END
+                            WHERE id=?""", [(last+i, row[0]) for i, row in enumerate(duplicates, 1)])
                     conn.execute("""CREATE UNIQUE INDEX uq_grant_natural
                         ON quota_grants(pt_date,window_idx,discord_id,bucket_id)""")
 
@@ -674,7 +717,7 @@ class SchemaMixin:
                        UNION SELECT bucket_id FROM lottery_applications WHERE status='pending'"""
                 ).fetchall()
                 for (bid,) in historical_ids:
-                    if not db.is_retired_ai_studio_model(bid) and bid not in retired_bucket_ids:
+                    if not db.is_retired_ai_studio_model(bid) and bid not in RETIRED_BUCKET_IDS:
                         continue
                     conn.execute(
                         """UPDATE quota_grants SET audit_status='exempt_retired', updated_at=?, status='expired'
@@ -685,6 +728,10 @@ class SchemaMixin:
                                     WHERE bucket_id=? AND status='pending'""", (now, bid))
                     conn.execute("DELETE FROM model_buckets WHERE id=?", (bid,))
 
+                # Keep custom catalog metadata for history, but only offer the approved pools.
+                active_ids = [b["id"] for b in db.DEFAULT_MODEL_BUCKETS]
+                conn.execute("""UPDATE model_buckets SET enabled=0,updated_at=? WHERE enabled!=0
+                    AND id NOT IN (SELECT value FROM json_each(?))""", (now, db._json_dumps(active_ids)))
                 for b in db.DEFAULT_MODEL_BUCKETS:
                     conn.execute(
                         """
@@ -773,7 +820,7 @@ class SchemaMixin:
                     "gate_foot_hint": DEFAULT_GATE_FOOT_HINT,
                     "gate_rules_json": db._json_dumps(DEFAULT_GATE_RULES),
                     "site_announcement": "",
-                    "site_maintenance_closed": db.os.getenv("SITE_MAINTENANCE_CLOSED", "0"),
+                    "site_maintenance_closed": "0" if db.os.getenv("SITE_MAINTENANCE_CLOSED", "0") == "0" else "1",
                     "site_maintenance_message": DEFAULT_MAINTENANCE_MESSAGE,
                     "discord_client_id": db.os.getenv("DISCORD_CLIENT_ID", ""),
                     "discord_client_secret": db.os.getenv("DISCORD_CLIENT_SECRET", ""),
@@ -791,7 +838,6 @@ class SchemaMixin:
                     "lottery_mode_enabled": db.os.getenv("LOTTERY_MODE_ENABLED", "1"),
                     "lottery_window_times_bjt": db.os.getenv("LOTTERY_WINDOW_TIMES_BJT", db.DEFAULT_WINDOW_TIMES_BJT),
                     "lottery_window_minutes": db.os.getenv("LOTTERY_WINDOW_MINUTES", str(db.DEFAULT_WINDOW_MINUTES)),
-                    "lottery_pool_safety_ratio": db.os.getenv("LOTTERY_POOL_SAFETY_RATIO", str(db.DEFAULT_POOL_SAFETY_RATIO)),
                     "lottery_weight_alpha": db.os.getenv("LOTTERY_WEIGHT_ALPHA", str(db.DEFAULT_WEIGHT_ALPHA)),
                     "lottery_pity_multiplier": db.os.getenv("LOTTERY_PITY_MULTIPLIER", str(db.DEFAULT_PITY_MULTIPLIER)),
                     "lottery_penalty_factor": db.os.getenv("LOTTERY_PENALTY_FACTOR", str(db.DEFAULT_PENALTY_FACTOR)),
@@ -818,29 +864,23 @@ class SchemaMixin:
                 }
                 # Discard legacy manual overrides before exposing the fixed quota table.
                 conn.execute("""DELETE FROM system_settings WHERE key IN
-                    ('carbon_tier1_max','neon_pro_tier1_max','pool_capacity_json')""")
+                    ('carbon_tier1_max','neon_pro_tier1_max','pool_capacity_json',
+                     'lottery_pool_safety_ratio','cluster_primary_node','migration_pool_safety_ratio_100_v1')""")
                 conn.executemany("""UPDATE system_settings SET value=?,updated_at=?
                     WHERE key=? AND value<>?""", [(str(v), now, k, str(v)) for k, v in db.THRESHOLDS.items()])
                 for k, v in default_settings.items():
                     conn.execute(
                         "INSERT OR IGNORE INTO system_settings (key, value, updated_at) VALUES (?, ?, ?)",
-                        (k, str(v), 0 if self.peer.enabled or k.startswith("admin_") else now),
+                        (k, str(v), 0 if k.startswith("admin_") else now),
                     )
-                self._migrate_role_gate_locked(conn, 0 if self.peer.enabled else now)
+                self._migrate_role_gate_locked(conn, now)
                 if "unit_tokens" not in lease_columns:
                     conn.execute("""UPDATE quota_grant_leases SET unit_tokens=CAST((
                         SELECT value FROM system_settings WHERE key=CASE WHEN bucket_id=?
                         THEN 'carbon_ticket_tokens' ELSE 'neon_pro_ticket_tokens' END) AS INTEGER)""", (CARBON,))
-                migrated = conn.execute("""
-                    INSERT OR IGNORE INTO system_settings (key, value, updated_at)
-                    VALUES ('migration_pool_safety_ratio_100_v1', '1', 0)
-                """).rowcount
-                env_ratio = db.os.getenv("LOTTERY_POOL_SAFETY_RATIO", "").strip()
-                if migrated and (not env_ratio or db.re.fullmatch(r"1(?:[.]0*)?", env_ratio)):
-                    conn.execute("""
-                        UPDATE system_settings SET value='1.0', updated_at=?
-                        WHERE key='lottery_pool_safety_ratio' AND TRIM(value) IN ('0.85','0.850')
-                    """, (now,))
+                conn.execute("""UPDATE system_settings SET value='TW|台湾',updated_at=?
+                    WHERE key='mihomo_region_allow_keywords'
+                    AND (instr(upper(value),'JP')>0 OR instr(value,'日本')>0)""", (now,))
                 # Migrate only the verbatim shipped defaults. Preserve customized copy.
                 conn.execute("UPDATE quota_tiers SET description=? WHERE id='default' AND description=?",
                              (tier_description, "社区服务器成员默认每日配额（太平洋时间 00:00 自动刷新）"))
@@ -908,7 +948,6 @@ class SchemaMixin:
                         uid = db.hashlib.sha256(db._json_dumps(identity).encode()).hexdigest()
                         conn.execute(f"UPDATE {table} SET uid=? WHERE id=?", (uid, row["id"]))
                     conn.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS idx_{table}_uid ON {table}(uid)")
-                self.peer.seed(conn)
                 conn.commit()
             finally:
                 conn.close()

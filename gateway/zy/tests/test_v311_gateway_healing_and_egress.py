@@ -16,6 +16,7 @@ from gateway.zy import db, mihomo_mgr as mgr, routes
 from gateway.zy._db import capacity
 from gateway.zy._mihomo.config_builder import LAN_RULES, _google_rules
 from gateway.zy._routes.admin_mihomo import register_routes
+from gateway.zy.tests.matrix_samples import allow_tw_egress
 
 HEADER = "X-AiStudio-Pool-State-Version"
 STATUS = "/__zy/admin/mihomo/status"
@@ -95,7 +96,8 @@ def test_real_passthrough_json_and_sse_share_store(tmp_path, monkeypatch):
     monkeypatch.setenv("EGG_DATA_DIR", str(tmp_path))
     monkeypatch.delenv("GATEWAY_PEER_URL", raising=False)
     store = db.ZyStore(tmp_path / "gateway.db", data_dir=tmp_path)
-    store.set_settings({"mihomo_proxy_enabled": "0", "admin_discord_id": "454512"})
+    store.set_settings({"admin_discord_id": "454512"})
+    allow_tw_egress(store)
     _, key = store.issue_or_get_discord_key(discord_id="454512", username="admin")
     monkeypatch.setattr(db, "_GLOBAL_STORE", store)
     monkeypatch.setattr(store, "refresh_after_429", Mock())
@@ -137,19 +139,19 @@ def test_real_passthrough_json_and_sse_share_store(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def matrix(monkeypatch):
-    store = capacity.CapacityMixin()
+def matrix(tmp_path, monkeypatch):
+    store = db.ZyStore(tmp_path / "matrix.db", data_dir=tmp_path)
     store._last_429_refresh = float("-inf")
     store._matrix_task = None
     clock = SimpleNamespace(now=100.0)
-    monkeypatch.setattr(capacity, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(capacity, "time", SimpleNamespace(monotonic=lambda: clock.now, time=lambda: clock.now))
 
     async def sleep(delay):
         clock.now += delay
         await asyncio.sleep(0)
 
     sleeper = AsyncMock(side_effect=sleep)
-    monkeypatch.setattr(capacity, "asyncio", SimpleNamespace(create_task=asyncio.create_task, sleep=sleeper))
+    monkeypatch.setattr(capacity, "asyncio", SimpleNamespace(create_task=asyncio.create_task, shield=asyncio.shield, sleep=sleeper))
     return store, clock, sleeper
 
 
@@ -176,7 +178,7 @@ def test_burst_after_completed_refresh_waits_only_remaining_window(matrix):
 
     asyncio.run(scenario())
     sleeper.assert_awaited_once_with(3)
-    assert samples == [(100, ("e", 1), True), (105, ("e", 20), True)]
+    assert samples == [(100, ("e", 1), False), (105, ("e", 20), False)]
 
 
 def test_synchronous_429_burst_schedules_only_one_followup(matrix):
@@ -218,7 +220,7 @@ def test_failed_trailing_refresh_retries_then_accepts_same_version(matrix):
         observe(store, "a:1")
         worker = store._matrix_task
         await worker
-        assert samples == [(100, ("a", 1), True)] + [(t, ("a", 2), True) for t in (105, 110, 120, 135)]
+        assert samples == [(100, ("a", 1), False)] + [(t, ("a", 2), False) for t in (105, 110, 120, 135)]
         assert synced == [None] + [("a", 1)] * 4
         assert [call.args[0] for call in sleeper.await_args_list] == [5, 5, 10, 15]
         assert store._synced_pool_version == ("a", 1)
@@ -274,8 +276,8 @@ def test_inflight_burst_is_serialized_and_trailing_refresh_can_latch_again(matri
 def dashboard(tmp_path, monkeypatch):
     monkeypatch.setenv("EGG_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("MIHOMO_SECRET", "test")
-    monkeypatch.setattr(mgr, "_READER_STARTED_AT", 800.0)
-    monkeypatch.setattr(mgr, "time", SimpleNamespace(time=lambda: 1000.0))
+    clock = SimpleNamespace(now=1000.0)
+    monkeypatch.setattr(mgr, "time", SimpleNamespace(time=lambda: clock.now, monotonic=lambda: clock.now))
     monkeypatch.setattr(mgr, "_LAST_TRAFFIC_SAMPLE", mgr._LAST_TRAFFIC_SAMPLE.copy())
     monkeypatch.setattr(mgr, "_SPEED_HISTORY", mgr._SPEED_HISTORY.copy())
     store = SimpleNamespace(peer=SimpleNamespace(root=tmp_path), get_setting=lambda key, default: default)
@@ -287,15 +289,14 @@ def dashboard(tmp_path, monkeypatch):
         kind, payload, target = rule.split(",")[:3]
         rules.append({"type": kind, "payload": payload, "proxy": target})
     proxies = {
-        "main": {"type": "Selector", "all": ["TW-1", "US"], "now": "TW-1"},
-        "Google": {"type": "Selector", "all": ["main"], "now": "main"},
-        "Gemini auto": {"type": "URLTest", "all": ["TW-1", "台湾-2"], "now": "台湾-2"},
-        "Google mixed": {"type": "Fallback", "all": ["TW-1", "US"], "now": "TW-1"},
-        "mixed": {"type": "Selector", "all": ["Google mixed"], "now": "Google mixed"},
+        "main": {"type": "Selector", "all": ["TW Fixed 1", "US"], "now": "TW Fixed 1"},
+        "Google": {"type": "Selector", "all": ["TW Fixed 1"], "now": "TW Fixed 1"},
+        "Gemini": {"type": "Selector", "all": ["TW Fixed 1", "TW 2"], "now": "TW Fixed 1"},
+        "mixed": {"type": "Fallback", "all": ["TW Fixed 1", "US"], "now": "TW Fixed 1"},
         "foreign": {"type": "Selector", "all": ["US"], "now": "US"},
-        "invalid": {"type": "Selector", "all": ["US"], "now": "TW-1"},
+        "invalid": {"type": "Selector", "all": ["US"], "now": "TW Fixed 1"},
         "cycle": {"type": "Selector", "all": ["cycle"], "now": "cycle"},
-        "TW-1": {"type": "Shadowsocks"}, "台湾-2": {"type": "Shadowsocks"}, "US": {"type": "Shadowsocks"},
+        "TW Fixed 1": {"type": "Shadowsocks"}, "TW 2": {"type": "Shadowsocks"}, "US": {"type": "Shadowsocks"},
     }
     replies = {"/proxies": {"proxies": proxies}, "/configs": {"mode": "rule"},
                "/connections": {}, "/version": {}, "/rules": {"rules": rules}}
@@ -313,42 +314,44 @@ def dashboard(tmp_path, monkeypatch):
     app = FastAPI()
     register_routes(app, deps)
     with TestClient(app) as client:
-        yield SimpleNamespace(client=client, gate=gate, store=store, deps=deps, replies=replies, requests=requests)
+        yield SimpleNamespace(clock=clock, client=client, gate=gate, store=store, deps=deps, replies=replies, requests=requests)
     asyncio.run(upstream.aclose())
 
 
-@pytest.mark.parametrize("updated,started,blocked,config,ok", [
-    (1000, 800, False, False, True),
-    (880, 800, False, False, True),
-    (879.99, 800, False, False, False),
-    (950, 950, False, False, True),
-    (949.99, 950, False, False, False),
-    (1000.01, 800, False, False, False),
-    (0, 0, False, False, False),
-    (995, 800, True, False, False),
-    (995, 800, False, True, False),
+@pytest.mark.parametrize("elapsed,decision,ok", [
+    (0, "allow", True), (120, "allow", True), (120.01, "allow", False),
+    (30, "grace", True), (120, "grace", True), (120.01, "grace", False),
+    (-0.01, "allow", False), (5, "block", False), (5, "config", False), (5, "old_epoch", False),
 ])
-def test_status_gate_boundaries_are_read_only(dashboard, monkeypatch, updated, started, blocked, config, ok):
-    monkeypatch.setattr(mgr, "_READER_STARTED_AT", started)
-    reason = "policy blocked" if blocked or config else ""
-    original = json.dumps(dict(updated_at=updated, blocked=blocked, config_blocked=config, reason=reason)).encode()
-    dashboard.gate.write_bytes(original)
+def test_status_gate_boundaries_are_read_only(dashboard, elapsed, decision, ok):
+    allow_tw_egress(dashboard.store)
+    state = mgr.sticky_state(dashboard.store)
+    if decision == "grace":
+        dashboard.clock.now += 10
+        assert state.transient_failure("timeout")
+    elif decision == "block":
+        state.set_egress_block("policy blocked")
+    elif decision == "config":
+        state.set_config_block("config blocked")
+    elif decision == "old_epoch":
+        stale = json.loads(dashboard.gate.read_bytes())
+        dashboard.gate.write_text(json.dumps({**stale, "publisher_epoch": "old"}), encoding="utf-8")
+    dashboard.clock.now = 1000.0 + elapsed
+    original = dashboard.gate.read_bytes()
+    published = json.loads(original)
     response = dashboard.client.get(STATUS)
     assert response.status_code == 200
     gate = response.json()["egress_gate"]
-    reported_reason = gate.pop("reason")
-    assert isinstance(reported_reason, str)
-    if reason or ok:
-        assert reported_reason == reason
-    else:
-        assert reported_reason
+    blocked = decision in ("block", "config")
     assert gate == {
-        "blocked": blocked, "effective_ok": ok, "verified_at": float(updated),
-        "primary_group": "main", "locked_groups": ["main", "Google", "Gemini auto"], "top_google_rule_ok": True,
+        **published, "effective_ok": ok, "verified_at": 0.0 if blocked else 1000.0,
+        "grace_remaining_sec": 0 if blocked else max(0, int(120 - elapsed)),
+        "primary_group": "main", "locked_groups": ["main", "Google", "Gemini"], "top_google_rule_ok": True,
     }
-    assert type(gate["verified_at"]) is float
+    assert gate["decision"] == ("block" if blocked else "grace" if decision == "grace" else "allow")
+    assert gate["valid_until"] == (0 if blocked else 1120.0)
+    assert gate["config_blocked"] == (decision == "config")
     assert dashboard.gate.read_bytes() == original
-    assert not hasattr(dashboard.store, "_mihomo_sticky_state")
     assert all(method == "GET" for method, _ in dashboard.requests)
 
 
@@ -374,22 +377,22 @@ def test_status_requires_complete_live_rule_prefix(dashboard, issue):
     assert status["reachable"] and not status["error"]
     gate = status["egress_gate"]
     assert not gate["top_google_rule_ok"]
-    assert gate["locked_groups"] == ["main", "Google", "Gemini auto"]
+    assert gate["locked_groups"] == ["main", "Google", "Gemini"]
     assert gate["blocked"] and not gate["effective_ok"]
-    assert not dashboard.gate.exists()
+    assert json.loads(dashboard.gate.read_bytes())["decision"] == "block"
 
 
 def test_status_respects_narrower_taiwan_whitelist(dashboard):
-    dashboard.store.get_setting = lambda key, default: "台湾" if key == "mihomo_region_allow_keywords" else default
-    dashboard.gate.write_text('{"blocked":false,"updated_at":999}', encoding="utf-8")
+    dashboard.store.get_setting = lambda key, default: "^TW 2$" if key == "mihomo_region_allow_keywords" else default
     gate = dashboard.client.get(STATUS).json()["egress_gate"]
     assert gate["locked_groups"] == []
-    assert gate["top_google_rule_ok"] and gate["effective_ok"]
+    assert gate["top_google_rule_ok"] and not gate["effective_ok"]
 
 
 @pytest.mark.parametrize("unavailable", ["unreachable", "no_client", "legacy_status"])
 def test_gate_survives_missing_controller_and_legacy_mocks(dashboard, monkeypatch, unavailable):
-    dashboard.gate.write_text('{"blocked":false,"updated_at":999}', encoding="utf-8")
+    allow_tw_egress(dashboard.store)
+    original = dashboard.gate.read_bytes()
     if unavailable == "no_client":
         dashboard.deps.get_http_client = lambda: None
     elif unavailable == "legacy_status":
@@ -399,7 +402,7 @@ def test_gate_survives_missing_controller_and_legacy_mocks(dashboard, monkeypatc
     response = dashboard.client.get(STATUS)
     assert response.status_code == (503 if unavailable == "no_client" else 200)
     assert response.json()["egress_gate"] == {
-        "blocked": False, "effective_ok": True, "reason": "", "verified_at": 999.0,
+        **json.loads(original), "effective_ok": True, "verified_at": 1000.0, "grace_remaining_sec": 120,
         "primary_group": "legacy" if unavailable == "legacy_status" else "",
         "locked_groups": [], "top_google_rule_ok": False,
     }

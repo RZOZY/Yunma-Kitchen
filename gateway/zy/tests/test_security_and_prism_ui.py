@@ -26,7 +26,6 @@ for _p in (_REPO_ROOT, _GATEWAY_DIR, _AISTUDIO_SRC):
         sys.path.insert(0, str(_p))
 
 from aistudio_api.application import moon_upstream  # noqa: E402
-from gateway.zy.tests.matrix_samples import sample_capacity
 from gateway import gateway as gw  # noqa: E402
 from gateway.zy import (  # noqa: E402
     admin_zy_ui,
@@ -79,18 +78,33 @@ class _CaptureHeadersUpstream:
         return None
 
 
+def _sample_capacity(store):
+    store.save_matrix_snapshots({
+        b["id"]: dict(limit=500, remaining=500, effective_remaining=500, settled_effective_remaining=500,
+                      available_lanes=30, available_accounts=30)
+        for b in store.list_buckets() if b["enabled"]
+    }, shared_paid_non4c_lanes=30, free_helium_lanes=3)
+
+
 @pytest.fixture
 def chat_key(tmp_path: Path, monkeypatch) -> str:
     monkeypatch.setenv("EGG_DATA_DIR", str(tmp_path))
     store = zy_db.reset_store_for_test(tmp_path / "sec_headers.db")
-    store.set_settings({"lottery_mode_enabled": "0", "mihomo_proxy_enabled": "0"})
+    store.set_settings({"site_maintenance_closed": "0"})
+
+    async def verified_tw(client, store):
+        state = mihomo_mgr.sticky_state(store)
+        assert state.verified("TW Fixed 1", "TW|台湾", state.config_stamp())
+
+    monkeypatch.setattr(mihomo_mgr, "maybe_run_sticky_failover", verified_tw)
+    asyncio.run(verified_tw(None, store))
     _, user_key = store.issue_or_get_discord_key(
         discord_id="700111",
         username="member1",
         global_name="Member One",
         guild_id="guild-leinai",
     )
-    sample_capacity(store)
+    _sample_capacity(store)
     store.grant_direct_ticket("700111", "pg-gemini-4-carbon", 5)
     return user_key["key_value"]
 
@@ -172,7 +186,7 @@ def test_csrf_same_origin_and_tls_terminated_proxy_policy(tmp_path: Path, monkey
 def test_portal_me_prefs_subject_is_private_and_stable_per_member(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("EGG_DATA_DIR", str(tmp_path / "data"))
     store = zy_db.reset_store_for_test(tmp_path / "prefs.db")
-    sample_capacity(store)
+    _sample_capacity(store)
     first, second = "700111222333444555", "700111222333444556"
     members = {first: "private_handle_one", second: "private_handle_two"}
     for did, username in members.items():
@@ -377,7 +391,7 @@ def test_prism_ui_design_tokens_zero_emoji_and_admin_no_header_overlap() -> None
     for removed_label in ("日常管理", "监控与运维", "一键无痛迁机包", "modalFcServices"):
         assert removed_label not in admin_zy_ui.ADMIN_ZY_HTML, f"Obsolete UI element still present: {removed_label}"
 
-    # 5. FlClash dashboard, dual-VPS history, batch user actions, and Portal 6-color accent
+    # 5. FlClash dashboard, VPS history, batch user actions, and Portal 6-color accent
     assert 'id="p-page-records"' in portal_ui.PORTAL_HTML
     assert "/api/portal/records" in portal_ui.PORTAL_HTML
     assert "accent-dot" in portal_ui.PORTAL_HTML
@@ -404,10 +418,9 @@ def test_prism_ui_design_tokens_zero_emoji_and_admin_no_header_overlap() -> None
         assert concise in admin_zy_ui.ADMIN_ZY_HTML, f"Missing concise heading: {concise}"
     assert "四锅调控" not in admin_zy_ui.ADMIN_ZY_HTML
 
-    # 7. Round-3 Polish, Arena & Primary/Hot-Standby Contracts
+    # 7. Round-3 Polish, Arena & Monitor Contracts
     assert "+ 本机指纹" not in admin_zy_ui.ADMIN_ZY_HTML
     assert "+ 硬件密钥" not in admin_zy_ui.ADMIN_ZY_HTML
-    assert "/__zy/admin/cluster/primary" in admin_zy_ui.ADMIN_ZY_HTML
     assert "startMonitorPoll" in admin_zy_ui.ADMIN_ZY_HTML
     assert "群友" not in portal_ui.PORTAL_HTML and "群友" not in admin_zy_ui.ADMIN_ZY_HTML
     assert "/api/portal/lottery/arena" in portal_ui.PORTAL_HTML
@@ -649,8 +662,7 @@ class _PilotPageParser(HTMLParser):
             portal_ui.PORTAL_HTML, "p-page-records", "portal", "records",
             {
                 "rec-filters": ("portal.records.01", "0", "recSearch"),
-                "rec-overview": ("portal.records.02", "0", "recStats"),
-                "rec-call-list": ("portal.records.03", "1", "recList"),
+                "rec-call-list": ("portal.records.02", "1", "recList"),
             },
             id="portal-records",
         ),
@@ -710,11 +722,10 @@ class _PilotPageParser(HTMLParser):
         pytest.param(
             admin_zy_ui.ADMIN_ZY_HTML, "tab-mihomo", "admin", "mihomo",
             {
-                "flc-kernel": ("admin.mihomo.01", "0", "fcDashReachDot"),
+                "flc-kernel": ("admin.mihomo.01", "1", "fcDashReachDot"),
                 "flc-sticky-failover": ("admin.mihomo.02", "0", "fcStickyNode"),
                 "flc-profiles": ("admin.mihomo.03", "0", "fcProfilesGrid"),
-                "flc-speed-wave": ("admin.mihomo.04", "1", "fcSpeedWaveBox"),
-                "flc-service-probe": ("admin.mihomo.05", "1", "fcSvcDash"),
+                "flc-service-probe": ("admin.mihomo.04", "1", "fcSvcDash"),
             },
             id="admin-mihomo",
         ),
@@ -722,9 +733,8 @@ class _PilotPageParser(HTMLParser):
             admin_zy_ui.ADMIN_ZY_HTML, "tab-monitor", "admin", "monitor",
             {
                 "mon-cluster": ("admin.monitor.01", "0", "peerClusterCard"),
-                "mon-kpis": ("admin.monitor.02", "0", "vpsKpis"),
-                "mon-dual-nodes": ("admin.monitor.03", "1", "dualNodesGrid"),
-                "mon-history": ("admin.monitor.04", "1", "vpsHistoryCard"),
+                "mon-kpis": ("admin.monitor.02", "1", "vpsKpis"),
+                "mon-history": ("admin.monitor.03", "1", "vpsHistoryCard"),
             },
             id="admin-monitor",
         ),
@@ -732,7 +742,6 @@ class _PilotPageParser(HTMLParser):
             admin_zy_ui.ADMIN_ZY_HTML, "tab-logs", "admin", "logs",
             {
                 "log-today": ("admin.logs.01", "1", "logsTable"),
-                "log-history": ("admin.logs.02", "1", "logsHistoryAccordion"),
             },
             id="admin-logs",
         ),
@@ -1352,6 +1361,7 @@ def test_gggateway_portal_user_records_and_lottery_window_actions(
         duration_ms=1000.0,
         usage={"prompt_tokens": 500, "completion_tokens": 100, "total_tokens": 600},
     )
+    _sample_capacity(store)
     store.grant_direct_ticket(discord_id="810001", bucket_id="pg-gemini-4-carbon", quota=20)
 
     cookie1 = discord_auth.issue_portal_session("810001", session_ver=int(u1.get("session_ver", 1)))
@@ -1381,8 +1391,9 @@ def test_gggateway_portal_user_records_and_lottery_window_actions(
         assert r_fail.json()["records"][0]["status_code"] == 429
 
     # Verify admin single-window open_now & settle_now actions
+    store.tick_lottery_and_audits()
     act = store.get_admin_lottery_activity()
-    pending_win = next((w for w in act["windows"] if w["state"] != "open" and not w["settled"]), None)
+    pending_win = next((w for w in act["windows"] if w["state"] == "upcoming"), None)
     if pending_win is not None:
         res_open = store.admin_window_action(pending_win["window_idx"], "open_now", duration_minutes=20)
         assert res_open["ok"] is True

@@ -1,18 +1,32 @@
   /* Built-in FlClash 出口代理管家 (single page, Material Design 3) */
   html[data-theme-mode="dark"] .fc-view-seg button.active { background: var(--surface-highest, var(--surface)); }
 
-  /* ==================== 五面板内部排版：基础态即窄态单列，宽态由 zy-panel 容器断点驱动 ==================== */
+  /* ==================== 四面板内部排版：基础态即窄态单列，宽态由 zy-panel 容器断点驱动 ==================== */
   /* 面板内纵向间距统一由 .zy-panel-flow 的 gap 负责 */
   #tab-mihomo .zy-panel-flow > * { margin-top: 0; margin-bottom: 0; min-width: 0; }
 
-  /* 01 内核状态 */
+  /* 01 内核状态与实时网速：窄态上下排布，宽态左右分栏；波形区吃满剩余高度，自然流式时保持 112px */
+  .fc-kernel-info, .fc-kernel-wave { display: flex; flex-direction: column; min-width: 0; }
+  .fc-kernel-info { flex: 1 0 auto; gap: 12px; }
+  .fc-kernel-wave { flex: 2 0 auto; gap: 8px; }
   .fc-kv-list { display: flex; flex-direction: column; gap: 6px; font-size: 0.8rem; }
-  #tab-mihomo .zy-panel-flow > .fc-kv-list { flex: 1 0 auto; justify-content: space-evenly; }
+  .fc-kernel-info > .fc-kv-list { flex: 1 0 auto; justify-content: space-evenly; }
   .fc-kv { display: flex; justify-content: space-between; align-items: center; gap: 12px; min-width: 0; }
   .fc-kv > .muted:first-child { flex: none; }
   .fc-kv > :last-child { min-width: 0; text-align: right; overflow-wrap: anywhere; }
   .fc-kv > .fc-kv-ellip { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .fc-kv-btn { align-self: stretch; justify-content: center; }
+  .fc-kv-btn { flex: none; align-self: stretch; justify-content: center; }
+  .fc-wave-head { flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: 2px 12px; font-size: 0.84rem; font-weight: 700; }
+  .fc-wave-cap { margin-right: auto; font-size: 0.76rem; font-weight: 600; color: var(--muted); }
+  .fc-wave-down { color: var(--primary-ink); }
+  .fc-wave-up { color: var(--info); }
+  .fc-wave-wrap {
+    flex: 1 0 auto; width: 100%; min-height: 112px; box-sizing: border-box; border-radius: 12px; background: var(--surface-low);
+    border: 1px solid var(--border); overflow: hidden; position: relative;
+  }
+  .fc-wave-svg { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  .fc-wave-svg path { vector-effect: non-scaling-stroke; }
+  .fc-wave-foot { flex: none; font-size: 0.75rem; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 2px 6px; }
 
   /* 02 台湾出口跨进程硬门禁总闸 */
   [data-panel-id="flc-sticky-failover"] .zy-panel-flow { gap: 9px; }
@@ -27,20 +41,22 @@
   .fc-gate-main { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 3px; }
   .fc-gate-cap { font-size: 0.72rem; font-weight: 600; color: var(--muted); }
   .fc-gate-state { font-size: 0.86rem; font-weight: 700; max-width: 100%; white-space: normal; }
+  .fc-gate-row { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 9px; max-width: 100%; }
+  .fc-gate-grace { font-size: 0.84rem; color: var(--gate); white-space: nowrap; }
   .fc-gate-meta { display: flex; flex-wrap: wrap; gap: 1px 10px; max-width: 100%; font-size: 0.71rem; line-height: 1.4; color: var(--muted); }
-  .fc-gate-reason { min-width: 0; color: var(--err); font-weight: 600; overflow-wrap: anywhere; }
+  .fc-gate-reason { min-width: 0; color: var(--gate); font-weight: 600; overflow-wrap: anywhere; }
   .fc-lamps { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
   .fc-lamp {
-    --gate: var(--muted); display: flex; flex-direction: column; gap: 2px; min-width: 0; padding: 6px 7px; border-radius: 11px;
+    --gate: var(--muted); display: flex; flex-direction: column; gap: 2px; min-width: 0; padding: 6px; border-radius: 11px;
     background: var(--surface-low); border: 1px solid color-mix(in srgb, var(--gate) 30%, transparent);
   }
   .fc-lamp-name { font-size: 0.69rem; font-weight: 600; line-height: 1.35; color: var(--text); }
   .fc-lamp-sub { font-size: 0.69rem; line-height: 1.35; color: var(--gate); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .fc-lamp-sub::before {
-    content: ""; display: inline-block; width: 7px; height: 7px; margin: 0 5px 1px 2px; border-radius: 50%; vertical-align: middle;
+    content: ""; display: inline-block; width: 7px; height: 7px; margin: 0 4px 1px 1px; border-radius: 50%; vertical-align: middle;
     background: var(--gate); box-shadow: 0 0 0 2px color-mix(in srgb, var(--gate) 24%, transparent);
   }
-  /* 窄态：节点锁定四项收为一组键值行，宽态再展开为四格 */
+  /* 窄态：节点与容灾五项收为一组键值行，宽态展开为两行（节点两格、容灾三格） */
   .fc-sticky-stats {
     display: flex; flex-direction: column; gap: 4px; padding: 8px 11px; border-radius: 13px;
     background: var(--surface-low); border: 1px solid var(--border);
@@ -50,6 +66,7 @@
   .fc-sticky-stat b { font-size: 0.8rem; color: var(--text); }
   .fc-sticky-node-row { display: flex; align-items: center; justify-content: flex-end; gap: 8px; min-width: 0; }
   .fc-sticky-node { min-width: 0; color: var(--primary-ink) !important; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .fc-sticky-node[data-differs="1"] { color: var(--warn) !important; }
   .fc-sticky-reason { min-width: 0; font-size: 0.76rem; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .fc-sticky-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 10px; align-items: end; }
   .fc-sticky-field { display: flex; flex-direction: column; min-width: 0; }
@@ -72,31 +89,23 @@
   .fc-prof-card.active { border-color: var(--primary-border); background: linear-gradient(160deg, var(--primary-soft), var(--surface-lowest, var(--surface)) 60%); }
   .fc-prof-empty { grid-column: 1 / -1; padding: 24px; text-align: center; }
 
-  /* 04 实时网速波形：等高面板内波形区吃满剩余高度，自然流式时保持 112px */
-  [data-panel-id="flc-speed-wave"] > .zy-panel-body { display: flex; flex-direction: column; gap: 10px; }
-  .fc-wave-wrap {
-    flex: 1 0 auto; width: 100%; min-height: 112px; border-radius: 12px; background: var(--surface-low);
-    border: 1px solid var(--border); overflow: hidden; position: relative;
-  }
-  .fc-wave-svg { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
-  .fc-wave-svg path { vector-effect: non-scaling-stroke; }
-  .fc-wave-foot { flex: none; font-size: 0.75rem; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 6px; }
-
-  /* 05 五项核心链路探测 */
+  /* 04 五项核心链路探测 */
   .fc-svc-host { min-width: 0; }
 
   @container zy-panel (max-width: 719px) {
     .fc-prof-grid { grid-template-columns: minmax(0, 1fr); }
   }
   @container zy-panel (min-width: 720px) {
+    [data-panel-id="flc-kernel"] .zy-panel-flow { display: grid; grid-template-columns: minmax(240px, 0.8fr) minmax(0, 2fr); gap: 20px; }
     .fc-lamps { gap: 10px; }
     .fc-lamp { padding: 8px 12px; }
     .fc-lamp-name, .fc-lamp-sub { font-size: 0.76rem; }
-    .fc-sticky-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; padding: 0; background: none; border: 0; }
+    .fc-sticky-stats { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 9px; padding: 0; background: none; border: 0; }
     .fc-sticky-stat {
-      flex-direction: column; align-items: stretch; justify-content: flex-start; gap: 4px; padding: 10px 12px; border-radius: 13px;
-      background: var(--surface-low); border: 1px solid var(--border);
+      flex-direction: column; align-items: stretch; justify-content: flex-start; gap: 3px; padding: 8px 12px; border-radius: 13px;
+      background: var(--surface-low); border: 1px solid var(--border); grid-column: span 2;
     }
+    .fc-sticky-stat.is-node { grid-column: span 3; }
     .fc-sticky-stat b { font-size: 0.92rem; }
     .fc-sticky-node-row { justify-content: space-between; }
     .fc-sticky-form { grid-template-columns: minmax(0, 1.1fr) minmax(0, 1.4fr) auto auto; gap: 12px; }

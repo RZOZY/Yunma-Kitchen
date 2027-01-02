@@ -1,13 +1,30 @@
 #!/usr/bin/env bash
-# Native launcher and systemd entry point.
+# Native launcher and systemd entry point (single-primary Yunmao Kitchen).
 set -euo pipefail
 umask 077
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SCRIPT="$ROOT_DIR/scripts/linux/run_stack.sh"
 cd "$ROOT_DIR"
+
+SYSTEMD_PREFIX=yunmao
+SYSTEMD_TARGET=yunmao-kitchen.target
+detect_systemd_target() {
+  if [[ -f /etc/systemd/system/yunmao-kitchen.target ]]; then
+    SYSTEMD_PREFIX=yunmao
+    SYSTEMD_TARGET=yunmao-kitchen.target
+    return 0
+  fi
+  if [[ -f /etc/systemd/system/yunma-kitchen.target ]]; then
+    SYSTEMD_PREFIX=yunma
+    SYSTEMD_TARGET=yunma-kitchen.target
+    return 0
+  fi
+  return 1
+}
+
 systemd_managed() {
-  [[ -d /run/systemd/system && -f /etc/systemd/system/yunma-kitchen.target ]] &&
-    systemctl is-enabled yunma-kitchen.target >/dev/null 2>&1
+  [[ -d /run/systemd/system ]] && detect_systemd_target &&
+    systemctl is-enabled "$SYSTEMD_TARGET" >/dev/null 2>&1
 }
 
 control() {
@@ -17,9 +34,9 @@ control() {
 cmd=${1:-status}
 if [[ ${YUNMA_SYSTEMD_INTERNAL:-0} != 1 ]] && systemd_managed; then
   case "$cmd" in
-    start|restart) control "$cmd" yunma-kitchen.target; cmd=systemd-wait ;;
-    stop) control stop yunma-kitchen.target; exit ;;
-    reload-app) control restart yunma-aistudio.service yunma-gateway.service; exit ;;
+    start|restart) control "$cmd" "$SYSTEMD_TARGET"; cmd=systemd-wait ;;
+    stop) control stop "$SYSTEMD_TARGET"; exit ;;
+    reload-app) control restart "${SYSTEMD_PREFIX}-aistudio.service" "${SYSTEMD_PREFIX}-gateway.service"; exit ;;
     status) cmd=systemd-status ;;
   esac
   set -- "$cmd" "${@:2}"
@@ -33,10 +50,12 @@ if [[ $(id -u) == 0 && -n "$DATA_OWNER" && "$DATA_OWNER" != root ]] && id "$DATA
   fi
   exec runuser -u "$DATA_OWNER" -- bash "$SCRIPT" "$@"
 fi
-# An injected secret takes precedence over the empty placeholder in .env.
+# An injected secret or staging guard takes precedence over .env.
 injected_relay="${EGG_INTERNAL_RELAY_SECRET:-}"
 injected_token="${CLOUDFLARE_TUNNEL_TOKEN:-}"
-injected_peer_token="${CLOUDFLARE_PEER_TUNNEL_TOKEN:-}"
+injected_env_mode="${YUNMAO_ENV_MODE:-}"
+injected_disable_cf="${DISABLE_CLOUDFLARED_TUNNEL:-}"
+injected_data_dir="${EGG_DATA_DIR:-}"
 if [[ -f "$ROOT_DIR/.env" ]]; then
   chmod 600 "$ROOT_DIR/.env"
   set -a
@@ -46,22 +65,42 @@ fi
 if [[ -n ${injected_token//[[:space:]]/} ]]; then
   CLOUDFLARE_TUNNEL_TOKEN=$injected_token
 fi
-if [[ -n ${injected_peer_token//[[:space:]]/} ]]; then
-  CLOUDFLARE_PEER_TUNNEL_TOKEN=$injected_peer_token
-fi
 if [[ -n ${injected_relay//[[:space:]]/} ]]; then
   EGG_INTERNAL_RELAY_SECRET=$injected_relay
 fi
-unset injected_token injected_peer_token injected_relay
+if [[ -n ${injected_env_mode//[[:space:]]/} ]]; then
+  YUNMAO_ENV_MODE=$injected_env_mode
+fi
+if [[ -n ${injected_disable_cf//[[:space:]]/} ]]; then
+  DISABLE_CLOUDFLARED_TUNNEL=$injected_disable_cf
+fi
+if [[ -n ${injected_data_dir//[[:space:]]/} ]]; then
+  EGG_DATA_DIR=$injected_data_dir
+fi
+unset injected_token injected_relay injected_env_mode injected_disable_cf injected_data_dir
 export -n EGG_INTERNAL_RELAY_SECRET
+export YUNMAO_ENV_MODE="${YUNMAO_ENV_MODE:-prod}"
+export DISABLE_CLOUDFLARED_TUNNEL="${DISABLE_CLOUDFLARED_TUNNEL:-0}"
 
-LOG_DIR="$ROOT_DIR/data/logs"
-PID_DIR="$ROOT_DIR/data/pids"
-BACKUP_DIR="$ROOT_DIR/data/backups"
+tunnel_disabled() {
+  local mode="${YUNMAO_ENV_MODE:-prod}"
+  local flag="${DISABLE_CLOUDFLARED_TUNNEL:-0}"
+  mode="${mode,,}"
+  flag="${flag,,}"
+  [[ "$mode" == "staging" || "$flag" == "1" || "$flag" == "true" || "$flag" == "yes" || "$flag" == "on" ]]
+}
+
+if [[ -z ${EGG_DATA_DIR:-} ]]; then
+  export EGG_DATA_DIR="$ROOT_DIR/data"
+elif [[ "$EGG_DATA_DIR" != /* ]]; then
+  export EGG_DATA_DIR="$ROOT_DIR/${EGG_DATA_DIR#./}"
+fi
+LOG_DIR="$EGG_DATA_DIR/logs"
+PID_DIR="$EGG_DATA_DIR/pids"
+BACKUP_DIR="$EGG_DATA_DIR/backups"
 URL_FILE="$ROOT_DIR/cloudflared/current-url.txt"
 mkdir -p -m 700 "$BACKUP_DIR" "$PID_DIR" "$LOG_DIR"
 chmod 700 "$BACKUP_DIR" "$PID_DIR"
-export EGG_DATA_DIR="$ROOT_DIR/data"
 export AISTUDIO_DATA_DIR="$EGG_DATA_DIR/aistudio"
 export AISTUDIO_ACCOUNTS_DIR="$AISTUDIO_DATA_DIR/accounts"
 export AISTUDIO_STATS_FILE="$AISTUDIO_DATA_DIR/stats.json"
@@ -69,6 +108,7 @@ export AISTUDIO_ROTATOR_STATE_FILE="$AISTUDIO_DATA_DIR/rotator_state.json"
 export AISTUDIO_CONFIG_FILE="$AISTUDIO_DATA_DIR/config.yaml"
 export AISTUDIO_PORT="${AISTUDIO_PORT:-8080}" AISTUDIO_HOST=127.0.0.1
 export GATEWAY_PORT="${GATEWAY_PORT:-3001}" GATEWAY_HOST=127.0.0.1
+export GATEWAY_BIND_HOST=127.0.0.1 AISTUDIO_BIND_HOST=127.0.0.1
 export GATEWAY_GRACE="${GATEWAY_GRACE:-60}"
 export GATEWAY_UPSTREAM="http://127.0.0.1:$AISTUDIO_PORT"
 export GOMEMLIMIT="${GOMEMLIMIT:-48MiB}"
@@ -76,26 +116,32 @@ PY="$ROOT_DIR/.venv/bin/python"
 AI_PY="$ROOT_DIR/aistudio-api/.venv/bin/python"
 [[ -x "$AI_PY" ]] || AI_PY="$PY"
 components=(mihomo aistudio gateway cloudflared)
-if [[ -n ${CLOUDFLARE_PEER_TUNNEL_TOKEN:-} ]]; then
-  components+=(cloudflared_peer)
-fi
 declare -A urls=(
   [mihomo]="http://127.0.0.1:9090/version"
   [aistudio]="$GATEWAY_UPSTREAM/health"
   [gateway]="http://127.0.0.1:$GATEWAY_PORT/api/portal/gate"
   [cloudflared]="http://127.0.0.1:20241/metrics"
-  [cloudflared_peer]="http://127.0.0.1:20242/metrics"
 )
 declare -A grace=([mihomo]=30 [aistudio]=45 [gateway]=30 [cloudflared]=30)
-grace[cloudflared_peer]=30
 declare -A started=() failures=()
-unset TUNNEL_TOKEN
+unset TUNNEL_TOKEN CLOUDFLARE_PEER_TUNNEL_TOKEN GATEWAY_PEER_SECRET
 RESOLVED_CF_TOKEN="${CLOUDFLARE_TUNNEL_TOKEN:-}"
+if tunnel_disabled; then
+  # Physical staging/no-tunnel fence: never expose or keep any tunnel token in memory.
+  unset CLOUDFLARE_TUNNEL_TOKEN RESOLVED_CF_TOKEN
+  RESOLVED_CF_TOKEN=""
+  AUTO_QUICK_TUNNEL=0
+fi
 export -n CLOUDFLARE_TUNNEL_TOKEN RESOLVED_CF_TOKEN
-export -n CLOUDFLARE_PEER_TUNNEL_TOKEN GATEWAY_PEER_SECRET
 MODE=Disabled
 
 resolve_tunnel() {
+  if tunnel_disabled; then
+    RESOLVED_CF_TOKEN=""
+    AUTO_QUICK_TUNNEL=0
+    MODE="Disabled (staging/no-tunnel)"
+    return 0
+  fi
   local db="${GATEWAY_DB_PATH:-$EGG_DATA_DIR/gateway/egg_relay.db}"
   if [[ -z ${RESOLVED_CF_TOKEN//[[:space:]]/} && -f "$db" ]]; then
     if ! RESOLVED_CF_TOKEN="$("$PY" - "$db" <<'PYTHON'
@@ -116,13 +162,13 @@ PYTHON
   fi
   if [[ -n ${RESOLVED_CF_TOKEN//[[:space:]]/} ]]; then
     MODE="Named Tunnel"
-  elif [[ ${AUTO_QUICK_TUNNEL:-1} != 0 ]]; then
+  elif [[ ${AUTO_QUICK_TUNNEL:-0} != 0 ]]; then
     MODE="Quick Tunnel"
   fi
 }
 
 tunnel_standby() {
-  [[ -f "$PID_DIR/tunnel.desired" && $(tr -d '[:space:]' < "$PID_DIR/tunnel.desired" 2>/dev/null) == "standby" ]]
+  tunnel_disabled || [[ -f "$PID_DIR/tunnel.desired" && $(tr -d '[:space:]' < "$PID_DIR/tunnel.desired" 2>/dev/null) == "standby" ]]
 }
 
 enabled() {
@@ -130,8 +176,7 @@ enabled() {
     mihomo) [[ -x "$ROOT_DIR/bin/mihomo" ]] ;;
     aistudio) [[ -f "$ROOT_DIR/aistudio-api/main.py" ]] ;;
     gateway|watchdog) return 0 ;;
-    cloudflared) [[ -x "$ROOT_DIR/bin/cloudflared" && "$MODE" == *Tunnel ]] && ! tunnel_standby ;;
-    cloudflared_peer) [[ -x "$ROOT_DIR/bin/cloudflared" && -n ${CLOUDFLARE_PEER_TUNNEL_TOKEN:-} ]] ;;
+    cloudflared) ! tunnel_disabled && [[ -x "$ROOT_DIR/bin/cloudflared" && "$MODE" == *Tunnel ]] && ! tunnel_standby ;;
     *) return 1 ;;
   esac
 }
@@ -214,6 +259,7 @@ start_one() {
   local name=$1
   local -a command
   if [[ $name == mihomo ]]; then cleanup_orphan_mihomo; fi
+  if [[ $name == cloudflared ]] && tunnel_disabled; then return 0; fi
   enabled "$name" || return 0
   if [[ $cmd != systemd-run-unit ]]; then running "$name" && return 0; fi
   case "$name" in
@@ -230,16 +276,14 @@ start_one() {
       command=(bash -c 'cd "$1" && exec "$2" main.py server --port "$3"' _ "$ROOT_DIR/aistudio-api" "$AI_PY" "$AISTUDIO_PORT")
       ;;
     gateway)
-      local -x CLOUDFLARE_TUNNEL_TOKEN="${CLOUDFLARE_TUNNEL_TOKEN:-}"
+      local _cf_tok=""
+      if ! tunnel_disabled; then _cf_tok="${CLOUDFLARE_TUNNEL_TOKEN:-}"; fi
+      local -x CLOUDFLARE_TUNNEL_TOKEN="$_cf_tok"
       local -x EGG_INTERNAL_RELAY_SECRET="${EGG_INTERNAL_RELAY_SECRET:-}"
-      local -x GATEWAY_PEER_SECRET="${GATEWAY_PEER_SECRET:-}"
       command=("$PY" "$ROOT_DIR/gateway/gateway.py")
       ;;
-    cloudflared_peer)
-      local -x TUNNEL_TOKEN="$CLOUDFLARE_PEER_TUNNEL_TOKEN"
-      command=("$ROOT_DIR/bin/cloudflared" tunnel --no-autoupdate --protocol http2 --edge-ip-version 4 --metrics 127.0.0.1:20242 run)
-      ;;
     cloudflared)
+      if tunnel_disabled; then return 0; fi
       command=("$ROOT_DIR/bin/cloudflared" tunnel --no-autoupdate --protocol http2 --edge-ip-version 4 --metrics 127.0.0.1:20241)
       if [[ $MODE == "Named Tunnel" ]]; then
         rm -f "$URL_FILE" "$PID_DIR/quick.offset"
@@ -268,6 +312,7 @@ start_one() {
 }
 
 publish_quick_url() {
+  if tunnel_disabled; then return 0; fi
   local offset url
   [[ $MODE == "Quick Tunnel" && -f "$PID_DIR/quick.offset" ]] || return 0
   offset=$(<"$PID_DIR/quick.offset")
@@ -332,7 +377,7 @@ backup_if_due() (
   done
   archive="$BACKUP_DIR/auto-$(date +%Y%m%d-%H%M%S).tar.gz"
   tmp="$BACKUP_DIR/.pending-${archive##*/}"
-  if EGG_DATA_DIR="$ROOT_DIR/data" bash "$ROOT_DIR/scripts/linux/migrate.sh" export "$tmp" &&
+  if EGG_DATA_DIR="$EGG_DATA_DIR" bash "$ROOT_DIR/scripts/linux/migrate.sh" export "$tmp" &&
      [[ -s "$tmp" ]] && chmod 600 "$tmp" && mv "$tmp" "$archive"; then
     echo "[backup] ${archive##*/}"
     files=("$BACKUP_DIR"/auto-*.tar.gz)
@@ -343,7 +388,7 @@ backup_if_due() (
   fi
 )
 
-unit() { echo "yunma-${1//_/-}.service"; }
+unit() { echo "${SYSTEMD_PREFIX}-${1//_/-}.service"; }
 
 main_pid() {
   systemctl show -p MainPID --value "$(unit "$1")"
@@ -366,7 +411,10 @@ sync_pid() {
 watchdog() {
   local managed=0
   local -A last_pid=()
-  if [[ ${YUNMA_SYSTEMD_MANAGED:-0} == 1 ]] || systemd_managed; then managed=1; fi
+  if [[ ${YUNMA_SYSTEMD_MANAGED:-0} == 1 ]] || systemd_managed; then
+    detect_systemd_target || true
+    managed=1
+  fi
   exec 9>"$PID_DIR/watchdog.lock"
   flock -n 9 || exit 0
   local name interval threshold sleeper next_maintenance=0 stopping=0 backup_pid=''
@@ -386,11 +434,11 @@ watchdog() {
       backup_pid=''
     fi
     if (( managed )) && tunnel_standby; then
-      if systemctl is-active --quiet yunma-cloudflared.service; then
-        control stop yunma-cloudflared.service
+      if systemctl is-active --quiet "$(unit cloudflared)"; then
+        control stop "$(unit cloudflared)"
       fi
     elif tunnel_standby && running cloudflared; then
-      echo "[standby] parking public cloudflared (primary node active)"
+      echo "[standby] parking public cloudflared"
       stop_one cloudflared || true
     fi
     if (( !managed )); then
@@ -419,7 +467,7 @@ watchdog() {
         continue
       fi
       threshold=3
-      [[ $name == cloudflared || $name == cloudflared_peer ]] && threshold=6
+      [[ $name == cloudflared ]] && threshold=6
       failures[$name]=$((failures[$name]+1))
       echo "[health] $name HTTP 000 (${failures[$name]}/$threshold)"
       if (( failures[$name] >= threshold && !stopping )); then
@@ -431,12 +479,12 @@ watchdog() {
       fi
     done
     (( stopping )) && break
-    exec 6>&-
+    if (( !managed )); then exec 6>&-; fi
     publish_quick_url
     if (( SECONDS >= next_maintenance )); then
       next_maintenance=$((SECONDS+600))
       rotate_logs
-      if [[ -z $backup_pid ]]; then
+      if [[ -z $backup_pid ]] && ! tunnel_disabled; then
         backup_if_due 9>&- </dev/null &
         backup_pid=$!
       fi
@@ -461,7 +509,7 @@ prepare_data() {
 start_stack() {
   local name i
   prepare_data
-  if [[ $MODE == "Named Tunnel" ]]; then
+  if [[ $MODE == "Named Tunnel" ]] || tunnel_disabled; then
     rm -f "$URL_FILE" "$PID_DIR/quick.offset"
   fi
   if running watchdog; then
@@ -471,10 +519,10 @@ start_stack() {
   for name in "${components[@]}"; do start_one "$name"; done
   echo "Tunnel: $MODE"
   # Forward an externally supplied token to the supervisor, never on argv.
-  local -x CLOUDFLARE_TUNNEL_TOKEN="${CLOUDFLARE_TUNNEL_TOKEN:-}"
-  local -x CLOUDFLARE_PEER_TUNNEL_TOKEN="${CLOUDFLARE_PEER_TUNNEL_TOKEN:-}"
+  local _cf_tok=""
+  if ! tunnel_disabled; then _cf_tok="${CLOUDFLARE_TUNNEL_TOKEN:-}"; fi
+  local -x CLOUDFLARE_TUNNEL_TOKEN="$_cf_tok"
   local -x EGG_INTERNAL_RELAY_SECRET="${EGG_INTERNAL_RELAY_SECRET:-}"
-  local -x GATEWAY_PEER_SECRET="${GATEWAY_PEER_SECRET:-}"
   nohup bash "$SCRIPT" watchdog 8>&- </dev/null >> "$LOG_DIR/watchdog.log" 2>&1 &
   for ((i=0; i<100; i++)); do
     running watchdog && break
@@ -490,7 +538,7 @@ stop_stack() {
   # Never stop services while a supervisor can still start replacements.
   exec 9>"$PID_DIR/watchdog.lock"
   flock -w 20 9 || { echo "Watchdog still active, shutdown aborted." >&2; return 1; }
-  for name in cloudflared gateway cloudflared_peer aistudio mihomo; do stop_one "$name"; done
+  for name in cloudflared gateway aistudio mihomo; do stop_one "$name"; done
   exec 9>&-
 }
 
@@ -514,7 +562,7 @@ check_units() {
 case "$cmd" in
   systemd-run-unit|systemd-check-enabled|systemd-cleanup-pid)
     name=${2:-}
-    case "$name" in mihomo|aistudio|gateway|cloudflared|cloudflared_peer|watchdog) ;; *) exit 2 ;; esac
+    case "$name" in mihomo|aistudio|gateway|cloudflared|watchdog) ;; *) exit 2 ;; esac
     if [[ $cmd == systemd-cleanup-pid ]]; then
       running "$name" || rm -f "$PID_DIR/$name.pid" "$PID_DIR/$name.tick"
       if [[ $name == mihomo ]]; then cleanup_orphan_mihomo; fi
@@ -555,8 +603,9 @@ case "$cmd" in
   status|systemd-status|systemd-wait|systemd-verify)
     result=0
     if [[ $cmd != status ]]; then
-      components=(mihomo aistudio gateway cloudflared cloudflared_peer)
-      echo "Mode: systemd (yunma-kitchen.target)"
+      detect_systemd_target || true
+      components=(mihomo aistudio gateway cloudflared)
+      echo "Mode: systemd ($SYSTEMD_TARGET)"
       if [[ $cmd == systemd-wait || $cmd == systemd-verify ]]; then
         deadline=$((SECONDS+10))
         level=pid
@@ -570,7 +619,7 @@ case "$cmd" in
           sleep 0.25
         done
       fi
-      systemctl show yunma-aistudio.service -p MemoryCurrent -p MemoryHigh -p MemorySwapCurrent
+      systemctl show "$(unit aistudio)" -p MemoryCurrent -p MemoryHigh -p MemorySwapCurrent
     fi
     echo "Tunnel: $MODE"
     for name in "${components[@]}" watchdog; do

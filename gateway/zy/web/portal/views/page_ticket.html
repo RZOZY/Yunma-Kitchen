@@ -72,13 +72,13 @@
               </div>
             </div>
 
-            <!-- ② 中签提示与当前饭碗：两张动态卡会被整体重写，面板外壳须独立于它们 -->
+            <!-- ② 中签提示与名下全部饭票（可用、暂停、补偿各一张卡）：两处动态区会被整体重写，面板外壳须独立于它们 -->
             <div class="card zy-panel" data-panel-id="tkt-active-bowl" data-panel-code="portal.ticket.02" data-default-pin="0">
               <div class="zy-panel-head"><h3 class="sec-title">饭碗</h3></div>
               <div class="zy-panel-body">
                 <div class="zy-panel-flow">
                   <div id="lotWinNoticeCard" class="win-notice-card hidden" aria-live="polite"></div>
-                  <div id="lotBowlCard" class="bowl-card"></div>
+                  <div id="lotBowlCard" class="bowl-card" role="group" aria-label="名下饭票"></div>
                 </div>
               </div>
             </div>
@@ -100,7 +100,7 @@
       <section id="p-page-models" class="p-page" data-deck-page="1" aria-label="模型">
         <div class="zy-deck-host">
           <div class="zy-deck" data-surface="portal" data-page-id="models">
-            <!-- 各模型实时遥测舱：上游等效余量、本锅可抽票数与双轴余量，卡片由 renderModelsPage 写入 -->
+            <!-- 各模型实时遥测舱：上游等效余量、本锅可抽票数与双轴余量，仅渲染后端下发的启用模型，卡片由 renderModelsPage 写入 -->
             <div class="card zy-panel" data-panel-id="models-dual-axis" data-panel-code="portal.models.01" data-default-pin="1">
               <div class="zy-panel-head">
                 <h3 class="sec-title">模型</h3>

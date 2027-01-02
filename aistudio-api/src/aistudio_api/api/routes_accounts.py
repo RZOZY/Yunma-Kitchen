@@ -11,14 +11,7 @@ from functools import wraps
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from fastapi import (
-    APIRouter,
-    Body,
-    Depends,
-    HTTPException,
-    Path as FastApiPath,
-    Request,
-)
+from fastapi import APIRouter, Body, Depends, HTTPException, Path as FastApiPath, Request
 from pydantic import BaseModel, Field
 
 from aistudio_api.api.dependencies import get_account_service, get_runtime_state
@@ -48,11 +41,7 @@ from aistudio_api.infrastructure.account.cookie_parser import (
     probe_account_benefit_tier,
     probe_account_email,
 )
-from aistudio_api.infrastructure.gateway.egress_gate import (
-    EgressBlocked,
-    egress_blocked,
-    require_egress,
-)
+from aistudio_api.infrastructure.gateway.egress_gate import EgressBlocked, egress_blocked, require_egress
 from aistudio_api.infrastructure.gateway.session import SessionContext
 
 if TYPE_CHECKING:
@@ -84,6 +73,7 @@ class AccountResponse(BaseModel):
     auth_user: str = "0"
     cookie_id: str | None = None
     tier: str = "Free"
+    tier_checked_at: float | None = None
     enabled: bool = True
     group: str = "default"
     notes: str = ""
@@ -104,6 +94,7 @@ def to_account_response(account: AccountMeta) -> AccountResponse:
         auth_user=getattr(account, "auth_user", "0") or "0",
         cookie_id=cid,
         tier=getattr(account, "tier", "Free") or "Free",
+        tier_checked_at=getattr(account, "tier_checked_at", None),
         enabled=getattr(account, "enabled", True),
         group=getattr(account, "group", "default") or "default",
         notes=getattr(account, "notes", "") or "",

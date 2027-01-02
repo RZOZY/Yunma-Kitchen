@@ -89,37 +89,19 @@ def test_discord_oauth_guild_member_pass_and_reject(tmp_path: Path, monkeypatch)
     assert key2["key_value"].startswith("sk-egg-")
 
 
-def test_azure_hk_startup_purge_preserves_offline_nodes(tmp_path, monkeypatch):
-    monkeypatch.setenv("GATEWAY_PEER_URL", "")
-    monkeypatch.setenv("GATEWAY_PEER_SECRET", "")
+def test_vps_history_only_exposes_current_node_after_restart(tmp_path, monkeypatch):
+    monkeypatch.setenv("GATEWAY_NODE_ID", "yunmao-aws-jp")
     path = tmp_path / "gateway" / "egg_relay.db"
-    marker = "v304_purged_azure_hk"
+    store = zy_db.ZyStore(path, data_dir=tmp_path)
     now = 7200 * 240000
-
-    def start(node):
-        monkeypatch.setenv("GATEWAY_NODE_ID", node)
-        return zy_db.ZyStore(path, data_dir=tmp_path)
-
-    hk = start("azure-hk")
-    assert not hk.get_setting(marker, "")
-    active = {"azure-jp", "altare-sg"}
-    for node in active | {"azure-hk"}:
+    for node in ("yunmao-aws-jp", "azure-jp", "altare-sg"):
         for age in (7 * 86400 - 60, 3 * 86400, 86400 + 60):
-            hk.record_vps_metrics_sample(node, {"cpu_percent": 42}, ts=now-age, now=now)
-    assert set(hk.query_vps_metrics_history("7d", now=now)["series"]) == active | {"azure-hk"}
-
-    for local in ("azure-jp", "altare-sg"):
-        store = start(local)
-        assert store.get_setting(marker) == "1"
-        with closing(store._connect()) as conn:
-            retired, = conn.execute("SELECT * FROM peer_tombstones WHERE entity_type='retired_vps_node'")
-            assert retired["entity_key"] == "azure-hk" and retired["origin_node"] == "azure-jp"
-            assert retired["deleted_at"] > 0
-            counts = dict(conn.execute("SELECT node_id, COUNT(*) FROM vps_metrics_history GROUP BY node_id"))
-            assert counts == {"azure-jp": 3, "altare-sg": 3}
-        history = store.query_vps_metrics_history("7d", now=now)
-        assert set(history["series"]) == set(history["quota_map"]) == active
-        assert all(len(points) == 3 for points in history["series"].values())
+            store.record_vps_metrics_sample(node, {"cpu_percent": 42}, ts=now-age, now=now)
+    restarted = zy_db.ZyStore(path, data_dir=tmp_path)
+    history = restarted.query_vps_metrics_history("7d", now=now)
+    assert history["current_node"] == "yunmao-aws-jp"
+    assert set(history["series"]) == set(history["quota_map"]) == {"yunmao-aws-jp"}
+    assert len(history["series"]["yunmao-aws-jp"]) == 3
 
 
 def test_portal_sillytavern_only_and_mihomo_hardening_and_migration(tmp_path: Path, monkeypatch) -> None:
@@ -288,16 +270,16 @@ proxies:
     server: sg.example.com
     port: 443
     password: secret
-  - { name: "TW-住宅-01", type: vless, server: tw.example.com, port: 443, uuid: "111" }
+  - { name: "TW Fixed 1", type: vless, server: tw.example.com, port: 443, uuid: "111" }
 """
     cfg, names = mihomo_mgr.build_safe_mihomo_config(flclash_yaml)
     assert cfg["allow-lan"] is False
     assert cfg["bind-address"] == "127.0.0.1"
     assert cfg["unified-delay"] is True
-    assert names == ["SG-Hy2-01", "TW-住宅-01"]
+    assert names == ["SG-Hy2-01", "TW Fixed 1"]
     assert cfg["proxy-providers"]["MyAirport"]["path"] == "./providers/MyAirport.yaml"
     primary = cfg["proxy-groups"][0]
-    assert primary["proxies"] == ["TW-住宅-01"] and "use" not in primary
+    assert primary["proxies"] == ["TW Fixed 1"] and "use" not in primary
     assert f"DOMAIN-SUFFIX,googleapis.com,{primary['name']}" in cfg["rules"]
 
 

@@ -630,6 +630,8 @@ class AdminSettingsMixin:
                 out: dict[str, str] = {}
                 for r in rows:
                     k = str(r["key"])
+                    if k in ("lottery_pool_safety_ratio", "pool_safety_ratio", "daily_pool_override"):
+                        continue
                     if mask_secrets and k.startswith("admin_"):
                         continue
                     v = str(r["value"])
@@ -656,7 +658,8 @@ class AdminSettingsMixin:
             conn = self._connect()
             try:
                 for k, v in updates.items():
-                    if v is None:
+                    if v is None or k in ("lottery_pool_safety_ratio", "pool_safety_ratio",
+                                          "daily_pool_override", "cluster_primary_node"):
                         continue
                     key_str = str(k)
                     val = db._json_dumps(normalize_gate_rules(v)) if key_str == "gate_rules_json" else str(v)
@@ -699,7 +702,11 @@ class AdminSettingsMixin:
         return self.get_all_settings()
 
     def is_maintenance_closed(self) -> bool:
-        return self.get_setting("site_maintenance_closed", "0").strip() in ("1", "true", "True", "yes")
+        try:
+            return self.get_setting("site_maintenance_closed", "1") != "0"
+        except Exception:
+            # A read failure must never grant public access.
+            return True
 
     def get_maintenance_message(self) -> str:
         msg = self.get_setting("site_maintenance_message", "").strip()

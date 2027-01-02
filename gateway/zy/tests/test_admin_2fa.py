@@ -6,7 +6,7 @@ import json
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from threading import Event
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -14,12 +14,11 @@ import httpx
 import pytest
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
-from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from gateway import gateway as gw
-from gateway.zy import admin_auth as auth, backup_mgr, db, discord_auth, peer_sync, token_crypto
+from gateway.zy import admin_auth as auth, backup_mgr, db, discord_auth, token_crypto
 
 HOST = "admin.charity.example.org"
 BASE = "https://" + HOST
@@ -51,6 +50,12 @@ def store(tmp_path, monkeypatch):
     store.set_settings({"public_base_url": PUBLIC})
     monkeypatch.setattr(db, "_GLOBAL_STORE", store)
     return store
+
+
+def unlock_leases(store):
+    with closing(store._connect()) as conn:
+        return [dict(row) for row in conn.execute("SELECT * FROM admin_unlock_leases")]
+
 
 
 def browser(base=BASE):
@@ -742,7 +747,7 @@ def test_portal_legacy_only_requires_admin_host_or_totp(store, portal, monkeypat
     unlocked = portal.post(PORTAL+"unlock/totp", json=body)
     assert unlocked.status_code == 200 and unlocked.json()["unlock_expires_at"] == now + WEEK
     lease = assert_public_lease(store, portal, unlocked, "portal_totp", "accounts")
-    assert store.peer.admin_snapshot()["admin_unlock_leases"] == [lease]
+    assert unlock_leases(store) == [lease]
     assert portal.get(unlocked.json()["admin_url"]).status_code == 200
     assert portal.post(PORTAL+"unlock/totp", json=body).status_code == 401
     assert portal.get("/api/portal/me").json()["admin_terminal"]["unlocked"]
@@ -771,12 +776,12 @@ def test_portal_passkey_bridge_reuses_lease_and_locks_both_hosts(store, portal, 
     now = int(time.time())
     monkeypatch.setattr(time, "time", lambda: now)
     verify = PORTAL+"unlock/passkey/verify"
-    before = {row["lease_id"] for row in store.peer.admin_snapshot()["admin_unlock_leases"]}
+    before = {row["lease_id"] for row in unlock_leases(store)}
     unlocked = portal.post(verify, json={"target_tab": "accounts", "challenge_ticket": challenge["challenge_ticket"],
                                          "trust_device": trusted, "credential": key.credential(opts, origin=PUBLIC)})
     lease = assert_public_lease(store, portal, unlocked, "portal_passkey", "accounts", trusted=trusted)
     assert lease["trusted"] == int(trusted) and cookie_age(unlocked, "gw_stepup") == 1800
-    assert {row["lease_id"] for row in store.peer.admin_snapshot()["admin_unlock_leases"]} - before == {lease["lease_id"]}
+    assert {row["lease_id"] for row in unlock_leases(store)} - before == {lease["lease_id"]}
     lease_cookie, = [h for h in unlocked.headers.get_list("set-cookie") if h.startswith("zy_portal_admin_lease=")]
     assert "HttpOnly" in lease_cookie and "Secure" in lease_cookie and "Domain=" not in lease_cookie
     claims = auth.read_token(gw._admin_secret(), portal.cookies["zy_portal_admin_lease"], "portal_lease")
@@ -786,7 +791,7 @@ def test_portal_passkey_bridge_reuses_lease_and_locks_both_hosts(store, portal, 
     bridge_response = portal.post(PORTAL+"bridge", json={"target_tab": "admin-security"})
     renewed = assert_public_lease(store, portal, bridge_response, "portal_passkey", "admin-security", trusted=trusted)
     assert renewed["lease_id"] == lease["lease_id"] and renewed["expires_at"] == now + ttl
-    assert {row["lease_id"] for row in store.peer.admin_snapshot()["admin_unlock_leases"]} == before | {lease["lease_id"]}
+    assert {row["lease_id"] for row in unlock_leases(store)} == before | {lease["lease_id"]}
     assert portal.get(API+"config").json()["stepup_valid_until"] == now + 1700
     now += 1700
     assert "gw_stepup" not in portal.post(PORTAL+"bridge").cookies
@@ -822,13 +827,13 @@ def test_6a_rollback_uses_single_use_cross_host_bridge(store, portal, monkeypatc
     assert admin.get(url).status_code == 403
     admin.cookies.set("zy_browser_id", portal.cookies["zy_browser_id"], domain="." + PARENT)
     assert admin.get(url, headers={"Sec-Purpose": "prefetch"}).status_code == 204
-    before = store.peer.admin_snapshot()["admin_unlock_leases"]
+    before = unlock_leases(store)
     redeemed = admin.get(url)
     check_session(redeemed)
     assert redeemed.status_code == 302 and redeemed.headers["location"] == "/admin/zy?tab=admin-security"
     assert redeemed.headers["referrer-policy"] == "no-referrer"
     assert session_claims(admin)["lease_id"] == claims["lease_id"]
-    assert store.peer.admin_snapshot()["admin_unlock_leases"] == before
+    assert unlock_leases(store) == before
     assert "gw_stepup" not in admin.cookies and "gw_csrf" in admin.cookies
     assert admin.get(url).status_code == 403
     assert post(admin, "totp/setup").status_code == 428
@@ -885,179 +890,91 @@ def test_discord(store, monkeypatch, base):
     asyncio.run(client.aclose())
 
 
-@pytest.fixture
-def peers(store, tmp_path):
-    nodes = []
-    for node, role in (("node-sg", "primary"), ("node-hk", "secondary")):
-        cfg = peer_sync.PeerConfig(node, role, "https://peer.example.org", "test-shared-peer-secret")
-        nodes.append(db.ZyStore(tmp_path/node/"gateway/egg_relay.db", peer_config=cfg, data_dir=tmp_path/node))
-    a, b = nodes
-    for local, remote in ((a, b), (b, a)):
-        app = FastAPI()
-        peer_sync.register_peer_routes(app, lambda r=remote: r)
-        local.peer.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=local.peer.config.url)
-        local.set_settings({"public_base_url": PUBLIC})
-    yield a, b
-    for node in nodes:
-        asyncio.run(node.peer.client.aclose())
-
-
-def test_loopback_rejects_password_only_session_on_both_nodes(peers, monkeypatch):
-    primary, secondary = peers
-    monkeypatch.setattr(db, "_GLOBAL_STORE", primary)
+def test_loopback_rejects_password_only_session_after_mfa_enabled(store):
     local = browser("http://127.0.0.1:3001")
     assert login(local).status_code == 200
     claims = session_claims(local)
     assert claims["mfa"] == 0
-    assert asyncio.run(secondary.peer.pull(quick=True))
-    monkeypatch.setattr(db, "_GLOBAL_STORE", secondary)
     assert local.get(API+"session").status_code == 200
 
-    # Keep the lease version valid so rejection depends on the primary's MFA state.
-    seed_legacy_key(primary)
-    assert int(primary.get_setting("admin_sessions_ver")) == claims["ver"]
-    for node in (secondary, primary):
-        monkeypatch.setattr(db, "_GLOBAL_STORE", node)
-        assert session_claims(local) == claims
-        assert_error(local.get(API+"session"), 401, "admin_locked")
+    # The version stays valid, so the current MFA state must invalidate this session.
+    seed_legacy_key(store)
+    assert int(store.get_setting("admin_sessions_ver")) == claims["ver"]
+    assert session_claims(local) == claims
+    assert_error(local.get(API+"session"), 401, "admin_locked")
 
 
-def test_cold_secondary_never_self_authorizes(peers, monkeypatch):
-    primary, secondary = peers
-    assert primary.peer.is_auth_primary()
-    assert not secondary.peer.explicit_auth_primary() and not secondary.peer.last_peer_node_id
-    assert not secondary.peer.is_auth_primary()
-    monkeypatch.setattr(db, "_GLOBAL_STORE", secondary)
-    c = browser()
-    assert_error(login(c), 503, "cluster_auth_unavailable")
-    assert_error(c.get(API+"public-options"), 503, "cluster_auth_unavailable")
-    assert "gw_admin" not in c.cookies and not secondary.peer.admin_snapshot()["admin_unlock_leases"]
+async def unavailable_auth(*args, **kwargs):
+    raise OSError("local auth unavailable")
 
 
-async def unreachable(*args, **kwargs):
-    raise httpx.ConnectError("test network partition")
-
-
-@pytest.mark.parametrize("partitioned", [False, True])
-def test_secondary_rechecks_revoked_session_with_primary(peers, monkeypatch, partitioned):
-    primary, secondary = peers
-    monkeypatch.setattr(db, "_GLOBAL_STORE", primary)
+def test_session_rechecks_revocation_and_fails_closed(store, monkeypatch):
     c = browser()
     check_session(login(c))
     lease_id = session_claims(c)["lease_id"]
-    assert asyncio.run(secondary.peer.pull(quick=True))
-    monkeypatch.setattr(db, "_GLOBAL_STORE", secondary)
     assert c.get(API+"session").status_code == 200
-    stale = secondary.peer.admin_snapshot()
-    assert primary.revoke_admin_unlock_leases(lease_id=lease_id) == 1
-    assert not secondary.get_admin_unlock_lease(lease_id)["revoked_at"]
-    if partitioned:
-        monkeypatch.setattr(secondary.peer, "_post_peer", unreachable)
-        assert_error(c.get(API+"session"), 503, "cluster_auth_unavailable")
+    with monkeypatch.context() as outage:
+        outage.setattr(store.peer, "admin_auth_rpc", unavailable_auth)
+        # The local session read does not need the write dispatcher.
+        assert c.get(API+"session").status_code == 200
         assert_error(post(c, "touch"), 503, "cluster_auth_unavailable")
-    else:
-        assert_error(c.get(API+"session"), 401, "admin_locked")
-        secondary.peer.merge(stale)
-        assert secondary.get_admin_unlock_lease(lease_id)["revoked_at"]
+    assert store.revoke_admin_unlock_leases(lease_id=lease_id) == 1
+    assert_error(c.get(API+"session"), 401, "admin_locked")
+    assert store.get_admin_unlock_lease(lease_id)["revoked_at"]
 
 
-@pytest.mark.parametrize("emergency", [False, True])
-def test_promote_transfers_only_fenced_active_leases(peers, monkeypatch, emergency):
-    primary, secondary = peers
-    old_epoch = primary.peer.current_write_epoch
-    live = primary.create_admin_unlock_lease(1, browser_bind_hash="current")
-    revoked = primary.create_admin_unlock_lease(1, browser_bind_hash="revoked")
-    secondary.peer.merge(primary.peer.admin_snapshot())
-    primary.revoke_admin_unlock_leases(lease_id=revoked["lease_id"])
-    if emergency:
-        monkeypatch.setattr(secondary.peer, "_post_peer", unreachable)
-        with pytest.raises(ValueError, match="隔离"):
-            asyncio.run(secondary.peer.promote())
-        assert not secondary.peer.is_auth_primary() and secondary.peer.current_write_epoch == old_epoch
-    asyncio.run(secondary.peer.promote(emergency=emergency))
-    new_epoch = secondary.peer.current_write_epoch
-    assert secondary.peer.is_auth_primary() and new_epoch > old_epoch
-    assert not secondary.verify_admin_unlock_lease(live["lease_id"], 1, old_epoch)
-    assert not secondary.verify_admin_unlock_lease(revoked["lease_id"], 1, new_epoch)
-    transferred = secondary.verify_admin_unlock_lease(live["lease_id"], 1, new_epoch)
-    if emergency:
-        assert transferred is None
-    else:
-        assert primary.peer.is_fenced and not primary.peer.is_auth_primary()
-        assert primary.peer.current_write_epoch == new_epoch
-        assert transferred["expires_at"] == live["expires_at"]
-        assert secondary.get_admin_unlock_lease(revoked["lease_id"])["revoked_at"]
-    assert secondary.create_admin_unlock_lease(1)["write_epoch"] == new_epoch
-
-
-def test_peer_passkey_metadata_survives_legacy_snapshot(peers, monkeypatch):
-    primary, secondary = peers
-    monkeypatch.setattr(db, "_GLOBAL_STORE", primary)
+def test_passkey_metadata_survives_restart(store):
     c = browser()
     check_session(login(c))
     check_session(Authenticator().use(c, "passkey/register"))
-    snapshot = primary.peer.admin_snapshot()
-    secondary.peer.merge(snapshot)
-    key, = snapshot["admin_passkeys"]
-    key.update(rp_id="", attachment="", updated_at=key["updated_at"] + 60)
-    secondary.peer.merge(snapshot)
-    row = secondary.get_admin_passkey(key["id"])
+    key, = store.list_admin_passkeys()
+    restored = db.ZyStore(store.db_path)
+    row = restored.get_admin_passkey(key["id"])
     assert row["rp_id"] == PARENT and row["attachment"] == "platform"
-    key["rp_id"] = HOST
-    with pytest.raises(ValueError, match="RP"):
-        secondary.peer.merge(snapshot)
-    assert secondary.get_admin_passkey(key["id"])["rp_id"] == PARENT
 
 
-def test_peer_replication_and_cross_node_challenge(peers, monkeypatch):
-    a, b = peers
+def test_password_totp_and_passkey_challenge_replay_after_restart(store, monkeypatch):
+    def restart():
+        restored = db.ZyStore(store.db_path)
+        monkeypatch.setattr(db, "_GLOBAL_STORE", restored)
+        return restored
 
-    def switch(node):
-        assert asyncio.run(node.peer.pull()), node.peer.status()
-        monkeypatch.setattr(db, "_GLOBAL_STORE", node)
-    switch(a)
     c = browser()
     login(c)
     assert post(c, "password", new_password="new-test-password", current_password=PASSWORD).status_code == 200
-    assert b.get_setting("admin_password_hash") == a.get_setting("admin_password_hash")
     secret = post(c, "totp/setup").json()["secret"]
-    switch(b)
-    assert auth.verify_password("new-test-password", b.get_setting("admin_password_hash"))
+    restored = restart()
+    assert auth.verify_password("new-test-password", restored.get_setting("admin_password_hash"))
     assert post(c, "totp/enable", code=auth.totp_code(secret)).status_code == 200
-    switch(a)
-    assert token_crypto.decrypt_secret(a.get_setting("admin_totp_secret_enc"), aad=auth.TOTP_AAD) == secret
+    assert token_crypto.decrypt_secret(store.get_setting("admin_totp_secret_enc"), aad=auth.TOTP_AAD) == secret
     stepup_next_totp(c, secret, monkeypatch)
     key = Authenticator()
     assert key.use(c, "passkey/register").status_code == 200
-    switch(b)
-    assert a.list_admin_passkeys() == b.list_admin_passkeys()
+    keys = restored.list_admin_passkeys()
+    assert restart().list_admin_passkeys() == keys
     c = browser()
     opts = post(c, "passkey/login/options").json()["publicKey"]
-    switch(a)
     ticket = c.cookies["gw_wa_chal"]
     credential = key.credential(opts)
     assert post(c, "passkey/login/verify", credential=credential).status_code == 200
-    switch(b)
+    restored = restart()
     replay = browser()
     replay.cookies.set("gw_wa_chal", ticket)
     assert post(replay, "passkey/login/verify", credential=credential).status_code == 401
     old = c.cookies["gw_admin"]
     browser_id = c.cookies["zy_browser_id"]
+    version = int(restored.get_setting("admin_sessions_ver"))
     assert post(c, "revoke-sessions").status_code == 200
-    assert a.get_setting("admin_sessions_ver") == b.get_setting("admin_sessions_ver")
-    switch(a)
-    assert a.get_setting("admin_sessions_ver") == b.get_setting("admin_sessions_ver")
+    assert int(restart().get_setting("admin_sessions_ver")) > version
     stale_browser = browser()
     stale_browser.cookies.set("zy_browser_id", browser_id, domain="." + PARENT)
     stale_browser.cookies.set("gw_admin", old, domain=HOST)
     assert_error(stale_browser.get(API+"config"), 401, "admin_locked")
     assert key.use(c, "stepup/passkey").status_code == 200
-    stale = a.peer.snapshot()
     assert delete_passkey(c, key).status_code == 200
-    switch(b)
-    b.peer.merge(stale)
-    assert not b.list_admin_passkeys()
-    assert b.is_admin_2fa_active()
+    restored = restart()
+    assert not restored.list_admin_passkeys()
+    assert restored.is_admin_2fa_active()
 
 
 OTHER_DID = "123456789012345679"
@@ -1263,7 +1180,8 @@ def test_public_logout_fences_late_unlock(store, elevated, monkeypatch):
         assert "zy_portal_session" not in portal.cookies
         assert_public_cleared(portal, response)
     assert store.get_admin_unlock_lease(lease["lease_id"])["revoked_reason"] == "portal_logout"
-    nonces = store.peer.admin_snapshot()["admin_auth_nonces"]
+    with closing(store._connect()) as conn:
+        nonces = conn.execute("SELECT nonce,expires_at FROM admin_auth_nonces").fetchall()
     assert any(row["nonce"] == "logout_fence:" + token_hash and row["expires_at"] > now for row in nonces)
     assert store.create_portal_admin_lease(
         admin_ver=lease["admin_ver"], did=DID, sv=lease["portal_session_ver"],
@@ -1317,40 +1235,21 @@ def test_logout_during_public_unlock(store, portal, monkeypatch):
     with paused_rpc(store, monkeypatch, "create_portal_lease", pending.post, PORTAL+"unlock/totp",
                     json={"code": auth.totp_code(TOTP_SECRET)}):
         assert portal.post("/auth/discord/logout", headers={"accept": "application/json"}).status_code == 200
-    assert all(row["revoked_at"] for row in store.peer.admin_snapshot()["admin_unlock_leases"])
+    assert all(row["revoked_at"] for row in unlock_leases(store))
 
 
-@pytest.fixture
-def secondary_portal(peers, monkeypatch):
-    primary, secondary = peers
-    monkeypatch.setattr(db, "_GLOBAL_STORE", primary)
-    for node in peers:
-        monkeypatch.setattr(node, "has_complete_upstream_caps", lambda: True)
-    primary.set_settings({"admin_discord_id": DID})
-    user, _ = primary.issue_or_get_discord_key(discord_id=DID, username="admin")
-    c = browser(PUBLIC)
-    c.headers["Origin"] = PUBLIC
-    c.cookies.set("zy_portal_session", discord_auth.issue_portal_session(DID, session_ver=user["session_ver"]),
-                  domain=PARENT)
-    unlock_public(primary, c, monkeypatch)
-    assert asyncio.run(secondary.peer.pull())
-    monkeypatch.setattr(db, "_GLOBAL_STORE", secondary)
-    assert c.get(API+"session").status_code == 200
-    return c
-
-
-def test_public_primary_outage_recovers_without_cookie_loss(peers, secondary_portal, monkeypatch):
-    _, secondary = peers
-    c = secondary_portal
+def test_public_auth_outage_recovers_without_cookie_loss(store, elevated, monkeypatch):
+    c = elevated
     saved = {name: c.cookies[name] for name in (auth.PORTAL_LEASE, "gw_admin")}
-    with monkeypatch.context() as partition:
-        partition.setattr(secondary.peer, "_post_peer", unreachable)
+    with monkeypatch.context() as outage:
+        outage.setattr(store.peer, "admin_auth_rpc", unavailable_auth)
         for path in ("/admin/zy", API+"session", API+"config", "/auth/discord/admin-bind"):
             response = c.get(path)
             assert response.status_code == 404 and response.json() == {"error": "not found"}
             assert "set-cookie" not in response.headers
-        for route in ("bridge", "unlock/totp", "unlock/passkey/options", "unlock/passkey/verify", "lock"):
-            response = c.post(PORTAL+route, json={})
+        for route in ("bridge", "unlock/totp", "touch", "lock"):
+            body = {"code": auth.totp_code(TOTP_SECRET)} if route == "unlock/totp" else {}
+            response = c.post(PORTAL+route, json=body)
             assert response.status_code == 503, route
             assert response.json() == {"ok": False, "code": "cluster_auth_unavailable",
                                        "message": "管理认证主站暂不可用"}
@@ -1361,29 +1260,6 @@ def test_public_primary_outage_recovers_without_cookie_loss(peers, secondary_por
         assert {name: c.cookies[name] for name in saved} == saved
     assert c.get(API+"session").status_code == 200
     assert c.get("/api/portal/me").json()["admin_terminal"]["unlocked"] is True
-
-
-@pytest.mark.parametrize("emergency", [False, True])
-def test_public_lease_after_promotion(peers, secondary_portal, monkeypatch, emergency):
-    primary, secondary = peers
-    c = secondary_portal
-    claims = session_claims(c)
-    if emergency:
-        monkeypatch.setattr(secondary.peer, "_post_peer", unreachable)
-    asyncio.run(secondary.peer.promote(emergency=emergency))
-    assert secondary.peer.current_write_epoch > claims["write_epoch"]
-    args = claims["lease_id"], claims["ver"], claims["write_epoch"]
-    assert not secondary.verify_admin_unlock_lease(*args)
-    if emergency:
-        assert not secondary.verify_admin_unlock_lease(*args, allow_promoted=True)
-        assert c.get(API+"session").status_code == 404
-        assert_error(c.post(PORTAL+"bridge"), 401, "admin_locked")
-    else:
-        assert primary.peer.is_fenced
-        lease = secondary.verify_admin_unlock_lease(*args, allow_promoted=True)
-        assert lease["write_epoch"] == secondary.peer.current_write_epoch
-        assert c.get(API+"session").status_code == 200
-        assert c.post(PORTAL+"bridge").status_code == 200
 
 
 def cookie_age(response, name):
@@ -1399,6 +1275,18 @@ def unlock_with_trust(store, portal, trust=True):
     assert result.status_code == 200, result.text
     claims = auth.read_token(gw._admin_secret(), portal.cookies[auth.PORTAL_LEASE], "portal_lease")
     return result, store.get_admin_unlock_lease(claims["lease_id"])
+
+
+def test_bridge_rejects_lease_revoked_before_redemption(store, portal, monkeypatch):
+    monkeypatch.setattr(gw, "GATEWAY_PUBLIC_SAME_ORIGIN_ADMIN", False)
+    _, origin = unlock_with_trust(store, portal)
+    url = portal.post(PORTAL+"bridge").json()["bridge_url"]
+    admin = browser()
+    admin.cookies.set("zy_browser_id", portal.cookies["zy_browser_id"], domain="." + PARENT)
+    assert store.revoke_admin_unlock_leases(lease_id=origin["lease_id"]) == 1
+    response = admin.get(url)
+    assert response.status_code == 403 and response.json()["error"] == "invalid_bridge_ticket"
+    assert "gw_admin" not in admin.cookies
 
 
 @pytest.fixture
@@ -1446,7 +1334,7 @@ def test_redeemed_bridge_discord_change_locks_admin(store, redeemed_admin, monke
     assert response.json() == {"success": True, "admin_locked": True, "redirect_url": "/login?locked=1"}
     assert store.get_setting("admin_discord_id") == new_id
     assert_public_cleared(admin, response)
-    only_lease, = store.peer.admin_snapshot()["admin_unlock_leases"]
+    only_lease, = unlock_leases(store)
     assert only_lease["lease_id"] == origin["lease_id"] and only_lease["revoked_at"]
 
 
@@ -1635,28 +1523,27 @@ def test_revoke_all_public_has_no_successor(store, portal):
     assert "zy_portal_session" in portal.cookies
     assert not portal.get("/api/portal/me").json()["admin_terminal"]["unlocked"]
     assert int(store.get_setting("admin_sessions_ver")) == lease["admin_ver"] + 1
-    rows = store.peer.admin_snapshot()["admin_unlock_leases"]
+    rows = unlock_leases(store)
     assert len(rows) == 2 and all(r["revoked_at"] for r in rows)
 
 
-def test_standby_trusted_restore_uses_primary_without_snapshot_writes(peers, secondary_portal, monkeypatch):
-    primary, secondary = peers
-    client = secondary_portal
+def test_trusted_restore_reads_local_lease_without_writes(store, elevated):
+    client = elevated
     binding = auth.token_hash(client.cookies["zy_browser_id"])
     session = session_claims(client)
-    old = primary.get_admin_unlock_lease(session["lease_id"])
-    trusted = primary.create_portal_admin_lease(
+    old = store.get_admin_unlock_lease(session["lease_id"])
+    trusted = store.create_portal_admin_lease(
         admin_ver=session["ver"], did=DID, sv=old["portal_session_ver"], browser_bind_hash=binding,
         portal_tok_hash=auth.token_hash(client.cookies["zy_portal_session"]), source="portal_totp", trusted=1)
-    assert secondary.get_admin_unlock_lease(trusted["lease_id"]) is None
+    before = unlock_leases(store)
     client.cookies.delete(auth.PORTAL_LEASE)
-    monkeypatch.setattr(secondary.peer, "merge", lambda *_: pytest.fail("GET must not merge a snapshot"))
     response = client.get("/api/portal/me")
     assert response.json()["admin_terminal"]["unlocked"]
     assert auth.read_token(gw._admin_secret(), response.cookies[auth.PORTAL_LEASE],
                            "portal_lease")["lease_id"] == trusted["lease_id"]
-    assert primary.get_admin_unlock_lease(trusted["lease_id"]) == trusted
-    primary.revoke_admin_unlock_leases(browser_bind_hash=binding)
+    assert unlock_leases(store) == before
+    assert store.get_admin_unlock_lease(trusted["lease_id"]) == trusted
+    store.revoke_admin_unlock_leases(browser_bind_hash=binding)
     assert not client.get("/api/portal/me").json()["admin_terminal"]["unlocked"]
 
 

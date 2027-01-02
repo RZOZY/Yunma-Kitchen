@@ -1,15 +1,61 @@
+/* 单发与批量直发共用的模型池清单：只含启用中的三主力，按固定顺序返回池 ID。
+   后端已下发清单时以其为准，空清单或主力池全部停用均返回空数组；两处清单都未加载时才回退默认三池 */
+const DU_NO_BUCKET_TEXT = '当前无启用中的主力模型池，暂不可直发';
 function duBucketChoices() {
-  const fromLast = DU_LAST && Array.isArray(DU_LAST.buckets) && DU_LAST.buckets.length
-    ? DU_LAST.buckets.filter(b => !(b && typeof b === 'object' && b.enabled === false))
-      .map(b => String((b && (b.bucket_id || b.id)) || b || '')).filter(Boolean)
-    : [];
-  return fromLast.length ? fromLast : DU_DEFAULT_BUCKETS.slice();
+  /* window._BUCKETS 初始即为空数组，须凭 _BUCKETS_LOADED 区分「尚未加载」与「已加载但为空」 */
+  const authoritative = window._BUCKETS_LOADED === true;
+  const loaded = Array.isArray(window._BUCKETS) && (authoritative || window._BUCKETS.length > 0) ? window._BUCKETS : null;
+  const overview = DU_LAST && Array.isArray(DU_LAST.buckets) ? DU_LAST.buckets : null;
+  const list = overview || loaded;
+  if (!list) return [...DU_DEFAULT_BUCKETS];
+  const state = new Map();
+  for (const b of list) {
+    const o = b && typeof b === 'object' ? b : { id: b };
+    const id = String(o.bucket_id || o.id || '');
+    state.set(id, !([false, 0, '0', 'false'].includes(o.enabled) || o.is_retired || o.retired || o.is_retired_model));
+  }
+  return DU_DEFAULT_BUCKETS.filter(id => state.get(id) === true);
+}
+/* 直发弹窗的模型池下拉与提交按钮，与批量直发同源；无可选池时一并禁用。返回可选池数量 */
+function duFillGrantBuckets() {
+  const ids = duBucketChoices();
+  const sel = document.getElementById('gdBucketId');
+  if (sel) {
+    const nameOf = id => {
+      const hit = (window._BUCKETS || []).find(b => b && String(b.id || '') === id);
+      return (hit && hit.display_name) || id;
+    };
+    /* 弹窗打开期间后台刷新清单时，保留已选中的池 */
+    const modal = document.getElementById('modalGrantDirect');
+    const picked = modal && modal.classList.contains('open') ? sel.value : '';
+    sel.innerHTML = ids.length
+      ? ids.map(id => `<option value="${escAttr(id)}">${escHtml(nameOf(id))}</option>`).join('')
+      : '<option value="">暂无启用中的模型池</option>';
+    if (picked && ids.includes(picked)) sel.value = picked;
+    sel.disabled = !ids.length;
+  }
+  const submit = document.querySelector('#modalGrantDirect [data-adm-action="grant-submit"]');
+  if (submit) submit.disabled = !ids.length;
+  return ids.length;
+}
+/* 直发失败提示：原样展示服务端文案，仅遮蔽夹带的长数字 ID */
+function duGrantErrorText(e) {
+  return admScrubText(String((e && e.message) || '').trim()) || '直发失败，请稍后重试';
+}
+/* 批量直发逐人返回结果：汇总句不含失败原因，需从失败行提取并去重 */
+function duGrantBatchText(r, n, okText) {
+  const rows = Array.isArray(r && r.results) ? r.results : [];
+  const why = [...new Set(rows.filter(x => x && x.ok === false)
+    .map(x => String(x.message || x.detail || x.error || '').trim()).filter(Boolean))].slice(0, 3).join('；');
+  const base = duBatchResultText(r, n, okText);
+  return why && !base.includes(why) ? admScrubText(`${why}（${base}）`) : base;
 }
 async function duBatchGrantDirect() {
   const refs = [...duSelectedIds];
   const n = refs.length;
   if (!n || DU_BUSY) return;
   const buckets = duBucketChoices();
+  if (!buckets.length) { toast(DU_NO_BUCKET_TEXT); return; }
   const listTxt = buckets.map((b, i) => `${i + 1}. ${b}`).join('\n');
   const pick = prompt(`批量直发 · 第 1 步：选择模型池（输入序号或池 ID）\n${listTxt}`, '1');
   if (pick == null) return;
@@ -17,6 +63,7 @@ async function duBatchGrantDirect() {
   const idx = /^\d+$/.test(pk) ? Number(pk) - 1 : -1;
   const bucket_id = idx >= 0 && idx < buckets.length ? buckets[idx] : pk;
   if (!bucket_id) { toast('未选择模型池'); return; }
+  if (!buckets.includes(bucket_id)) { toast('模型池不存在或未启用：' + bucket_id); return; }
   const qRaw = prompt(`批量直发 · 第 2 步：每人额度（次数，正整数）\n模型池：${bucket_id}`, '10');
   if (qRaw == null) return;
   const quota = Number(String(qRaw).trim());
@@ -37,10 +84,22 @@ async function duBatchGrantDirect() {
   const count = validTargets.length;
   if (!count) { toast('选中的成员缺少有效目标标识'); return; }
   if (!confirm(`确认为选中的 ${count} 位成员直发饭票？\n模型池：${bucket_id}\n每人额度：${quota}\n有效期：${expTxt}`)) return;
-  await duRunTargetsBatch(body, count, '已为 ' + count + ' 位成员直发 ' + bucket_id + ' × ' + quota);
+  body.targets = body.discord_ids = validTargets;
+  DU_BUSY = true;
+  syncDuSelectionUi();
+  try {
+    const r = await admPostJson('/__zy/admin/discord-users/batch', body);
+    toast(duGrantBatchText(r, count, '已为 ' + count + ' 位成员直发 ' + bucket_id + ' × ' + quota));
+    await loadKeysTab();
+  } catch (e) { toast(duGrantErrorText(e)); }
+  finally {
+    DU_BUSY = false;
+    syncDuSelectionUi();
+  }
 }
 function duGrantDirect() {
   if (duSelectedIds.size !== 1) { toast('直发饭票仅支持单选 1 位成员'); return; }
+  if (!duBucketChoices().length) { toast(DU_NO_BUCKET_TEXT); return; }
   const selU = DU_USERS.get([...duSelectedIds][0]) || {};
   const uname = admClean(selU.username).replace(/^@/, '');
   const targetCode = (uname && !ADM_RAW_ID_RE.test(uname) && !admHasInlineRawId(uname))
@@ -52,13 +111,7 @@ function duGrantDirect() {
     if (typeof gdResetExpire === 'function') gdResetExpire();
     openModal('modalGrantDirect');
   }
-  const sel = document.getElementById('gdBucketId');
-  if (sel && !sel.options.length) {
-    const lastBuckets = DU_LAST && Array.isArray(DU_LAST.buckets) && DU_LAST.buckets.length
-      ? DU_LAST.buckets.map(b => String((b && (b.bucket_id || b.id)) || b || '')).filter(Boolean)
-      : [];
-    sel.innerHTML = (lastBuckets.length ? lastBuckets : DU_DEFAULT_BUCKETS).map(b => `<option value="${duEsc(b)}">${duEsc(b)}</option>`).join('');
-  }
+  duFillGrantBuckets();
   const inp = document.getElementById('gdDiscordId');
   if (inp) inp.value = targetCode;
 }
@@ -140,15 +193,20 @@ function prParsePrio(raw) {
   const n = Number(s);
   return Number.isSafeInteger(n) ? n : NaN;
 }
+/* 已绑定的 Role ID 只存内存，DOM 仅写入不透明行键；id_raw 为管理员本次手动输入的内容 */
+function prBoundId(r) {
+  return String(r.bound_id ?? (r.id_raw ? '' : r.role_id) ?? '').trim();
+}
 function prRowHtml(r, i, all) {
+  const bound = prBoundId(r);
   const acc = PR_ACCESS.some(([k]) => k === r.access) ? r.access : 'cosmetic';
   const last = (all ? all.length : PR_ROLES.length) - 1;
   const prio = r.priority_raw !== undefined ? r.priority_raw : (Number.isSafeInteger(r.priority) ? String(r.priority) : String(i + 1));
   /* 两行 × 4 列：[上移 名称 RoleID 删除] / [下移 准入 优先级 删除]，删除按钮跨两行 */
-  return `<div class="pr-row" data-pr-index="${i}" data-access="${acc}">
+  return `<div class="pr-row" data-pr-index="${i}"${bound ? ` data-pr-row-key="${duEsc(duRoleOptKey(bound))}"` : ''} data-access="${acc}">
     <button type="button" class="btn btn-ghost btn-sm pr-move pr-move-up" data-pr-move="up" data-pr-index="${i}" aria-label="上移"${i === 0 ? ' disabled' : ''}>↑</button>
     <input class="pr-name" placeholder="名称" maxlength="40" value="${duEsc(r.name || '')}" aria-label="名称" />
-    <input class="mono pr-id" placeholder="Role ID" inputmode="numeric" value="${duEsc(r.role_id || '')}" aria-label="Role ID" />
+    <input class="mono pr-id" value="" placeholder="${bound ? '已绑定 Role ID（留空保持不变）' : 'Role ID'}" inputmode="numeric" aria-label="Role ID" />
     <button type="button" class="btn btn-ghost btn-sm pr-del" data-pr-remove="${i}" aria-label="删除" title="删除"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
     <button type="button" class="btn btn-ghost btn-sm pr-move pr-move-down" data-pr-move="down" data-pr-index="${i}" aria-label="下移"${i === last ? ' disabled' : ''}>↓</button>
     <select class="pr-access" aria-label="准入类型">${PR_ACCESS.map(([k, l]) => `<option value="${k}"${k === acc ? ' selected' : ''}>${l}</option>`).join('')}</select>
@@ -156,18 +214,28 @@ function prRowHtml(r, i, all) {
   </div>`;
 }
 function prCollect() {
-  return [...document.querySelectorAll('#prRolesList .pr-row')].map(row => ({
-    role_id: String(row.querySelector('.pr-id').value || '').trim(),
-    name: String(row.querySelector('.pr-name').value || '').trim(),
-    priority_raw: String(row.querySelector('.pr-prio').value ?? '').trim(),
-    priority: prParsePrio(row.querySelector('.pr-prio').value),
-    access: row.querySelector('.pr-access').value || 'cosmetic',
-  }));
+  return [...document.querySelectorAll('#prRolesList .pr-row')].map(row => {
+    const typed = String(row.querySelector('.pr-id').value || '').trim();
+    const bound = duRoleIdOf(row.getAttribute('data-pr-row-key'));
+    return {
+      role_id: typed || bound,
+      bound_id: bound,
+      id_raw: typed,
+      name: String(row.querySelector('.pr-name').value || '').trim(),
+      priority_raw: String(row.querySelector('.pr-prio').value ?? '').trim(),
+      priority: prParsePrio(row.querySelector('.pr-prio').value),
+      access: row.querySelector('.pr-access').value || 'cosmetic',
+    };
+  });
 }
 function renderPrimaryRolesEditor() {
   const box = document.getElementById('prRolesList');
   if (!box) return;
   box.innerHTML = PR_ROLES.length ? PR_ROLES.map(prRowHtml).join('') : '<div class="muted pr-empty">暂无身份组，点击下方新增</div>';
+  /* 重绘后还原未保存的手动输入，只写 value 属性值，不进入 HTML */
+  if (PR_ROLES.some(r => r.id_raw)) {
+    box.querySelectorAll('.pr-id').forEach((el, i) => { el.value = PR_ROLES[i].id_raw || ''; });
+  }
   renderPrGate(PR_ROLES);
 }
 function prSnapshot(roles, saved = {}) {
@@ -220,10 +288,10 @@ function onPrRankedToggle(enabled) {
   PR_MIN_RANKED = null;
   prRefreshDraft(roles);
 }
-function onPrMinRankedChange(roleId) {
+function onPrMinRankedChange(optKey) {
   if (!PR_LOADED || PR_BUSY || !PR_PRE_ACCESS) return;
   const roles = prCollect();
-  PR_RANKED_ID = roleId;
+  PR_RANKED_ID = duRoleIdOf(optKey);
   prLinkRoles(roles);
   prRefreshDraft(roles);
 }
@@ -241,11 +309,11 @@ function renderPrGate(roles) {
     sel.innerHTML = '';
     for (const r of available.filter(hasPrio)) {
       const opt = document.createElement('option');
-      opt.value = r.role_id;
+      opt.value = duRoleOptKey(r.role_id);
       opt.textContent = `${nameOf(r)} 及以上（优先级 ≤ ${r.priority}）`;
       sel.appendChild(opt);
     }
-    sel.value = PR_RANKED_ID;
+    sel.value = duRoleOptKey(PR_RANKED_ID);
   }
   prSyncButtons();
   const box = document.getElementById('prGateSummary');

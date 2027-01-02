@@ -21,7 +21,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from gateway.zy.tests.matrix_samples import sample_capacity
+from gateway.zy.tests.matrix_samples import allow_tw_egress, sample_capacity
 from gateway import gateway as gw  # noqa: E402
 from gateway.zy import db as zy_db, discord_auth, lottery_engine  # noqa: E402
 from gateway.zy._db.lottery_ops import WindowChangedError  # noqa: E402
@@ -79,9 +79,7 @@ class _MockUpstream:
 
 def test_four_window_schedule_rollover_and_single_model_lock(tmp_path: Path) -> None:
     store = zy_db.ZyStore(tmp_path / "egg.db")
-    # Set 4C manual daily pool = 80 -> 4 windows get 20, 20, 20, 20 base shares
-    store.upsert_bucket("pg-gemini-4-carbon", daily_pool_override=80)
-    store.upsert_bucket("pg-gemini-4-neon", daily_pool_override=160)
+    store.set_settings({"site_maintenance_closed": "0"})
 
     # 2026-12-19 00:00:00 PST == 2026-12-19 08:00:00 UTC == 2026-12-19 16:00:00 Beijing Time (Window 1 open!)
     w1_open_ts = datetime(2026, 12, 19, 8, 5, 0, tzinfo=timezone.utc).timestamp()
@@ -93,7 +91,8 @@ def test_four_window_schedule_rollover_and_single_model_lock(tmp_path: Path) -> 
     _, k_alice = store.issue_or_get_discord_key(discord_id="u_alice", username="alice", guild_id="1134557553011998840")
     _, k_bob = store.issue_or_get_discord_key(discord_id="u_bob", username="bob", guild_id="1134557553011998840")
 
-    sample_capacity(store, w1_open_ts)
+    sample_capacity(store, w1_open_ts, carbon=80, neon=160)
+    store.tick_lottery_and_audits(now=w1_open_ts)
     state1 = store.get_portal_lottery_state("u_alice", now=w1_open_ts)
     assert [w["label_bjt"] for w in state1["windows"]] == ["00:00", "10:00", "16:00", "20:00"]
     assert state1["current_open_window"]["window_idx"] == 3
@@ -125,8 +124,8 @@ def test_four_window_schedule_rollover_and_single_model_lock(tmp_path: Path) -> 
     dec_early = store.acquire_quota_slot(k_alice["key_value"], "pg-gemini-4-carbon", now=w1_open_ts + 120)
     assert dec_early.allowed is False and dec_early.error_type == "no_active_claim"
 
-    # Window 1 closes at 16:30 BJT -> Alice wins 12 on pg-gemini-4-carbon; remaining 8/20 rolls over into Window 2!
-    sample_capacity(store, w1_close_ts)
+    # The first draw uses its own fresh snapshot. Later draws recalculate from remaining supply.
+    sample_capacity(store, w1_close_ts, carbon=80, neon=160)
     store.tick_lottery_and_audits(now=w1_close_ts)
     state_after_w1 = store.get_portal_lottery_state("u_alice", now=w1_close_ts)
     w1_info = state_after_w1["windows"][2]
@@ -144,20 +143,22 @@ def test_four_window_schedule_rollover_and_single_model_lock(tmp_path: Path) -> 
 
     # One call spent, three regular draws left. The current grant expires at the draw.
     sample_capacity(store, w2_open_ts, carbon=79)
+    store.tick_lottery_and_audits(now=w2_open_ts)
     state_w2 = store.get_portal_lottery_state("u_bob", now=w2_open_ts)
     p4c_w2 = next(p for p in state_w2["pools"] if p["id"] == "pg-gemini-4-carbon")
-    assert p4c_w2["window_base_share"] == p4c_w2["window_pool_available"] == 79 // 3
-    assert p4c_w2["rollover_from_prev"] == 0
+    assert p4c_w2["window_pool"] == 79 // 3
+    assert "headroom" not in p4c_w2
     assert store.submit_or_update_lottery_application("u_alice", "pg-gemini-4-neon", 30, now=w2_open_ts)["ok"]
 
     # A custom grant surviving the draw still blocks simultaneous enrollment.
     store.grant_direct_ticket("u_bob", "4C", 10, now=w2_open_ts, duration_minutes=60)
     with pytest.raises(ValueError, match="仍有效"):
         store.submit_or_update_lottery_application("u_bob", "pg-gemini-4-neon", 30, now=w2_open_ts)
-    store.release_active_grant("u_bob", now=w2_open_ts + 5)
+    bob = store.get_portal_lottery_state("u_bob", now=w2_open_ts)["my_status"]["active_grant"]
+    store.release_active_grant("u_bob", grant_id=bob["grant_id"], grant_gen=bob["grant_gen"], now=w2_open_ts + 5)
 
     # Returning Alice's expiring grant cannot double-credit the same 11 tickets.
-    rel = store.release_active_grant("u_alice", now=w2_open_ts + 10)
+    rel = store.release_active_grant("u_alice", grant_id=ag["grant_id"], grant_gen=ag["grant_gen"], now=w2_open_ts + 10)
     assert rel["ok"] is True and rel["returned"] == 11 and rel["exempt"] is True
 
     sample_capacity(store, w2_open_ts + 15, carbon=79)
@@ -188,6 +189,7 @@ _INVALID_EXPECTATIONS = [
 
 @pytest.fixture
 def lottery_store(tmp_path, monkeypatch):
+    monkeypatch.setenv("SITE_MAINTENANCE_CLOSED", "0")
     monkeypatch.setenv("EGG_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setattr(time, "time", lambda: _OPEN_TS)
     store = zy_db.reset_store_for_test(tmp_path / "data" / "gateway" / "egg_relay.db")
@@ -206,6 +208,23 @@ def lottery_client(lottery_store, monkeypatch):
         monkeypatch.setattr(gw, "_client", _MockUpstream())
         client.cookies.set(discord_auth.PORTAL_COOKIE_NAME, session)
         yield client
+
+
+def test_portal_release_requires_current_grant_generation(lottery_store, lottery_client):
+    def issue():
+        lottery_store.grant_direct_ticket("u_alice", "4C", 10, duration_minutes=60)
+        grant, = lottery_client.get("/api/portal/lottery").json()["my_status"]["active_grants"]
+        return {key: grant[key] for key in ("grant_id", "grant_gen")}
+
+    path = "/api/portal/lottery/release"
+    old, current = issue(), issue()
+    assert current["grant_id"] == old["grant_id"] and current["grant_gen"] == old["grant_gen"] + 1
+    for body in ({}, {"grant_id": old["grant_id"]}, {"grant_gen": current["grant_gen"]}):
+        assert lottery_client.post(path, json=body).status_code == 400
+    assert lottery_client.post(path, json=old).status_code == 409
+    released = lottery_client.post(path, json=current)
+    assert released.status_code == 200 and released.json()["returned"] == 10
+    assert not released.json()["lottery"]["my_status"]["active_grants"]
 
 
 def _application_rows(store):
@@ -388,6 +407,7 @@ def test_inverse_quota_probability_and_skip_to_fill_smaller_applicant() -> None:
 
 def test_cycle_waste_audit_and_late_return(tmp_path: Path) -> None:
     store = zy_db.ZyStore(tmp_path / "egg.db")
+    store.set_settings({"site_maintenance_closed": "0"})
     # 00:35 BJT, before the 10:30 regular draw. No open window after the free return period.
     start = datetime(2026, 12, 19, 16, 35, tzinfo=timezone.utc).timestamp()
     sample_capacity(store, start)
@@ -405,11 +425,13 @@ def test_cycle_waste_audit_and_late_return(tmp_path: Path) -> None:
         keys[did] = key["key_value"]
         grant = store.grant_direct_ticket(did, "4C", quota, window_idx=1, now=start)
         spend(keys[did], used, start)
+    active = store.get_portal_lottery_state("high", now=start)["my_status"]["active_grant"]
     with pytest.raises(ValueError, match="20%"):
-        store.release_active_grant("high", now=start + 10801)
+        store.release_active_grant("high", grant_id=active["grant_id"], grant_gen=active["grant_gen"], now=start + 10801)
     end = grant["expires_at"]
     store.tick_lottery_and_audits(now=end-1)
     assert all(store.get_discord_user(did)["penalty_stacks"] == 0 for did in keys)
+    sample_capacity(store, end)
     store.tick_lottery_and_audits(now=end)
     assert [store.get_discord_user(did)["penalty_stacks"] for did in keys] == [2, 0, 1]
 
@@ -417,14 +439,16 @@ def test_cycle_waste_audit_and_late_return(tmp_path: Path) -> None:
     sample_capacity(store, end+10)
     next_grant = store.grant_direct_ticket("high", "4C", 10, window_idx=2, now=end+10)
     spend(keys["high"], 8, end+10)
+    sample_capacity(store, next_grant["expires_at"])
     store.tick_lottery_and_audits(now=next_grant["expires_at"])
     assert store.get_discord_user("high")["penalty_stacks"] == 0
 
 def test_stateless_anti_junk_detector_freeze_and_portal_appeal_flow(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("SITE_MAINTENANCE_CLOSED", "0")
     monkeypatch.setenv("EGG_DATA_DIR", str(tmp_path / "data"))
     lottery_engine.REPEAT_TRACKER.reset()
     store = zy_db.reset_store_for_test(tmp_path / "data" / "gateway" / "egg_relay.db")
-    store.set_settings({"mihomo_proxy_enabled": "0"})
+    allow_tw_egress(store)
     _, k_spam = store.issue_or_get_discord_key(discord_id="u_spammer", username="spammer", guild_id="1134557553011998840")
     # Start user with 1 existing waste stack; triggering junk abuse (+2) will push them to 3 stacks -> FROZEN!
     store.update_discord_user("u_spammer", {"penalty_stacks": 1})
@@ -437,7 +461,7 @@ def test_stateless_anti_junk_detector_freeze_and_portal_appeal_flow(tmp_path: Pa
     t_path.write_text(json.dumps({"ticket": sso_tok, "exp": time.time() + 60}), encoding="utf-8")
 
     mock_up = _MockUpstream()
-    with TestClient(gw.app) as client:
+    with closing(TestClient(gw.app)) as client:
         monkeypatch.setattr(gw, "_client", mock_up)
 
         # Verify /v1/models returns ONLY 1:1 clean GGGateway pg-* base models (no -缓存, no 抗截断-, no -xhigh clutter, no 查询额度), floating claimed pg-gemini-4-carbon first!

@@ -4,6 +4,11 @@ from __future__ import annotations
 from typing import Any
 
 from ..lottery_engine import WindowSlot
+from ..time_utils import next_pt_midnight_ts
+
+
+def draw_deadline(end_ts):
+    return min(end_ts + 120.0, next_pt_midnight_ts(end_ts))
 
 
 def evenly_spaced_window_times(count: int | str) -> str:
@@ -47,13 +52,6 @@ class LotteryScheduleMixin:
             settings = dict(conn.execute("SELECT key,value FROM system_settings"))
             limits = _lottery.db.thresholds()
 
-        def _f(key: str, default: float, lo: float, hi: float) -> float:
-            try:
-                value = float(settings.get(key) or default)
-                return max(lo, min(hi, value)) if _lottery.db.math.isfinite(value) else default
-            except ValueError:
-                return default
-
         def _i(key: str, default: int, lo: int, hi: int) -> int:
             try:
                 return max(lo, min(hi, int(float(settings.get(key) or default))))
@@ -67,7 +65,6 @@ class LotteryScheduleMixin:
             "window_times_bjt": times,
             "daily_window_count": len(_lottery.parse_window_times_bjt(times)),
             "window_minutes": _i("lottery_window_minutes", _lottery.db.DEFAULT_WINDOW_MINUTES, 1, 360),
-            "pool_safety_ratio": _f("lottery_pool_safety_ratio", _lottery.db.DEFAULT_POOL_SAFETY_RATIO, 0.1, 1.0),
             "weight_alpha": _lottery.db.DEFAULT_WEIGHT_ALPHA,
             "pity_multiplier": _lottery.db.DEFAULT_PITY_MULTIPLIER,
             "penalty_factor": _lottery.db.DEFAULT_PENALTY_FACTOR,
@@ -88,22 +85,16 @@ class LotteryScheduleMixin:
         caps_map: dict[str, int] | None = None,
         safety_ratio: float | None = None,
     ) -> int:
-        ov = int(bucket.get("daily_pool_override", -1))
         caps = self._load_cached_upstream_caps() if caps_map is None else caps_map
-        ratio = (
-            self.get_lottery_config()["pool_safety_ratio"]
-            if safety_ratio is None
-            else max(0.1, min(1.0, float(safety_ratio)))
-        )
-        bid = str(bucket["id"])
-        raw_cap = max(0, int(caps.get(bid, 0))) if caps else 0
-        return int((min(raw_cap, ov) if ov >= 0 else raw_cap) * ratio)
+        return max(0, int(caps.get(str(bucket["id"]), 0)))
 
     @staticmethod
-    def _next_regular_end_locked(conn, after):
+    def _next_regular_end_locked(conn, after, *, optional=False):
         row = conn.execute("""SELECT end_ts FROM lottery_windows
             WHERE is_bonus=0 AND end_ts>? ORDER BY end_ts LIMIT 1""", (after,)).fetchone()
         if not row:
+            if optional:
+                return 0
             raise ValueError("缺少下一常规锅排班")
         return float(row[0])
 
@@ -134,14 +125,14 @@ class LotteryScheduleMixin:
                 self._shorten_cycle_locked(conn, deadline, ts)
 
     @staticmethod
-    def _sync_schedule_locked(conn, pt_day, scheduled_slots, ts):
+    def _sync_schedule_locked(conn, bjt_day, scheduled_slots, ts):
         from . import lottery as _lottery
 
         existing_rows = {
             int(r["window_idx"]): r
             for r in conn.execute(
                 "SELECT * FROM lottery_windows WHERE pt_date = ? ORDER BY window_idx ASC",
-                (pt_day,),
+                (bjt_day,),
             ).fetchall()
         }
         scheduled_indices = {s.window_idx for s in scheduled_slots}
@@ -156,11 +147,11 @@ class LotteryScheduleMixin:
                     (pt_date, window_idx, label_bjt, start_ts, end_ts, is_bonus, status, server_seed, seed_hash, summary_json, settled_at, created_at)
                     VALUES (?, ?, ?, ?, ?, 0, 'pending', ?, ?, '{}', 0, ?)
                     """,
-                    (pt_day, slot.window_idx, slot.label_bjt, slot.start_ts, slot.end_ts, seed, shash, ts),
+                    (bjt_day, slot.window_idx, slot.label_bjt, slot.start_ts, slot.end_ts, seed, shash, ts),
                 )
             elif ex["is_bonus"] or ex["manual_override"]:
                 continue
-            elif ex["status"] == "settled" and ex["end_ts"] <= ts:
+            elif ex["status"] in ("settled", "void_unsettled") and ex["end_ts"] <= ts:
                 # A schedule edit can move an empty automatic draw back into the future.
                 if (ex["label_bjt"], ex["start_ts"], ex["end_ts"]) == (slot.label_bjt, slot.start_ts, slot.end_ts):
                     continue
@@ -170,15 +161,15 @@ class LotteryScheduleMixin:
                         status=CASE WHEN ? THEN 'pending' ELSE status END,
                         settled_at=CASE WHEN ? THEN 0 ELSE settled_at END,
                         summary_json=CASE WHEN ? THEN '{}' ELSE summary_json END
-                    WHERE pt_date=? AND window_idx=? AND status='settled' AND manual_override=0
+                    WHERE pt_date=? AND window_idx=? AND status IN ('settled','void_unsettled') AND manual_override=0
                       AND NOT EXISTS (SELECT 1 FROM lottery_applications a
                                       WHERE a.pt_date=w.pt_date AND a.window_idx=w.window_idx)
                       AND NOT EXISTS (SELECT 1 FROM quota_grants g
                                       WHERE g.pt_date=w.pt_date AND g.window_idx=w.window_idx)
                     """,
-                    (slot.label_bjt, slot.start_ts, slot.end_ts, *([slot.end_ts > ts] * 3), pt_day, slot.window_idx),
+                    (slot.label_bjt, slot.start_ts, slot.end_ts, *([slot.end_ts > ts] * 3), bjt_day, slot.window_idx),
                 )
-            elif ex["status"] == "pending" and (
+            elif ex["status"] == "pending" and ex["end_ts"] > ts and (
                 ex["label_bjt"], ex["start_ts"], ex["end_ts"]
             ) != (slot.label_bjt, slot.start_ts, slot.end_ts):
                 conn.execute(
@@ -187,15 +178,15 @@ class LotteryScheduleMixin:
                     SET label_bjt=?, start_ts=?, end_ts=?, created_at=?
                     WHERE pt_date=? AND window_idx=? AND status='pending' AND manual_override=0
                     """,
-                    (slot.label_bjt, slot.start_ts, slot.end_ts, ts, pt_day, slot.window_idx),
+                    (slot.label_bjt, slot.start_ts, slot.end_ts, ts, bjt_day, slot.window_idx),
                 )
         # Remove obsolete unsettled non-bonus slots if admin reduced window count
         for w_idx, ex in existing_rows.items():
             if (w_idx not in scheduled_indices and not ex["is_bonus"] and not ex["manual_override"]
-                    and ex["status"] == "pending"):
+                    and ex["status"] == "pending" and ex["end_ts"] > ts):
                 conn.execute("""UPDATE lottery_applications SET status='cancelled', note='管理员调整排班', updated_at=?
-                    WHERE pt_date=? AND window_idx=? AND status='pending'""", (ts, pt_day, w_idx))
+                    WHERE pt_date=? AND window_idx=? AND status='pending'""", (ts, bjt_day, w_idx))
                 conn.execute(
                     "DELETE FROM lottery_windows WHERE pt_date=? AND window_idx=? AND status='pending' AND manual_override=0",
-                    (pt_day, w_idx),
+                    (bjt_day, w_idx),
                 )

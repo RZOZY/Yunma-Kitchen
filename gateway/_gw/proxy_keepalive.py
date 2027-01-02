@@ -16,7 +16,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 
 from gateway.zy.lease_rpc import await_settlement
-from gateway.zy.mihomo_mgr import sticky_state
+from gateway.zy.mihomo_mgr import forwarding_blocked
 from gateway.zy._db.capacity import pool_version_advanced
 from gateway.zy.token_estimator import governed_model, request_budget
 
@@ -43,7 +43,7 @@ async def proxy(request: Request, path: str) -> Response:
         body = await request.body()
     except ClientDisconnect:
         return Response(status_code=499, headers=gw().admin_auth.NO_STORE)
-    headers = gw()._fwd_headers(request)
+    headers = {k: v for k, v in gw()._fwd_headers(request).items() if k.lower() != "x-zy-lease-id"}
     url = gw()._target(path, request)
     method = request.method
 
@@ -140,7 +140,7 @@ async def proxy(request: Request, path: str) -> Response:
         )
         if not _ok_acc:
             return gw()._oa_error(_acc_code, _acc_msg, _acc_type)
-        if count_model and sticky_state(store).egress_blocked:
+        if count_model and forwarding_blocked(store):
             code, kind, message = _EGRESS_ERROR
             return gw()._oa_error(code, message, kind)
         if count_model and not is_admin:
@@ -177,7 +177,7 @@ async def proxy(request: Request, path: str) -> Response:
 
     if gw()._shutting_down:
         return gw()._drain_response()
-    if sticky_state(store).egress_blocked:
+    if forwarding_blocked(store):
         code, kind, message = _EGRESS_ERROR
         return gw()._oa_error(code, message, kind)
     # The primary may already have inserted the lease while replication is awaiting an ACK.
@@ -192,6 +192,7 @@ async def proxy(request: Request, path: str) -> Response:
         )
         if dec.allowed:
             zy_res = dec.reservation
+            headers["X-Zy-Lease-Id"] = zy_res.lease_id
             gw()._inflight_ops[op] = zy_res.lease_id
             settlement = _ProxySettlement(store, zy_res, model, _kid, _kname, _t0, body, protocol_name,
                                           wants_stream, op=op)
@@ -274,7 +275,7 @@ async def proxy(request: Request, path: str) -> Response:
         spool = tempfile.SpooledTemporaryFile(max_size=65536)  # noqa: SIM115 - handed to _DeliveredResponse
 
         async def receive_reply():
-            if sticky_state(store).egress_blocked:
+            if forwarding_blocked(store):
                 return None, _EGRESS_ERROR
             client = gw()._client
             settlement.mark_forwarded()
@@ -893,7 +894,7 @@ class _Events:
 
     async def read(self, method, url, headers, body, unwrapper=None):
         try:
-            if sticky_state(self.settlement.store).egress_blocked:
+            if forwarding_blocked(self.settlement.store):
                 return await self.put(error=_EGRESS_ERROR)
             self.settlement.mark_forwarded()
             headers = {**headers, "X-Zy-Include-Upstream-Meta": "1"}

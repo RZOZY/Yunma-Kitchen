@@ -355,22 +355,16 @@ def test_host_denials_precede_unlisted_and_configured_aliases(domain, monkeypatc
     monkeypatch.setattr(gw, "GATEWAY_ADMIN_HOST", host)
     asyncio.run(assert_hidden(origin, {}, ("/healthz", "/v1/models"), extra_headers=headers))
     monkeypatch.setenv("GATEWAY_PEER_HOSTS", host)
-    authenticate = Mock(return_value=False)
-    monkeypatch.setattr(domain.peer, "authenticate", authenticate)
     asyncio.run(assert_hidden(origin, {}, ("/__zy/peer/status",), extra_headers=headers))
-    authenticate.assert_not_called()
 
 
 def test_static_public_hosts_win_over_peer_aliases(domain, monkeypatch):
     monkeypatch.setenv("GATEWAY_PEER_URL", PRODUCTION + ":8443")
     monkeypatch.setenv("GATEWAY_PEER_HOSTS", "www.yunmaomao.org")
-    authenticate = Mock(return_value=False)
-    monkeypatch.setattr(domain.peer, "authenticate", authenticate)
     for origin in (PRODUCTION, "https://www.yunmaomao.org"):
         client = TestClient(gw.app, base_url=origin, follow_redirects=False)
         assert client.get("/healthz").status_code == 200
         assert_missing(client.get("/__zy/peer/status"))
-    authenticate.assert_not_called()
 
 
 def test_quick_tunnel_requires_current_host_even_when_unlisted_enabled(domain, monkeypatch):
@@ -386,27 +380,12 @@ def test_quick_tunnel_requires_current_host_even_when_unlisted_enabled(domain, m
     "https://peer-jp.yunmaomao.org", "https://peer-1.charity.example.org",
     "https://configured.example.org", "https://replica.example.org",
 ])
-def test_peer_only_allows_http_get_post_under_peer_prefix(domain, origin, monkeypatch):
+def test_legacy_peer_hosts_cannot_reach_removed_routes(domain, origin, monkeypatch):
     monkeypatch.setenv("GATEWAY_PEER_URL", "https://configured.example.org:8443")
     monkeypatch.setenv("GATEWAY_PEER_HOSTS", "first.example.org, replica.example.org")
-    authenticate = Mock(return_value=False)
-    monkeypatch.setattr(domain.peer, "authenticate", authenticate)
     asyncio.run(assert_hidden(origin, {}, ("/", "/healthz", "/v1/models", "/__zy/peer", "/__zy/peerish/status")))
     asyncio.run(assert_hidden(origin, {}, ("/__zy/peer/status", "/__zy/peer/admin-auth-rpc"),
-                              protocols=("HEAD", "PUT", "PATCH", "DELETE", "OPTIONS", "WS")))
-    authenticate.assert_not_called()
-
-    # Only the two allowed requests should reach peer authentication.
-    client = TestClient(gw.app, base_url=origin, follow_redirects=False)
-    baseline = client.get(PUBLIC + "/not-a-route")
-    assert_missing(baseline)
-    for method, path in (("GET", "/__zy/peer/status"), ("POST", "/__zy/peer/admin-auth-rpc")):
-        response = client.request(method, path)
-        assert_missing(response)
-        assert response.headers.raw == baseline.headers.raw
-        authenticate.assert_called_once()
-        assert authenticate.call_args.args[1:] == (path, b"", method)
-        authenticate.reset_mock()
+                              protocols=("GET", "POST", "HEAD", "PUT", "PATCH", "DELETE", "OPTIONS", "WS")))
 
 
 def test_public_host_blocks_peer_prefix_even_when_unlocked(domain, main_domain):
@@ -541,7 +520,7 @@ def test_signed_session_requires_current_portal_lease(domain, split_domain, inva
     asyncio.run(assert_hidden(split_domain, cookies, (SESSION, WS)))
 
 
-def test_anonymous_guard_never_opens_store_or_calls_primary(domain, split_domain, monkeypatch):
+def test_anonymous_guard_never_opens_store_or_checks_lease(domain, split_domain, monkeypatch):
     cookies = state4_cookies(domain)
 
     def unexpected(*args, **kwargs):

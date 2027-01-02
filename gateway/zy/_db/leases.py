@@ -169,8 +169,10 @@ class LeaseMixin:
                      else max(lease["reserve_cost"], lease["est_slots_bound"]))
             node = self.peer.config.node_id
             conn.execute("""INSERT INTO upstream_attempt_events
-                SELECT ?,COALESCE(MAX(node_seq),0)+1,?,?,?,? FROM upstream_attempt_events WHERE origin_node=?""",
-                (node, lease["pt_date"] or db.pt_date_key(lease["created_at"]), lease["bucket_id"], bound, now, node))
+                (origin_node,node_seq,pt_date,bucket_id,slots_bound,updated_at,lease_id)
+                SELECT ?,COALESCE(MAX(node_seq),0)+1,?,?,?,?,? FROM upstream_attempt_events WHERE origin_node=?""",
+                (node, lease["pt_date"] or db.pt_date_key(lease["created_at"]), lease["bucket_id"],
+                 bound, now, lease_id, node))
         return {"state": state, "actual_cost": actual_cost}
 
     def _forget_lease(self, lease_id, result):

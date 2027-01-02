@@ -102,11 +102,10 @@ def test_waterfilling_concurrency_slot_401_guard_and_hot_reload(
     tmp_path: Path, monkeypatch
 ) -> None:
     import hashlib
-    import json
-    import time
     from unittest.mock import AsyncMock, MagicMock
 
-    from aistudio_api.infrastructure.gateway import egress_gate  # noqa: F401
+    from gateway.zy import db
+    from gateway.zy.tests.matrix_samples import allow_tw_egress
     from aistudio_api.api import routes_accounts
     from aistudio_api.api.state import runtime_state
     from aistudio_api.application import account_orchestrator, api_service_gemini as gemini
@@ -121,9 +120,7 @@ def test_waterfilling_concurrency_slot_401_guard_and_hot_reload(
 
     monkeypatch.setenv("AISTUDIO_MIN_LAUNCH_INTERVAL_SEC", "0")
     monkeypatch.setenv("EGG_DATA_DIR", str(tmp_path / "egg_data"))
-    gate = tmp_path / "egg_data" / "mihomo" / "egress_gate.json"
-    gate.parent.mkdir(parents=True, exist_ok=True)
-    gate.write_text(json.dumps({"blocked": False, "config_blocked": False, "updated_at": time.time()}), encoding="utf-8")
+    allow_tw_egress(db.ZyStore(tmp_path / "gateway.db", data_dir=tmp_path / "egg_data"))
     monkeypatch.setenv("AISTUDIO_DATA_DIR", str(tmp_path / "aistudio_data"))
     monkeypatch.setenv("AISTUDIO_ROTATOR_STATE_FILE", str(tmp_path / "rotator_v105.json"))
     acc_dir = tmp_path / "accounts_v105"

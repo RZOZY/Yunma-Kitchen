@@ -15,13 +15,13 @@ from gateway.zy import db, mihomo_mgr as mgr
 
 
 ROOT = "/__zy/admin/mihomo"
-TAIWAN = ["TW-1", "台湾-2", "tw-3"]
+TAIWAN = ["TW Fixed 1", "TW Fixed 2", "TW 1"]
 
 
 class Controller:
     def __init__(self):
-        self.now = "TW-1"
-        self.delays = {"TW-1": 120, "台湾-2": 90, "tw-3": 35, "HK-1": 1}
+        self.now = "TW Fixed 1"
+        self.delays = {"TW Fixed 1": 120, "TW Fixed 2": 90, "TW 1": 35, "HK-1": 1}
         self.probes = []
         self.changes = []
         self.active = self.peak = 0
@@ -33,7 +33,7 @@ class Controller:
                 "hidden": {"type": "Selector", "hidden": True, "all": ["HK-1"]},
                 "main": {"type": "Selector", "now": self.now,
                          "all": [*self.delays, "TW-auto", "TW 剩余流量", "台湾 到期", "DIRECT"]},
-                "TW-auto": {"type": "URLTest", "all": TAIWAN, "now": "TW-1"},
+                "TW-auto": {"type": "URLTest", "all": TAIWAN, "now": "TW Fixed 1"},
                 **{name: {"type": "Shadowsocks"} for name in self.delays},
             }})
         if request.method == "GET" and path.endswith("/delay"):
@@ -45,6 +45,8 @@ class Controller:
             self.peak = max(self.peak, self.active)
             await asyncio.sleep(0)  # Give concurrent probes a chance to enter.
             self.active -= 1
+            if self.delays[name] == -1:
+                raise httpx.ReadTimeout(name)
             return httpx.Response(200, json={"delay": self.delays[name]})
         if request.method == "PUT" and path == "/proxies/main":
             self.now = json.loads(request.content)["name"]
@@ -90,29 +92,28 @@ def mihomo(tmp_path, monkeypatch):
 
 @pytest.fixture
 def verified_mihomo(mihomo):
-    # Steady-state checks begin after the initial verification and connection flush.
+    # An already aligned controller needs only a successful verification probe.
     core, client, store = mihomo
     store.set_settings({"mihomo_auto_failover": "0"})
     asyncio.run(mgr.maybe_run_sticky_failover(client, store))
     assert not mgr.sticky_state(store).egress_blocked
-    assert core.changes == [("flush", "TW-1")] and not core.probes
-    core.changes.clear()
+    assert not core.changes and core.probes == ["TW Fixed 1"]
+    core.probes.clear()
     mgr.close_all_connections.reset_mock()
     store.set_settings({"mihomo_auto_failover": "1"})
     return mihomo
 
 
-def test_proxy_disabled_skips_controller_until_reenabled(mihomo):
+def test_proxy_disabled_still_requires_verified_egress(mihomo):
     core, client, store = mihomo
-    store.set_settings({"mihomo_proxy_enabled": "0", "mihomo_sticky_enabled": "1"})
+    store.set_settings({"mihomo_proxy_enabled": "0", "mihomo_auto_failover": "0"})
+    assert mgr.forwarding_blocked(store)
     asyncio.run(mgr.maybe_run_sticky_failover(client, store))
-    assert not mgr.sticky_state(store).egress_blocked
-    assert not core.changes and not core.probes
-    store.set_settings({"mihomo_proxy_enabled": "1", "mihomo_auto_failover": "0"})
-    assert mgr.sticky_state(store).egress_blocked
-    asyncio.run(mgr.maybe_run_sticky_failover(client, store))
-    assert core.changes == [("flush", "TW-1")] and not core.probes
-    assert not mgr.sticky_state(store).egress_blocked
+    assert core.probes == ["TW Fixed 1"] and not mgr.forwarding_blocked(store)
+    core.now = "HK-1"
+    asyncio.run(mgr.evaluate_sticky_failover(client, store))
+    assert mgr.forwarding_blocked(store)
+    assert mgr.egress_gate_snapshot(store)["valid_until"] == 0
 
 
 def test_admin_select_does_not_reenter_sticky_lock(mihomo, monkeypatch):
@@ -123,16 +124,16 @@ def test_admin_select_does_not_reenter_sticky_lock(mihomo, monkeypatch):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=gw.app),
                                      base_url="http://127.0.0.1:3001") as admin:
             return await asyncio.wait_for(
-                admin.post(ROOT + "/select", json={"name": "tw-3", "group": "main"}), timeout=2,
+                admin.post(ROOT + "/select", json={"name": "TW 1", "group": "main"}), timeout=2,
             )
 
     response = asyncio.run(select())
     assert response.status_code == 200 and response.json()["ok"]
     assert not mgr.sticky_state(store).lock.locked()
-    assert core.changes == [("select", "tw-3"), ("flush", "tw-3")]
-    assert store.get_setting("mihomo_selected_node") == "tw-3"
+    assert core.changes == [("flush", "TW Fixed 1"), ("select", "TW 1")]
+    assert store.get_setting("mihomo_selected_node") == "TW 1"
     store.peer.schedule_mihomo_action.assert_called_once_with(
-        {"op": "select", "name": "tw-3", "group": "main", "flush": True}
+        {"op": "select", "name": "TW 1", "group": "main", "flush": True}
     )
 
 
@@ -143,56 +144,49 @@ def test_region_keywords_filter_notices_and_support_regex_fallback():
         assert not mgr.match_region_keywords(name, "TW|台湾")
     for name in ("DIRECT", "REJECT", "COMPATIBLE"):
         assert not mgr.match_region_keywords(name, ".*")
-    assert mgr.match_region_keywords("tw-3", r"^TW-\d+$")
-    assert mgr.match_region_keywords("tw-3", "[|TW")
+    assert mgr.match_region_keywords("TW 1", r"^TW \d+$")
+    assert mgr.match_region_keywords("TW 1", "[|TW")
     assert not mgr.match_region_keywords("HK-1", "[|TW")
 
 
-@pytest.mark.parametrize("delay", [1, 120, 1800])
+@pytest.mark.parametrize("delay", [1, 120, 1800, 1801])
 def test_healthy_sticky_node_never_flushes_even_with_faster_alternatives(verified_mihomo, delay):
     core, client, store = verified_mihomo
-    store.set_settings({"mihomo_selected_node": "TW-1"})
+    store.set_settings({"mihomo_selected_node": "TW Fixed 1"})
     # A success between two timeouts must break the failure streak.
-    for value in (-1, delay, 0):
-        core.delays["TW-1"] = value
+    for value in (-1, delay, -1):
+        core.delays["TW Fixed 1"] = value
         result = asyncio.run(mgr.evaluate_sticky_failover(client, store))
         assert result["ok"] and not result["switched"]
-    assert core.probes == ["TW-1"] * 3
+        assert mgr.sticky_state(store).decision == ("grace" if value == -1 else "allow")
+    assert core.probes == ["TW Fixed 1"] * 3
     assert core.changes == []
     mgr.close_all_connections.assert_not_called()
     store.peer.schedule_mihomo_action.assert_not_called()
     assert store.get_setting("mihomo_last_failover_at") == "0"
 
 
-@pytest.mark.parametrize(("current", "delay", "single_probes", "reason"), [
-    ("TW-1", 0, 2, "节点连续 2 次探测超时"),
-    ("TW-1", 1801, 1, "高延迟劣化 (1801ms > 1800ms)"),
-    ("HK-1", 1, 0, "白名单"),
-])
-def test_failover_probes_only_eligible_leaves_and_persists_winner(verified_mihomo, current, delay, single_probes, reason):
+def test_failover_uses_priority_then_sticks_to_healthy_backup(verified_mihomo):
     core, client, store = verified_mihomo
-    core.now = current
-    core.delays[current] = delay
-    store.set_settings({"mihomo_selected_node": current})
-    if single_probes == 2:
-        first = asyncio.run(mgr.evaluate_sticky_failover(client, store))
-        assert not first["switched"] and core.probes == [current]
-        assert core.changes == []
-        mgr.close_all_connections.assert_not_called()
-
+    core.delays["TW Fixed 1"] = -1
+    first = asyncio.run(mgr.evaluate_sticky_failover(client, store))
+    assert first["ok"] and not first["switched"] and core.probes == ["TW Fixed 1"]
+    assert not core.changes and mgr.sticky_state(store).decision == "grace"
     result = asyncio.run(mgr.evaluate_sticky_failover(client, store))
-    assert result["ok"] and result["switched"]
-    assert core.probes[:single_probes] == [current] * single_probes
-    assert Counter(core.probes[single_probes:]) == Counter(TAIWAN)
-    assert core.peak > 1
-    assert core.changes == [("select", "tw-3"), ("flush", "tw-3")]
+    assert result["ok"] and result["switched"] and result["best_node"] == "TW Fixed 2"
+    assert core.probes[:2] == ["TW Fixed 1"] * 2
+    assert Counter(core.probes[2:-1]) == Counter(TAIWAN[1:])
+    assert core.probes[-1] == "TW Fixed 2" and core.peak > 1
+    assert core.changes == [("flush", "TW Fixed 1"), ("select", "TW Fixed 2")]
     mgr.close_all_connections.assert_awaited_once_with(client)
-    assert store.get_setting("mihomo_selected_node") == "tw-3"
+    assert store.get_setting("mihomo_selected_node") == "TW Fixed 2"
     assert int(store.get_setting("mihomo_last_failover_at")) > 0
-    assert reason in store.get_setting("mihomo_last_failover_reason")
-    store.peer.schedule_mihomo_action.assert_called_once_with(
-        {"op": "select", "name": "tw-3", "group": "main", "flush": True}
-    )
+    assert "连续 2 次探测失败" in store.get_setting("mihomo_last_failover_reason")
+    core.delays["TW Fixed 1"] = 1
+    core.probes.clear()
+    assert not asyncio.run(mgr.evaluate_sticky_failover(client, store))["switched"]
+    assert core.probes == ["TW Fixed 2"]
+    assert mgr.egress_gate_snapshot(store)["live_leaf"] == "TW Fixed 2"
 
 
 def test_all_candidates_unreachable_keeps_existing_selection(verified_mihomo):
@@ -202,7 +196,7 @@ def test_all_candidates_unreachable_keeps_existing_selection(verified_mihomo):
     result = asyncio.run(mgr.evaluate_sticky_failover(client, store, force_failover=True))
     assert not result["switched"] and not core.changes
     assert Counter(core.probes) == Counter(TAIWAN)
-    assert store.get_setting("mihomo_selected_node") == "TW-1"
+    assert store.get_setting("mihomo_selected_node") == "TW Fixed 1"
     mgr.close_all_connections.assert_not_called()
 
 
@@ -215,27 +209,27 @@ def test_admin_status_manual_pin_and_forced_failover(mihomo, monkeypatch):
         policy = status.json()["sticky_policy"]
         assert policy["region_keywords"] == "TW|台湾" and policy["auto_failover"] is True
         assert policy["candidate_nodes"] == TAIWAN and policy["candidate_count"] == 3
-        assert policy["sticky_node"] == "TW-1" and type(policy["sticky_delay_ms"]) is int
+        assert policy["sticky_node"] == "TW Fixed 1" and type(policy["sticky_delay_ms"]) is int
         assert policy["last_failover_at"] == 0 and policy["last_failover_reason"] == ""
 
         pin = admin.post(ROOT + "/sticky-policy", json={
-            "region_keywords": "^TW-", "auto_failover": False, "sticky_node": "tw-3",
+            "region_keywords": "^TW (Fixed )?1$", "auto_failover": False, "sticky_node": "TW 1",
         })
         assert pin.status_code == 200 and pin.json()["ok"] and pin.json()["switched"]
         pinned = pin.json()["sticky_policy"]
-        assert pinned["sticky_node"] == store.get_setting("mihomo_selected_node") == "tw-3"
-        assert pinned["region_keywords"] == "^TW-" and pinned["auto_failover"] is False
-        assert pinned["candidate_nodes"] == ["TW-1", "tw-3"]
-        assert core.changes == [("select", "tw-3"), ("flush", "tw-3")]
-        core.delays.update({"TW-1": 20, "台湾-2": 5})
+        assert pinned["sticky_node"] == store.get_setting("mihomo_selected_node") == "TW 1"
+        assert pinned["region_keywords"] == "^TW (Fixed )?1$" and pinned["auto_failover"] is False
+        assert pinned["candidate_nodes"] == ["TW Fixed 1", "TW 1"]
+        assert core.changes == [("flush", "TW Fixed 1"), ("select", "TW 1")]
+        core.delays.update({"TW Fixed 1": 20, "TW Fixed 2": 5})
         asyncio.run(mgr.evaluate_sticky_failover(client, store))
-        assert not core.probes
+        assert core.probes == ["TW 1", "TW 1"]
 
         forced = admin.post(ROOT + "/sticky-policy", json={"trigger_failover": True})
         assert forced.status_code == 200 and forced.json()["ok"] and forced.json()["switched"]
         latest = forced.json()["sticky_policy"]
-        assert latest["sticky_node"] == "TW-1" and latest["sticky_delay_ms"] == 20
+        assert latest["sticky_node"] == "TW Fixed 1" and latest["sticky_delay_ms"] == 20
         assert latest["last_failover_at"] > 0
         assert latest["last_failover_reason"] == "管理员手动触发容灾择优"
-        assert core.changes[2:] == [("select", "TW-1"), ("flush", "TW-1")]
+        assert core.changes[2:] == [("flush", "TW 1"), ("select", "TW Fixed 1")]
         assert admin.get(ROOT + "/status").json()["sticky_policy"] == latest

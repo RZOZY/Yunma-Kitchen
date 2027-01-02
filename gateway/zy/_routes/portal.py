@@ -8,35 +8,11 @@ from fastapi.responses import HTMLResponse, Response
 
 from .. import admin_auth, routes
 from .._db.layout_prefs import portal_prefs_subject, valid_subject
-from .._db.lottery_ops import WindowChangedError
-from .._db.lottery_views import LotteryViewsMixin
+from .._db.lottery_ops import GrantChangedError, WindowChangedError
 from .._db.standing import PreBlacklistError
 from .context import RouteContext
 
 _PRIVATE = {"Cache-Control": "private, no-store"}
-
-
-class _PortalSnapshot(LotteryViewsMixin):
-    """Use the existing views without running scheduled draws or penalty decay on a poll."""
-
-    def __init__(self, store):
-        self.store = store
-
-    def __getattr__(self, name):
-        return getattr(self.store, name)
-
-    def tick_lottery_and_audits(self, *, now):
-        pass
-
-    def _decay_locked(self, conn, ts):
-        pass
-
-    def _next_regular_end_locked(self, conn, after):
-        # Before the scheduler's first tick a new store has no windows yet.
-        try:
-            return self.store._next_regular_end_locked(conn, after)
-        except ValueError:
-            return 0
 
 
 def _lottery_expectation(body: dict[str, Any]) -> dict[str, Any]:
@@ -151,7 +127,6 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             return deny
         store = routes.get_store()
         site = deps.site_info(store, preview=True)
-        await deps.fetch_upstream_matrix()
         out_buckets = store.portal_pool_status()
 
         return {
@@ -346,9 +321,8 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         identity = {k: user[k] for k in ("discord_id", "username", "global_name", "avatar", "is_admin",
                                           "user_state", "is_banned", "penalty_stacks")}
         identity["prefs_subject"] = portal_prefs_subject(did)
-        snapshot = _PortalSnapshot(store)
-        lottery = None if user["is_banned"] else snapshot.get_portal_lottery_state(did)
-        notice = snapshot.standing_notice(did)
+        lottery = None if user["is_banned"] else store.get_portal_lottery_state(did)
+        notice = store.standing_notice(did)
         identity.update({k: notice[k] for k in ("application_frozen", "penalty_stacks", "code_strike_count") if k in notice})
         if user["is_banned"]:
             resp = routes.JSONResponse({"logged_in": True, "user_state": "banned", "standing_notice": notice,
@@ -432,10 +406,7 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         user, deny = await deps.require_portal_user(request)
         if deny is not None or user is None:
             return deny
-        # Opportunistically refresh upstream pool totals if uninitialized or missing migrated pg-* keys
         store = routes.get_store()
-        if not store.has_complete_upstream_caps():
-            await deps.fetch_upstream_matrix()
         state = store.get_portal_lottery_state(user["discord_id"])
         return routes.JSONResponse(state, headers={"Cache-Control": "private, no-store"})
 
@@ -511,10 +482,14 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         store = routes.get_store()
         try:
             body = await request.json() if await request.body() else {}
-            gid = body.get("grant_id") if isinstance(body, dict) else None
-            res = store.release_active_grant(user["discord_id"], grant_id=int(str(gid)) if gid is not None else None)
+            if (not isinstance(body, dict) or body.keys() != {"grant_id", "grant_gen"}
+                    or any(type(value) is not int for value in body.values())):
+                raise ValueError("请提供整数 grant_id 和 grant_gen")
+            res = store.release_active_grant(user["discord_id"], grant_id=body["grant_id"], grant_gen=body["grant_gen"])
             store.peer.schedule_notify()
             return {**res, "lottery": store.get_portal_lottery_state(user["discord_id"])}
+        except GrantChangedError as exc:
+            return routes.JSONResponse({"ok": False, "message": str(exc)}, status_code=409)
         except ValueError as exc:
             return routes.JSONResponse({"ok": False, "message": str(exc)}, status_code=400)
 

@@ -1,19 +1,17 @@
 /* ==================== 3. MODELS, LOTTERY & BUCKETS ==================== */
 /* --- 摇号调控面板：pill 控件、开窗时刻编辑、可交互锅次卡片 --- */
-const LOT_UI = { lot: null, editIdx: -1, seedOpen: new Set(), bonusOpen: false, saving: false };
+const LOT_UI = { lot: null, lotAt: 0, loadSeq: 0, editIdx: -1, seedOpen: new Set(), bonusOpen: false, saving: false };
 /* 最近一次由服务端回填后的排班快照，用于判断是否有未保存的修改 */
 let _LOT_CLEAN_SNAP = null;
-const LOT_FIELD = { minutes: 'lot_window_minutes', safety: 'lot_pool_safety_ratio' };
+const LOT_FIELD = { minutes: 'lot_window_minutes' };
 const LOT_PRESETS = {
   minutes: [[15, '15 分钟'], [30, '30 分钟'], [45, '45 分钟'], [60, '60 分钟']],
-  safety: [[0.70, '70%'], [0.85, '85%'], [0.95, '95%'], [1.00, '100%']],
 };
 const LOT_ICON_CHECK = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 5 5 9-10"/></svg>';
 function lotEl(id) { return document.getElementById(id); }
 
 const FLAGSHIP_BUCKETS = ['pg-gemini-4-carbon', 'pg-gemini-4-neon', 'pg-gemini-helium'];
 function setLotPreset(key, val) {
-  if (key === 'safety') { setLotSafetyRatio(val, true); return; }
   const el = lotEl(LOT_FIELD[key]);
   if (el) el.value = String(val);
   syncLotUi();
@@ -23,40 +21,6 @@ function stepLotMinutes(delta) {
   if (!el) return;
   el.value = String(Math.max(1, Math.min(360, (Number(el.value) || 30) + delta)));
   syncLotUi();
-}
-function lotClampSafety(ratio) {
-  const n = Number(ratio);
-  if (!Number.isFinite(n)) return 1.0;
-  return Math.max(0.1, Math.min(1.0, Math.round(n * 10000) / 10000));
-}
-function lotSafetyRatio() {
-  const el = lotEl('lot_pool_safety_ratio');
-  return lotClampSafety(el ? el.value : 1);
-}
-function setLotSafetyRatio(ratio, writePct) {
-  const r = lotClampSafety(ratio);
-  const el = lotEl('lot_pool_safety_ratio');
-  if (el) el.value = String(r);
-  if (writePct) {
-    const pct = lotEl('lot_safety_pct');
-    if (pct) pct.value = String(Number((r * 100).toFixed(2)));
-  }
-  renderLotPills('safety');
-}
-function stepLotSafety(deltaPct) {
-  const currentRatio = lotSafetyRatio();
-  const nextRatio = Math.max(0.1, Math.min(1.0, Math.round((currentRatio + Number(deltaPct || 0) / 100) * 10000) / 10000));
-  setLotSafetyRatio(nextRatio, true);
-}
-function onLotSafetyPctInput(val) {
-  const n = Number(val);
-  if (String(val).trim() === '' || !Number.isFinite(n)) return;
-  const clampedPct = Math.max(10, Math.min(100, Math.round(n * 100) / 100));
-  setLotSafetyRatio(clampedPct / 100, false);
-}
-function syncLotSafetyPctDisplay() {
-  const pct = lotEl('lot_safety_pct');
-  if (pct) pct.value = String(Number((lotSafetyRatio() * 100).toFixed(2)));
 }
 function renderLotPills(key) {
   const host = lotEl('lotPills_' + key);
@@ -177,8 +141,6 @@ function applyLotTimePreset(str) {
 }
 
 function syncLotUi() {
-  const pct = lotEl('lot_safety_pct');
-  if (pct && document.activeElement !== pct) pct.value = String(Number((lotSafetyRatio() * 100).toFixed(2)));
   Object.keys(LOT_PRESETS).forEach(renderLotPills);
   renderLotTimeChips();
 }
@@ -215,6 +177,18 @@ function lotCopy(text, label) {
     toast('当前浏览器不支持自动复制，请手动选择复制');
   }
 }
+/* 等待快照重试的截止时刻（秒）：优先绝对时间戳，否则按回包时刻折算；均缺失返回 0 */
+function lotRetryDeadline(w) {
+  const ts = lotNum(w.snapshot_deadline_ts) || 0;
+  if (ts > 0) return ts > 1e12 ? ts / 1000 : ts;
+  const rem = lotNum(w.retry_remaining_sec);
+  return rem == null ? 0 : LOT_UI.lotAt + Math.max(0, rem);
+}
+function lotRetryLeft(deadline) { return Math.max(0, Math.ceil(deadline - Date.now() / 1000)); }
+setInterval(() => {
+  if (document.hidden) return;
+  document.querySelectorAll('#lotAdminWindowsGrid [data-lot-deadline]').forEach(el => { el.textContent = String(lotRetryLeft(Number(el.dataset.lotDeadline))); });
+}, 1000);
 function renderLotWindows() {
   const grid = lotEl('lotAdminWindowsGrid');
   const lot = LOT_UI.lot;
@@ -225,14 +199,21 @@ function renderLotWindows() {
   grid.innerHTML = wins.map(w => {
     const idx = Number(w.window_idx);
     const isOpen = w.state === 'open';
-    const isSettled = Boolean(w.settled || w.state === 'settled');
-    const stCls = isOpen ? 'b-primary' : (isSettled ? 'b-ok' : 'b-dim');
-    const stTxt = isOpen ? '报名中' : (isSettled ? '已开奖' : '待开放');
+    /* 等待重试与免责流局优先于 settled 标记，避免误显示为已开奖 */
+    const isAwaiting = w.state === 'awaiting_snapshot';
+    const isVoid = w.state === 'void_unsettled';
+    const isSettled = !isAwaiting && !isVoid && Boolean(w.settled || w.state === 'settled');
+    const [stCls, stTxt] = isAwaiting ? ['b-warn', '等待快照重试'] : isVoid ? ['b-dim', '免责流局']
+      : isOpen ? ['b-primary', '报名中'] : isSettled ? ['b-ok', '已开奖'] : ['b-dim', '待开放'];
     const title = w.is_bonus ? `加开锅 · ${w.label_bjt || ''}` : `第 ${idx} 锅 · ${w.label_bjt || ''}`;
     const sub = w.server_seed ? `种子 ${String(w.server_seed).slice(0, 10)}…` : (w.seed_hash ? `封印 ${String(w.seed_hash).slice(0, 10)}…` : '--');
     const expanded = isSettled && LOT_UI.seedOpen.has(String(idx));
     let act = '';
-    if (isOpen) act = `<button type="button" class="btn btn-primary btn-sm" data-mod-action="window-settle" data-mod-idx="${idx}">立即截止开奖</button>`;
+    if (isAwaiting) {
+      const deadline = lotRetryDeadline(w);
+      if (deadline > 0) act = `<span class="muted tnum">剩余 <b data-lot-deadline="${escAttr(deadline)}">${escHtml(lotRetryLeft(deadline))}</b> 秒</span>`;
+    } else if (isVoid) act = '';
+    else if (isOpen) act = `<button type="button" class="btn btn-primary btn-sm" data-mod-action="window-settle" data-mod-idx="${idx}">立即截止开奖</button>`;
     else if (isSettled) act = `<button type="button" class="btn btn-ghost btn-sm" aria-expanded="${expanded}" data-mod-action="seed-toggle" data-mod-idx="${idx}">${expanded ? '收起种子' : '开奖种子'}</button>`;
     else act = `<button type="button" class="btn btn-tonal btn-sm" data-mod-action="window-open" data-mod-idx="${idx}">立即提前开锅</button>`;
     let seedPanel = '';
@@ -265,9 +246,9 @@ function renderLotWindows() {
 
 /* 今日摇号明细：服务端分页 + 勾选后底部浮动批量操作坞 */
 const LOT_ITEMS = { kind: 'applications', bucket: '', status: '', source: '', q: '', page: 1, pageSize: 100, items: new Map(), sel: new Set(), busy: false, seq: 0 };
-const LOT_APP_STATUSES = [['', '全部状态'], ['pending', '待开奖'], ['won', '已中签'], ['lost', '未中签'], ['cancelled', '已撤回']];
+const LOT_APP_STATUSES = [['', '全部状态'], ['pending', '待开奖'], ['won', '已中签'], ['lost', '未中签'], ['cancelled', '已撤回'], ['cancelled_outage', '开奖快照超时免责流局']];
 const LOT_GRANT_STATUSES = [['', '全部状态'], ['active', '生效中'], ['returned', '已退回'], ['revoked_admin', '管理员吊销'], ['revoked_junk', '水字吊销'], ['expired_reclaimed', '周期到点自动收回'], ['expired_upstream_exhausted', '上游耗尽免责'], ['expired', '已过期']];
-const LOT_APP_BADGE = Object.assign(Object.create(null), { pending: ['b-primary', '待开奖'], won: ['b-ok', '已中签'], lost: ['b-dim', '未中签'], cancelled: ['b-dim', '已撤回'], disqualified: ['b-err', '取消资格'] });
+const LOT_APP_BADGE = Object.assign(Object.create(null), { pending: ['b-primary', '待开奖'], won: ['b-ok', '已中签'], lost: ['b-dim', '未中签'], cancelled: ['b-dim', '已撤回'], cancelled_outage: ['b-dim', '开奖快照超时免责流局'], disqualified: ['b-err', '取消资格'] });
 const LOT_GRANT_BADGE = Object.assign(Object.create(null), { active: ['b-ok', '生效中'], returned: ['b-dim', '已退回'], revoked_admin: ['b-err', '管理员吊销'], revoked_junk: ['b-err', '水字吊销'], revoked: ['b-err', '已吊销'], expired_reclaimed: ['b-dim', '周期到点自动收回'], expired_upstream_exhausted: ['b-ok', '上游耗尽免责'], expired: ['b-dim', '已过期'], exhausted: ['b-dim', '已用完'] });
 
 function lotItemsIsGrants() { return LOT_ITEMS.kind === 'grants'; }
@@ -457,14 +438,14 @@ async function lotItemsBatch(action) {
     const eligible = grants ? picked : picked.filter(it => it.status === 'won' || it.status === 'lost');
     ids = eligible.map(it => String(it.id));
     if (!ids.length) return toast('所选报名中没有已中签或未中签的记录');
-    const buckets = window._BUCKETS || [];
-    const defBucket = String(eligible[0].bucket_id || (buckets[0] && buckets[0].id) || '');
-    const hint = buckets.length ? `\n可用：${buckets.map(b => b.id).join(', ')}` : '';
-    const bRaw = prompt(`为 ${ids.length} 项补发直发票，请输入模型池 ID：${hint}`, defBucket);
+    const buckets = duBucketChoices();
+    if (!buckets.length) return toast('暂无启用中的模型池');
+    const own = String(eligible[0].bucket_id || '');
+    const bRaw = prompt(`为 ${ids.length} 项补发直发票，请输入模型池 ID：\n可用：${buckets.join(', ')}`, buckets.includes(own) ? own : buckets[0]);
     if (bRaw == null) return;
     const bucket_id = bRaw.trim();
     if (!bucket_id) return toast('模型池不能为空');
-    if (buckets.length && !buckets.some(b => String(b.id) === bucket_id)) return toast('模型池不存在：' + bucket_id);
+    if (!buckets.includes(bucket_id)) return toast('模型池不存在或未启用：' + bucket_id);
     const qRaw = prompt('每人补发额度（次数，1 ~ 10000）：', '10');
     if (qRaw == null) return;
     const quota = Number(String(qRaw).trim());
@@ -479,7 +460,7 @@ async function lotItemsBatch(action) {
   syncLotItemsDock();
   try {
     const r = await admPostJson('/__zy/admin/lottery/batch', body);
-    toast(admBatchSummary(r, ids.length, okText));
+    toast(action === 'compensate_direct' ? duGrantBatchText(r, ids.length, okText) : admBatchSummary(r, ids.length, okText));
     LOT_ITEMS.sel.clear();
   } catch (e) {
     toast(e && e.message ? e.message : '批量操作失败');
@@ -556,23 +537,25 @@ function lotScheduleSnapshot() {
   return JSON.stringify([
     lotTimes().join(','),
     lotEl('lot_window_minutes')?.value ?? '',
-    lotSafetyRatio(),
-    lotEl('lot_safety_pct')?.value ?? '',
   ]);
 }
 window.quotasHasUnsavedChanges = function quotasHasUnsavedChanges() {
   if (!LOT_UI.lot || !_LOT_CLEAN_SNAP) return false;
   return LOT_UI.editIdx >= 0 || lotScheduleSnapshot() !== _LOT_CLEAN_SNAP;
 };
-function renderAdminLotteryPanel(lot) {
+/* keepDraft 为真时只刷新锅次与状态，不回填排班表单，也不改动草稿比对基线 */
+function renderAdminLotteryPanel(lot, keepDraft = false) {
   if (!lot) return;
-  const cfg = lot.config || {};
-  setLotTimes(String(cfg.window_times_bjt || '16:00,20:00,00:00,10:00').split(','));
-  document.getElementById('lot_window_minutes').value = cfg.window_minutes ?? 30;
-  document.getElementById('lot_pool_safety_ratio').value = String(lotClampSafety(cfg.pool_safety_ratio ?? 1.0));
   LOT_UI.lot = lot;
-  LOT_UI.editIdx = -1;
-  syncLotUi();
+  LOT_UI.lotAt = Date.now() / 1000;
+  if (!keepDraft) {
+    const cfg = lot.config || {};
+    setLotTimes(String(cfg.window_times_bjt || '16:00,20:00,00:00,10:00').split(','));
+    document.getElementById('lot_window_minutes').value = cfg.window_minutes ?? 30;
+    LOT_UI.editIdx = -1;
+    syncLotUi();
+    _LOT_CLEAN_SNAP = lotScheduleSnapshot();
+  }
 
   const openW = lot.current_open_window;
   const nextW = lot.next_window;
@@ -589,7 +572,6 @@ function renderAdminLotteryPanel(lot) {
     : (nextW ? `下一锅：第 ${nextW.window_idx} 锅 (${nextW.label_bjt})` : `今日全部已开奖 (北京时间 ${lot.bjt_date || fmtBjtDate()})`);
 
   renderLotWindows();
-  _LOT_CLEAN_SNAP = lotScheduleSnapshot();
 }
 
 async function saveLotteryConfig() {
@@ -606,10 +588,10 @@ async function saveLotteryConfig() {
     enabled: true,
     window_times_bjt: times.join(','),
     window_minutes: Math.max(1, Math.min(360, Number(document.getElementById('lot_window_minutes').value) || 30)),
-    pool_safety_ratio: lotSafetyRatio(),
   };
   const daily = lotEvenCount();
   if (daily) payload.daily_window_count = daily;
+  const savedSnap = lotScheduleSnapshot();
   const btn = lotEl('lotCfgSaveBtn');
   LOT_UI.saving = true;
   if (btn) btn.disabled = true;
@@ -618,8 +600,10 @@ async function saveLotteryConfig() {
       method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload)
     });
     toast(`已保存排班配置：每日 ${times.length} 锅`);
-    if (r.activity) renderAdminLotteryPanel(r.activity);
-    else loadModelsTab();
+    /* 以提交内容为新基线：保存在途期间的新修改仍算草稿，随后的重载不会覆盖 */
+    _LOT_CLEAN_SNAP = savedSnap;
+    if (r.activity) renderAdminLotteryPanel(r.activity, window.quotasHasUnsavedChanges());
+    loadModelsTab();
   } catch (e) { toast(e.message); }
   finally {
     LOT_UI.saving = false;
@@ -760,11 +744,7 @@ function gdResetExpire() {
 })();
 
 function openGrantDirectModal() {
-  const sel = document.getElementById('gdBucketId');
-  const gdList = (window._BUCKETS || []).length ? window._BUCKETS : FLAGSHIP_BUCKETS.map(id => ({ id }));
-  sel.innerHTML = gdList.map(b =>
-    `<option value="${escAttr(b.id)}">${escAttr(b.display_name || b.id)}</option>`
-  ).join('');
+  duFillGrantBuckets();
   document.getElementById('gdDiscordId').value = '';
   document.getElementById('gdQuota').value = '20';
   gdResetExpire();
@@ -773,8 +753,18 @@ function openGrantDirectModal() {
 
 async function submitGrantDirect() {
   const discord_id = document.getElementById('gdDiscordId').value.trim();
-  document.getElementById('gdDiscordId').value = '';
   const bucket_id = document.getElementById('gdBucketId').value;
+  /* 模型池校验先于清空目标成员，校验不通过时保留已填内容 */
+  const choices = typeof duBucketChoices === 'function' ? duBucketChoices() : [];
+  if (!choices.length) {
+    if (typeof duFillGrantBuckets === 'function') duFillGrantBuckets();
+    return toast(typeof DU_NO_BUCKET_TEXT === 'string' ? DU_NO_BUCKET_TEXT : '当前无启用中的主力模型池，暂不可直发');
+  }
+  if (bucket_id && !choices.includes(bucket_id)) {
+    if (typeof duFillGrantBuckets === 'function') duFillGrantBuckets();
+    return toast('模型池不存在或未启用');
+  }
+  document.getElementById('gdDiscordId').value = '';
   const quota = Number(document.getElementById('gdQuota').value || 20);
   if (!discord_id || !bucket_id) return toast('请填写目标成员并选择模型池');
   const ex = gdReadExpire();
@@ -786,6 +776,7 @@ async function submitGrantDirect() {
       method: 'POST', headers: {'Content-Type':'application/json'},
       body: JSON.stringify({ discord_id, bucket_id, quota, expire_mode, duration_minutes })
     });
+    if (r && r.ok === false) throw new Error(r.detail || r.message || r.error || '');
     const g = (r && (r.grant || r)) || {};
     const at = gdFmtBjtMdHm(g.expires_at || (r && r.expires_at));
     const expTxt = expire_mode === 'cycle'
@@ -796,7 +787,7 @@ async function submitGrantDirect() {
     closeModal('modalGrantDirect');
     loadModelsTab();
     if (typeof loadKeysTab === 'function') loadKeysTab();
-  } catch (e) { toast(e.message); }
+  } catch (e) { toast(duGrantErrorText(e)); }
 }
 
 /* --- 模型池只读卡片：参数由系统硬表托管 --- */
@@ -823,41 +814,48 @@ function lotFunnelHtml(lp) {
   const reqTot = lotNum(lp.daily_pool_total);
   const tokRem = lotNum(lp.tokens_remaining);
   const tokLim = lotNum(lp.token_limit) || 0;
-  const lanes = lotNum(lp.available_lanes) || 0;
-  const manual = lotNum(lp.manual_reserved ?? lp.manual_reserved_quota) || 0;
-  const ratio = lotNum(LOT_UI.lot?.config?.pool_safety_ratio);
-  const rollover = lotNum(lp.rollover_from_prev) || 0;
+  const lanes = lotNum(lp.lanes ?? lp.available_lanes);
+  const manual = lotNum(lp.manual_active_included ?? lp.manual_reserved) || 0;
+  const uSnap = lotNum(lp.u_snap);
+  const delta = lotNum(lp.delta_slots);
+  const gross = lotNum(lp.gross_slots);
+  const shared = lp.shared_cap_applied || lp.paid_shared_time_cap != null;
   return `<ol class="bk-funnel">${[
-    lotFunnelStep('① 上游等效水位', lp.effective_remaining, [
+    lotFunnelStep('① 净上游水位', lp.u_net ?? lp.effective_remaining, [
+      uSnap != null && `快照 ${uSnap}`,
+      delta != null && `增量修正 ${delta > 0 ? `-${delta}` : 0}`,
       reqRem != null && `次数余 ${reqRem}${reqTot ? `/${reqTot}` : ''}`,
       tokRem != null && tokLim > 0 && `Token 余 ${fmtTok(tokRem)}/${fmtTok(tokLim)}`,
     ]),
-    lotFunnelStep('② 时间吞吐上界', lp.time_cap, [lanes > 0 && `${lanes} 路`]),
-    lotFunnelStep('③ 已承诺占坑', lp.outstanding_committed, [
-      `未耗 Idle ${txt(lp.idle_unspent_grants)} + 在途 Active ${txt(lp.active_reserved_slots)}`,
-      manual > 0 && `直发预留 ${manual}`,
-      `物理余量 ${txt(lp.physical_headroom)}`,
-      ratio != null && `投放比例 ${Math.round(ratio * 1000) / 10}%`,
+    lotFunnelStep('② 时间吞吐上界', lp.time_cap, [
+      lanes != null && `${lanes} 路`,
+      shared && `共享非4C封顶 ${txt(lp.paid_shared_time_cap)}`,
     ]),
-    lotFunnelStep('④ 本锅可放票池', lp.window_pool_available, [
-      `÷ 剩余 ${txt(lp.rem_pots)} 锅 = WindowPool`, rollover > 0 && `+${rollover} 滚存`,
+    lotFunnelStep('③ 物理余量与占坑', lp.headroom ?? lp.physical_headroom, [
+      gross != null && `毛可用 ${gross}`,
+      `未耗 ${txt(lp.idle_slots ?? lp.idle_unspent_grants)}${manual > 0 ? `（含直发 ${manual}，不重扣）` : ''}`,
+      `在途 ${txt(lp.active_reserved_slots)}`,
+    ]),
+    lotFunnelStep('④ 本锅可放票池', lp.window_pool ?? lp.window_pool_available, [
+      `÷ 剩余 ${txt(lp.rem_pots)} 锅 = WindowPool`,
     ], 'bk-step-final'),
   ].join('')}</ol>`;
 }
 function renderBucketsGrid() {
   const grid = document.getElementById('bucketsGrid');
   if (!grid) return;
-  const lotPoolMap = window._LOT_POOL_MAP || {};
+  const lotPoolMap = window._LOT_POOL_MAP || Object.create(null);
   grid.innerHTML = (window._BUCKETS || []).map(b => {
     const id = String(b.id || '');
-    const ov = b.daily_pool_override ?? -1;
-    const lp = lotPoolMap[id] || null;
-    const [cls, status] = lp && Object.hasOwn(LOT_BLOCK_BADGE, lp.block_reason) ? LOT_BLOCK_BADGE[lp.block_reason] : ['b-dim', '状态待同步'];
+    const lp = Object.hasOwn(lotPoolMap, id) ? lotPoolMap[id] : null;
+    /* 服务端以空串表示无阻断；字段缺失仍按未知处理 */
+    const reason = lp && lp.block_reason === '' ? 'open' : lp && lp.block_reason;
+    const [cls, status] = lp && Object.hasOwn(LOT_BLOCK_BADGE, reason) ? LOT_BLOCK_BADGE[reason] : ['b-dim', '状态待同步'];
     const patterns = (b.match_patterns || []).join(', ') || id;
     const flag = FLAGSHIP_BUCKETS.includes(id) ? '<span class="badge b-primary">旗舰</span>' : '';
     const body = lp ? lotFunnelHtml(lp)
-      : `<div class="bk-funnel-empty">${escHtml(ov >= 0 ? `每日总池 ${ov}（手动）` : '每日总池 自动 100%')}</div>`;
-    return `<div class="kpi bucket-card${lp && lp.block_reason === 'open' ? ' is-open' : ''}" data-bucket-id="${escAttr(id)}" title="${escAttr(`${b.display_name || id} · 匹配 ${patterns}`)}">
+      : `<div class="bk-funnel-empty">当前可分配余量 待同步</div>`;
+    return `<div class="kpi bucket-card${reason === 'open' ? ' is-open' : ''}" data-bucket-id="${escAttr(id)}" title="${escAttr(`${b.display_name || id} · 匹配 ${patterns}`)}">
       <div class="bk-head"><span class="kpi-title">${escHtml(shortBucketTitle(b.display_name, id))}</span>${flag}<span class="badge ${cls} bk-status">${escHtml(status)}</span></div>
       <div class="bk-meta"><span class="bk-chip">${escHtml(b.min_claim ?? 10)}~${escHtml(b.max_claim ?? 30)} 次起申</span><span class="bk-id mono">${escHtml(id)}</span></div>
       ${body}
@@ -865,26 +863,37 @@ function renderBucketsGrid() {
   }).join('') || '<div class="muted tc" style="grid-column:1/-1;padding:12px 0;">暂无模型池</div>';
 }
 
-async function loadModelsTab(refresh = false) {
+/* 存在未保存的排班草稿时只刷新锅次、漏斗与明细，不回填表单。
+   opts.preserveDraft 额外保留调用时已有的草稿；任何调用在回包后都会再判断一次，在途期间的新修改同样保留 */
+async function loadModelsTab(refresh = false, opts = {}) {
+  const seq = ++LOT_UI.loadSeq;
+  const draftAtStart = Boolean(opts && opts.preserveDraft) && window.quotasHasUnsavedChanges();
   try {
     const [d, lotRes] = await Promise.all([
       api(refresh === true ? '/__zy/admin/tier-reference?refresh=1' : '/__zy/admin/tier-reference'),
       api('/__zy/admin/lottery/overview').catch(() => null),
     ]);
-    window._BUCKETS = d.buckets || [];
-    renderAdminLotteryPanel(lotRes);
-    const lotPoolMap = {};
+    /* 慢回包不得覆盖更新的结果 */
+    if (seq !== LOT_UI.loadSeq) return;
+    /* 空数组同样是权威结果；字段缺失时保留上一份清单 */
+    if (Array.isArray(d && d.buckets)) {
+      window._BUCKETS = sortFlagshipFirst(d.buckets);
+      window._BUCKETS_LOADED = true;
+      if (typeof DU_LAST !== 'undefined' && DU_LAST && Array.isArray(DU_LAST.buckets)) DU_LAST.buckets = window._BUCKETS;
+      if (typeof duFillGrantBuckets === 'function') duFillGrantBuckets();
+    }
+    renderAdminLotteryPanel(lotRes, draftAtStart || window.quotasHasUnsavedChanges());
+    const lotPoolMap = Object.create(null);
     if (lotRes && Array.isArray(lotRes.pools)) {
       lotRes.pools.forEach(p => { if (p && p.id) lotPoolMap[p.id] = p; });
     }
-    window._BUCKETS = sortFlagshipFirst(window._BUCKETS);
     window._LOT_POOL_MAP = lotPoolMap;
     renderBucketsGrid();
 
     syncLotItemsStatusOptions();
     loadLotteryItems();
-  } catch (e) { toast(e.message); }
+  } catch (e) { if (seq === LOT_UI.loadSeq) toast(e.message); }
 }
 
-/* 0ms 预渲染：不等网络返回即渲染开窗时长 / 投放比例胶囊与默认开窗时刻芯片 */
+/* 0ms 预渲染：不等网络返回即渲染开窗时长胶囊与默认开窗时刻芯片 */
 syncLotUi();

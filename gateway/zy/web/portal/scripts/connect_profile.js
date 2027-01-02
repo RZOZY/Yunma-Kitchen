@@ -90,7 +90,7 @@ function renderProfileCard(uname, tierName, avatarUrl) {
       adminEl = document.createElement('span');
       adminEl.id = 'profAdminBadge';
       adminEl.className = 'badge b-ultra admin-badge';
-      adminEl.title = '免闭站与摇号直通特权';
+      adminEl.title = '管理员直通（免闭站与摇号限制）';
       adminEl.textContent = '管理员直通';
       anchor.insertAdjacentElement('afterend', adminEl);
     }
@@ -119,7 +119,7 @@ function renderProfileRep() {
   if (el) {
     const rep = `信誉倍率 ×${Math.pow(penFactor, stacks).toFixed(2)}`;
     const pity = streak > 0 ? `连黑保底 ×${Math.pow(pityMult, streak).toFixed(2)}（${streak} 锅）` : '连黑保底 0 锅';
-    el.textContent = `${rep} · ${pity}${my.application_frozen ? ' · 申领已冻结' : ''}`;
+    el.textContent = `${rep} · ${pity}${my.application_frozen ? ' · 申请窗口已冻结' : ''}`;
   }
   const title = my.luck_title || my.title || STATE.profileTitle || '';
   const tb = document.getElementById('profTitleBadge');
@@ -174,7 +174,7 @@ function syncNavBadges() {
     /* 底座只显示最高优先级：冻结 > 违约 > 审核中 > 有效饭票 */
     let tone = 'hidden';
     let title = '';
-    if (profile === 'err') { tone = 'err'; title = '申领已冻结'; }
+    if (profile === 'err') { tone = 'err'; title = '申请窗口已冻结'; }
     else if (profile === 'warn') { tone = 'warn'; title = '当前 ' + stacks + ' 层违约'; }
     else if (profile === 'info') { tone = 'info'; title = '申诉审核中'; }
     else if (hasGrant) { tone = 'ok'; title = '碗里有有效饭票'; }
@@ -818,9 +818,9 @@ window.PORTAL_TREE_CTRL = window.createZyTreeMenu({
   },
   getTitle: node => {
     const { hasGrant, stacks, profile } = portalBadgeState();
-    const repText = profile === 'err' ? '申领已冻结' : (profile === 'warn' ? '当前 ' + stacks + ' 层违约' : (profile === 'info' ? '申诉审核中' : ''));
+    const repText = profile === 'err' ? '申请窗口已冻结' : (profile === 'warn' ? '当前 ' + stacks + ' 层违约' : (profile === 'info' ? '申诉审核中' : ''));
     if (node.tab === 'ticket') return hasGrant ? '票仓（碗里有有效饭票）' : '票仓';
-    if (node.tab === 'profile') return profile === 'err' ? '我的（申领已冻结）' : (profile === 'warn' ? '我的（当前 ' + stacks + ' 层违约）' : (profile === 'info' ? '我的（申诉审核中）' : '我的'));
+    if (node.tab === 'profile') return profile === 'err' ? '我的（申请窗口已冻结）' : (profile === 'warn' ? '我的（当前 ' + stacks + ' 层违约）' : (profile === 'info' ? '我的（申诉审核中）' : '我的'));
     if (node.id === 'grp-center') {
       const detail = repText || (hasGrant ? '碗里有有效饭票' : '');
       return detail ? '中心（' + detail + '）' : '中心';

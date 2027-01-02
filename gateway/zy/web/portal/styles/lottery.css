@@ -14,6 +14,10 @@
     box-shadow: 0 0 0 3px var(--primary-soft), var(--shadow-card);
   }
   .lot-win-pill.w-settled { opacity: 0.82; }
+  .lot-win-pill.w-sync { border-color: var(--primary-border); }
+  .lot-win-pill.w-sync .lot-win-sub { color: var(--primary-ink); }
+  .lot-win-pill.w-void { border-style: dashed; }
+  .lot-win-pill.w-void .lot-win-sub { white-space: normal; line-height: 1.4; }
   .lot-win-title {
     font-size: 0.83rem; font-weight: 700; color: var(--text);
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%;
@@ -56,9 +60,35 @@
     font-size: 1.05rem; font-weight: 700; color: var(--text);
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%;
   }
-  .bowl-num { font-size: 1.55rem; font-weight: 800; color: var(--primary-ink); font-variant-numeric: tabular-nums; line-height: 1.15; }
   .bowl-warn { font-size: 0.78rem; color: var(--muted); max-width: 560px; line-height: 1.55; }
   .bowl-actions { display: flex; align-items: center; justify-content: center; gap: 10px; flex-wrap: wrap; margin-top: 2px; }
+  /* 名下饭票逐张成卡；外层面板已是液态玻璃，此处只用半透明底 */
+  .bowl-grants { width: 100%; display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .bowl-grant {
+    min-width: 0; box-sizing: border-box; padding: 14px; border-radius: 16px;
+    display: flex; flex-direction: column; align-items: center; gap: 9px;
+    background: var(--liquid-sheen), color-mix(in srgb, var(--surface-low) 55%, transparent);
+    border: 1px solid var(--primary-border); box-shadow: inset 0 1px 0 var(--glass-rim);
+  }
+  .bowl-grant.is-paused { border: 1px dashed color-mix(in srgb, var(--warn) 45%, transparent); }
+  .bowl-grant .bar-track { width: 100%; max-width: 420px; margin-top: 0; }
+  .bowl-grant > .bowl-actions { margin-top: auto; }
+  .bowl-badges { display: flex; align-items: center; justify-content: center; gap: 6px; flex-wrap: wrap; }
+  .bowl-metrics { width: 100%; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .bowl-metric {
+    min-width: 0; box-sizing: border-box; padding: 9px 10px; border-radius: 12px;
+    display: flex; flex-direction: column; gap: 2px;
+    background: color-mix(in srgb, var(--surface-high) 55%, transparent); border: 1px solid var(--glass-border);
+  }
+  .bowl-metric > span { font-size: 0.72rem; color: var(--muted); }
+  .bowl-metric > b { font-size: 1.18rem; font-weight: 800; line-height: 1.25; color: var(--text); overflow-wrap: anywhere; }
+  .bowl-metric i { margin-left: 3px; font-size: 0.72rem; font-style: normal; font-weight: 500; color: var(--muted); }
+  .bowl-grant:not(.is-paused) .bowl-metric.is-now { background: var(--primary-soft); border-color: var(--primary-border); }
+  .bowl-grant:not(.is-paused) .bowl-metric.is-now > b { color: var(--primary-ink); }
+  @container zy-panel (min-width: 560px) {
+    .bowl-grants.is-multi { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .bowl-grants:not(.is-multi) .bowl-metrics { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  }
 
   /* Standard pg-* Model Pool Heat & Application Grid */
   .lot-pool-grid { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; }
@@ -83,7 +113,8 @@
   .lot-pool-avail { font-size: 1.28rem; font-weight: 800; color: var(--primary-ink); font-variant-numeric: tabular-nums; line-height: 1.2; }
   .lot-pool-sub { font-size: 0.76rem; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
   .lot-pool-unit { font-size: 0.74rem; font-weight: 500; color: var(--muted); }
-  .lot-pool-daily { font-weight: 600; color: var(--text); }
+  .lot-pool-cta { margin-top: 2px; font-size: 0.7rem; }
+  .lot-pool-time { font-size: 0.7rem; color: var(--muted); }
   .lot-pool-avail.is-stop { font-size: 1.08rem; color: var(--muted); }
   .lot-pool-avail.is-stop.warn { color: var(--warn); }
   .lot-pool-avail.is-stop.err { color: var(--err); }
@@ -100,7 +131,7 @@
   .bar-track.is-unknown { background: repeating-linear-gradient(90deg, var(--track) 0 6px, transparent 6px 10px); }
   .lot-pool-tags { display: flex; align-items: center; justify-content: center; gap: 5px; flex-wrap: wrap; }
 
-  /* Rules Transparency & Multi-ticket / Paused Grants */
+  /* Rules Transparency */
   .lot-rules-card { text-align: left; }
   .lot-rules-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
   .lot-rule-item {
@@ -141,14 +172,7 @@
   .lot-early-note > span { min-width: 0; }
   .bowl-card .lot-early-note { margin: 0; max-width: 560px; }
   .bowl-expire { display: flex; flex-wrap: wrap; justify-content: center; gap: 2px 12px; font-size: 0.8rem; color: var(--muted); }
-  .bowl-expire b, #bowlExpireCd { color: var(--primary-ink); font-weight: 700; }
-  .paused-grants-box {
-    width: 100%; border: 1px dashed var(--ok); background: rgba(40, 167, 69, 0.08);
-    border-radius: 14px; padding: 12px 16px; text-align: left; margin-top: 6px; box-sizing: border-box;
-  }
-  .paused-grants-head { display: flex; align-items: center; gap: 6px; font-weight: 700; color: var(--ok); font-size: 0.86rem; margin-bottom: 6px; }
-  .paused-grant-row { font-size: 0.78rem; color: var(--text); line-height: 1.5; padding: 4px 0; border-top: 1px solid rgba(40, 167, 69, 0.15); }
-  .paused-grant-row:first-of-type { border-top: none; }
+  .bowl-expire b, .bowl-expire-cd { color: var(--primary-ink); font-weight: 700; }
 
   /* Interactive Quota Slider & Real-time Weight Calculator */
   .lot-apply-box {
@@ -292,7 +316,7 @@
   .models-reset { flex: none; display: inline-flex; align-items: center; gap: 8px; }
   .models-countdown { font-size: 0.8rem; font-weight: 700; color: var(--primary-ink); }
   .models-dual-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
-  .models-dual-grid > .rec-loading { grid-column: 1 / -1; }
+  .models-dual-grid > .rec-loading, .models-dual-grid > .empty-state { grid-column: 1 / -1; }
   /* 外层面板已是液态玻璃：内层只用半透明底与高光边，不再叠加模糊 */
   .model-axis-card {
     min-width: 0; box-sizing: border-box; padding: 16px; border-radius: 16px;

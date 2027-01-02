@@ -134,11 +134,18 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             accounts = r_acc.json() if r_acc.status_code == 200 else []
             rotation = (r_rot.json() or {}) if r_rot.status_code == 200 else {}
             rot_accounts = rotation.get("accounts") or {}
+            matrix = await deps.fetch_upstream_matrix(sync_caps=False)
+            by_id = {str(row.get("account_id") or row.get("id")).removesuffix(".json"): row
+                     for row in (matrix or {}).get("accounts", []) if isinstance(row, dict)}
             for a in accounts:
                 if not isinstance(a, dict):
                     continue
                 key = str(a.get("id", ""))
                 st = {**a, **(rot_accounts.get(key) or rot_accounts.get(key.removesuffix(".json")) or {})}
+                cell = by_id.get(key.removesuffix(".json"), {})
+                a["tier_checked_at"] = st.get("tier_checked_at") or cell.get("tier_checked_at")
+                if "tier_reconcile_status" in st or "tier_reconcile_status" in cell:
+                    a["tier_reconcile_status"] = st.get("tier_reconcile_status") or cell.get("tier_reconcile_status")
                 for field in ("today_total_requests", "today_total_tokens", "cooldown_remaining",
                               "restricted_remaining", "in_flight"):
                     a[field] = int(st.get(field) or 0)
@@ -160,8 +167,7 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
                     else "cooldown" if a["cooldown_remaining"] > 0 or a["model_cooldowns"]
                     else "healthy"
                 )
-            matrix = await deps.fetch_upstream_matrix()
-            return {"ok": True, "accounts": accounts, "matrix": matrix,
+            return {"ok": True, "accounts": accounts, "matrix": matrix, **deps.matrix_age(matrix),
                     "region_emergency_stop": bool(rotation.get("region_emergency_stop")),
                     "region_emergency_reason": rotation.get("region_emergency_reason", ""),
                     "region_emergency_at": rotation.get("region_emergency_at", 0)}

@@ -31,7 +31,7 @@
                   <div class="lot-unit-grid" style="grid-template-columns:repeat(auto-fit, minmax(min(100%, 200px), 1fr)); margin:0;">
                     <div class="lot-unit"><span class="mono">pg-gemini-4-carbon</span><b class="tnum" id="ruleCUnit">8 万 Token / 票</b><span class="tnum" id="ruleCHard">输入上限 12 万</span></div>
                     <div class="lot-unit"><span class="mono">pg-gemini-4-neon</span><b class="tnum" id="ruleNPUnit">10 万 Token / 票</b><span class="tnum" id="ruleNPHard">输入上限 20 万</span></div>
-                    <div class="lot-unit"><span class="mono">pg-gemini-helium</span><b class="tnum" id="ruleHUnit">10 万 Token / 票</b><span class="tnum" id="ruleHHard">输入上限 20 万</span><span class="tnum">1M 输入 / 64K 输出</span></div>
+                    <div class="lot-unit"><span class="mono">pg-gemini-helium</span><b class="tnum" id="ruleHUnit">10 万 Token / 票</b><span class="tnum">单次<span id="ruleHHard">输入上限 20 万</span>（与日配额独立核算）</span><span class="tnum">1M 输入 / 64K 输出</span></div>
                   </div>
                   <div class="lot-rule-item">
                     <div class="lot-rule-k">计票</div>
@@ -59,13 +59,17 @@
                     <ul class="lot-audit-list">
                       <li><span>整锅 0 使用</span><b class="err">+2 层</b></li>
                       <li><span>浪费 &gt; <i class="tnum" data-rule-waste>70</i>%</span><b class="warn">+1 层</b></li>
-                      <li><span>浪费 ≤ 40%</span><b class="ok">-1 层</b></li>
+                      <li><span>浪费 ≤ 40%（须有有效使用）</span><b class="ok">-1 层</b></li>
                     </ul>
                     <div class="lot-rule-v">层数越高，下一锅中签权重越低。</div>
                   </div>
                   <div class="lot-rule-item">
                     <div class="lot-rule-k">提前退回免责</div>
-                    <div class="lot-rule-v">下一锅开窗前在<b>票仓</b>退回余票，不计浪费。</div>
+                    <div class="lot-rule-v">下一锅开窗前在票仓退回余票免计浪费；今日末锅已结束时退回不免责。</div>
+                  </div>
+                  <div class="lot-rule-item">
+                    <div class="lot-rule-k">流局免责</div>
+                    <div class="lot-rule-v">开奖快照超时免责流局：不计连黑、不计浪费惩罚，可继续参与后续锅次。</div>
                   </div>
                 </div>
               </div>

@@ -24,7 +24,7 @@ from zy._routes import admin_core, portal
 from zy._routes.context import RouteContext
 from zy.db import ZyStore
 from zy.identity import member_token
-
+from gateway.zy.tests.matrix_samples import allow_tw_egress, sample_capacity
 
 DID = "123456789012345678"
 OTHER = "987654321098765432"
@@ -45,7 +45,11 @@ def settings(store, **values):
 @pytest.fixture
 def store(tmp_path, monkeypatch):
     monkeypatch.setattr(auth, "_portal_secret", lambda: b"portal-test" * 4)
-    db = ZyStore(tmp_path / "local.db")
+    monkeypatch.setenv("EGG_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("SITE_MAINTENANCE_CLOSED", "0")
+    db = ZyStore(tmp_path / "local.db", data_dir=tmp_path)
+    allow_tw_egress(db)
+    sample_capacity(db)
     settings(db, admin_discord_id=ADMIN, discord_client_id="client", discord_client_secret="secret")
     monkeypatch.setattr(db.peer, "schedule_notify", Mock())
     return db
@@ -168,12 +172,12 @@ def test_admin_and_ambiguous_history(store):
 
 def test_eviction_preserves_standing_appeals_and_refunds_once(store):
     user, key = issue(store)
-    store.grant_direct_ticket(DID, "test-model", 20, duration_minutes=10)
+    store.grant_direct_ticket(DID, "pg-gemini-helium", 20, duration_minutes=10)
     with closing(store._connect()) as conn, conn:
         conn.execute("""UPDATE quota_grants SET used_valid=3, returned_quota=2, returned_eligible=1,
                         reclaimed_quota=4, orphaned_locked_quota=1""")
         conn.execute("""INSERT INTO lottery_applications
-            (pt_date,window_idx,discord_id,bucket_id,requested_quota) VALUES('2030-01-01',4,?,'test-model',3)""",
+            (pt_date,window_idx,discord_id,bucket_id,requested_quota) VALUES('2030-01-01',4,?,'pg-gemini-helium',3)""",
             (DID,))
         conn.execute("UPDATE discord_users SET is_banned=1,ban_reason='original',ban_expires_at=?", (time.time()+600,))
         conn.execute("UPDATE user_standing_ledger SET penalty_stacks=4")
@@ -184,7 +188,7 @@ def test_eviction_preserves_standing_appeals_and_refunds_once(store):
     assert store.check_non_gen_key_access(key)[:4] == (False, 403, "user_blacklisted", MESSAGE)
     assert not store.get_discord_key(DID)
     assert store.invalid_key_error(key["key_value"]) == ("user_blacklisted", MESSAGE)
-    assert store.acquire_quota_slot(key["key_value"], "test-model").error_type == "user_blacklisted"
+    assert store.acquire_quota_slot(key["key_value"], "pg-gemini-helium").error_type == "user_blacklisted"
     assert store.get_discord_user(DID)["session_ver"] == user["session_ver"] + 1
     assert store.get_standing(DID)["penalty_stacks"] == 4
     with closing(store._connect()) as conn:
@@ -226,7 +230,7 @@ def test_transaction_guards(store, monkeypatch):
     bucket = next(b for b in store.list_buckets() if b["enabled"])
     for action in (lambda: issue(store), lambda: issue(store, activate_lease=False),
                    lambda: store.rotate_discord_key(DID), lambda: store.destroy_discord_key(DID),
-                   lambda: store.grant_direct_ticket(DID, "test-model", 5),
+                   lambda: store.grant_direct_ticket(DID, "pg-gemini-helium", 5),
                    lambda: store.submit_or_update_lottery_application(DID, bucket["id"], bucket["min_claim"])):
         with pytest.raises(PreBlacklistError, match=MESSAGE):
             action()
@@ -234,12 +238,12 @@ def test_transaction_guards(store, monkeypatch):
 
 def test_acquire_race_and_late_orphaned_lease(store, monkeypatch):
     _, key = issue(store)
-    store.grant_direct_ticket(DID, "test-model", 10, duration_minutes=10)
-    decision = store.acquire_quota_slot(key["key_value"], "test-model")
+    store.grant_direct_ticket(DID, "pg-gemini-helium", 10, duration_minutes=10)
+    decision = store.acquire_quota_slot(key["key_value"], "pg-gemini-helium")
     assert decision.allowed
     # Add between policy resolution and the quota writer transaction.
     monkeypatch.setattr(store, "tick_lottery_and_audits", lambda **kw: store.add_pre_blacklist_entries(DID, ""))
-    denied = store.acquire_quota_slot(key["key_value"], "test-model")
+    denied = store.acquire_quota_slot(key["key_value"], "pg-gemini-helium")
     assert (denied.status_code, denied.error_type) == (403, "user_blacklisted")
     with closing(store._connect()) as conn:
         lease, = conn.execute("SELECT * FROM quota_grant_leases WHERE state='reserved'").fetchall()
@@ -264,66 +268,6 @@ def test_two_writers_cannot_block_another_id_with_the_same_name(store):
     assert results == [True, False]
     row, = store.list_pre_blacklist()
     assert row["discord_id"] == DID and row["hit_count"] == 1
-
-
-def snapshot(store):
-    with closing(store._connect()) as conn:
-        return {table: [dict(r) for r in conn.execute(f"SELECT * FROM {table}")]
-                for table in ("discord_pre_blacklist", "peer_tombstones")}
-
-
-def test_peer_conflicts_converge_and_tombstones_win(store, tmp_path):
-    peer = ZyStore(tmp_path / "peer.db")
-    for db, uid, hits in ((store, "z", 5), (peer, "a", 2)):
-        db.add_pre_blacklist_entries(DID, "")
-        with closing(db._connect()) as conn, conn:
-            conn.execute("""UPDATE discord_pre_blacklist SET entry_uid=?, hit_count=?, last_hit_at=?,
-                         updated_at=?""", (uid, hits, 10 - hits, hits))
-    a, b = snapshot(store), snapshot(peer)
-    store.peer.merge(b)
-    peer.peer.merge(a)
-    for db in (store, peer):
-        row, = db.list_pre_blacklist()
-        assert (row["entry_uid"], row["hit_count"], row["last_hit_at"], row["updated_at"]) == ("a", 5, 8, 5)
-        tombstones = snapshot(db)["peer_tombstones"]
-        assert ("pre_blacklist", "z") in {(r["entity_type"], r["entity_key"]) for r in tombstones}
-    stale = snapshot(store)
-    store.remove_pre_blacklist_entry("a")
-    peer.peer.merge(snapshot(store))
-    peer.peer.merge(stale)
-    assert not peer.list_pre_blacklist()
-
-
-def test_peer_cannot_reassign_locked_entry_to_new_holder(store):
-    store.add_pre_blacklist_entries(DID, "")
-    assert store.check_and_lock_pre_blacklist(DID, "alice")
-    incoming = snapshot(store)
-    incoming["discord_pre_blacklist"][0].update(discord_id=OTHER, locked_at=1, updated_at=time.time() + 60)
-    store.peer.merge(incoming)
-    assert not store.check_and_lock_pre_blacklist(OTHER, "alice")
-    assert store.check_and_lock_pre_blacklist(DID, "renamed", authoritative_username=True)
-
-
-def test_peer_lock_beats_newer_pending_and_replayed_keys(store, tmp_path):
-    peer = ZyStore(tmp_path / "peer.db")
-    peer.add_pre_blacklist_entries(DID, "")
-    peer.check_and_lock_pre_blacklist(DID, "alice")
-    pending = snapshot(peer)
-    pending["discord_pre_blacklist"][0]["discord_id"] = ""
-    user, key = issue(store)
-    with closing(store._connect()) as conn:
-        stale_key = dict(conn.execute("SELECT * FROM api_keys").fetchone())
-    store.peer.merge(snapshot(peer))
-    pending["discord_pre_blacklist"][0]["updated_at"] += 60
-    store.peer.merge(pending)
-    assert store.list_pre_blacklist()[0]["discord_id"] == DID
-    assert not store.get_discord_key(DID)
-    assert store.invalid_key_error(key["key_value"])[0] == "user_blacklisted"
-    assert store.get_discord_user(DID)["session_ver"] == user["session_ver"] + 1
-    store.peer.merge({"api_keys": [stale_key]})
-    assert not store.get_discord_key(DID)
-    assert store.get_discord_user(DID)["session_ver"] == user["session_ver"] + 1
-    assert not store.check_and_lock_pre_blacklist(OTHER, "alice")
 
 
 @pytest.fixture
@@ -666,12 +610,14 @@ def test_oauth_rename_survives_stale_portal_and_key_checks(browser, store):
     assert store.list_pre_blacklist()[0]["username_norm"] == "new.name"
     client.cookies.set(SESSION, auth.issue_portal_session(DID, session_ver=user["session_ver"]),
                        domain="localhost.local")
+    before = store.list_pre_blacklist()
     resp = client.get("/api/portal/me")
     assert resp.status_code == 401 and resp.json()["reason"] == "user_blacklisted"
+    assert store.list_pre_blacklist() == before  # Read-only denial must not record a hit.
     assert store.check_non_gen_key_access(key)[:4] == (False, 403, "user_blacklisted", MESSAGE)
     assert store.check_and_lock_pre_blacklist(DID, "old.name")
     row, = store.list_pre_blacklist()
-    assert row["username_norm"] == "new.name" and row["hit_count"] == 4
+    assert row["username_norm"] == "new.name" and row["hit_count"] == 3
     with closing(store._connect()) as conn:
         assert {r[0] for r in conn.execute(
             "SELECT username_norm FROM pre_blacklist_events WHERE action='hit'")} == {"new.name"}
@@ -761,44 +707,20 @@ def test_existing_rule_does_not_lock_out_new_admin(browser, store, monkeypatch):
     assert store.list_pre_blacklist()[0]["hit_count"] == 0
 
 
-def test_peer_full_session_then_replay_does_not_bump_twice(store, tmp_path):
-    other = ZyStore(tmp_path / "peer.db")
+def test_restart_preserves_id_lock_and_does_not_repeat_eviction(store):
     user, key = issue(store)
-
-    def account_snapshot():
-        result = snapshot(store)
-        with closing(store._connect()) as conn:
-            for table in ("discord_users", "api_keys"):
-                result[table] = [dict(row) for row in conn.execute(f"SELECT * FROM {table}")]
-        return result
-
-    original = account_snapshot()
-    other.peer.merge(original)
-    assert other.get_discord_key(DID)["key_id"] == key["key_id"]
-    store.add_pre_blacklist_entries(DID, "")
-    update = account_snapshot()
-    for payload in [update, update, original]:
-        other.peer.merge(payload)
-        assert other.get_discord_user(DID)["session_ver"] == user["session_ver"] + 1
-        assert other.invalid_key_error(key["key_value"]) == ("user_blacklisted", MESSAGE)
-        assert not other.get_discord_key(DID)
-
-
-def test_peer_ignores_legacy_handles_and_only_evicts_matching_id(store, tmp_path):
-    other = ZyStore(tmp_path / "peer.db")
-    user, key = issue(store)
-    store.peer.merge({"discord_pre_blacklist": [
-        {"entry_uid": "legacy", "username_norm": "alice", "discord_id": ""}]})
-    assert not store.list_pre_blacklist()
-    other.add_pre_blacklist_entries(OTHER, "peer")
-    other.check_and_lock_pre_blacklist(OTHER, "alice")
-    store.peer.merge(snapshot(other))
+    store.add_pre_blacklist_entries(OTHER, "different account")
+    store.check_and_lock_pre_blacklist(OTHER, "alice")
     assert store.get_discord_key(DID)["key_id"] == key["key_id"]
     assert store.get_discord_user(DID)["session_ver"] == user["session_ver"]
-    other.add_pre_blacklist_entries(DID, "peer")
-    other.check_and_lock_pre_blacklist(DID, "alice")
+    store.add_pre_blacklist_entries(DID, "blocked")
+    entry = next(row for row in store.list_pre_blacklist() if row["discord_id"] == DID)
     for _ in range(2):
-        store.peer.merge(snapshot(other))
+        store = ZyStore(store.db_path, data_dir=store.db_path.parent)
+        assert store.check_and_lock_pre_blacklist(DID, "renamed", authoritative_username=True)
+        assert not store.check_and_lock_pre_blacklist(ADMIN, "alice")
+        locked = next(row for row in store.list_pre_blacklist() if row["discord_id"] == DID)
+        assert locked["entry_uid"] == entry["entry_uid"] and locked["locked_at"] == entry["locked_at"]
         assert {r["discord_id"] for r in store.list_pre_blacklist()} == {DID, OTHER}
         assert not store.get_discord_key(DID)
         assert store.invalid_key_error(key["key_value"]) == ("user_blacklisted", MESSAGE)

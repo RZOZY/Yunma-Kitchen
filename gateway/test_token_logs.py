@@ -52,6 +52,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 import cache_store  # noqa: E402
 from gateway import gateway  # noqa: E402
+from gateway.zy.tests.matrix_samples import allow_tw_egress  # noqa: E402
 import log_store  # noqa: E402
 
 ADMIN_HOST = "http://127.0.0.1:3001"
@@ -618,8 +619,7 @@ class TestGatewayApi(unittest.TestCase):
         self.key = _admin_key(self, "test-friend")
         self.consumed: list[str] = []
         store = gateway.zy_db.get_store()
-        store.set_settings({"mihomo_proxy_enabled": "0"})
-        store._mihomo_sticky_state = None
+        allow_tw_egress(store)
         self._orig_finish = store.peer.finish_request
         orig_finish = self._orig_finish
 

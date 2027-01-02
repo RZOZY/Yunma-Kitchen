@@ -7,7 +7,7 @@ from typing import Any
 import httpx
 
 from .. import db, mihomo_mgr as _mgr
-from .failover import taiwan_node
+from .failover import TW_PRIORITY, leaf_type, taiwan_node
 
 
 LAN_RULES = [
@@ -38,7 +38,10 @@ def _protected_domain_rule(rule: str) -> bool:
     return name in GOOGLE_DOMAINS or any(name.endswith("." + domain) for domain in GOOGLE_DOMAINS)
 
 
-def _lock_groups(groups, proxies):
+def _lock_groups(groups, proxies, keywords=_mgr.DEFAULT_REGION_KEYWORDS):
+    for group in groups:
+        if _mgr.re.search("google|gemini|ai", group["name"], _mgr.re.I):
+            group["type"] = "select"
     primary = next((g for g in groups if g["type"] == "select" and not g.get("hidden")), None)
     if primary is None:
         name = "ZY-Taiwan"
@@ -49,13 +52,13 @@ def _lock_groups(groups, proxies):
         groups.insert(0, primary)
     if "," in primary["name"] or primary["name"].upper() in _mgr._BUILTIN_NON_LEAF:
         raise ValueError("主策略组名称无效")
-    candidates = [p["name"] for p in proxies if taiwan_node(p["name"])
-                  and str(p["type"]).lower() not in ("direct", "reject", "pass")]
+    available = {p["name"] for p in proxies if leaf_type(p)}
+    candidates = [name for name in TW_PRIORITY if name in available and taiwan_node(name, keywords)]
     for group in groups:
         name = group["name"]
         relevant = _mgr.re.search("google|gemini|ai", name, _mgr.re.I)
         if not (group is primary or (group["type"] == "select" and name.lower() == "proxy")
-                or (relevant and group["type"] in ("select", "url-test", "fallback", "load-balance"))):
+                or relevant):
             continue
         # Provider expansion or a cached DIRECT selection must not bypass this list.
         for key in ("use", "include-all", "include-all-proxies", "include-all-providers",
@@ -251,7 +254,8 @@ def build_safe_mihomo_config(
             fallback_group["use"] = list(provider_names)
         preserved_groups = [select_group, auto_group, fallback_group]
 
-    primary_group_name, has_taiwan = _lock_groups(preserved_groups, proxies)
+    keywords = _mgr._region_keywords(db.get_store())
+    primary_group_name, has_taiwan = _lock_groups(preserved_groups, proxies, keywords)
 
     # Preserve DNS from subscription safely (binding DNS listen strictly to 127.0.0.1 if enabled)
     raw_dns = parsed.get("dns") if isinstance(parsed.get("dns"), dict) else {}
@@ -341,7 +345,7 @@ def write_default_direct_config_if_missing() -> Path:
 
 
 async def _apply_selected_map(client: httpx.AsyncClient, selected_map: dict[str, str]) -> tuple[bool, str]:
-    """Rebuild saved routes against live groups, including provider leaves and GLOBAL."""
+    """Prefer a saved authorized leaf, otherwise use the common Taiwan priority."""
     from .runtime import apply_routes, fail_closed, read_routes, selector_routes, taiwan_candidates
 
     store = db.get_store()
@@ -351,9 +355,9 @@ async def _apply_selected_map(client: httpx.AsyncClient, selected_map: dict[str,
         keywords = _mgr._region_keywords(store)
         proxies, primary = await read_routes(client)
         candidates = taiwan_candidates(proxies, primary, keywords)
-        saved = selected_map.get(primary)
-        node = saved if saved in candidates else next(iter(candidates), "REJECT")
-        routes = selector_routes(proxies, node, keywords)
+        saved = (selected_map.get(primary), store.get_setting("mihomo_selected_node", "").strip())
+        node = next((n for n in saved if n in candidates), next(iter(candidates), "REJECT"))
+        routes = selector_routes(proxies, node, keywords, primary=primary)
     except Exception as exc:
         return await fail_closed(client, state, f"无法确认台湾出口锁定：{str(exc)[:120]}")
     if primary not in routes:
@@ -398,6 +402,9 @@ async def reload_locked(client, state, safe_cfg, names, *, meta=None, selected_m
         raise
 
     try:
+        flushed, detail = await _mgr.close_all_connections(client)
+        if not flushed:
+            raise ValueError(detail or "清理连接失败")
         r = await client.put(
             f"{_mgr.mihomo_controller_url()}/configs?force=true",
             headers=_mgr._mihomo_headers(),
@@ -406,19 +413,23 @@ async def reload_locked(client, state, safe_cfg, names, *, meta=None, selected_m
         )
         if r.status_code not in (200, 204):
             reloaded, reload_msg = await fail_closed(client, state, f"热重载返回 HTTP {r.status_code}")
-        elif not await live_policy_matches(client, safe_cfg):
+        elif not await live_policy_matches(client, safe_cfg, allow_reject=True):
             reloaded, reload_msg = await fail_closed(client, state, "重载后 Google 分流规则未生效")
         elif not safe_cfg.get("proxies") and not safe_cfg.get("proxy-providers"):
             # The empty profile rejects Google and has no Taiwan selector to replay.
             state.set_egress_block("尚未配置台湾出口")
-            reloaded, reload_msg = await _mgr.close_all_connections(client)
+            reloaded, reload_msg = True, "尚未配置台湾出口"
         else:
+            state.set_config_block("")
             reloaded, reload_msg = await _mgr._apply_selected_map(client, selected_map or {})
             if reloaded:
                 reload_msg = "FlClash 内核热重载成功"
     except Exception as exc:
         reloaded, reload_msg = await fail_closed(client, state, f"配置已保存，但热重载失败（{str(exc)[:100]}）")
-    state.set_config_block("" if reloaded else reload_msg or "热重载失败，需重新加载配置")
+    if not reloaded and state.config_block_reason:
+        state.set_config_block(reload_msg or "热重载失败，需重新加载配置")
+    elif reloaded and state.config_block_reason:
+        state.set_config_block("")
 
     return {
         "ok": reloaded,
@@ -434,36 +445,42 @@ async def reload_locked(client, state, safe_cfg, names, *, meta=None, selected_m
     }
 
 
-def policy_prefix(config):
+def policy_prefix(config, keywords=None):
     """Derive the required routing prefix independently of the loaded rules."""
     if not config.get("proxies") and not config.get("proxy-providers"):
         return _google_rules("REJECT")
     groups = [dict(group) for group in config.get("proxy-groups", [])]
-    primary, allowed = _lock_groups(groups, config.get("proxies", []))
+    if keywords is None:
+        keywords = _mgr._region_keywords(db.get_store())
+    primary, allowed = _lock_groups(groups, config.get("proxies", []), keywords)
     if groups != config.get("proxy-groups"):
         return []
     return [*LAN_RULES, *_google_rules(primary if allowed else "REJECT")]
 
 
-async def ensure_policy_locked(client, state, proxies, primary):
-    """Upgrade an old profile under the route lock. Never retry a latched reload as a selector repair."""
+def read_local_config():
+    path = _mgr.mihomo_config_path()
+    if not path.is_file():
+        return None
+    config = _mgr.yaml.safe_load(path.read_text(encoding="utf-8"))
+    if not isinstance(config, dict) or not config:
+        raise ValueError("台湾出口配置无效")
+    return config
+
+
+async def ensure_policy_locked(client, state, proxies, primary, *, keywords=None):
+    """Only migrate older local selector layouts. Live rule drift must fail closed."""
     from .runtime import fail_closed, live_policy_matches
 
     if state.config_block_reason:
-        return None
+        return {"ok": False, "reload_message": state.config_block_reason}
     path = _mgr.mihomo_config_path()
-
-    def read_config():
-        if not path.is_file():
-            return None
-        try:
-            return _mgr.yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-        except (ValueError, _mgr.yaml.YAMLError, RecursionError):
-            return {}
-
-    config = await _mgr.asyncio.to_thread(read_config)
-    if await live_policy_matches(client, config, proxies=proxies, primary=primary):
+    config = await _mgr.asyncio.to_thread(read_local_config)
+    if await live_policy_matches(client, config, proxies=proxies, primary=primary, keywords=keywords):
         return None
+    if config is None or policy_prefix(config, keywords) or state.decision != "block":
+        _, reason = await fail_closed(client, state, "Google 台湾出口规则不匹配")
+        return {"ok": False, "reload_message": reason}
     state.set_config_block("正在升级 Google 台湾出口规则")
     try:
         profiles = _mgr._load_profiles_store()

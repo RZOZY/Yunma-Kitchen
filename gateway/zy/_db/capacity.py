@@ -11,6 +11,16 @@ from .. import db
 from ..token_estimator import CARBON, GOVERNED, POOL_MIN_BM, pool_prefix, snapshot_benchmark
 
 _CAPACITY_TIERS = {"pro": "pro", "ultra": "ultra", "ultra_20x": "ultra"}
+NEON, HELIUM = "pg-gemini-4-neon", "pg-gemini-helium"
+_MATRIX_FIELDS = ("settled_lease_ids", "shared_paid_non4c_lanes", "free_helium_lanes")
+
+
+def _time_cap(lanes, seconds, tau=30):
+    return max(lanes, db.math.ceil(seconds * lanes / tau)) if lanes > 0 else 0
+
+
+def _watermarks(conn):
+    return dict(conn.execute("SELECT origin_node,MAX(node_seq) FROM upstream_attempt_events GROUP BY 1"))
 
 
 def pool_version_advanced(store, headers):
@@ -135,11 +145,15 @@ def _pool_axes(snap):
 @dataclass(frozen=True)
 class _PhysicalSupply:
     snapshot: dict
-    age: float
+    sampled_at: float | None
+    age: float | None
     block_reason: str
+    settled: int
+    u_snap: int
+    u_net: int
     gross_slots: int
     lanes: int
-    time_cap: int | None
+    time_cap: int
     delta: int
     active_slots: int
     reserved_by_grant: db.Counter
@@ -151,6 +165,7 @@ class _PhysicalSupply:
 
 class CapacityMixin:
     _synced_pool_version = None
+    _matrix_flight = None
 
     def _transition_locked(self, conn, lease_id, state, **kwargs):
         # Wrap LeaseMixin inside its write transaction, including releases (zero debit).
@@ -184,9 +199,43 @@ class CapacityMixin:
     def set_matrix_refresher(self, refresher):
         self._matrix_refresher = refresher
 
+    def sync_upstream_pool_totals(self, pool_totals, *, now=None, pt_date=None, watermarks=None):
+        # Legacy admin POSTs pass only pool_totals here, losing the matrix-wide
+        # settlement and lane data. Once the live fetcher is registered, only
+        # the coordinator can publish a sample. Offline imports still work.
+        if self._matrix_refresher and watermarks is not None:
+            if self._matrix_flight is None or self._matrix_flight.done():
+                self.refresh_after_429()
+            return self._load_cached_upstream_caps()
+        return super().sync_upstream_pool_totals(pool_totals, now=now, pt_date=pt_date, watermarks=watermarks)
+
     async def refresh_upstream_matrix(self, *, sync_caps=True):
-        if self._matrix_refresher:
-            return await self._matrix_refresher(sync_caps=sync_caps)
+        if not self._matrix_refresher:
+            return None
+        if not sync_caps:
+            return await self._matrix_refresher(sync_caps=False)
+        # Periodic refresh, pre-draw sync and 429 notifications share the same
+        # fetch and commit. Cancelling a waiter must not cancel the other callers.
+        flight = self._matrix_flight
+        if flight is None or flight.done():
+            flight = self._matrix_flight = asyncio.create_task(self._sample_matrix())
+        return await asyncio.shield(flight)
+
+    async def _sample_matrix(self):
+        sampled_at = time.time()
+        w_pre = self.attempt_watermarks()
+        # The route callback's writing mode would publish an incomplete sample.
+        matrix = await self._matrix_refresher(sync_caps=False)
+        if not isinstance(matrix, dict) or not isinstance(matrix.get("pool_totals"), dict):
+            return matrix
+        day = db.pt_date_key(sampled_at)
+        if (matrix.get("pt_date") or day) != day or db.pt_date_key(time.time()) != day:
+            return None
+        metadata = {k: matrix[k] for k in _MATRIX_FIELDS if k in matrix}
+        totals = with_account_tiers(matrix["pool_totals"], matrix.get("accounts"))
+        enriched = {model: {**snap, **metadata} for model, snap in totals.items() if isinstance(snap, dict)}
+        super().sync_upstream_pool_totals(enriched, now=sampled_at, pt_date=day, watermarks=w_pre)
+        return matrix
 
     def refresh_after_429(self):
         """Coalesce 429s and pool changes without losing the last notification."""
@@ -226,30 +275,36 @@ class CapacityMixin:
 
     def attempt_watermarks(self):
         with db.closing(self._connect()) as conn:
-            return dict(conn.execute("SELECT origin_node,MAX(node_seq) FROM upstream_attempt_events GROUP BY 1"))
+            return _watermarks(conn)
 
-    def save_matrix_snapshots(self, totals, *, now=None, pt_date=None, watermarks=None):
+    def save_matrix_snapshots(self, totals, *, now=None, pt_date=None, watermarks=None,
+                              settled_lease_ids=None, shared_paid_non4c_lanes=None, free_helium_lanes=None):
         ts = time.time() if now is None else now
         day = db.pt_date_key(ts)
         if pt_date and pt_date != day:
             return
-        if watermarks is None:
-            watermarks = self.attempt_watermarks()
+        metadata = dict(settled_lease_ids=settled_lease_ids, shared_paid_non4c_lanes=shared_paid_non4c_lanes,
+                        free_helium_lanes=free_helium_lanes)
         with self._lock, db.closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
-            # Only leases already present when sampling can overlap upstream reservations.
-            sampled = dict(conn.execute("""SELECT bucket_id,SUM(MAX(reserve_cost,est_slots_bound))
-                FROM quota_grant_leases WHERE state='reserved' AND created_at<=? GROUP BY bucket_id""", (ts,)))
+            w_post = _watermarks(conn)
+            marks = db._json_dumps(dict(w_pre=w_post if watermarks is None else watermarks, w_post=w_post))
             for model, snap in totals.items():
                 if not isinstance(snap, dict):
                     continue
                 bid = db.canonicalize_bucket_id(model)
-                snap = dict(snap, _sampled_slots=sampled.get(bid, 0))
+                snap = {**snap, **{k: v for k, v in metadata.items() if v is not None}}
+                settled = set(snap.get("settled_lease_ids") or ())
+                snap["settled_lease_ids"] = sorted(settled)
+                snap["_sampled_slots"] = sum(cost for lid, cost in conn.execute("""
+                    SELECT lease_id,MAX(reserve_cost,est_slots_bound) FROM quota_grant_leases
+                    WHERE state='reserved' AND bucket_id=? AND created_at<=?""", (bid, ts))
+                    if lid not in settled)
                 changed = conn.execute("""INSERT INTO matrix_snapshots VALUES(?,?,?,?,?)
                     ON CONFLICT(bucket_id) DO UPDATE SET pt_date=excluded.pt_date,
                     sampled_at=excluded.sampled_at,payload=excluded.payload,watermarks=excluded.watermarks
                     WHERE excluded.sampled_at>=sampled_at""",
-                    (bid, day, ts, db._json_dumps(snap), db._json_dumps(watermarks))).rowcount
+                    (bid, day, ts, db._json_dumps(snap), marks)).rowcount
                 if changed and snap.get("all_daily_exhausted") is True:
                     self._expire_exhausted_locked(conn, bid, day, ts)
 
@@ -266,8 +321,8 @@ class CapacityMixin:
     @staticmethod
     def exhausted_buckets(conn, ts):
         return {bid for bid, payload in conn.execute(
-            "SELECT bucket_id,payload FROM matrix_snapshots WHERE pt_date=? AND sampled_at<=?",
-            (db.pt_date_key(ts), ts)) if db._json_loads(payload, {}).get("all_daily_exhausted") is True}
+            "SELECT bucket_id,payload FROM matrix_snapshots WHERE pt_date=? AND sampled_at BETWEEN ? AND ?",
+            (db.pt_date_key(ts), ts-300.0, ts)) if db._json_loads(payload, {}).get("all_daily_exhausted") is True}
 
     def active_grants(self, conn, ts, did=None, *, include_paused=False, draw_ts=None):
         where, params = self._ACTIVE_GRANT, [db.pt_date_key(ts), ts]
@@ -286,31 +341,42 @@ class CapacityMixin:
     def _physical_supply(self, conn, bid, ts):
         day = db.pt_date_key(ts)
         row = conn.execute("SELECT * FROM matrix_snapshots WHERE bucket_id=?", (bid,)).fetchone()
-        age = ts-row["sampled_at"] if row else db.math.inf
-        fresh = bool(row and row["pt_date"] == day and 0 <= age <= 300)
+        sampled_at = row["sampled_at"] if row else None
+        age = ts - sampled_at if sampled_at is not None else None
+        fresh = age is not None and row["pt_date"] == day and 0 <= age <= 300.0
         snap = db._json_loads(row["payload"], {}) if fresh else {}
         marks = db._json_loads(row["watermarks"], {}) if fresh else {}
-        delta = sum(slots for node, seq, slots in conn.execute("""SELECT origin_node,node_seq,slots_bound
-            FROM upstream_attempt_events WHERE pt_date=? AND bucket_id=?""", (day, bid))
-            if seq > marks.get(node, 0))
+        # Old rows have just one flat node -> sequence map.
+        pre, post = marks.get("w_pre", marks), marks.get("w_post", marks)
+        settled_ids = set(snap.get("settled_lease_ids") or ())
+        delta = 0
+        if fresh:
+            for node, seq, slots, lid in conn.execute("""
+                    SELECT origin_node,node_seq,slots_bound,lease_id FROM upstream_attempt_events
+                    WHERE pt_date=? AND bucket_id=?""", (day, bid)):
+                if seq <= pre.get(node, 0):
+                    continue
+                if (lid and lid not in settled_ids) or (not lid and seq > post.get(node, 0)):
+                    delta += slots
+
         active_slots = 0
         costs = db.Counter()
         for lease in conn.execute("SELECT * FROM quota_grant_leases WHERE state='reserved' AND bucket_id=?", (bid,)):
-            active_slots += max(lease["reserve_cost"], lease["est_slots_bound"])
+            if lease["lease_id"] not in settled_ids:
+                active_slots += max(lease["reserve_cost"], lease["est_slots_bound"])
+            # The local grant stays frozen until its own terminal transition.
             costs[lease["natural_key"], lease["grant_gen"]] += lease["reserve_cost"]
+
         effective = int(snap.get("effective_remaining") or 0)
-        # Reconstruct the gross budget once. A lease created after the snapshot
-        # must consume capacity even when settled is much higher than effective.
         sampled = int(snap.get("_sampled_slots") or 0)
         settled = int(snap.get("settled_effective_remaining", effective + sampled) or 0)
-        gross = min(settled, sampled + min(effective, int(snap.get("remaining", effective) or 0))) - delta
-        lanes, time_cap = 0, None
-        if bid in GOVERNED:
-            lanes = _available_lanes(bid, snap)
-            tau = 90 if bid == CARBON else 30
-            seconds = max(0, db.next_pt_midnight_ts(ts) - ts)
-            time_cap = max(lanes, db.math.ceil(seconds * lanes / tau))
-            gross = min(gross, time_cap)
+        remaining = int(snap.get("remaining", effective) or 0)
+        u_snap = min(settled, sampled + min(effective, remaining))
+        u_net = max(0, u_snap - delta)
+        lanes = _available_lanes(bid, snap)
+        seconds = db.next_pt_midnight_ts(ts) - ts
+        time_cap = _time_cap(lanes, seconds, 90 if bid == CARBON else 30)
+        gross = min(u_net, time_cap)
         if not fresh:
             reason = "snapshot_unavailable"
         elif snap.get("all_daily_exhausted") is True:
@@ -322,37 +388,35 @@ class CapacityMixin:
             reason = "insufficient_headroom"
         else:
             reason = ""
-        return _PhysicalSupply(snap, age, reason, max(0, gross), lanes, time_cap, delta, active_slots, costs)
+        return _PhysicalSupply(snap, sampled_at, age, reason, settled, u_snap, u_net, gross, lanes,
+                               time_cap, delta, active_slots, costs)
 
-    def pool_capacity(self, conn, bid, ts, safety_ratio, *, draw_ts=None):
+    def _model_capacity(self, conn, bid, ts, draw_ts):
         supply = self._physical_supply(conn, bid, ts)
-        snap, age, reason = supply.snapshot, supply.age, supply.block_reason
-        active_slots, costs = supply.active_slots, supply.reserved_by_grant
+        snap, reason = supply.snapshot, supply.block_reason
         fresh = reason != "snapshot_unavailable"
-        peer_stale = self.peer.enabled and (self.peer.last_pull_error or time.time()-self.peer.last_pull_ok_at > 30)
-        safety = min(safety_ratio, 0.85) if age > 5 or peer_stale else safety_ratio
-        idle = sum(max(0, self.eff_limit(g)-g["used_valid"]-costs[self.grant_key(g), g["grant_gen"]])
-                   for g in conn.execute(f"SELECT * FROM quota_grants WHERE bucket_id=? AND {self._ACTIVE_GRANT}",
-                                         (bid, db.pt_date_key(ts), ts))
-                   if draw_ts is None or g["expires_at"] <= 0 or g["expires_at"] > draw_ts)
-        if idle and bid in GOVERNED:
+        idle_tickets = manual = 0
+        for grant in conn.execute(f"SELECT * FROM quota_grants WHERE bucket_id=? AND {self._ACTIVE_GRANT}",
+                                  (bid, db.pt_date_key(ts), ts)):
+            if draw_ts is not None and 0 < grant["expires_at"] <= draw_ts:
+                continue
+            frozen = supply.reserved_by_grant[self.grant_key(grant), grant["grant_gen"]]
+            tickets = max(0, self.eff_limit(grant) - grant["used_valid"] - frozen)
+            idle_tickets += tickets
+            if grant["window_idx"] == 0:
+                manual += tickets
+        idle_slots = idle_tickets
+        if idle_tickets and bid in GOVERNED:
             prefix = pool_prefix(bid)
-            key = prefix + "_ticket_tokens"
-            unit = db.THRESHOLDS[key]
+            unit = db.THRESHOLDS[prefix + "_ticket_tokens"]
             bm = snapshot_benchmark(snap) or POOL_MIN_BM[prefix]
-            idle = max(idle, (idle * unit + bm - 1) // bm)
-        remaining = int(snap.get("remaining") or 0)
+            idle_slots = max(idle_tickets, (idle_tickets * unit + bm - 1) // bm)
+        committed = idle_slots + supply.active_slots
+        raw = max(0, supply.gross_slots - committed)
+        headroom = 0 if reason else raw
         effective = int(snap.get("effective_remaining") or 0)
-        settled = int(snap.get("settled_effective_remaining", effective) or 0)
+        pct = round(100 * effective / max(1, int(snap.get("limit") or 0)), 1) if fresh else None
         exhausted = snap.get("all_daily_exhausted") is True
-
-        b_row = conn.execute("SELECT daily_pool_override FROM model_buckets WHERE id=?", (bid,)).fetchone()
-        ov = int(b_row["daily_pool_override"]) if b_row and b_row["daily_pool_override"] is not None else -1
-        # Apply safety to gross capacity, then account for each commitment exactly once.
-        headroom = max(0, int(supply.gross_slots * safety) - idle - active_slots) if not reason else 0
-        if ov >= 0:
-            headroom = min(headroom, max(0, int(ov * safety) - idle - active_slots))
-        pct = round(100*effective / max(1, int(snap.get("limit") or 0)), 1) if fresh else None
         if not fresh:
             health = "unknown"
         elif exhausted:
@@ -362,17 +426,58 @@ class CapacityMixin:
         else:
             health = "ok" if pct >= 20 else "busy"
             reason = "" if headroom else "insufficient_headroom"
+        paid = max(0, int(snap.get("shared_paid_non4c_lanes") or 0))
+        free = max(0, int(snap.get("free_helium_lanes") or 0))
+        seconds = db.next_pt_midnight_ts(ts) - ts
         return dict(**_pool_axes(snap), available_lanes=supply.lanes, time_cap=supply.time_cap,
-                    health=health, block_reason=reason, remaining=remaining, effective_remaining=effective,
-                    settled_effective_remaining=settled, pool_remaining_pct=pct, snapshot_stale=age > 5 or not fresh,
-                    all_daily_exhausted=exhausted, next_reset_bjt_label=db.next_reset_bjt_hm(ts),
-                    outstanding_committed=idle+active_slots, idle_unspent_grants=idle,
-                    active_reserved_slots=active_slots, delta_slots=supply.delta, physical_headroom=headroom)
+                    bottleneck_axis=snap.get("bottleneck_axis") or ("exhausted" if exhausted else None),
+                    cooling_accounts=int(snap.get("cooling_accounts") or 0),
+                    health=health, block_reason=reason, remaining=int(snap.get("remaining", effective) or 0),
+                    effective_remaining=effective, settled_effective_remaining=supply.settled,
+                    pool_remaining_pct=pct, snapshot_stale=not fresh, sampled_at=supply.sampled_at,
+                    snapshot_age_sec=supply.age, all_daily_exhausted=exhausted,
+                    next_reset_bjt_label=db.next_reset_bjt_hm(ts), outstanding_committed=committed,
+                    idle_unspent_grants=idle_slots, idle_tickets=idle_tickets, idle_slots=idle_slots,
+                    manual_active_included=manual, active_reserved_slots=supply.active_slots,
+                    u_snap=supply.u_snap, delta_slots=supply.delta, u_net=supply.u_net, gross_slots=supply.gross_slots,
+                    shared_paid_non4c_lanes=paid, free_helium_lanes=free, paid_shared_time_cap=_time_cap(paid, seconds),
+                    free_helium_time_cap=_time_cap(free, seconds), shared_cap_applied=False,
+                    raw_headroom=raw, headroom=headroom, physical_headroom=headroom)
 
-    def portal_pool_status(self):
-        ts, safety = time.time(), self.get_lottery_config()["pool_safety_ratio"]
-        with db.closing(self._connect()) as conn:
-            conn.execute("BEGIN")
-            return [dict(id=b["id"], display_name=b["display_name"], default_daily_limit=b["default_daily_limit"],
-                         **self.pool_capacity(conn, b["id"], ts, safety))
-                    for b in self.list_buckets() if b.get("enabled", True)]
+    def _joint_capacity(self, conn, ts, draw_ts):
+        neon = self._model_capacity(conn, NEON, ts, draw_ts)
+        helium = self._model_capacity(conn, HELIUM, ts, draw_ts)
+        # Both rows normally carry the same matrix-wide counts. Use the latest
+        # fresh sample when only a subset of the models was refreshed.
+        latest = max((neon, helium), key=lambda p: (not p["snapshot_stale"], p["sampled_at"] or 0))
+        paid_cap = latest["paid_shared_time_cap"]
+        free_cap = latest["free_helium_time_cap"]
+        helium_committed = helium["outstanding_committed"]
+        free_net = max(0, free_cap - helium_committed)
+        paid_helium = max(0, helium_committed - free_cap)
+        paid_net = max(0, paid_cap - neon["outstanding_committed"] - paid_helium)
+        n_paid = neon["headroom"]
+        h_free = min(helium["headroom"], free_net)
+        h_paid = helium["headroom"] - h_free
+        demand = n_paid + h_paid
+        for pool, paid, free in ((neon, n_paid, 0), (helium, h_paid, h_free)):
+            pool.update(shared_paid_non4c_lanes=latest["shared_paid_non4c_lanes"],
+                        free_helium_lanes=latest["free_helium_lanes"],
+                        paid_shared_time_cap=paid_cap, free_helium_time_cap=free_cap,
+                        free_helium_net=free_net, paid_shared_net=paid_net)
+            if demand > paid_net:
+                headroom = free + paid * paid_net // demand
+                pool.update(shared_cap_applied=True, headroom=headroom, physical_headroom=headroom)
+                if not headroom and not pool["block_reason"]:
+                    pool["block_reason"] = "insufficient_headroom"
+        return {NEON: neon, HELIUM: helium}
+
+    def pool_capacity(self, conn, bid, ts, safety_ratio=None, *, draw_ts=None):
+        # Legacy callers pass a ratio. It never participates in admission or sizing.
+        if not conn.in_transaction:
+            with conn:
+                conn.execute("BEGIN")
+                return self.pool_capacity(conn, bid, ts, draw_ts=draw_ts)
+        if bid in (NEON, HELIUM):
+            return self._joint_capacity(conn, ts, draw_ts)[bid]
+        return self._model_capacity(conn, bid, ts, draw_ts)
