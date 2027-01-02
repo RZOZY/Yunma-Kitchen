@@ -1,11 +1,25 @@
 #!/usr/bin/env bash
-# Yunma-Kitchen 原生 Linux 一键部署脚本（免 Docker 即可在任意 Ubuntu/Debian VPS 或受限容器环境中 24h 托管）
+# Yunmao-Kitchen 原生 Linux 一键部署脚本（免 Docker 即可在 Ubuntu/Debian VPS 24h 托管）
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT_DIR"
 
-private_dirs=("$ROOT_DIR"/data/{gateway,aistudio,mihomo,logs} "$ROOT_DIR/gateway/cache")
+DATA_DIR="${EGG_DATA_DIR:-$ROOT_DIR/data}"
+if [[ "$DATA_DIR" != /* ]]; then
+  DATA_DIR="$ROOT_DIR/${DATA_DIR#./}"
+fi
+export EGG_DATA_DIR="$DATA_DIR"
+
+tunnel_disabled() {
+  local mode="${YUNMAO_ENV_MODE:-prod}"
+  local flag="${DISABLE_CLOUDFLARED_TUNNEL:-0}"
+  mode="${mode,,}"
+  flag="${flag,,}"
+  [[ "$mode" == "staging" || "$flag" == "1" || "$flag" == "true" || "$flag" == "yes" || "$flag" == "on" ]]
+}
+
+private_dirs=("$DATA_DIR"/{gateway,aistudio,mihomo,logs,pids,backups} "$ROOT_DIR/gateway/cache")
 mkdir -p "$ROOT_DIR/bin"
 mkdir -p -m 700 "${private_dirs[@]}"
 chmod 700 "${private_dirs[@]}"
@@ -42,7 +56,9 @@ if [ ! -x "$ROOT_DIR/bin/mihomo" ]; then
   fi
 fi
 
-if [ ! -x "$ROOT_DIR/bin/cloudflared" ]; then
+if tunnel_disabled; then
+  echo "检测到隔离/禁隧道模式 (YUNMAO_ENV_MODE=${YUNMAO_ENV_MODE:-prod}, DISABLE_CLOUDFLARED_TUNNEL=${DISABLE_CLOUDFLARED_TUNNEL:-0})，跳过 cloudflared 下载"
+elif [ ! -x "$ROOT_DIR/bin/cloudflared" ]; then
   echo "正在下载 cloudflared (linux-$CF_ARCH)..."
   curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${CF_ARCH}" \
     -o "$ROOT_DIR/bin/cloudflared"
@@ -52,17 +68,25 @@ fi
 echo "=== [3/5] 初始化 .env 与默认安全 Mihomo 本机配置 ==="
 if [ ! -f "$ROOT_DIR/.env" ]; then
   umask 077
-  # 在同一进程中生成并写入凭据，避免密钥出现在命令行参数中。
+  # 在同一进程中生成并写入凭据，避免密钥出现在命令行参数中；默认保持 SITE_MAINTENANCE_CLOSED=1（Fail-Closed）。
   python3 - <<'PYTHON'
-import secrets
+import os, secrets
 from pathlib import Path
 
+env_mode = (os.getenv("YUNMAO_ENV_MODE") or "prod").strip().lower() or "prod"
+disable_cf = "1" if env_mode == "staging" or (os.getenv("DISABLE_CLOUDFLARED_TUNNEL") or "0").strip().lower() in ("1", "true", "yes", "on") else "0"
 credentials = {
     "GATEWAY_ADMIN_PASSWORD": secrets.token_urlsafe(12),
     "AISTUDIO_WEB_PASSWORD": secrets.token_urlsafe(24),
     "GATEWAY_UPSTREAM_API_KEY": secrets.token_hex(32),
     "EGG_INTERNAL_RELAY_SECRET": secrets.token_urlsafe(32),
     "GATEWAY_ADMIN_PORTAL_TOKEN": secrets.token_hex(12),
+    "GATEWAY_ADMIN_SECRET": secrets.token_urlsafe(32),
+    "GATEWAY_PORTAL_SECRET": secrets.token_urlsafe(32),
+    "YUNMAO_ENV_MODE": env_mode,
+    "DISABLE_CLOUDFLARED_TUNNEL": disable_cf,
+    "SITE_MAINTENANCE_CLOSED": os.getenv("SITE_MAINTENANCE_CLOSED", "1"),
+    "GATEWAY_NODE_ID": os.getenv("GATEWAY_NODE_ID") or ("yunmao-staging-az" if env_mode == "staging" else "yunmao-aws-jp"),
 }
 template = Path(".env.example").read_text(encoding="utf-8")
 with Path(".env").open("x", encoding="utf-8") as env:
@@ -71,19 +95,32 @@ with Path(".env").open("x", encoding="utf-8") as env:
         env.write(f"{key}={credentials[key]}\n" if key in credentials else line)
 PYTHON
   chmod 600 "$ROOT_DIR/.env"
-  echo "已自动生成 .env（管理密码与私密入口令牌已写入 .env，权限 0600）"
+  echo "已自动生成 .env（管理密码与私密入口令牌已写入 .env，权限 0600，默认闭站维护态）"
 fi
 
-if [ ! -f "$ROOT_DIR/data/aistudio/config.yaml" ] && [ -f "$ROOT_DIR/aistudio-api/config.yaml" ]; then
-  cp "$ROOT_DIR/aistudio-api/config.yaml" "$ROOT_DIR/data/aistudio/config.yaml"
+if [ ! -f "$DATA_DIR/aistudio/config.yaml" ] && [ -f "$ROOT_DIR/aistudio-api/config.yaml" ]; then
+  cp "$ROOT_DIR/aistudio-api/config.yaml" "$DATA_DIR/aistudio/config.yaml"
 fi
 
+# 全程保留既有 site_maintenance_closed 数据库值（绝不重置为 0）。
 "$ROOT_DIR/.venv/bin/python" -c "
-import sys; sys.path.insert(0, '$ROOT_DIR')
+import os, sqlite3, sys
+from pathlib import Path
+sys.path.insert(0, '$ROOT_DIR')
+db_path = Path(os.environ['EGG_DATA_DIR']) / 'gateway' / 'egg_relay.db'
+prev_closed = None
+if db_path.is_file():
+    with sqlite3.connect(str(db_path)) as conn:
+        if conn.execute(\"SELECT 1 FROM sqlite_master WHERE type='table' AND name='system_settings'\").fetchone():
+            row = conn.execute(\"SELECT value FROM system_settings WHERE key='site_maintenance_closed'\").fetchone()
+            if row is not None:
+                prev_closed = row[0]
 from gateway.zy import mihomo_mgr, db
 mihomo_mgr.write_default_direct_config_if_missing()
-db.get_store()
-print('已初始化 SQLite 数据库与 127.0.0.1-only Mihomo 默认配置')
+store = db.get_store()
+if prev_closed is not None:
+    store.set_setting('site_maintenance_closed', str(prev_closed))
+print('已初始化 SQLite 数据库与 127.0.0.1-only Mihomo 默认配置（保留既有闭站态）')
 "
 
 echo "=== [4/5] 准备 aistudio-api 上游依赖与 waa-signer ==="

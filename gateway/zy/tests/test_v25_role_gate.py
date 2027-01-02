@@ -9,6 +9,7 @@ import pytest
 
 from gateway import gateway as gw
 from gateway.zy import discord_auth
+from gateway.zy.tests.matrix_samples import sample_capacity
 from gateway.zy.tests.test_v21_phase2_backend import ADMIN, BUCKET, admin, portal, store
 
 PATH = ADMIN + "primary-roles"
@@ -167,6 +168,7 @@ def test_preview_and_real_evictions(store, admin, monkeypatch):
     member(store, "12", token=False)
     for did in ("13", "14", "15", "16", "17", "18", "19"):
         member(store, did)
+    sample_capacity(store)
     grant = store.grant_direct_ticket("11", BUCKET, 20, window_idx=1, duration_minutes=60)
     with closing(store._connect()) as conn, conn:
         conn.execute("UPDATE quota_grants SET used_valid=3 WHERE id=?", (grant["id"],))

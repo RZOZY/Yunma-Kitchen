@@ -15,7 +15,7 @@ import json
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import StreamingResponse
 from fastapi.routing import APIRoute
-from starlette.datastructures import MutableHeaders
+from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import Message, Receive, Scope, Send
 
 from aistudio_api.api.response_models import (
@@ -30,7 +30,7 @@ from aistudio_api.application.api_service_gemini import (
 )
 from aistudio_api.application.model_alias import split_model_alias
 from aistudio_api.application.output_policy import apply_output_policy
-from aistudio_api.application import response_cache
+from aistudio_api.application import request_log, response_cache
 from aistudio_api.application.tool_guard import apply_forced_tool_hint
 from aistudio_api.application.transport_tool import (
     prepare_transport_tool,
@@ -62,7 +62,9 @@ class PoolStateRoute(APIRoute):
                     headers["X-AiStudio-Pool-State-Version"] = rotator.state_version_token()
             await send(message)
 
-        await super().handle(scope, receive, send_with_version)
+        # Both OpenAI and Gemini use this route. Keep the lease through the last SSE frame.
+        with request_log.bind_request_lease(Headers(scope=scope).get("X-Zy-Lease-Id", "")):
+            await super().handle(scope, receive, send_with_version)
 
 
 router = APIRouter(route_class=PoolStateRoute)

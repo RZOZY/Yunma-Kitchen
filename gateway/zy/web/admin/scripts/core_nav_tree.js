@@ -92,7 +92,7 @@ let AUDIT_ACTIVE_VIEW = 'appeals';
 function loadAuditActiveView() {
   if (AUDIT_ACTIVE_VIEW === 'pre_blacklist') return loadPreBlacklist();
   if (AUDIT_ACTIVE_VIEW === 'penalty') return loadPenaltiesList();
-  return loadAppealsList();
+  return typeof loadAppealsList === 'function' ? loadAppealsList() : undefined;
 }
 const ADM_GLOBAL_ACTIONS = {
   accounts: { refresh: () => loadAccountsTab(), save: null },
@@ -195,8 +195,15 @@ function admResetNumericSearch(inputId, query, reset) {
   if (inputHit) input.value = '';
   reset();
 }
-/* 配额页含未保存的排班草稿，切回时只重载抽奖明细，不整页回填 */
+/* 搜索条件已在离开时清空，切回票务页须从第一页重载明细 */
 let ADM_LOT_ITEMS_STALE = false;
+/* 切回票务页：刷新实时锅次与放票漏斗。存在未保存的排班草稿时，仅在票务脚本支持 preserveDraft 的前提下整体刷新，
+   否则整页回填会覆盖草稿，只重载抽奖明细 */
+function admRefreshQuotasOnReturn() {
+  const dirty = typeof window.quotasHasUnsavedChanges === 'function' && window.quotasHasUnsavedChanges();
+  if (!dirty || /\bpreserveDraft\b/.test(String(loadModelsTab))) loadModelsTab(false, { preserveDraft: true });
+  else if (ADM_LOT_ITEMS_STALE) loadLotteryItems(1);
+}
 function admClearNumericSearchFilters(leavingTab, leavingSubView) {
   if (leavingTab || leavingSubView) {
     const preBl = typeof PRE_BL === 'undefined' ? null : PRE_BL;
@@ -289,8 +296,8 @@ function showTab(name, opts = { pushHistory: true }) {
     ADM_TAB_LOADED.set(name, true);
     if (name === 'quotas') loadModelsTab();
     else ADM_GLOBAL_ACTIONS[name].refresh();
-  } else if (name === 'quotas' && ADM_LOT_ITEMS_STALE) {
-    loadLotteryItems(1);
+  } else if (name === 'quotas') {
+    admRefreshQuotasOnReturn();
   } else if (name === 'accounts') {
     refreshAccountsSilent();
   }
@@ -572,7 +579,6 @@ document.addEventListener('click', e => {
     case 'time-commit': commitLotTime(Number(d.modIdx)); break;
     case 'time-remove': removeLotTime(Number(d.modIdx)); break;
     case 'minutes-step': stepLotMinutes(Number(d.modDelta)); break;
-    case 'safety-step': stepLotSafety(Number(d.modDelta)); break;
     case 'config-save': saveLotteryConfig(); break;
     case 'window-settle': lotWindowAction(Number(d.modIdx), 'settle_now'); break;
     case 'window-open': lotWindowAction(Number(d.modIdx), 'open_now'); break;
@@ -587,7 +593,6 @@ document.addEventListener('input', e => {
   if (!el) return;
   switch (el.dataset.modInput) {
     case 'lot-minutes': syncLotUi(); break;
-    case 'lot-safety-pct': onLotSafetyPctInput(el.value); break;
     case 'items-search': onLotItemsSearch(el.value); break;
   }
 });
@@ -595,7 +600,6 @@ document.addEventListener('change', e => {
   const el = e.target && e.target.closest ? e.target.closest('[data-mod-change]') : null;
   if (!el) return;
   switch (el.dataset.modChange) {
-    case 'lot-safety-pct': syncLotSafetyPctDisplay(); break;
     case 'items-filter': onLotItemsFilter(el.dataset.modKey, el.value); break;
   }
 });
@@ -610,180 +614,161 @@ document.addEventListener('keydown', e => {
   }
 });
 
-/* ---------- 节点状态：单主运行 / 双活集群 ---------- */
-function peerAgo(ts) {
-  let t = Number(ts || 0);
-  if (!t) return '从未同步';
-  if (t > 1e12) t = t / 1000;
-  const sec = Math.max(0, Math.round(Date.now() / 1000 - t));
-  if (sec < 5) return '刚刚';
-  if (sec < 60) return sec + ' 秒前';
-  if (sec < 3600) return Math.floor(sec / 60) + ' 分钟前';
-  if (sec < 86400) return Math.floor(sec / 3600) + ' 小时前';
-  return Math.floor(sec / 86400) + ' 天前';
-}
-function peerRemoteLine(remote) {
-  if (!remote) return '';
-  if (typeof remote === 'string') return remote;
-  if (typeof remote !== 'object') return String(remote);
-  const parts = [];
-  if (remote.node_id) parts.push('节点 ' + remote.node_id);
-  if (remote.role) parts.push(/^(primary|main|master)$/i.test(String(remote.role)) ? '主节点' : '姊妹节点');
-  const healthy = remote.ok ?? remote.healthy ?? remote.online;
-  if (healthy !== undefined) parts.push(healthy ? '远端在线' : '远端异常');
-  if (remote.version) parts.push('版本 ' + fmtCoreVer(remote.version));
-  if (remote.uptime_seconds != null) parts.push('运行 ' + Math.floor(Number(remote.uptime_seconds) / 3600) + ' 小时');
-  if (remote.error) parts.push('错误：' + remote.error);
-  if (!parts.length) {
-    Object.keys(remote).slice(0, 4).forEach(k => {
-      const v = remote[k];
-      if (v !== null && typeof v !== 'object') parts.push(k + ': ' + v);
-    });
-  }
-  return parts.join(' · ');
-}
-/* 五核心单元拓扑：名称与图标固定，状态只取后端实报值 */
+/* ---------- 节点状态：单主力机服务链路 ---------- */
+const CHAIN_PRIMARY_NODE = 'yunmao-aws-jp';
+/* 五单元名称与图标固定，状态只取后端实报值 */
 const TOPO_UNITS = [
   { key: 'cloudflared', label: 'Cloudflare Tunnel', icon: '<path d="M7 18a4 4 0 0 1-.6-7.95A6 6 0 0 1 18 9.5a4.25 4.25 0 0 1-.5 8.5z"/>' },
   { key: 'gateway', label: 'Gateway', icon: '<path d="M4 21V9a8 8 0 0 1 16 0v12"/><path d="M9 21V10a3 3 0 0 1 6 0v11M2 21h20"/>' },
   { key: 'aistudio_api', label: 'AIStudio-API', icon: '<rect x="6" y="6" width="12" height="12" rx="2"/><path d="M10 2v4M14 2v4M10 18v4M14 18v4M2 10h4M2 14h4M18 10h4M18 14h4"/>' },
-  { key: 'signer', label: 'Signer', icon: '<path d="m4 20 1-4L16 5l3 3L8 19z"/><path d="M13 21h7"/>' },
+  { key: 'waa_signer', label: 'WAA Signer', icon: '<path d="m4 20 1-4L16 5l3 3L8 19z"/><path d="M13 21h7"/>' },
   { key: 'mihomo', label: 'Mihomo', icon: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18 14 14 0 0 1 0-18z"/>' },
 ];
-const TOPO_STATE_TXT = { ok: '在线', err: '离线', standby: '热备待命', unknown: '未上报', inline: '随引擎内联' };
-/* 归一为 ok / err / standby / unknown；无法识别的取值一律视为未上报，不猜测在线 */
-function peerSvcState(info) {
-  if (info == null) return 'unknown';
+const CHAIN_PROC_TXT = { ok: '在线', err: '离线', unknown: '未上报' };
+const CHAIN_SIGNER_ST = {
+  ipc_healthy: ['ok', 'IPC 正常'], daemon_down: ['err', '守护离线'],
+  binary_missing: ['err', '二进制缺失'], mock_disabled: ['warn', '模拟禁用'],
+};
+const CHAIN_GATE_ST = { allow: ['ok', '门禁放行'], grace: ['warn', '防抖宽限'], block: ['err', '熔断阻断'] };
+function chainObj(v) { return v && typeof v === 'object' && !Array.isArray(v) ? v : {}; }
+/* 归一为 ok / err / unknown；无法识别的取值一律视为未上报，不猜测在线 */
+function chainProcState(info) {
   if (info === true || info === 1) return 'ok';
   if (info === false || info === 0) return 'err';
   if (typeof info === 'string') {
     const t = info.trim().toLowerCase();
     if (/^(ok|online|up|running|healthy|active|ready|在线|正常)$/.test(t)) return 'ok';
-    if (/^(false|offline|down|stopped|dead|inactive|unhealthy|error|failed|离线|异常)$/.test(t)) return 'err';
-    return /^(standby|热备待命)$/.test(t) ? 'standby' : 'unknown';
+    return /^(false|offline|down|stopped|dead|inactive|unhealthy|error|failed|离线|异常)$/.test(t) ? 'err' : 'unknown';
   }
-  if (typeof info !== 'object') return 'unknown';
-  if (info.standby === true || info.detail === '热备待命') return 'standby';
-  return peerSvcState([info.online, info.ok, info.healthy, info.running, info.status, info.state].find(x => x != null && typeof x !== 'object'));
+  if (!info || typeof info !== 'object') return 'unknown';
+  return chainProcState([info.online, info.ok, info.healthy, info.running, info.status, info.state].find(x => x != null && typeof x !== 'object'));
 }
-function peerLocalServices(overview) {
-  const filled = s => Boolean(s && typeof s === 'object' && Object.keys(s).length);
-  if (!overview) return null;
-  if (filled(overview.services)) return overview.services;
-  const nodes = Array.isArray(overview.nodes) ? overview.nodes.filter(n => n && typeof n === 'object') : [];
-  const cur = nodes.find(n => n.is_current) || (nodes.length === 1 ? nodes[0] : null);
-  return cur && filled(cur.services) ? cur.services : null;
+/* 名称若是地址、链接或长数字编号则不外显 */
+function chainSafeName(name, fallback) {
+  const t = String(name ?? '').trim();
+  return !t || /\d{1,3}(?:[.-]\d{1,3}){3}|[:/@]|\d{15,}/.test(t) ? fallback : t;
 }
-function peerTopoStates(services, overview) {
-  const s = services || {};
-  const engine = s.aistudio_api ?? s.aistudio;
-  /* 签名器仅认独立上报的明确在线或离线，否则如实标注随引擎内联 */
-  const inlineFlag = engine && typeof engine.signer_online === 'boolean' ? engine.signer_online : null;
-  const signer = [s.signer, s.waa_signer, overview && overview.signer, inlineFlag]
-    .map(peerSvcState).find(st => st === 'ok' || st === 'err') || 'inline';
-  const states = {
-    cloudflared: peerSvcState(s.cloudflared), gateway: peerSvcState(s.gateway),
-    aistudio_api: peerSvcState(engine), signer, mihomo: peerSvcState(s.mihomo),
-  };
-  return TOPO_UNITS.map(u => ({ ...u, st: states[u.key], txt: TOPO_STATE_TXT[states[u.key]] }));
+function chainLocalNode(overview) {
+  const nodes = Array.isArray(overview && overview.nodes) ? overview.nodes.filter(n => n && typeof n === 'object') : [];
+  return nodes.find(n => n.is_current) || nodes[0] || {};
+}
+function chainNodeId(overview) {
+  const d = chainObj(overview);
+  return String(chainObj(d.service_chain).node_id || chainLocalNode(d).node_id || chainObj(d.peer_sync).node_id || '');
+}
+/* true 闭站 / false 开站 / null 未上报；只认布尔值 */
+function chainMaintClosed(overview) {
+  const d = chainObj(overview);
+  const chain = chainObj(d.service_chain);
+  const v = [chain.maintenance_closed, chainObj(chain.gateway).maintenance_closed, d.maintenance_closed].find(x => typeof x === 'boolean');
+  return v === undefined ? null : v;
+}
+function chainSignerState(raw) {
+  const o = chainObj(raw);
+  const token = [typeof raw === 'string' ? raw : null, o.status, o.state].find(x => typeof x === 'string' && x) || '';
+  const key = token.trim().toLowerCase();
+  return Object.hasOwn(CHAIN_SIGNER_ST, key) ? CHAIN_SIGNER_ST[key] : ['unknown', '未上报'];
+}
+/* 出口门禁：判定口径与代理页共用 fcGateDecision，矛盾信号按阻断处理。
+   逐个来源判定后阻断优先：任一来源报阻断，或放行 / 宽限已越过 valid_until（由 fcGateDecision 统一判定），嵌套的放行字样都不得覆盖 */
+function chainGate(overview) {
+  const d = chainObj(overview);
+  const chain = chainObj(d.service_chain);
+  const m = chain.mihomo;
+  const own = chainObj(m);
+  const sources = [own.egress_gate, own.gate, m, chain.egress_gate, d.egress_gate];
+  const hits = sources.map((src, i) => {
+    /* 前两项是 mihomo 的字符串字段时，期限与阻断标志记在同级对象上 */
+    const g = typeof src === 'string' ? { ...(i < 2 ? own : {}), decision: src } : chainObj(src);
+    const words = [g.decision, g.gate_state, g.gate, g.state, g.status]
+      .map(x => (typeof x === 'string' ? x.trim().toLowerCase() : '')).filter(x => Object.hasOwn(CHAIN_GATE_ST, x));
+    const decision = fcGateDecision({ ...g, decision: words.includes('block') ? 'block' : (words[0] || '') });
+    return { g, decision };
+  }).filter(h => h.decision);
+  const hit = hits.find(h => h.decision === 'block') || hits[0];
+  if (!hit) return { decision: '', leaf: chainSafeName(own.live_leaf, '') };
+  const leaf = [hit.g.live_leaf, own.live_leaf, chainObj(chain.egress_gate).live_leaf, chainObj(d.egress_gate).live_leaf].find(x => typeof x === 'string' && x);
+  return { decision: hit.decision, leaf: chainSafeName(leaf, '') };
+}
+/* 每个单元：proc 为进程存活态，st / txt 为链路展示态，leaf 仅 Mihomo 使用 */
+function chainUnits(overview) {
+  const d = chainObj(overview);
+  const chain = chainObj(d.service_chain);
+  const top = chainObj(d.services);
+  const svcs = Object.keys(top).length ? top : chainObj(chainLocalNode(d).services);
+  const fallback = { ...svcs, aistudio_api: svcs.aistudio_api ?? svcs.aistudio };
+  const closed = chainMaintClosed(d);
+  const gate = chainGate(d);
+  return TOPO_UNITS.map(u => {
+    if (u.key === 'waa_signer') {
+      const [st, txt] = chainSignerState(chain.waa_signer ?? svcs.waa_signer ?? svcs.signer);
+      return { ...u, st, txt, proc: st, procTxt: txt };
+    }
+    const proc = [chain[u.key], fallback[u.key]].map(chainProcState).find(x => x !== 'unknown') || 'unknown';
+    let st = proc, txt = CHAIN_PROC_TXT[proc], leaf = '';
+    if (u.key === 'gateway') {
+      if (closed === true) [st, txt] = ['warn', '闭站维护'];
+      else if (closed === false && proc === 'ok') txt = '开站运行';
+    } else if (u.key === 'mihomo') {
+      leaf = gate.leaf;
+      /* 进程已明确离线时，放行或宽限决策不再可信，如实显示离线 */
+      if (gate.decision && (proc !== 'err' || gate.decision === 'block')) [st, txt] = CHAIN_GATE_ST[gate.decision];
+    }
+    return { ...u, st, txt, leaf, proc, procTxt: CHAIN_PROC_TXT[proc] };
+  });
 }
 const TOPO_ARROW = '<span class="topo-link" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M3 12h17M14 6l6 6-6 6"/></svg></span>';
-function peerTopoChainHtml(units) {
-  return `<div class="topo-chain" role="list" aria-label="核心单元拓扑链路">${units.map(u => `<div class="topo-unit ${u.st}" role="listitem">
+function chainHtml(units) {
+  return `<div class="topo-chain" role="list" aria-label="单主力机服务链路">${units.map(u => `<div class="topo-unit ${u.st}" role="listitem">
       <span class="topo-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor">${u.icon}</svg></span>
-      <span class="topo-name">${escHtml(u.label)}</span>
+      <span class="topo-main"><span class="topo-name">${escHtml(u.label)}</span>${u.leaf ? `<span class="topo-leaf" title="实时活跃叶子">${escHtml(u.leaf)}</span>` : ''}</span>
       <span class="topo-cap ${u.st}">${escHtml(u.txt)}</span>
     </div>`).join(TOPO_ARROW)}</div>`;
 }
-function peerTopoStripHtml(units) {
-  return `<div class="topo-strip" role="list" aria-label="本机核心单元状态">${units.map(u =>
-    `<span class="topo-cap ${u.st}" role="listitem"><b>${escHtml(u.label)}</b>${escHtml(u.txt)}</span>`).join('')}</div>`;
+/* 面板徽标：故障优先，其次闭站、告警、未上报，全部确认正常才亮绿 */
+function chainHealth(units, closed) {
+  const has = st => units.some(u => u.st === st);
+  if (has('err')) return ['b-err', '链路异常'];
+  if (closed === true) return ['b-warn', '闭站维护'];
+  if (has('warn')) return ['b-warn', '链路告警'];
+  if (units.every(u => u.st === 'unknown')) return ['b-dim', '待同步'];
+  return has('unknown') ? ['b-dim', '部分未上报'] : ['b-ok', '链路正常'];
 }
-/* 节点名若是地址或链接则不外显 */
-function peerSafeNodeName(name) {
-  const t = String(name || '').trim();
-  return !t || /\d{1,3}(?:[.-]\d{1,3}){3}|:|\/|@/.test(t) ? '本机' : t;
-}
-/* 热备账本只输出固定文案、相对时间或纯中文短句，其余原文一律不外显 */
-function peerLedgerText(raw) {
-  const masked = '已上报 · 详情已脱敏';
-  const byState = { ok: '账本正常', err: '账本异常', standby: '热备待命' };
-  if (raw == null || raw === '' || (typeof raw === 'object' && !Object.keys(raw).length)) return '未上报 · 未启用异地同步';
-  const st = byState[peerSvcState(raw)];
-  if (typeof raw !== 'object') {
-    const t = String(raw).trim();
-    const plain = /^[\u4e00-\u9fff\d\s·，、：:（）()%-]{1,40}$/.test(t) && /[\u4e00-\u9fff]/.test(t) && !/\d{7,}|\d+(?:[-:]\d+){3,}/.test(t);
-    return st || (plain ? t : masked);
-  }
-  if (raw.enabled === false) return '未启用异地同步';
-  const label = st || [raw.label, raw.status, raw.state].filter(x => typeof x === 'string' && x).map(peerLedgerText)[0];
-  const ts = [raw.last_ok_at, raw.last_backup_at, raw.last_sync_at, raw.updated_at].map(Number).find(n => n > 0);
-  return [label || (ts ? '' : masked), ts ? '最近更新 ' + peerAgo(ts) : ''].filter(Boolean).join(' · ');
-}
-function renderPeerCluster(ps, remote, overview) {
-  ps = ps || {};
-  window._ADM_PS = ps;
+function renderPeerCluster(overview) {
   const body = document.getElementById('peerClusterBody');
   const badge = document.getElementById('peerHealthBadge');
   const dot = document.getElementById('admMobPeerDot');
-  let health = '单主运行', cls = 'b-ok', dotCls = '';
-  if (ps.enabled) {
-    if (ps.last_pull_error) { health = '同步异常'; cls = 'b-err'; dotCls = 'err'; }
-    else if (ps.last_pull_ok_at) {
-      let t = Number(ps.last_pull_ok_at); if (t > 1e12) t = t / 1000;
-      const age = Date.now() / 1000 - t;
-      if (age > 600) { health = '同步延迟'; cls = 'b-warn'; dotCls = 'warn'; }
-      else { health = '主备同步健康'; cls = 'b-ok'; dotCls = 'ok'; }
-    } else { health = '等待首次同步'; cls = 'b-warn'; dotCls = 'warn'; }
-    if (ps.failover_active) { health = '容灾接管中'; cls = 'b-warn'; dotCls = 'warn'; }
-  }
+  const units = chainUnits(overview);
+  const closed = chainMaintClosed(overview);
+  const [cls, health] = chainHealth(units, closed);
   if (badge) { badge.className = 'badge ' + cls; badge.textContent = health; }
   if (dot) {
-    const alerting = dotCls === 'warn' || dotCls === 'err';
-    dot.className = 'peer-dot adm-peer-dot ' + (alerting ? dotCls : 'hidden');
-    dot.title = ps.enabled ? '主备集群：' + health : health;
+    /* 菜单角标只提示链路故障与告警；闭站维护属于主动状态，不点亮 */
+    const faults = units.filter(u => u.st === 'err' || (u.st === 'warn' && u.key !== 'gateway'));
+    const level = faults.some(u => u.st === 'err') ? 'err' : (faults.length ? 'warn' : 'hidden');
+    dot.className = 'peer-dot adm-peer-dot ' + level;
+    dot.title = faults.length ? '服务链路：' + faults.map(u => u.label + ' ' + u.txt).join('、') : health;
   }
   if (!body) return;
-  const primaryNode = ps.primary_node || ps.node_id || '本机';
-  const services = peerLocalServices(overview);
-  const units = peerTopoStates(services, overview);
-  if (!ps.enabled) {
-    const safeNode = peerSafeNodeName(primaryNode);
-    const ledger = peerLedgerText([ps.ledger_status, ps.backup_status, overview && overview.backup_status].find(x => x != null && x !== ''));
-    body.innerHTML = `
-    ${peerTopoChainHtml(units)}
-    <div class="peer-grid peer-ledger">
-      <div class="peer-metric"><span class="k">当前主站</span><span class="v" title="${escAttr(safeNode)}">${escHtml(safeNode)}</span></div>
-      <div class="peer-metric"><span class="k">运行模式</span><span class="v">单主全栈</span></div>
-      <div class="peer-metric"><span class="k">热备账本</span><span class="v">${escHtml(ledger)}</span></div>
-    </div>
-  `;
-    return;
-  }
-  const peerId = ps.last_peer_node_id || ps.peer_url || '--';
-  const standbyNode = [ps.node_id, ps.last_peer_node_id].find(x => x && x !== primaryNode) || peerId;
-  const remoteTxt = peerRemoteLine(remote || ps.peer_remote_status);
+  const node = chainSafeName(chainNodeId(overview), CHAIN_PRIMARY_NODE);
+  const [siteCls, site] = closed === true ? ['warn', '闭站维护'] : (closed === false ? ['ok', '开站运行'] : ['unknown', '待同步']);
   body.innerHTML = `
-    <div class="peer-grid">
-      <div class="peer-metric"><span class="k">当前主站</span><span class="v" title="${escAttr(primaryNode)}">${escAttr(primaryNode)}</span></div>
-      <div class="peer-metric"><span class="k">热备副机</span><span class="v mono" title="${escAttr(standbyNode)}">${escAttr(standbyNode)}</span></div>
-      <div class="peer-metric"><span class="k">同步次数</span><span class="v">${Number(ps.pull_count || 0).toLocaleString()} <span class="muted" style="font-size:0.74rem;font-weight:600;">次</span></span></div>
-      <div class="peer-metric"><span class="k">最近同步</span><span class="v">${escAttr(peerAgo(ps.last_pull_ok_at))}</span></div>
+    ${chainHtml(units)}
+    <div class="peer-grid chain-meta">
+      <div class="peer-metric"><span class="k">主力节点</span><span class="v" title="${escAttr(node)}">${escHtml(node)}</span></div>
+      <div class="peer-metric"><span class="k">运行模式</span><span class="v">单主力机全栈</span></div>
+      <div class="peer-metric"><span class="k">站点状态</span><span class="v ${siteCls}">${site}</span></div>
     </div>
-    ${services ? peerTopoStripHtml(units) : ''}
-    ${ps.last_pull_error ? `<div class="peer-line err">最近一次拉取失败：${escAttr(ps.last_pull_error)}</div>` : ''}
-    ${remoteTxt ? `<div class="peer-line">远端状态：${escAttr(remoteTxt)}</div>` : ''}
   `;
 }
-/* 启动预取仅用于点亮集群角标：监控页已发起过请求则让位，回包期间序号变化也丢弃 */
+/* 启动预取仅用于点亮菜单角标：监控页已发起过请求则让位，回包期间序号变化也丢弃 */
 setTimeout(() => {
   if (typeof getMonitorPollSeq === 'function' && getMonitorPollSeq() > 0) return;
   const seq = typeof getMonitorPollSeq === 'function' ? getMonitorPollSeq() : 0;
   api('/__zy/admin/overview')
     .then(d => {
       if ((typeof getMonitorPollSeq === 'function' ? getMonitorPollSeq() : 0) !== seq) return;
-      if (d) renderPeerCluster(d.peer_sync, d.peer_remote_status, d);
+      if (d) renderPeerCluster(d);
     })
     .catch(() => {});
 }, 1500);
-

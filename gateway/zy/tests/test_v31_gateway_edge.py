@@ -3,6 +3,7 @@ import asyncio
 import json
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import httpx
@@ -10,6 +11,7 @@ import pytest
 
 from gateway import gateway as gw
 from gateway.zy import db, mihomo_mgr as mgr
+from gateway.zy.tests.matrix_samples import sample_capacity, verify_tw_egress
 from gateway.zy._mihomo.config_builder import LAN_RULES, _google_rules
 
 
@@ -49,15 +51,14 @@ def store(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def offline_proxy(store):
-    store.set_settings({"mihomo_proxy_enabled": "0"})
+async def offline_proxy(store):
+    await verify_tw_egress(store)
 
 
 @pytest.fixture
 def key(store):
     _, key = store.issue_or_get_discord_key(discord_id=DID, username="member")
-    store.save_matrix_snapshots({HELIUM: dict(limit=500, remaining=500, effective_remaining=500,
-                                             settled_effective_remaining=500, available_accounts=2)})
+    sample_capacity(store)
     store.grant_direct_ticket(DID, HELIUM, 10)
     return key
 
@@ -220,7 +221,7 @@ async def test_gemini_stream_http_error_refunds_but_records_headers(offline_prox
 @pytest.mark.parametrize("taiwan", [True, False])
 def test_taiwan_rules_precede_overrides_and_remove_dynamic_sources(store, taiwan):
     nodes = ["Auto US Fixed IP", "NETWORK US", "TW 流量到期"]
-    allowed = ["TW-1", "台湾-2"] if taiwan else []
+    allowed = ["TW Fixed 1", "TW 2"] if taiwan else []
     source = {
         "proxies": [{"name": name, "type": "ss", "server": "example.test"} for name in nodes + allowed],
         "proxy-groups": [
@@ -255,13 +256,14 @@ def selector(now, *choices):
 class Controller:
     def __init__(self):
         self.proxies = {
-            "Proxy": selector("US", "US", "Taiwan"),
-            "Google": selector("US", "US", "Proxy"),
-            "Taiwan": selector("TW-1", "TW-1", "台湾-2"),
-            "AI": selector("US", "US", "Mixed", "TW-1", "台湾-2"),
-            "Gemini": selector("US", "US", "TW Auto"),
-            "TW Auto": {"type": "URLTest", "all": ["TW-1", "台湾-2"], "now": "台湾-2"},
-            "Mixed": {"type": "Fallback", "all": ["US", "台湾-2"], "now": "US"},
+            "Proxy": selector("US", "US", "TW Auto", "TW 2", "TW Fixed 1"),
+            "Google": selector("US", "US", "Proxy", "TW 2", "TW Fixed 1"),
+            "AI": selector("US", "US", "Mixed", "TW Fixed 1", "TW 2"),
+            "Gemini": selector("US", "US", "TW Auto", "TW Fixed 1", "TW 2"),
+            "TW Fixed 1": {"type": "Shadowsocks"},
+            "TW 2": {"type": "Shadowsocks"},
+            "TW Auto": {"type": "URLTest", "all": ["TW Fixed 1", "TW 2"], "now": "TW 2"},
+            "Mixed": {"type": "Fallback", "all": ["US", "TW 2"], "now": "US"},
             "Other": selector("US", "US", "Mixed"),
         }
         self.probes, self.changes = [], []
@@ -282,7 +284,7 @@ class Controller:
         if request.method == "GET" and path.endswith("/delay"):
             node = path.split("/")[2]
             self.probes.append(node)
-            return httpx.Response(200, json={"delay": {"TW-1": 80, "台湾-2": 10}[node]})
+            return httpx.Response(200, json={"delay": {"TW Fixed 1": 80, "TW 2": 10}[node]})
         if request.method == "PUT":
             group = path.removeprefix("/proxies/")
             node = json.loads(request.content)["name"]
@@ -297,28 +299,32 @@ class Controller:
 
 
 @pytest.mark.parametrize("manual", [True, False])
-async def test_lock_nested_selectors_and_repair_healthy_drift(store, manual):
+async def test_direct_leaf_lock_and_recovery_after_drift(store, manual):
     core = Controller()
     store.set_settings({"mihomo_region_allow_keywords": ".*"})
     async with httpx.AsyncClient(transport=httpx.MockTransport(core)) as client:
-        for foreign in ("US", "DIRECT", "TW Auto", "TW-missing"):
+        for foreign in ("US", "DIRECT", "TW Auto", "TW-missing", "TW 4", "JP"):
             assert not (await mgr.select_mihomo_node(client, foreign, group_name="AI"))[0]
         assert not core.changes
+        target = "TW 2" if manual else "TW Fixed 1"
         if manual:
-            assert (await mgr.select_mihomo_node(client, "台湾-2", group_name="Google"))[0]
-            store.set_settings({"mihomo_selected_node": "台湾-2"})
+            assert (await mgr.select_mihomo_node(client, target, group_name="Google"))[0]
+            store.set_settings({"mihomo_selected_node": target})
         else:
             result = await mgr.evaluate_sticky_failover(client, store)
-            assert result["ok"] and result["best_node"] == "台湾-2"
-            assert set(core.probes) == {"TW-1", "台湾-2"}
-        assert core.changes[-1] == "flush" and core.changes.count("flush") == 1
-        assert dict(core.changes[:-1]) == {
-            "Taiwan": "台湾-2", "Proxy": "Taiwan", "Google": "Proxy", "AI": "台湾-2", "Gemini": "TW Auto",
-        }
+            assert result["ok"] and result["best_node"] == target
+            assert set(core.probes[:-1]) == {"TW Fixed 1", "TW 2"}
+        assert core.probes[-1] == target
+        assert core.changes[0] == "flush"
+        assert dict(core.changes[1:]) == dict.fromkeys(("Proxy", "Google", "AI", "Gemini"), target)
         core.changes.clear()
         core.proxies["Google"]["now"] = "US"
+        assert not (await mgr.evaluate_sticky_failover(client, store))["ok"]
+        assert mgr.forwarding_blocked(store) and core.changes == ["flush"]
+        core.changes.clear()
         assert (await mgr.evaluate_sticky_failover(client, store))["switched"]
-        assert core.changes == [("Google", "Proxy"), "flush"]
+        assert core.changes == ["flush", ("Google", target)]
+        assert not mgr.forwarding_blocked(store)
         core.changes.clear()
         assert not (await mgr.evaluate_sticky_failover(client, store))["switched"]
         assert not core.changes
@@ -326,13 +332,14 @@ async def test_lock_nested_selectors_and_repair_healthy_drift(store, manual):
 
 async def test_no_taiwan_refuses_and_blocks_even_with_wide_region(store):
     core = Controller()
-    core.proxies = {"Proxy": selector("US", "US", "REJECT"), "Google": selector("US", "US", "Proxy")}
+    core.proxies = {"Proxy": selector("US", "US", "REJECT"), "Google": selector("US", "US", "Proxy", "REJECT")}
     store.set_settings({"mihomo_region_allow_keywords": "US|.*"})
     async with httpx.AsyncClient(transport=httpx.MockTransport(core)) as client:
         assert not (await mgr.select_mihomo_node(client, "US"))[0]
         result = await mgr.evaluate_sticky_failover(client, store, force_failover=True)
     assert not result["ok"] and not result["switched"] and not core.probes
-    assert core.changes == [("Proxy", "REJECT"), ("Google", "Proxy"), "flush"]
+    assert core.changes == ["flush", ("Proxy", "REJECT"), ("Google", "REJECT")]
+    assert mgr.forwarding_blocked(store) and mgr.egress_gate_snapshot(store)["live_leaf"] == "REJECT"
 
 
 async def test_profile_replay_and_mode_switch_cannot_restore_us(store):
@@ -341,11 +348,10 @@ async def test_profile_replay_and_mode_switch_cannot_restore_us(store):
     async with httpx.AsyncClient(transport=httpx.MockTransport(core)) as client:
         assert not (await mgr.set_outbound_mode(client, "direct"))[0]
         assert not (await mgr.set_outbound_mode(client, "global"))[0]
-        saved = {"Proxy": "台湾-2", "Google": "US", "GLOBAL": "US"}
+        saved = {"Proxy": "TW 2", "Google": "US", "GLOBAL": "US"}
         assert (await mgr._apply_selected_map(client, saved))[0]
-    assert core.proxies["GLOBAL"]["now"] == core.proxies["Google"]["now"] == "Proxy"
-    assert core.proxies["Taiwan"]["now"] == "台湾-2"
-    assert core.changes[-1] == "flush"
+    assert all(core.proxies[group]["now"] == "TW 2" for group in ("Proxy", "Google", "AI", "Gemini"))
+    assert core.changes[0] == "flush" and not mgr.forwarding_blocked(store)
 
 
 @pytest.mark.parametrize("fault", ["reload", "offline", "discovery", "unsafe", "flush"])
@@ -353,7 +359,7 @@ async def test_profile_reload_blocks_generation_on_unverified_exit(store, client
     core = Controller()
     state = mgr.sticky_state(store)
     async with httpx.AsyncClient(transport=httpx.MockTransport(core)) as controller:
-        assert (await mgr.select_mihomo_node(controller, "TW-1"))[0]
+        assert (await mgr.select_mihomo_node(controller, "TW Fixed 1"))[0]
     assert not state.egress_blocked
     if fault == "unsafe":
         core.proxies = {"Proxy": selector("US", "US")}
@@ -372,11 +378,13 @@ async def test_profile_reload_blocks_generation_on_unverified_exit(store, client
         return core(request)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(reload)) as controller:
-        profile = "proxies: [{name: TW-1, type: ss, server: example.test}]"
+        profile = "proxies: [{name: TW Fixed 1, type: ss, server: example.test}]"
         result = await mgr.save_yaml_profile(controller, profile, activate=True)
     assert state.egress_blocked and state.config_block_reason
     assert not result["reloaded"] and result["reload_message"]
-    assert observed[0][:2] == ("PUT", "/configs") and observed[-1][:2] == ("DELETE", "/connections")
+    assert observed[0][:2] == observed[-1][:2] == ("DELETE", "/connections")
+    if fault != "flush":
+        assert observed[1][:2] == ("PUT", "/configs")
     assert all(blocked for _, _, blocked in observed)
     upstream = Mock()
     monkeypatch.setattr(gw, "_client", upstream)
@@ -392,9 +400,9 @@ async def test_config_write_failure_survives_selector_repair(store, monkeypatch)
             patch.setattr(mgr.yaml, "safe_dump", Mock(side_effect=OSError("disk full")))
             with pytest.raises(OSError, match="disk full"):
                 await mgr._write_and_reload_config(controller, {"mode": "rule"}, [])
-        assert (await mgr.select_mihomo_node(controller, "TW-1"))[0]
+        assert not (await mgr.select_mihomo_node(controller, "TW Fixed 1"))[0]
         state = mgr.sticky_state(store)
-        assert state.egress_blocked and state.config_block_reason and not state.route_block_reason
+        assert state.egress_blocked and state.config_block_reason
 
 
 async def test_manual_selection_waits_for_profile_reload_before_verification(store):
@@ -408,7 +416,7 @@ async def test_manual_selection_waits_for_profile_reload_before_verification(sto
         if request.url.path == "/configs" and request.method == "PUT":
             if selection is not None:
                 return httpx.Response(204)
-            selection = asyncio.create_task(mgr.select_mihomo_node(controller, "TW-1"))
+            selection = asyncio.create_task(mgr.select_mihomo_node(controller, "TW Fixed 1"))
             await asyncio.sleep(0)
             return httpx.Response(503)
         return core(request)
@@ -416,21 +424,22 @@ async def test_manual_selection_waits_for_profile_reload_before_verification(sto
     async with httpx.AsyncClient(transport=httpx.MockTransport(overlap)) as controller:
         result = await mgr._write_and_reload_config(controller, {"mode": "rule"}, [])
         assert not result["reloaded"] and mgr.sticky_state(store).egress_blocked
-        assert (await selection)[0]
-        assert requests[:3] == [("PUT", "/configs"), ("DELETE", "/connections"), ("GET", "/proxies")]
+        assert not (await selection)[0]
+        assert requests[:4] == [("DELETE", "/connections"), ("PUT", "/configs"),
+                                ("DELETE", "/connections"), ("GET", "/proxies")]
         state = mgr.sticky_state(store)
-        assert core.changes.count("flush") == 2 and state.egress_blocked
+        assert core.changes == ["flush", "flush"] and state.egress_blocked
         assert "503" in state.config_block_reason
-        assert (await mgr.evaluate_sticky_failover(controller, store))["ok"]
-        assert state.egress_blocked and not state.route_block_reason
+        assert not (await mgr.evaluate_sticky_failover(controller, store))["ok"]
+        assert state.egress_blocked and state.config_block_reason
         assert json.loads((mgr.mihomo_dir() / "egress_gate.json").read_bytes())["blocked"]
         safe, names = mgr.build_safe_mihomo_config(
-            "proxies: [{name: TW-1, type: ss, server: example.test}]\n"
-            "proxy-groups: [{name: Proxy, type: select, proxies: [TW-1]}]"
+            "proxies: [{name: TW Fixed 1, type: ss, server: example.test}]\n"
+            "proxy-groups: [{name: Proxy, type: select, proxies: [TW Fixed 1]}]"
         )
         result = await mgr._write_and_reload_config(controller, safe, names)
         assert result["reloaded"] and not state.egress_blocked and not state.config_block_reason
-        assert core.changes.count("flush") == 3
+        assert core.changes.count("flush") == 4
 
 
 @pytest.mark.parametrize("upgraded", [False, True], ids=["fresh-db", "upgraded-db"])
@@ -457,7 +466,7 @@ async def test_sticky_startup_blocks_until_first_tick_verifies_exit(store, tmp_p
         assert not upstream.called and mgr.sticky_state(restarted).egress_blocked
         gate = tmp_path / "mihomo" / "egress_gate.json"
         mirror = tmp_path / "aistudio" / "mihomo" / gate.name
-        assert json.loads(gate.read_bytes())["blocked"] and mirror.read_bytes() == gate.read_bytes()
+        assert json.loads(gate.read_bytes())["blocked"] and not mirror.exists()
 
         # Stop at the first service poll, before any sleep or real network activity.
         monkeypatch.setattr(gw.vps_monitor, "check_services_health", AsyncMock(side_effect=asyncio.CancelledError))
@@ -465,9 +474,9 @@ async def test_sticky_startup_blocks_until_first_tick_verifies_exit(store, tmp_p
             monkeypatch.setattr(gw, "_client", controller)
             with pytest.raises(asyncio.CancelledError):
                 await gw._lottery_background_loop()
-        assert core.proxies["Proxy"]["now"] == "Taiwan" and core.changes[-1] == "flush"
+        assert core.proxies["Proxy"]["now"] == "TW Fixed 1" and core.changes[0] == "flush"
         assert not mgr.sticky_state(restarted).egress_blocked
-        assert not json.loads(gate.read_bytes())["blocked"] and mirror.read_bytes() == gate.read_bytes()
+        assert not json.loads(gate.read_bytes())["blocked"] and not mirror.exists()
         monkeypatch.setattr(gw, "_client", generation)
         assert (await client.post(CHAT, json=body)).status_code == 200
         upstream.assert_called_once()
@@ -479,13 +488,15 @@ async def test_api_reads_published_gate_and_fails_closed(store, tmp_path, monkey
     from aistudio_api.domain.errors import RequestError
     from aistudio_api.infrastructure.gateway import egress_gate
 
-    root = tmp_path
     if compose:
-        root = tmp_path / "aistudio"
         monkeypatch.setattr(mgr, "get_data_dir", lambda: tmp_path)
         monkeypatch.delenv("EGG_DATA_DIR")
-        monkeypatch.setenv("AISTUDIO_DATA_DIR", str(root))
+        monkeypatch.setenv("AISTUDIO_DATA_DIR", str(tmp_path / "aistudio"))
         monkeypatch.setenv("GATEWAY_PORT", "3001")
+    clock = SimpleNamespace(now=1000.0)
+    fake_time = SimpleNamespace(time=lambda: clock.now, monotonic=lambda: clock.now)
+    monkeypatch.setattr(mgr, "time", fake_time)
+    monkeypatch.setattr(egress_gate, "time", fake_time)
     assert egress_gate.egress_blocked()
     state = mgr.sticky_state(store)
     with pytest.raises(RequestError, match="egress_blocked") as denied:
@@ -494,6 +505,20 @@ async def test_api_reads_published_gate_and_fails_closed(store, tmp_path, monkey
     async with httpx.AsyncClient(transport=httpx.MockTransport(Controller())) as controller:
         await mgr.maybe_run_sticky_failover(controller, store)
     egress_gate.require_egress()
+    gate = tmp_path / "mihomo" / "egress_gate.json"
+    published = json.loads(gate.read_bytes())
+    assert published["decision"] == "allow" and published["publisher_epoch"] == state.publisher_epoch
+    for clock.now in (1030.0, 1100.0, 1120.0):
+        assert state.transient_failure("probe timeout")
+        grace = json.loads(gate.read_bytes())
+        assert grace["decision"] == "grace" and grace["revision"] > published["revision"]
+        assert grace["last_verified_at"] == 1000.0 and grace["valid_until"] == 1120.0
+        assert not mgr.forwarding_blocked(store) and not egress_gate.egress_blocked()
+        published = grace
+    clock.now = 1120.001
+    assert egress_gate.egress_blocked() and mgr.forwarding_blocked(store)
+    assert json.loads(gate.read_bytes())["decision"] == "block"
+    await verify_tw_egress(store)
     state.set_config_block("reload failed")
     state.set_egress_block("")
     assert egress_gate.egress_blocked()
@@ -501,7 +526,9 @@ async def test_api_reads_published_gate_and_fails_closed(store, tmp_path, monkey
     async with httpx.AsyncClient(transport=httpx.MockTransport(Controller())) as controller:
         await mgr.maybe_run_sticky_failover(controller, restarted)
     assert mgr.sticky_state(restarted).config_block_reason and egress_gate.egress_blocked()
-    gate = root / "mihomo" / "egress_gate.json"
+    assert not (tmp_path / "aistudio" / "mihomo" / gate.name).exists()
+    gate.unlink()
+    assert egress_gate.egress_blocked()
     for invalid in (b"{", b"null", b'{"blocked":false,"updated_at":1}', b'{"blocked":0}'):
         gate.write_bytes(invalid)
         assert egress_gate.egress_blocked()
@@ -509,19 +536,17 @@ async def test_api_reads_published_gate_and_fails_closed(store, tmp_path, monkey
 
 async def test_failed_taiwan_probes_block_foreign_exit(store, monkeypatch):
     core = Controller()
-    core.proxies["Proxy"]["all"].append("REJECT")
 
     async def offline(client, *, node_names, **kwargs):
-        assert set(node_names) == {"TW-1", "台湾-2"}
+        assert set(node_names) == {"TW Fixed 1", "TW 2"}
         return dict.fromkeys(node_names, -1)
 
     monkeypatch.setattr(mgr, "test_nodes_delay", offline)
     async with httpx.AsyncClient(transport=httpx.MockTransport(core)) as client:
         result = await mgr.evaluate_sticky_failover(client, store)
-    assert not result["ok"] and core.proxies["Proxy"]["now"] == "REJECT"
+    assert not result["ok"] and not result["switched"]
     assert not store.get_setting("mihomo_selected_node", "")
-    assert core.changes[-1] == "flush"
-    assert not mgr.sticky_state(store).egress_blocked
+    assert mgr.forwarding_blocked(store) and mgr.egress_gate_snapshot(store)["decision"] == "block"
 
 
 @pytest.mark.parametrize("offline", [False, True])
@@ -529,11 +554,12 @@ async def test_foreign_exit_without_effective_reject_blocks_until_verified(store
     core = Controller()
     core.proxies = {"Proxy": selector("US", "US"), "Other": selector("US", "US", "REJECT")}
     if offline:
-        core.proxies["Proxy"]["all"].append("TW-1")
-        store.set_settings({"mihomo_selected_node": "TW-1"})
+        core.proxies["TW Fixed 1"] = {"type": "Shadowsocks"}
+        core.proxies["Proxy"]["all"].append("TW Fixed 1")
+        store.set_settings({"mihomo_selected_node": "TW Fixed 1"})
 
         async def timeout(*args, **kwargs):
-            return {"TW-1": -1}
+            return {"TW Fixed 1": -1}
 
         monkeypatch.setattr(mgr, "test_nodes_delay", timeout)
     state = mgr.sticky_state(store)
@@ -543,7 +569,7 @@ async def test_foreign_exit_without_effective_reject_blocks_until_verified(store
     async with httpx.AsyncClient(transport=httpx.MockTransport(core)) as controller:
         result = await mgr.evaluate_sticky_failover(controller, store)
         assert not result["ok"] and state.egress_blocked and state.egress_block_reason
-        assert core.changes == ["flush"]
+        assert core.changes == ([] if offline else ["flush"])
         store.set_settings({"mihomo_proxy_enabled": "0"})
         await mgr.evaluate_sticky_failover(controller, store)
         assert state.egress_blocked
@@ -557,10 +583,11 @@ async def test_foreign_exit_without_effective_reject_blocks_until_verified(store
         with closing(store._connect()) as conn:
             assert not conn.execute("SELECT 1 FROM quota_grant_leases").fetchone()
         store.set_settings({"mihomo_proxy_enabled": "1"})
-        core.proxies["Proxy"]["all"].append("REJECT")
+        core.proxies["Proxy"]["all"] = ["US", "REJECT"]
         await mgr.evaluate_sticky_failover(controller, store)
-        assert core.proxies["Proxy"]["now"] == "REJECT" and core.changes[-1] == "flush"
-        assert not state.egress_blocked and not state.egress_block_reason
+        assert core.proxies["Proxy"]["now"] == "REJECT"
+        assert core.changes[-2:] == ["flush", ("Proxy", "REJECT")]
+        assert state.egress_blocked and state.egress_block_reason
 
 
 @pytest.mark.parametrize("fault", ["read", "write", "ignored", "flush", "reject"])
@@ -588,7 +615,8 @@ async def test_failed_controller_lock_requires_verified_recovery(store, fault):
     async with httpx.AsyncClient(transport=httpx.MockTransport(broken)) as controller:
         result = await mgr.evaluate_sticky_failover(controller, store)
     assert not result["ok"] and state.egress_blocked and state.egress_block_reason
-    assert core.changes[-1] == "flush" and core.changes.count("flush") == 1
+    assert core.changes[0] == core.changes[-1] == "flush"
+    assert core.changes.count("flush") == (1 if fault in ("read", "flush") else 2)
     assert not store.get_setting("mihomo_selected_node", "")
     if fault == "reject":
         core.proxies = Controller().proxies
@@ -596,7 +624,7 @@ async def test_failed_controller_lock_requires_verified_recovery(store, fault):
     async with httpx.AsyncClient(transport=httpx.MockTransport(core)) as controller:
         assert (await mgr.evaluate_sticky_failover(controller, store))["ok"]
     assert not state.egress_blocked and not state.egress_block_reason
-    assert core.proxies["Proxy"]["now"] == "Taiwan" and core.changes[-1] == "flush"
+    assert core.proxies["Proxy"]["now"] == "TW Fixed 1" and core.changes[0] == "flush"
 
 
 async def test_manual_partial_lock_failure_blocks_until_all_selectors_verified(store):
@@ -609,13 +637,13 @@ async def test_manual_partial_lock_failure_blocks_until_all_selectors_verified(s
         return core(request)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(partial)) as controller:
-        assert not (await mgr.select_mihomo_node(controller, "台湾-2"))[0]
-    assert core.proxies["Proxy"]["now"] == "Taiwan" and core.proxies["Google"]["now"] == "US"
+        assert not (await mgr.select_mihomo_node(controller, "TW 2"))[0]
+    assert core.proxies["Proxy"]["now"] == "TW 2" and core.proxies["Google"]["now"] == "US"
     assert state.egress_blocked and "Google" in state.egress_block_reason
     assert core.changes[-1] == "flush"
     async with httpx.AsyncClient(transport=httpx.MockTransport(core)) as controller:
-        assert (await mgr.select_mihomo_node(controller, "台湾-2"))[0]
-    assert core.proxies["Google"]["now"] == "Proxy"
+        assert (await mgr.select_mihomo_node(controller, "TW 2"))[0]
+    assert core.proxies["Google"]["now"] == "TW 2"
     assert not state.egress_blocked and not state.egress_block_reason
 
 
@@ -668,20 +696,20 @@ async def test_delete_last_profile_serializes_reload_and_latches_failure(store, 
             assert not deletion.done() and mgr._profile_yaml_path("last").is_file()
         result = await deletion
         assert observed == [(True, True, True)]
-        assert core.changes == ["flush"]
+        assert core.changes == ["flush"] * (1 if fault == "success" else 2)
         if fault == "success":
             assert result["ok"] and result["reloaded"] and not state.config_block_reason
             assert state.egress_blocked
             return
         assert not result["ok"] and not result["reloaded"]
         assert ("503" if fault == "503" else "timed out") in result["reload_message"]
-        assert (await mgr.select_mihomo_node(controller, "TW-1"))[0]
-        assert not state.route_block_reason and state.config_block_reason and state.egress_blocked
+        assert not (await mgr.select_mihomo_node(controller, "TW Fixed 1"))[0]
+        assert state.config_block_reason and state.egress_blocked
 
 
 @pytest.mark.parametrize("route,body", [
-    ("sticky-policy", {"sticky_node": "台湾-2"}),
-    ("select", {"name": "台湾-2", "group": "Proxy"}),
+    ("sticky-policy", {"sticky_node": "TW 2"}),
+    ("select", {"name": "TW 2", "group": "Proxy"}),
 ])
 async def test_admin_pin_cannot_unblock_v304_google_routing(store, client, monkeypatch, route, body):
     core = Controller()
@@ -695,7 +723,7 @@ async def test_admin_pin_cannot_unblock_v304_google_routing(store, client, monke
         monkeypatch.setattr(gw, "_client", controller)
         response = await client.post(f"/__zy/admin/mihomo/{route}", json=body)
         assert response.status_code == 400 and not response.json()["ok"]
-        assert state.egress_blocked and state.config_block_reason
+        assert state.egress_blocked and state.egress_block_reason
         assert not store.get_setting("mihomo_selected_node", "")
         store.peer.schedule_mihomo_action.assert_not_called()
         denied = await client.post(CHAT, json={"model": HELIUM, "messages": [{"role": "user", "content": "Hi"}]})
@@ -708,9 +736,9 @@ async def test_upgrade_v304_foreign_google_fallback_before_allow(store, fault):
     store.set_settings({"mihomo_auto_failover": "0"})
     old = {
         "mode": "rule",
-        "proxies": [{"name": name, "type": "ss", "server": "example.test"} for name in ("TW-1", "US")],
+        "proxies": [{"name": name, "type": "ss", "server": "example.test"} for name in ("TW Fixed 1", "US")],
         "proxy-groups": [
-            {"name": "Proxy", "type": "select", "proxies": ["TW-1"]},
+            {"name": "Proxy", "type": "select", "proxies": ["TW Fixed 1"]},
             {"name": "Google", "type": "fallback", "proxies": ["US"]},
         ],
         "rules": ["DOMAIN-SUFFIX,google.com,Google", "MATCH,Proxy"],
@@ -724,10 +752,10 @@ async def test_upgrade_v304_foreign_google_fallback_before_allow(store, fault):
     core = Controller()
     if fault != "stale-fallback":
         core.rules.insert(0, old["rules"][0])
-    core.proxies = {"Proxy": selector("TW-1", "TW-1"),
+    core.proxies = {"Proxy": selector("TW Fixed 1", "TW Fixed 1"), "TW Fixed 1": {"type": "Shadowsocks"},
                     "Google": {"type": "Fallback", "now": "US", "all": ["US"]}}
     if fault == "stale-rules":
-        core.proxies["Google"].update(now="TW-1", all=["TW-1"])
+        core.proxies["Google"] = selector("TW Fixed 1", "TW Fixed 1")
     reloads = []
 
     def upgrade(request):
@@ -739,20 +767,24 @@ async def test_upgrade_v304_foreign_google_fallback_before_allow(store, fault):
                 return httpx.Response(503)
             if fault != "ignored":
                 core.rules = cfg["rules"][:4 + len(_google_rules("Proxy"))]
-            core.proxies["Google"].update(now="TW-1", all=["TW-1"])
+            core.proxies["Google"] = selector("TW Fixed 1", "TW Fixed 1")
             return httpx.Response(204)
         return core(request)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(upgrade)) as controller:
         result = await mgr.evaluate_sticky_failover(controller, store)
+        if fault in ("stale-rules", "stale-fallback", "missing-config"):
+            assert not result["ok"] and state.egress_blocked and state.egress_block_reason
+            assert not reloads and not core.probes and core.changes == ["flush"]
+            return
         assert len(reloads) == 1
-        assert reloads[0]["proxy-groups"][1]["proxies"] == ["TW-1"]
+        assert reloads[0]["proxy-groups"][1]["proxies"] == ["TW Fixed 1"]
         assert old["rules"][0] not in reloads[0]["rules"]
         assert reloads[0]["rules"][4:4 + len(_google_rules("Proxy"))] == _google_rules("Proxy")
         if fault in ("503", "ignored"):
             assert not result["ok"] and state.egress_blocked and state.config_block_reason
         else:
             assert result["ok"] and not state.egress_blocked
-            assert core.changes == ["flush"]
+            assert core.changes == ["flush", "flush"] and core.probes == ["TW Fixed 1"]
             assert (await mgr.evaluate_sticky_failover(controller, store))["ok"]
             assert len(reloads) == 1

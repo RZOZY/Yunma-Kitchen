@@ -1,6 +1,7 @@
 """Lottery operations share the store lock and the caller's database connection."""
 from __future__ import annotations
 
+import logging
 import sqlite3 as sqlite3
 from datetime import date as date, datetime as datetime, timedelta as timedelta
 from typing import Any
@@ -22,6 +23,13 @@ class LotteryMixin(_LotteryScheduleMixin, _LotterySettlementMixin, _LotteryOpsMi
     _ACTIVE_GRANT = """status='active' AND granted_quota > returned_quota + reclaimed_quota + orphaned_locked_quota + used_valid
         AND ((expires_at <= 0 AND pt_date=?) OR (expires_at > 0 AND expires_at > ?))"""
 
+    async def refresh_draw_snapshot(self):
+        """A failed refresh must still allow the draw to enter waiting or time out."""
+        try:
+            await self.refresh_upstream_matrix(sync_caps=True)
+        except Exception:
+            logging.getLogger(__name__).exception("Pre-draw sample failed")
+
     def tick_lottery_and_audits(self, *, now: float | None = None, peer_ready: bool = False) -> dict[str, Any]:
         """Reclaim, audit, size and draw in a single authoritative transaction."""
         ts = db.time.time() if now is None else float(now)
@@ -40,7 +48,9 @@ class LotteryMixin(_LotteryScheduleMixin, _LotterySettlementMixin, _LotteryOpsMi
                 swept = self._sweep_members_locked(conn, ts)
                 self._ensure_day_windows_locked(conn, cfg, ts)
                 due_rows = conn.execute(
-                    "SELECT * FROM lottery_windows WHERE status='pending' AND end_ts<=? ORDER BY end_ts, is_bonus, window_idx",
+                    """SELECT * FROM lottery_windows
+                       WHERE status IN ('pending','awaiting_snapshot') AND end_ts<=?
+                       ORDER BY end_ts, is_bonus, window_idx""",
                     (ts,),
                 ).fetchall()
                 primary = self.peer.is_draw_primary() and not self.peer.is_fenced
@@ -48,17 +58,12 @@ class LotteryMixin(_LotteryScheduleMixin, _LotterySettlementMixin, _LotteryOpsMi
                     SET status='expired', audit_status='exempt_manual', updated_at=?
                     WHERE window_idx<0 AND status='active' AND expires_at>0 AND expires_at<=?""",
                     (ts, ts)).rowcount
-                ready = [
-                    w for w in due_rows
-                    if (primary or self.peer.can_take_over_draw(ts, w["end_ts"]))
-                    and (not self._matrix_refresher or peer_ready or w["manual_override"] == 2)
-                ]
-                # A synchronous portal read must not commit half of an async draw.
-                if ready or (primary and not due_rows):
+                if primary:
                     audited = self._reclaim_and_audit_due_grants_locked(conn, ts)
-                for w_row in ready:
-                    self._settle_single_window_locked(conn, w_row, cfg=cfg, buckets=buckets, ts=ts)
-                    settled_windows.append((str(w_row["pt_date"]), int(w_row["window_idx"])))
+                    for row in due_rows:
+                        status = self._settle_single_window_locked(conn, row, cfg=cfg, buckets=buckets, ts=ts)
+                        if status == "settled":
+                            settled_windows.append((row["pt_date"], row["window_idx"]))
                 conn.commit()
             finally:
                 conn.close()

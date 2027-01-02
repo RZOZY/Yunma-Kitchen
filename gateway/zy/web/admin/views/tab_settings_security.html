@@ -49,7 +49,7 @@
         </div>
         <div class="ann-editor">
           <div class="ann-editor-head">
-            <span>登录页规则 <span class="tip" tabindex="0" data-tip="用 {guild_name} 显示服务器名称，用 {cycle_days} 显示周期天数">?</span> <span class="muted tnum" id="gateRuleCountLbl" aria-live="polite">0 / 6 条</span></span>
+            <span>登录页规则 <span class="tip" tabindex="0" data-tip="变量 {guild_name}、{cycle_days}">?</span> <span class="muted tnum" id="gateRuleCountLbl" aria-live="polite">0 / 6 条</span></span>
             <div class="row-flex">
               <button type="button" class="btn btn-tonal btn-sm" id="gateRuleAddBtn" aria-controls="gateRulesEditorList">+ 新增规则</button>
               <button type="button" class="btn btn-ghost btn-sm" id="gateRuleResetBtn" aria-controls="gateRulesEditorList">恢复默认规则</button>
@@ -66,6 +66,7 @@
         <h3><span class="h-title">设置</span></h3>
       </div>
       <div class="zy-panel-body"><div class="zy-panel-flow">
+        <div class="row-flex"><span class="badge b-dim" id="singleHostBadge">单主力机 · yunmao-aws-jp · yunmaomao.org</span></div>
         <div class="grid-2">
           <div>
             <label class="fld">站点名称</label>
@@ -73,7 +74,7 @@
           </div>
           <div>
             <label class="fld">公网域名 Base URL <span class="tip" tabindex="0" data-tip="填固定域名，留空沿用当前地址">?</span></label>
-            <input id="set_public_base_url" placeholder="https://yunma.yourdomain.me" />
+            <input id="set_public_base_url" placeholder="https://yunmaomao.org" />
           </div>
           <div>
             <label class="fld">Discord Client ID <span class="tip" tabindex="0" data-tip="Discord OAuth2 应用 ID">?</span></label>

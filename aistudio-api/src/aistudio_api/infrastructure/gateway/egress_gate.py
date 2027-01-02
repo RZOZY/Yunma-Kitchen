@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 from contextlib import asynccontextmanager
@@ -12,26 +13,20 @@ import httpx
 
 from aistudio_api.domain.errors import RequestError
 
-# The gateway renews a verified decision on its 30-second controller check.
-_MAX_AGE = 120
-# On a stack restart the API can come up before the gateway. An allow decision
-# from the previous run must not authorize startup probes or user RPCs.
-_READER_STARTED_AT = time.time()
-
 
 def _gate_path() -> tuple[Path, bool]:
     root = os.getenv("EGG_DATA_DIR", "").strip()
-    api_dir = os.getenv("AISTUDIO_DATA_DIR", "").strip()
+    raw_api = os.getenv("AISTUDIO_DATA_DIR", "").strip()
     managed = bool(root or os.getenv("GATEWAY_PORT"))
     if root:
         data = Path(root)
-    elif api_dir:
-        # Native installs use data/aistudio. Compose sees only that mounted directory.
-        data = Path(api_dir)
-        if data.name == "aistudio":
+    elif raw_api:
+        api_dir = Path(raw_api)
+        if api_dir.name == "aistudio":
             managed = True
-            if not (data / "mihomo").is_dir():
-                data = data.parent
+            data = api_dir.parent
+        else:
+            data = api_dir
     else:
         data = Path(__file__).resolve().parents[5] / "data"
     path = data / "mihomo" / "egress_gate.json"
@@ -43,15 +38,22 @@ def egress_blocked() -> bool:
     try:
         state = json.loads(path.read_bytes())
     except FileNotFoundError:
-        # A standalone API without a gateway has no Mihomo publisher.
         return managed
     except (OSError, ValueError, RecursionError):
         return True
-    if not isinstance(state, dict) or state.get("blocked") is not False or state.get("config_blocked"):
+    if not isinstance(state, dict):
         return True
-    updated = state.get("updated_at")
+    verified = state.get("last_verified_at")
+    until = state.get("valid_until")
     now = time.time()
-    return type(updated) not in (float, int) or not max(_READER_STARTED_AT, now - _MAX_AGE) <= updated <= now
+    return not (
+        state.get("decision") in ("allow", "grace")
+        and state.get("blocked") is False
+        and state.get("config_blocked") is False
+        and type(verified) in (int, float)
+        and type(until) in (int, float)
+        and 0 < verified <= now <= until < math.inf
+    )
 
 
 class EgressBlocked(RequestError):

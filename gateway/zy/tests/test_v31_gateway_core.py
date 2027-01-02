@@ -1,4 +1,4 @@
-"""Offline V3.1 gateway checks. All database and network boundaries are local to each test."""
+"""Offline single-node gateway checks with isolated stores and mocked upstreams."""
 import asyncio
 import json
 import sqlite3
@@ -16,15 +16,16 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from gateway import gateway as gw
-from gateway.zy import peer_sync, time_utils
+from gateway.zy import time_utils
+from gateway.zy.local_runtime import LocalRuntime
 from gateway.zy import admin_auth, buckets, db, discord_auth, routes, token_estimator as tokens
 from gateway.zy._db.admin_settings import QuotaSettingsLocked
 from gateway.zy._db.capacity import with_account_tiers
 from gateway.zy._routes.admin_accounts import _reference_rows
 from gateway.zy.identity import member_token
 from gateway.zy.lottery_engine import DEFAULT_FALLBACK_DAILY_POOLS
-from gateway.zy.tests.matrix_samples import sample_capacity
-from gateway.zy.tests.test_dual_node_backend import ROOT, admin, assert_private, pair as pair
+from gateway.zy.tests.matrix_samples import allow_tw_egress, sample_capacity
+from gateway.zy.tests.test_dual_node_backend import ROOT, admin, assert_private, configure_gateway
 
 DID = "123456789012345678"
 CARBON = tokens.CARBON
@@ -41,12 +42,12 @@ def anyio_backend():
 
 @pytest.fixture
 def store(tmp_path, monkeypatch):
-    monkeypatch.setenv("GATEWAY_NODE_ID", "local")
-    monkeypatch.setenv("EGG_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("GATEWAY_PORTAL_SECRET", "test-only" * 8)
-    monkeypatch.setenv("SITE_MAINTENANCE_CLOSED", "0")
+    configure_gateway(tmp_path, monkeypatch)
     result = db.ZyStore(tmp_path / "test.db", data_dir=tmp_path)
+    result.set_settings({"public_base_url": "https://charity.example.org"})
     monkeypatch.setattr(routes, "get_store", lambda: result)
+    monkeypatch.setattr(db, "_GLOBAL_STORE", result)
+    allow_tw_egress(result)
     return result
 
 
@@ -68,7 +69,7 @@ def matrix(remaining=100, **fields):
 
 def capacity(store, bid, ts):
     with closing(store._connect()) as conn:
-        return store.pool_capacity(conn, bid, ts, 1.0)
+        return store.pool_capacity(conn, bid, ts)
 
 
 def app_for(upstream):
@@ -87,14 +88,15 @@ async def test_restart_clears_fence_and_preserves_local_mfa_and_backup(store, tm
     member(store)
     with closing(store._connect()) as conn, conn:
         conn.execute("INSERT INTO gateway_local VALUES('fenced','1'),('epoch','9')")
-        conn.execute("UPDATE system_settings SET value='other' WHERE key='cluster_primary_node'")
+        conn.execute("INSERT OR REPLACE INTO system_settings(key,value) VALUES('cluster_primary_node','other')")
         conn.execute("INSERT INTO admin_passkeys(id,public_key_b64,sign_count) VALUES('device','test',7)")
     monkeypatch.setenv("GATEWAY_PEER_URL", "https://other.test")
     monkeypatch.setenv("GATEWAY_PEER_SECRET", "unused-peer-secret")
     monkeypatch.setenv("GATEWAY_PEER_ROLE", "secondary")
     restored = db.ZyStore(store.db_path, data_dir=tmp_path)
     peer = restored.peer
-    assert restored.get_setting("cluster_primary_node") == "local"
+    assert not restored.get_setting("cluster_primary_node")
+    assert isinstance(peer, LocalRuntime) and peer.mode == "standalone"
     assert not peer.enabled and not peer.is_fenced
     assert peer.current_write_epoch == 9 and peer.is_draw_primary() and peer.is_auth_primary()
     with closing(restored._connect()) as conn, conn:
@@ -102,12 +104,7 @@ async def test_restart_clears_fence_and_preserves_local_mfa_and_backup(store, tm
         conn.execute("INSERT INTO gateway_local VALUES('fenced','1')")
     peer.load_epoch()
     assert not peer.is_fenced
-    probe = AsyncMock()
-    monkeypatch.setattr(peer, "fetch_remote_telemetry", probe)
-    peer.start()
-    await peer.check_primary()
-    probe.assert_not_called()
-    assert peer._task is None and not peer.can_take_over_draw(time.time(), 0)
+    assert not hasattr(peer, "promote") and not hasattr(peer, "fetch_remote_telemetry")
     assert (await admin_auth.auth_state(restored))["has_passkey"] == "1"
     assert restored.is_admin_2fa_active()
     assert restored.list_admin_passkeys()[0]["sign_count"] == 7
@@ -120,8 +117,8 @@ async def test_restart_clears_fence_and_preserves_local_mfa_and_backup(store, tm
         assert conn.execute("SELECT id FROM admin_passkeys").fetchone() == ("device",)
 
 
-@pytest.mark.parametrize("dual,epoch", [(False, 1), (False, 9), (True, 1)])
-def test_migrated_carbon_reservation_recovered_only_on_standalone_boot(store, tmp_path, dual, epoch):
+@pytest.mark.parametrize("epoch", [1, 9])
+def test_migrated_carbon_reservation_recovered_on_standalone_boot(store, tmp_path, epoch):
     ts = time.time()
     key = member(store, CARBON, now=ts)["key_value"]
     store.save_matrix_snapshots({CARBON: matrix(available_lanes=3)}, now=ts)
@@ -129,24 +126,23 @@ def test_migrated_carbon_reservation_recovered_only_on_standalone_boot(store, tm
     lease = store.acquire_quota_slot(key, CARBON, **opts).reservation
     with closing(store._connect()) as conn, conn:
         conn.execute("UPDATE quota_grant_leases SET origin_node='previous',origin_boot_seq=99,write_epoch=?", (epoch,))
-    config = db.PeerConfig("local", "primary", "https://peer.test", "test-only" * 8) if dual else None
-    restored = db.ZyStore(store.db_path, data_dir=tmp_path, peer_config=config)
-    assert restored.peer.enabled == dual
+    restored = db.ZyStore(store.db_path, data_dir=tmp_path)
+    assert not restored.peer.enabled
+    allow_tw_egress(restored)
     assert restored.acquire_quota_slot(key, CARBON, **opts).error_type == "user_carbon_inflight"
     for _ in range(2):
         restored.peer.start_boot()
         restored.peer.close_boot()
     pool = capacity(restored, CARBON, ts)
-    assert pool["active_reserved_slots"] == int(dual)
+    assert pool["active_reserved_slots"] == 0
     with closing(restored._connect()) as conn:
         row = conn.execute("SELECT state,cost FROM quota_grant_leases WHERE lease_id=?", (lease.lease_id,)).fetchone()
-        assert tuple(row) == (("reserved", 1) if dual else ("released", 0))
+        assert tuple(row) == ("released", 0)
         assert tuple(conn.execute("SELECT used_valid,calls_valid FROM quota_grants").fetchone()) == (0, 0)
         assert not conn.execute("SELECT 1 FROM upstream_attempt_events").fetchone()
-    if not dual:
-        retry = restored.acquire_quota_slot(key, CARBON, **opts)
-        assert retry.allowed
-        restored.release_quota_slot(retry.reservation)
+    retry = restored.acquire_quota_slot(key, CARBON, **opts)
+    assert retry.allowed
+    restored.release_quota_slot(retry.reservation)
 
 
 @pytest.mark.anyio
@@ -276,7 +272,7 @@ def test_time_capacity_by_tier_and_both_axes(store, bid, seconds, lanes, cap):
     ts = db.next_pt_midnight_ts(time.time()) - seconds
     snapshot = matrix(100, available_accounts=3, eligible_accounts=4, available_pro_accounts=1,
                       available_ultra_accounts=2, token_limit=1000, tokens_used=250)
-    store.save_matrix_snapshots({bid: snapshot}, now=ts)
+    store.save_matrix_snapshots({bid: snapshot}, now=ts, shared_paid_non4c_lanes=lanes if bid != CARBON else 0)
     pool = capacity(store, bid, ts)
     assert pool["available_lanes"] == lanes
     assert pool["physical_headroom"] == pool["time_cap"] == cap
@@ -292,7 +288,7 @@ def test_free_only_helium_lottery_and_reservation_headroom(store):
         {"tier": "Free"}, {"tier": "Free", "session_expired": True},
         {"tier": "Free", "models": {HELIUM: {"eligible": False}}},
     ])
-    store.save_matrix_snapshots(totals, now=ts)
+    store.save_matrix_snapshots(totals, now=ts, free_helium_lanes=3)
     pool = capacity(store, HELIUM, ts)
     assert pool["available_lanes"] == pool["time_cap"] == pool["physical_headroom"] == 3
     key = member(store, now=ts)["key_value"]
@@ -336,7 +332,7 @@ def test_partial_free_helium_exhaustion_limits_reservations(store, monkeypatch, 
     ts = db.next_pt_midnight_ts(time.time()) - 31
     for source in (legacy, snap):
         totals = with_account_tiers({model: source}, sample["accounts"])
-        store.save_matrix_snapshots(totals, now=ts)
+        store.save_matrix_snapshots(totals, now=ts, free_helium_lanes=3)
         pool = capacity(store, HELIUM, ts)
         assert (pool["available_accounts"], pool["available_lanes"]) == (1, 3)
         assert pool["time_cap"] == pool["physical_headroom"] == 4
@@ -394,8 +390,12 @@ async def test_mixed_benefit_tiers_sync_as_three_capacity_tiers(store, monkeypat
 def test_mixed_pool_free_lanes_only_for_helium(store, tiers):
     ts = db.next_pt_midnight_ts(time.time()) - 1
     snap = matrix(available_accounts=4, eligible_accounts=4, **tiers)
-    store.save_matrix_snapshots({HELIUM: snap, NEON: snap, CARBON: snap}, now=ts)
-    assert capacity(store, HELIUM, ts)["physical_headroom"] == 11
+    store.save_matrix_snapshots({HELIUM: snap, NEON: snap, CARBON: snap}, now=ts,
+                                shared_paid_non4c_lanes=5, free_helium_lanes=6)
+    helium = capacity(store, HELIUM, ts)
+    assert helium["available_lanes"] == helium["raw_headroom"] == 11
+    # Six dedicated lanes and half of the five paid lanes, rounded down.
+    assert helium["physical_headroom"] == 8 and capacity(store, NEON, ts)["physical_headroom"] == 2
     assert capacity(store, NEON, ts)["available_lanes"] == 5
     assert capacity(store, CARBON, ts)["available_lanes"] == 1
 
@@ -466,10 +466,10 @@ def test_atomic_slot_bound_both_directions_and_no_double_debit(store, benchmark,
     with closing(store._connect()) as conn:
         assert not conn.execute("SELECT 1 FROM quota_grant_leases").fetchone()
         assert conn.execute("SELECT used_valid FROM quota_grants").fetchone()[0] == 0
-    store.save_matrix_snapshots({HELIUM: matrix(10, available_lanes=10)}, now=ts)
+    store.save_matrix_snapshots({HELIUM: matrix(10, available_lanes=10)}, now=ts, shared_paid_non4c_lanes=10)
     accepted = store.acquire_quota_slot(key["key_value"], HELIUM, _budget=(1, 1), **opts)
     assert accepted.allowed
-    store.save_matrix_snapshots({HELIUM: matrix(9, settled_effective_remaining=10, available_lanes=10)}, now=ts)
+    store.save_matrix_snapshots({HELIUM: matrix(9, settled_effective_remaining=10, available_lanes=10)}, now=ts, shared_paid_non4c_lanes=10)
     pool = capacity(store, HELIUM, ts)
     assert pool["active_reserved_slots"] == 1 and pool["idle_unspent_grants"] == 4
     assert pool["physical_headroom"] == 5
@@ -680,8 +680,7 @@ def test_invalid_output_limits_reserve_full_ceiling(monkeypatch, value):
 
 
 def test_standalone_tick_prunes_transient_tombstones_and_preserves_unsharded_totals(tmp_path):
-    solo = db.ZyStore(tmp_path/"solo.db", peer_config=peer_sync.PeerConfig("solo", "primary", "", ""),
-                      data_dir=tmp_path)
+    solo = db.ZyStore(tmp_path / "solo.db", data_dir=tmp_path)
     now = time.time()
     old = now - 32 * 86400
     with closing(solo._connect()) as conn, conn:
@@ -710,21 +709,20 @@ def test_arena_draw_shortcuts_and_repeatability():
     assert apps[2]["requested_quota"] == 3
 
 
-def test_arena_roster_simulation_feed_and_titles(pair, monkeypatch):
-    a, b = pair
+def test_arena_roster_simulation_feed_and_titles(store, monkeypatch):
     now = db.next_pt_midnight_ts(time.time()) + 300
     monkeypatch.setattr(time, "time", lambda: now)
     first, other = "112345678901234567", "212345678901234568"
-    _, key = a.issue_or_get_discord_key(discord_id=first, username="Alice", avatar="a"*32)
-    a.issue_or_get_discord_key(discord_id=other, username="Bob", global_name="群友乙")
-    bid, second = [r["id"] for r in a.list_buckets() if r["enabled"]][:2]
+    _, key = store.issue_or_get_discord_key(discord_id=first, username="Alice", avatar="a"*32)
+    store.issue_or_get_discord_key(discord_id=other, username="Bob", global_name="群友乙")
+    bid, second = [r["id"] for r in store.list_buckets() if r["enabled"]][:2]
     for name in (bid, second):
-        a.upsert_bucket(name, min_claim=1, max_claim=20, daily_pool_override=10)
-    a.set_settings({"lottery_window_times_bjt": time_utils.bjt_now(now-300).strftime("%H:%M")})
-    a.peer.last_pull_ok_at = time.time()
-    sample_capacity(a)
-    a.tick_lottery_and_audits(now=now)
-    with closing(a._connect()) as conn, conn:
+        store.upsert_bucket(name, min_claim=1, max_claim=20)
+    store.set_settings({"lottery_window_times_bjt": time_utils.bjt_now(now-300).strftime("%H:%M")})
+    allow_tw_egress(store)
+    sample_capacity(store, now, carbon=10, neon=10, helium=10)
+    store.tick_lottery_and_audits(now=now)
+    with closing(store._connect()) as conn, conn:
         conn.execute("""UPDATE lottery_windows SET manual_override=1,status='pending',start_ts=?,end_ts=?
             WHERE pt_date=? AND window_idx=1""", (now-60, now+600, time_utils.bjt_date_key(now)))
         for idx in range(1, 4):
@@ -740,10 +738,10 @@ def test_arena_roster_simulation_feed_and_titles(pair, monkeypatch):
     endpoint = "/api/portal/lottery/arena"
     assert portal.get(endpoint).status_code == 401
     portal.cookies.set(discord_auth.PORTAL_COOKIE_NAME, discord_auth.issue_portal_session(first))
-    a.submit_or_update_lottery_application(first, bid, 8)
+    store.submit_or_update_lottery_application(first, bid, 8)
     data = portal.get(endpoint).json()
     assert data["window_open"] and data["my_state"]["win_prob_pct"] == 100
-    a.submit_or_update_lottery_application(other, bid, 8)
+    store.submit_or_update_lottery_application(other, bid, 8)
     resp = portal.get(endpoint, params={"sim_bucket": bid, "sim_quota": 2})
     data = resp.json()
     assert 35 < data["my_state"]["win_prob_pct"] < 65
@@ -770,34 +768,33 @@ def test_arena_roster_simulation_feed_and_titles(pair, monkeypatch):
     assert portal.get(image).content == b"image"
     asyncio.run(client.aclose())
     monkeypatch.setattr(gw, "_client", None)
-    a.submit_or_update_lottery_application(other, second, 7)
+    store.submit_or_update_lottery_application(other, second, 7)
     assert portal.get(endpoint).json()["peer_band"]["rivals"] == []
-    a.cancel_lottery_application(other)
+    store.cancel_lottery_application(other)
     assert portal.get(endpoint).json()["my_state"]["win_prob_pct"] == 100
     for i in range(26):
         did = str(50000 + i)
-        a.issue_or_get_discord_key(discord_id=did, username=f"peer{i}")
-        a.submit_or_update_lottery_application(did, bid, 8)
+        store.issue_or_get_discord_key(discord_id=did, username=f"peer{i}")
+        store.submit_or_update_lottery_application(did, bid, 8)
     band = portal.get(endpoint).json()["peer_band"]
     assert band["total_in_band"] > 25 and band["hidden_by_crowd"] is True and band["rivals"] == []
-    a.grant_direct_ticket(first, bid, 8, window_idx=1)
+    store.grant_direct_ticket(first, bid, 8, window_idx=1)
     notice = portal.get("/api/portal/lottery").json()["my_status"]["latest_win_notice"]
     assert notice["bucket_id"] == bid and notice["granted_quota"] == 8
     portal.cookies.set(discord_auth.PORTAL_COOKIE_NAME, discord_auth.issue_portal_session(other))
     assert portal.get("/api/portal/lottery").json()["my_status"]["latest_win_notice"] is None
 
 
-def test_primary_roles_and_keys_filters(pair):
-    a, _ = pair
+def test_primary_roles_and_keys_filters(store):
     c = admin()
     roles = [dict(role_id=str(i), name=f"role{i}", priority=i, access="cosmetic") for i in (1, 2)]
     path = ROOT+"primary-roles"
     assert c.put(path, json={"roles": roles[::-1]}).json()["roles"] == roles
     assert c.get(path).json()["roles"] == roles
     for did, name, ids in (("101", "Alice", ["99", "2", "1"]), ("102", "Bob", ["2"]), ("103", "Carol", ["99"])):
-        a.issue_or_get_discord_key(discord_id=did, username=name, roles=ids)
-    a.update_discord_user("102", {"penalty_stacks": 1})
-    a.update_discord_user("103", {"is_banned": True})
+        store.issue_or_get_discord_key(discord_id=did, username=name, roles=ids)
+    store.update_discord_user("102", {"penalty_stacks": 1})
+    store.update_discord_user("103", {"is_banned": True})
 
     def users(**params):
         rows = c.get(ROOT+"keys-overview", params=params).json()["discord_users"]
@@ -814,14 +811,14 @@ def test_primary_roles_and_keys_filters(pair):
 
     roles[0]["access"] = "whitelist"
     assert c.put(path, json={"roles": roles}).status_code == 200
-    a.set_settings({"admin_discord_id": "102"})
-    a.issue_or_get_discord_key(discord_id="104", username="NoRole", roles=[])
+    store.set_settings({"admin_discord_id": "102"})
+    store.issue_or_get_discord_key(discord_id="104", username="NoRole", roles=[])
     assert set(users()) == {"101", "102", "103", "104"}
     assert set(users(role_id="1")) == {"101"}
     assert set(users(role_id="99")) == {"101", "103"}
 
 
-def test_round4_admin_accounts_matrix_tier_reference_and_retired_endpoints(pair, monkeypatch):
+def test_round4_admin_accounts_matrix_tier_reference_and_retired_endpoints(store, monkeypatch):
     def upstream_handler(req):
         p = req.url.path
         if p == "/api/accounts":
@@ -866,7 +863,7 @@ def test_round4_admin_accounts_matrix_tier_reference_and_retired_endpoints(pair,
         states = {a["id"]: a["health_state"] for a in d_acc["accounts"]}
         assert states == {"acc_1": "healthy", "acc_2": "cooldown", "acc_3": "session_expired"}
 
-        r_tr = c.get(ROOT + "tier-reference")
+        r_tr = c.get(ROOT + "tier-reference?refresh=true")
         assert r_tr.status_code == 200
         d_tr = r_tr.json()
         assert d_tr["account_tier_counts"] == {"Ultra": 1, "Pro": 1, "Free": 0}
@@ -875,7 +872,8 @@ def test_round4_admin_accounts_matrix_tier_reference_and_retired_endpoints(pair,
         assert by_id["pg-gemini-4-neon"]["tiers"]["Pro"]["available"] is True
         assert "pg-gemma-4-31b-it" not in by_id
         assert len(by_id) == 3
-
+        with closing(store._connect()) as conn:
+            assert not conn.execute("SELECT 1 FROM matrix_snapshots").fetchone()
         assert c.get(ROOT + "extension/download").status_code == 410
         assert c.get(ROOT + "weblogin/status").status_code == 410
         assert c.post(ROOT + "weblogin/start").status_code == 410
@@ -883,8 +881,8 @@ def test_round4_admin_accounts_matrix_tier_reference_and_retired_endpoints(pair,
         asyncio.run(uclient.aclose())
 
 
-def test_v23_member_panel_grants_and_appeals(pair):
-    store, _ = pair
+def test_v23_member_panel_grants_and_appeals(store):
+    sample_capacity(store)
     first, second = "123456789012345678", "223456789012345678"
     for did in (first, second):
         store.issue_or_get_discord_key(discord_id=did, username="same", global_name="12345", roles=["1", "2"])
@@ -930,10 +928,10 @@ def test_v23_member_panel_grants_and_appeals(pair):
     assert store.get_standing(first)["penalty_stacks"] == 0
 
 
-def test_compensation_expiry_order_and_sweep(pair):
-    _, store = pair
+def test_compensation_expiry_order_and_sweep(store):
     did, bid, ts = "246813579123456789", "pg-gemini-4-carbon", time.time()
     store.issue_or_get_discord_key(discord_id=did, username="tester")
+    sample_capacity(store, ts)
     manual = store.grant_direct_ticket(did, bid, 2, now=ts, duration_minutes=60)
     expiry = db.next_pt_midnight_ts(ts) + 60
     for idx in (-1, -2):
@@ -951,29 +949,29 @@ def test_compensation_expiry_order_and_sweep(pair):
 
 
 @pytest.mark.parametrize("elapsed,used,allowed", [(10800, 0, True), (10801, 3, False), (10801, 4, True)])
-def test_v23_release_boundaries(pair, elapsed, used, allowed):
-    store, _ = pair
+def test_v23_release_boundaries(store, elapsed, used, allowed):
     did, ts = "246813579123456789", 1715300000.0
     store.issue_or_get_discord_key(discord_id=did, username="test")
+    sample_capacity(store, ts)
     grant = store.grant_direct_ticket(did, "4C", 20, window_idx=1, now=ts, duration_minutes=300)
     with closing(store._connect()) as conn, conn:
         conn.execute("UPDATE quota_grants SET used_valid=? WHERE id=?", (used, grant["id"]))
         row = conn.execute("SELECT * FROM quota_grants WHERE id=?", (grant["id"],)).fetchone()
+    target = dict(grant_id=row["id"], grant_gen=row["grant_gen"])
     preview = store.release_preview(row, ts + elapsed)
     assert preview["can_release"] == preview["is_exempt"] == allowed
     if not allowed:
         with pytest.raises(ValueError, match="20%"):
-            store.release_active_grant(did, now=ts+elapsed)
+            store.release_active_grant(did, now=ts+elapsed, **target)
         return
-    store.release_active_grant(did, now=ts+elapsed)
+    store.release_active_grant(did, now=ts+elapsed, **target)
     with closing(store._connect()) as conn:
         saved = conn.execute("SELECT * FROM quota_grants WHERE id=?", (grant["id"],)).fetchone()
         assert saved["audit_status"] == "exempt_returned"
         assert saved["returned_eligible"] == 20-used
 
 
-def test_v23_18_digit_config_whitelist_and_avatar_proxy(pair):
-    store, _ = pair
+def test_v23_18_digit_config_whitelist_and_avatar_proxy(store):
     c = admin()
     role_18 = "100000000000000001"
     did_18 = "200000000000000002"

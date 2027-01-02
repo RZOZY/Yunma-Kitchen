@@ -1,7 +1,7 @@
   <!-- ==================== 6. 调用日志 ==================== -->
   <section id="tab-logs" class="panel">
     <div class="zy-deck-host"><div class="zy-deck" data-surface="admin" data-page-id="logs">
-    <!-- 01 日志：今日 -->
+    <!-- 01 日志：今日 + 近 7 天统一日期分段 -->
     <div class="card logs-today-card zy-panel" data-panel-id="log-today" data-panel-code="admin.logs.01" data-default-pin="1">
       <div class="zy-panel-head">
         <h3><span class="h-title">日志</span></h3>
@@ -11,25 +11,16 @@
         </div>
       </div>
       <div class="zy-panel-body">
-        <div class="logs-today-scroll"><table id="logsTable"></table></div>
-      </div>
-    </div>
-
-    <!-- 02 历史：近 7 天 -->
-    <div class="card logs-history-card zy-panel" data-panel-id="log-history" data-panel-code="admin.logs.02" data-default-pin="1">
-      <div class="zy-panel-head">
-        <h3><span class="h-title">历史</span></h3>
-        <div class="zy-panel-head-tools is-row">
-          <span class="muted tnum" id="logsHistoryMeta" style="font-size:0.78rem;">近 7 天</span>
+        <div class="bl-pills" id="logsDatePills" role="group" aria-label="日志日期">
+          <button type="button" class="bl-pill tnum active" aria-pressed="true" data-log-action="day-pick" data-log-day="">今日</button>
         </div>
-      </div>
-      <div class="zy-panel-body">
-        <div id="logsHistoryAccordion" class="logs-acc-list"></div>
+        <div class="muted" id="logsLegend" role="note" style="font-size:0.76rem;text-align:center;margin-bottom:10px;">2xx=成功请求 · 重试=上游尝试 · 核销=用户实际扣票</div>
+        <div class="logs-today-scroll"><table id="logsTable"></table></div>
       </div>
     </div>
     </div></div>
 
-    <!-- 今日与历史共用的页面级底部控制栏 -->
+    <!-- 页面级底部控制栏 -->
     <div class="du-action-bar logs-control-bar" id="logsControlBar" role="toolbar" aria-label="日志筛选与操作">
       <div class="du-left">
         <select id="logsFilterModel" aria-label="模型筛选" data-log-change="logs-filter">

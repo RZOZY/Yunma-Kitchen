@@ -59,10 +59,13 @@ function modelNum(...values) {
   }
   return null;
 }
+function modelExhausted(b) {
+  return b.all_daily_exhausted === true || b.block_reason === 'all_daily_exhausted' || b.block_reason === 'upstream_daily_exhausted';
+}
 function modelHealthKey(b) {
   /* 停用原因优先于余量：上游不可用时残留的正余量不代表可用 */
   const reason = b.block_reason;
-  if (b.all_daily_exhausted === true || reason === 'upstream_daily_exhausted') return 'down';
+  if (modelExhausted(b)) return 'down';
   if (reason === 'snapshot_unavailable') return 'unknown';
   if (reason === 'upstream_unavailable') return modelNum(b.cooling_accounts) > 0 ? 'cooldown' : 'down';
   if (Object.prototype.hasOwnProperty.call(MODEL_HEALTH, b.health)) return b.health;
@@ -119,16 +122,11 @@ const MODEL_NECK = {
   balanced: ['b-ok', '双轴均衡'],
   exhausted: ['b-err', '已耗尽'],
 };
-/* 短板轴以上游下发为准；缺失时仅在两轴比例都已知时推断，相差一成以内视为均衡，其余返回空串 */
-function modelNeckKey(b, unknown, reqPct, tokPct) {
+/* 短板轴只认后端判定；缺失或不认识的取值返回空串，前端绝不按百分比猜测 */
+function modelNeckKey(b) {
   if (b.all_daily_exhausted === true) return 'exhausted';
-  if (unknown) return '';
   const given = String(b.bottleneck_axis || '').toLowerCase();
-  if (Object.prototype.hasOwnProperty.call(MODEL_NECK, given)) return given;
-  if (reqPct === null || tokPct === null) return '';
-  if (reqPct <= 0 || tokPct <= 0) return 'exhausted';
-  if (Math.abs(reqPct - tokPct) <= Math.max(reqPct, tokPct) * 0.1) return 'balanced';
-  return reqPct < tokPct ? 'requests' : 'tokens';
+  return Object.prototype.hasOwnProperty.call(MODEL_NECK, given) ? given : '';
 }
 /* unit 为空表示 value 是状态文案而非数字 */
 function modelKpiHtml(label, value, unit, hint, cls) {
@@ -142,7 +140,7 @@ function modelKpiHtml(label, value, unit, hint, cls) {
 function modelPotKpiHtml(lot, id) {
   const openW = lot.current_open_window || null;
   const nextW = lot.next_window || null;
-  const label = !openW && nextW ? '下锅可抽票数' : '本锅可抽票数';
+  const label = lotPotLabel(openW, nextW);
   const lp = (STATE.lottery?.pools || []).find(p => p && p.id === id);
   if (!lp) return modelKpiHtml(label, '暂无摇号池', '', '未参与本站摇号', 'is-pot');
   const draw = lotDrawState(lp, openW, nextW);
@@ -168,8 +166,10 @@ function modelCardHtml(b) {
   const reqs = modelAxis(reqLeft, reqCap, poolPct, fmtModelCount, ' 次', unknown);
   const toks = modelAxis(modelNum(b.tokens_remaining), modelNum(b.token_limit),
     modelNum(b.tokens_remaining_pct, b.token_remaining_pct), fmtModelTokens, '', unknown);
-  const neck = modelNeckKey(b, unknown, reqs.pct, toks.pct);
+  /* 快照未同步时短板与冷却数均不可信，一律按待同步处理 */
+  const neck = unknown ? '' : modelNeckKey(b);
   const [neckCls, neckLabel] = neck ? MODEL_NECK[neck] : ['b-dim', '短板待同步'];
+  const cooling = unknown || neck === 'exhausted' || modelExhausted(b) ? 0 : Math.floor(modelNum(b.cooling_accounts) || 0);
   const effKnown = effLeft !== null && !(unknown && !effLeft);
   const rule = lotTicketRule(lot ? lot.config : null, String(b.id || '').includes('carbon'));
   const id = portalScrubText(b.id || b.display_name || '--');
@@ -186,6 +186,7 @@ function modelCardHtml(b) {
     ${modelAxisHtml('Token 余量', toks, neck === 'tokens')}
     <div class="model-pills">
       <span class="badge ${neckCls}">${neckLabel}</span>
+      ${cooling > 0 ? `<span class="badge b-info tnum" title="临时冷却中的号，恢复后自动回池">冷却 ${escHtml(cooling)} 号</span>` : ''}
       <span class="badge b-dim tnum">${escHtml(`${lotTicketUnitText(rule)} · 输入上限 ${lotFmtTokens(rule.hard).replace(/\s+/g, '')}`)}</span>
     </div>
     <div class="model-axis-reset tnum"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>${escHtml(b.next_reset_bjt_label || STATE.resetHm || '16:00')} 重置</div>
@@ -194,17 +195,60 @@ function modelCardHtml(b) {
 function portalEnabledBuckets(stRes) {
   return (Array.isArray(stRes.buckets) ? stRes.buckets : []).filter(b => b && b.enabled !== false);
 }
+/* 摇号每 6 秒轮询，status 只在进入模型页时更新：同池遥测取采样更新的一份；采样时刻缺失或相同时比较落地先后 */
+function lotPoolIsNewer(stRes, b, lot, p) {
+  const lotTs = lotSampledAt(lot, p);
+  const stTs = lotEpochSec(stRes.sampled_at ?? stRes.snapshot_updated_at ?? b.sampled_at);
+  if (lotTs && stTs && lotTs !== stTs) return lotTs > stTs;
+  return Number(STATE.lotSnapshotAt || 0) >= Number(STATE.lastStatusAt || 0);
+}
+function modelLiveBucket(stRes, b) {
+  const lot = STATE.lottery && STATE.lottery.lottery_mode_enabled ? STATE.lottery : null;
+  const p = lot && (lot.pools || []).find(x => x && x.id === b.id);
+  if (!p || !lotPoolIsNewer(stRes, b, lot, p)) return b;
+  const out = Object.assign({}, b);
+  const has = k => p[k] !== undefined && p[k] !== null;
+  ['effective_remaining', 'limit', 'token_limit', 'all_daily_exhausted', 'next_reset_bjt_label']
+    .forEach(k => { if (has(k)) out[k] = p[k]; });
+  /* 短板与冷却数：新快照明确下发 null 即表示当前未知，须覆盖旧值 */
+  ['bottleneck_axis', 'cooling_accounts'].forEach(k => { if (p[k] !== undefined) out[k] = p[k]; });
+  /* 余量与百分比成对替换：新快照只给其中一项时，另一项的旧值一并作废，避免新旧混算 */
+  [['remaining', 'pool_remaining_pct'], ['tokens_remaining', 'tokens_remaining_pct']].forEach(pair => {
+    if (pair.some(has)) pair.forEach(k => { out[k] = has(k) ? p[k] : null; });
+  });
+  if (has('tokens_remaining') || has('tokens_remaining_pct')) out.token_remaining_pct = null;
+  /* 收锅、低于起申线等摇号专属原因不代表上游状态，不带入模型健康度 */
+  const upstream = ['all_daily_exhausted', 'upstream_daily_exhausted', 'snapshot_unavailable', 'upstream_unavailable'].includes(p.block_reason);
+  if (Object.prototype.hasOwnProperty.call(MODEL_HEALTH, p.health)) {
+    out.health = p.health;
+    out.all_daily_exhausted = p.all_daily_exhausted === true;
+    out.block_reason = upstream ? p.block_reason : '';
+  } else if (upstream) out.block_reason = p.block_reason;
+  if (modelHealthKey(out) === 'unknown' || out.block_reason === 'snapshot_unavailable') {
+    out.bottleneck_axis = null;
+    out.cooling_accounts = null;
+  }
+  return out;
+}
+/* 票仓概况与模型页共用同一份合并后的遥测，两页口径一致 */
 function renderModelsPage(stRes) {
+  const buckets = portalEnabledBuckets(stRes).map(b => modelLiveBucket(stRes, b));
+  const healthKeys = buckets.map(modelHealthKey);
+  const bmEl = document.getElementById('heroBucketMetric');
+  if (bmEl) bmEl.textContent = `${healthKeys.filter(k => k === 'ok' || k === 'busy').length} / ${buckets.length}`;
+  const phEl = document.getElementById('heroPoolHealth');
+  if (phEl) phEl.textContent = modelPoolHealthText(healthKeys);
+
   const badge = document.getElementById('modelsResetBadge');
   if (badge) badge.textContent = `北京时间 ${STATE.resetHm || '16:00'} 重置`;
   syncCountdownText();
   const grid = document.getElementById('modelsDualGrid');
   if (!grid) return;
-  const all = Array.isArray(stRes.buckets) ? stRes.buckets.filter(Boolean) : [];
-  /* 主力模型固定在前；尚未下发时以「同步中」占位，已停用的不展示 */
-  const flagships = MODEL_FLAGSHIPS.map(id => all.find(b => b.id === id) || { id }).filter(b => b.enabled !== false);
-  const others = portalEnabledBuckets(stRes).filter(b => !MODEL_FLAGSHIPS.includes(b.id));
-  grid.innerHTML = flagships.concat(others).map(modelCardHtml).join('');
+  /* 只展示后端实际下发且启用的模型，主力模型固定在前，不再为缺席模型占位 */
+  const flagships = MODEL_FLAGSHIPS.map(id => buckets.find(b => b.id === id)).filter(Boolean);
+  const others = buckets.filter(b => !MODEL_FLAGSHIPS.includes(b.id));
+  grid.innerHTML = flagships.concat(others).map(modelCardHtml).join('')
+    || '<div class="empty-state"><div class="empty-cat-pad">__SLEEPY_CAT_SVG__</div><div class="empty-title">暂无启用的模型</div><div class="empty-sub">模型启用后会显示在这里。</div></div>';
 }
 
 function renderStatus(stRes) {
@@ -213,6 +257,7 @@ function renderStatus(stRes) {
   if (stRes.site_title) document.title = stRes.site_title;
   const maintClosed = Boolean(stRes.maintenance_closed);
   const maintMsg = String(stRes.maintenance_message || '').trim() || '雲猫小锅饭当前处于技术性闭站维护与号池调优中，期间暂停摇号与社区调用（已中签未用额度自动豁免违规审计），整备完成后重新开锅！';
+  const maintChanged = Boolean(STATE.maintenanceClosed) !== maintClosed;
   STATE.maintenanceClosed = maintClosed;
   STATE.maintenanceMessage = maintMsg;
   const pMaintBox = document.getElementById('portalMaintenanceBox');
@@ -220,6 +265,7 @@ function renderStatus(stRes) {
   if (pMaintBox) pMaintBox.classList.toggle('hidden', !maintClosed);
   if (pMaintMsg) pMaintMsg.textContent = maintMsg;
   if (STATE.lottery) { try { renderLotteryApplyBox(); } catch {} }
+  if (STATE.lottery && maintChanged) { try { renderReputationSection(STATE.lottery); } catch {} }
   renderAnnouncementCard(document.getElementById('announcementBox'), stRes.active_announcement);
   if (stRes.public_base_url) STATE.baseOrigin = stRes.public_base_url.replace(/\/+$/, '');
   document.getElementById('oaiBaseUrl').textContent = `${STATE.baseOrigin}/v1`;
@@ -230,14 +276,6 @@ function renderStatus(stRes) {
   STATE.resetHm = getBjtResetHm(stRes);
   syncResetHmLabels();
   renderModelsPage(stRes);
-
-  const poolModels = portalEnabledBuckets(stRes);
-  const healthKeys = poolModels.map(modelHealthKey);
-  const okCount = healthKeys.filter(k => k === 'ok' || k === 'busy').length;
-  const bmEl = document.getElementById('heroBucketMetric');
-  if (bmEl) bmEl.textContent = `${okCount} / ${poolModels.length}`;
-  const phEl = document.getElementById('heroPoolHealth');
-  if (phEl) phEl.textContent = modelPoolHealthText(healthKeys);
 
   /* status 若携带信誉数据则同步刷新横幅；仅在已登录门户内生效 */
   if (stRes.standing_notice && typeof stRes.standing_notice === 'object') {
@@ -370,7 +408,9 @@ function renderStandingNotice(sn) {
   const strikes = Number(sn.code_strike_count || 0);
   const junk = Number(sn.active_junk_strikes || 0);
   const events = Array.isArray(sn.events) ? sn.events : [];
-  const show = stacks > 0 || strikes > 0 || junk > 0 || Boolean(sn.application_frozen) || events.length > 0;
+  const isAdmin = Boolean(STATE.lastUser && STATE.lastUser.is_admin === true);
+  const isBanned = sn.is_banned === true || Boolean(STATE.lastUser && STATE.lastUser.is_banned === true);
+  const show = isBanned || stacks > 0 || strikes > 0 || junk > 0 || Boolean(sn.application_frozen) || events.length > 0;
   if (!show) {
     el.classList.add('hidden');
     el.classList.remove('folded', 'is-warn');
@@ -383,9 +423,13 @@ function renderStandingNotice(sn) {
   let foldedUid = '';
   try { foldedUid = localStorage.getItem(STANDING_FOLD_KEY) || ''; } catch {}
   const folded = Boolean(latestUid) && foldedUid === latestUid;
-  const warn = stacks > 0 || strikes > 0 || junk > 0 || Boolean(sn.application_frozen);
+  const warn = isBanned || stacks > 0 || strikes > 0 || junk > 0 || Boolean(sn.application_frozen);
 
   const chips = [];
+  if (isBanned) chips.push(`<span class="p-standing-chip is-err">${PORTAL_STANDING_TEXT.banned}</span>`);
+  if (sn.application_frozen) chips.push(`<span class="p-standing-chip is-err">${PORTAL_STANDING_TEXT.frozen}</span>`);
+  if (isAdmin && !isBanned) chips.push(`<span class="p-standing-chip">${PORTAL_STANDING_TEXT.adminExempt}</span>`);
+  else if (STATE.maintenanceClosed) chips.push(`<span class="p-standing-chip is-warn">${PORTAL_STANDING_TEXT.maintenance}</span>`);
   chips.push(`<span class="p-standing-chip ${stacks > 0 ? 'is-warn' : ''} tnum">DEBUFF ${stacks}/${Number(sn.penalty_cap ?? 4)} 层</span>`);
   chips.push(`<span class="p-standing-chip ${junk > 0 ? 'is-warn' : ''} tnum">水字告警 ${junk}/${Number(sn.junk_strike_limit ?? 4)}</span>`);
   chips.push(`<span class="p-standing-chip ${strikes > 0 ? 'is-warn' : ''} tnum">防码拦截 ${strikes}/${Number(sn.code_strike_limit ?? 3)}</span>`);
@@ -394,7 +438,6 @@ function renderStandingNotice(sn) {
     const left = decayAt - Math.floor(Date.now() / 1000);
     chips.push(`<span class="p-standing-chip tnum" title="连续 72 小时无新违规后自动减免一层">72h 自愈 ${left > 0 ? fmtStandingCountdown(left) : '即将生效'}</span>`);
   }
-  if (sn.application_frozen) chips.push('<span class="p-standing-chip is-err">申请已冻结</span>');
 
   const evHtml = latest ? `
       <div class="p-standing-event">
@@ -496,7 +539,7 @@ function renderConnectInfo(meRes, opts) {
   const tierName = (meRes.quota && meRes.quota.tier_name) || meRes.user.tier_name || '默认档';
   const rpm = (meRes.quota && meRes.quota.rpm_limit) ?? '--';
   const isAdmin = meRes.user.is_admin === true;
-  const adminBadgeHtml = isAdmin ? '<span class="badge b-ultra admin-badge" title="免闭站与摇号直通特权">管理员直通</span>' : '';
+  const adminBadgeHtml = isAdmin ? '<span class="badge b-ultra admin-badge" title="' + PORTAL_STANDING_TEXT.adminExempt + '">管理员直通</span>' : '';
   document.getElementById('userMeta').innerHTML = `${escHtml(`${uname} · 档位 ${tierName} · 限速 ${rpm} 次/分`)}${adminBadgeHtml ? ` ${adminBadgeHtml}` : ''}`;
   renderActivationCard();
   syncCountdownText();
@@ -672,6 +715,8 @@ function renderBannedView(meRes) {
   const bi = (meRes && meRes.ban_info) || {};
   STATE.banInfo = bi;
   STATE.banRemSec = Math.max(0, Math.floor(Number(bi.remaining_seconds || 0)));
+  const titleEl = document.getElementById('banTitle');
+  if (titleEl) titleEl.textContent = PORTAL_STANDING_TEXT.banned;
   const reasonEl = document.getElementById('banReasonText');
   if (reasonEl) reasonEl.textContent = portalScrubText(String(bi.ban_reason || '').trim() || '管理员未填写具体原因');
   const banCount = Number(bi.ban_count || 0);

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import os
 import time
+from contextlib import closing
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -136,11 +137,13 @@ class RouteContext:
         if not self.same_origin_write(request):
             return None, routes.JSONResponse({"detail": "拒绝跨源请求"}, status_code=403)
         user = store.get_discord_user(did)
-        if store.peer.enabled and (not user or (sv is not None and sv > int(user.get("session_ver", 1)))):
-            await store.peer.pull(quick=True)
-            user = store.get_discord_user(did)
-        if not store.is_admin_discord(did) and store.check_and_lock_pre_blacklist(
-                did, (user or {}).get("username", ""), authoritative_username=False):
+        read_only = request.method in {"GET", "HEAD"}
+        if read_only:
+            with closing(store._connect()) as conn:
+                blocked = store.is_pre_blacklisted_locked(conn, did)
+        else:
+            blocked = store.check_and_lock_pre_blacklist(did, (user or {}).get("username", ""))
+        if blocked:
             return None, self.pre_blacklist_gate(store)
         if not user:
             return None, self.gate_401(store, reason=store.signout_reason(did), clear_cookie=True)
@@ -155,7 +158,6 @@ class RouteContext:
         if user["is_banned"]:
             info = store.ban_info(user)
             if routes.time.time() >= info["ban_expires_at"] and not info["active_appeal"]:
-                store.tick_lottery_and_audits()
                 return None, self.gate_401(store, reason="account_banned", clear_cookie=True)
             if (request.method, request.url.path) not in {
                 ("GET", "/api/portal/me"), ("POST", "/api/portal/appeals"),
@@ -167,7 +169,8 @@ class RouteContext:
         if user["is_admin"]:
             return user, None
         if user["guild_status"] != "active":
-            store.kick_delete(did, reason="guild_revoked", session_ver=user["session_ver"])
+            if not read_only:
+                store.kick_delete(did, reason="guild_revoked", session_ver=user["session_ver"])
             return None, self.gate_401(store, reason="guild_revoked", clear_cookie=True,
                                        message="社区资格已失效，请重新登录 Discord。")
         if routes.time.time() >= user["activated_until"]:
@@ -177,7 +180,7 @@ class RouteContext:
             return None, routes.JSONResponse({"ok": False, "error": "site_maintenance",
                                                "message": store.get_maintenance_message()}, status_code=503)
         client = self.get_http_client()
-        if client is not None:
+        if client is not None and not read_only:
             rev = await routes.discord_auth.reverify_discord_user(client=client, store=store, discord_id=did)
             if rev.user and rev.active:
                 user = dict(rev.user, is_admin=False)
@@ -254,11 +257,30 @@ class RouteContext:
             headers["Authorization"] = f"Bearer {token}"
         return headers
 
-    async def _fetch_matrix(self, client, store, base: str, timeout: float, *, sync_caps=True) -> dict[str, Any] | None:
+    async def fetch_signer_status(self) -> dict[str, str]:
+        unavailable = {"status": "unknown", "detail": "WAA Signer diagnostics unavailable"}
+        client = self.get_http_client()
+        if client is None:
+            return unavailable
         try:
-            now_fn = getattr(time, "time", None) or time.monotonic
-            sampled_at = now_fn()
-            watermarks = store.attempt_watermarks()
+            response = await client.get(f"{self.get_upstream_url().rstrip('/')}/stats",
+                                        headers=self.upstream_headers(), timeout=2.5)
+            if response.status_code != 200:
+                return unavailable
+            stats = response.json()
+            signer = stats.get("waa_signer") if isinstance(stats, dict) else None
+            if not isinstance(signer, dict) or signer.get("status") not in (
+                "mock_disabled", "binary_missing", "daemon_down", "ipc_healthy"
+            ):
+                return unavailable
+            detail = signer.get("detail")
+            return {"status": signer["status"], "detail": detail if isinstance(detail, str) else ""}
+        except (httpx.HTTPError, TimeoutError, OSError, ValueError, RecursionError):
+            return unavailable
+
+    async def _fetch_matrix(self, client, base: str, timeout: float) -> dict[str, Any] | None:
+        try:
+            sampled_at = time.time()
             response = await client.get(
                 f"{base}/rotation/matrix", headers=self.upstream_headers(), timeout=timeout
             )
@@ -268,23 +290,33 @@ class RouteContext:
                     if isinstance(matrix.get("pool_totals"), dict):
                         totals = with_account_tiers(matrix["pool_totals"], matrix.get("accounts"))
                         matrix["pool_totals"] = totals
-                        if sync_caps:
-                            store.sync_upstream_pool_totals(totals, now=sampled_at, pt_date=matrix.get("pt_date"),
-                                                           watermarks=watermarks)
-                    self._tier_entry(store, base).matrix = matrix
+                    matrix.setdefault("sampled_at", sampled_at)
                     return matrix
         except Exception:
             pass
         return None
 
-    async def fetch_upstream_matrix(self, *, sync_caps=True) -> dict[str, Any] | None:
+    async def fetch_upstream_matrix(self, *, sync_caps=False) -> dict[str, Any] | None:
         client = self.get_http_client()
         if client is None:
             return None
-        return await self._fetch_matrix(client, routes.get_store(), self.get_upstream_url().rstrip("/"), 3.5,
-                                        sync_caps=sync_caps)
+        if sync_caps:
+            return await routes.get_store().refresh_upstream_matrix(sync_caps=True)
+        return await self._fetch_matrix(client, self.get_upstream_url().rstrip("/"), 3.5)
 
-    async def _refresh_tiers(self, client, store, base: str, entry: TierReferenceCache) -> None:
+    @staticmethod
+    def matrix_age(matrix):
+        from ..time_utils import pt_date_key
+
+        now = time.time()
+        sampled = (matrix or {}).get("sampled_at")
+        if type(sampled) not in (float, int) or not 0 < sampled < float("inf"):
+            return dict(sampled_at=None, snapshot_age_sec=None, snapshot_fresh=False)
+        age = now - sampled
+        return dict(sampled_at=sampled, snapshot_age_sec=age,
+                    snapshot_fresh=0 <= age <= 300 and matrix.get("pt_date") == pt_date_key(now))
+
+    async def _refresh_tiers(self, client, base: str, entry: TierReferenceCache) -> None:
         async def fetch_models() -> None:
             response = await client.get(
                 f"{base}/v1beta/models", headers=self.inference_headers(entry.api_key), timeout=2.5
@@ -301,9 +333,11 @@ class RouteContext:
 
         try:
             # Bound the whole refresh, even for transports without HTTP timeout support.
-            await asyncio.wait_for(asyncio.gather(
-                self._fetch_matrix(client, store, base, 2.5), fetch_models(), return_exceptions=True
+            matrix, _ = await asyncio.wait_for(asyncio.gather(
+                self._fetch_matrix(client, base, 2.5), fetch_models(), return_exceptions=True
             ), timeout=2.5)
+            if isinstance(matrix, dict):
+                entry.matrix = matrix
         except (TimeoutError, asyncio.CancelledError):
             pass
         finally:
@@ -318,7 +352,7 @@ class RouteContext:
             # No await before publishing the task. All callers on this loop share one refresh.
             if entry.task is None or entry.task.done():
                 entry.api_key = api_key
-                entry.task = asyncio.create_task(self._refresh_tiers(client, store, base, entry))
+                entry.task = asyncio.create_task(self._refresh_tiers(client, base, entry))
             if refresh:
                 await asyncio.shield(entry.task)
         return entry

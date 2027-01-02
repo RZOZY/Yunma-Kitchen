@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -19,6 +20,7 @@ if str(_GATEWAY_DIR) not in sys.path:
 
 from gateway.test_token_logs import ADMIN_HOST, MODEL, _FakeClient, _admin_key, _lease_login, _tmp_path  # noqa: E402
 from gateway import gateway as gw  # noqa: E402
+from gateway.zy.tests.matrix_samples import allow_tw_egress  # noqa: E402
 from gateway.zy import db as zy_db  # noqa: E402
 
 
@@ -53,7 +55,7 @@ class _MockUpstreamClient:
 def test_openai_and_gemini_v1beta_quota_and_privacy(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("EGG_DATA_DIR", str(tmp_path))
     store = zy_db.reset_store_for_test(tmp_path / "egg.db")
-    store.set_settings({"admin_discord_id": "999001", "mihomo_proxy_enabled": "0"})
+    store.set_settings({"admin_discord_id": "999001"})
     _, key_row = store.issue_or_get_discord_key(
         discord_id="999001",
         username="bob",
@@ -63,7 +65,8 @@ def test_openai_and_gemini_v1beta_quota_and_privacy(tmp_path: Path, monkeypatch)
     kv = key_row["key_value"]
 
     mock_up = _MockUpstreamClient()
-    with TestClient(gw.app) as client:
+    with closing(TestClient(gw.app)) as client:
+        allow_tw_egress(store)
         monkeypatch.setattr(gw, "_client", mock_up)
 
         # 1. OpenAI /v1/chat/completions -> deducts 1 from 4C
@@ -129,12 +132,13 @@ def test_delayed_nonstream_preserves_status(tmp_path, monkeypatch):
 
     monkeypatch.setenv("EGG_DATA_DIR", str(tmp_path))
     store = zy_db.reset_store_for_test(tmp_path / "slow.db")
-    store.set_settings({"admin_discord_id": "999001", "mihomo_proxy_enabled": "0"})
+    store.set_settings({"admin_discord_id": "999001"})
     _, key = store.issue_or_get_discord_key(
         discord_id="999001", username="bob", global_name="Bob", guild_id="guild-leinai",
     )
-    with TestClient(gw.app) as client:
+    with closing(TestClient(gw.app)) as client:
         monkeypatch.setattr(gw, "GRACE", 0.001)
+        allow_tw_egress(store)
         upstream = SlowClient(429, b'{"error":{"message":"queue timeout"}}')
         monkeypatch.setattr(gw, "_client", upstream)
         response = client.post(

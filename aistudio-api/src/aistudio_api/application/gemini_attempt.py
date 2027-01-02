@@ -5,6 +5,8 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 
+from . import request_log
+
 
 @dataclasses.dataclass
 class _GenerationAttempt:
@@ -19,6 +21,7 @@ class _GenerationAttempt:
     media_count: int = 0
     prepared: _svc.PreparedRequest | None = None
     usage_accounted: bool = False
+    lease_id: str = dataclasses.field(default_factory=request_log.request_lease_id.get)
 
     @property
     def rpc_dispatched(self) -> bool:
@@ -58,11 +61,13 @@ class _GenerationAttempt:
                     1, self.usage["prompt_tokens"] + self.usage["completion_tokens"],
                 )
             self.mark_accounted()
-            _svc._record_request_rotator_event(
-                "partial_usage" if partial else "success", model=self.model,
-                request_ctx=self.ctx, usage=self.usage, attempt_pt_date=self.pt_date,
-                message="interrupted" if had_error else None,
-            )
+            # Stream cleanup may settle this attempt from a different task context.
+            with request_log.bind_request_lease(self.lease_id):
+                _svc._record_request_rotator_event(
+                    "partial_usage" if partial else "success", model=self.model,
+                    request_ctx=self.ctx, usage=self.usage, attempt_pt_date=self.pt_date,
+                    message="interrupted" if had_error else None,
+                )
         return self.usage or {}
 
     def record_error(self) -> None:

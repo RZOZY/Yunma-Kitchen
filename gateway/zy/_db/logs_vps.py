@@ -6,6 +6,7 @@ from typing import Any
 from .. import db
 from .._peer.merge_rules import RETIRED_VPS_NODES_SQL
 from ..identity import identity
+from .schema import RETIRED_BUCKET_IDS
 
 
 _LOG_FROM = "FROM request_logs l LEFT JOIN discord_users u ON u.discord_id = l.discord_id"
@@ -35,6 +36,11 @@ def _log_filters(*, model=None, status=None, search=None, member=None, key_id=No
             clauses.append("(" + " OR ".join(f"{f} LIKE ?" for f in _LOG_SEARCH_FIELDS) + ")")
             params.extend([f"%{term.strip()}%"] * len(_LOG_SEARCH_FIELDS))
     return " AND ".join(clauses) or "1", params
+
+
+def _retired(model: str, bucket_id: str = "") -> bool:
+    return (model in RETIRED_BUCKET_IDS or bucket_id in RETIRED_BUCKET_IDS
+            or db.is_retired_ai_studio_model(model) or db.is_retired_ai_studio_model(bucket_id))
 
 
 class LogsVpsMixin:
@@ -102,12 +108,10 @@ class LogsVpsMixin:
                 conn.execute("DELETE FROM vps_metrics_history WHERE ts<?", (int(stamp)-7*86400,))
                 self._last_metrics_prune = stamp
 
-    def latest_vps_metrics(self, *, remote=False):
-        op = "!=" if remote else "="
+    def latest_vps_metrics(self):
         with db.closing(self._connect()) as conn:
-            row = conn.execute(f"""SELECT * FROM vps_metrics_history WHERE node_id{op}?
-                               AND node_id NOT IN ({RETIRED_VPS_NODES_SQL}) ORDER BY ts DESC LIMIT 1""",
-                               (self.peer.config.node_id,)).fetchone()
+            row = conn.execute("""SELECT * FROM vps_metrics_history WHERE node_id=?
+                               ORDER BY ts DESC LIMIT 1""", (self.peer.config.node_id,)).fetchone()
             return dict(row) if row else {}
 
     def query_vps_metrics_history(self, range_key: str = "24h", *, now: float | None = None) -> dict:
@@ -117,21 +121,20 @@ class LogsVpsMixin:
         span, step = ranges[range_key]
         end = int(db.time.time() if now is None else now)
         averages = ",".join(f"AVG({key}) AS {key}" for key in self._METRICS)
+        node = self.peer.config.node_id
         series = {}
         with db.closing(self._connect()) as conn:
-            quota_map = dict(conn.execute(f"""SELECT v.node_id,v.cpu_quota_percent
-                FROM vps_metrics_history v JOIN (SELECT node_id, MAX(ts) ts FROM vps_metrics_history
-                WHERE ts>? AND ts<=? AND node_id NOT IN ({RETIRED_VPS_NODES_SQL})
-                GROUP BY node_id) latest USING(node_id,ts)""", (end-span, end)))
-            for row in conn.execute(f"""SELECT node_id, ts - ts % ? AS bucket, {averages},
+            quota_map = dict(conn.execute("""SELECT node_id,cpu_quota_percent FROM vps_metrics_history
+                WHERE node_id=? AND ts>? AND ts<=? ORDER BY ts DESC LIMIT 1""", (node, end-span, end)))
+            for row in conn.execute(f"""SELECT ts - ts % ? AS bucket, {averages},
                 MAX(cpu_percent) AS cpu_peak, SUM(req_ok) AS req_ok, SUM(req_err) AS req_err
-                FROM vps_metrics_history WHERE ts>? AND ts<=? AND node_id NOT IN ({RETIRED_VPS_NODES_SQL})
-                GROUP BY node_id, bucket ORDER BY node_id, bucket""", (step, end-span, end)):
+                FROM vps_metrics_history WHERE node_id=? AND ts>? AND ts<=?
+                GROUP BY bucket ORDER BY bucket""", (step, node, end-span, end)):
                 point = dict(row)
                 point["ts"] = point.pop("bucket")
-                series.setdefault(point.pop("node_id"), []).append(point)
+                series.setdefault(node, []).append(point)
         return {"ok": True, "range": range_key, "retention_days": 7,
-                "current_node": self.peer.config.node_id, "quota_map": quota_map, "series": series}
+                "current_node": node, "quota_map": quota_map, "series": series}
 
     def sync_upstream_pool_totals(self, pool_totals: dict[str, Any] | None, *, now=None,
                                   pt_date=None, watermarks=None) -> dict[str, int]:
@@ -203,17 +206,10 @@ class LogsVpsMixin:
 
     # ------------------------------------------------------------------ Privacy-Isolated Request Logs
 
-    def prune_old_logs(self, *, days: int = 7, now: float | None = None) -> int:
-        ts = db.time.time() if now is None else float(now)
-        cutoff = ts - max(1, int(days)) * 86400
-        with self._lock, db.closing(self._connect()) as conn, conn:
-            return conn.execute("DELETE FROM request_logs WHERE ts < ?", (cutoff,)).rowcount
-
     def _maybe_prune_logs(self, ts: float) -> None:
-        with self._lock:
-            if abs(ts - getattr(self, "_last_logs_prune", -1e18)) >= 600:
-                self.prune_old_logs(now=ts)
-                self._last_logs_prune = ts
+        # Historical request rows survive background lottery ticks. Only an
+        # explicit administrator clear operation can remove them.
+        pass
 
     def delete_logs(self, *, pt_date: str | None = None, clear_all: bool = False) -> int:
         if pt_date:
@@ -257,7 +253,6 @@ class LogsVpsMixin:
         now: float | None = None,
     ) -> int:
         ts = db.time.time() if now is None else float(now)
-        self._maybe_prune_logs(ts)
         pt_day = db.pt_date_key(ts)
         bid = bucket_id or db.resolve_bucket(model, self.list_buckets())
         pt_tok = int((usage or {}).get("prompt_tokens") or 0)
@@ -307,13 +302,6 @@ class LogsVpsMixin:
                         int(upstream_total_tokens), int(upstream_retries),
                         int(ticket_cost if billed_tickets is None else billed_tickets),
                     ),
-                )
-                # Keep log table bounded (retain latest 50,000 rows)
-                conn.execute(
-                    """
-                    DELETE FROM request_logs
-                    WHERE id <= (SELECT id FROM request_logs ORDER BY id DESC LIMIT 1 OFFSET 50000)
-                    """
                 )
                 conn.commit()
                 return int(cur.lastrowid or 0)
@@ -365,7 +353,7 @@ class LogsVpsMixin:
                     f"""SELECT COUNT(*) AS "all", COUNT(*) FILTER (WHERE {success}) AS success,
                         COUNT(*) FILTER (WHERE {failure}) AS failure FROM request_logs WHERE {where}""", args,
                 ).fetchone())
-                models = [dict(row) for row in conn.execute(
+                models = [dict(row, is_retired_model=_retired(row["model"])) for row in conn.execute(
                     f"""SELECT model, COUNT(*) AS count FROM request_logs WHERE {where}
                         GROUP BY model ORDER BY count DESC, model""", args,
                 )]
@@ -390,14 +378,17 @@ class LogsVpsMixin:
                         ORDER BY ts DESC, id DESC LIMIT ?""", [*args, limit],
                 )]
                 for row in records:
+                    row["is_retired_model"] = _retired(row["model"], row["bucket_id"])
                     for flag in ("ok", "is_stream", "is_cache"):
                         row[flag] = bool(row[flag])
-                history = [dict(row) for row in conn.execute(
+                history = [dict(row, is_retired_model=_retired(row["bucket_id"])) for row in conn.execute(
                     """SELECT a.id, a.updated_at AS ts, a.pt_date, a.window_idx, a.bucket_id,
                            a.requested_quota, a.granted_quota, a.status, a.note, a.created_at, a.updated_at,
                            COALESCE(g.used_valid,0) AS used_valid, COALESCE(g.returned_quota,0) AS returned_quota,
                            g.status AS grant_status, g.audit_status, COALESCE(g.calls_valid,0) AS calls_valid,
-                           COALESCE(g.orphaned_locked_quota,0) AS orphaned_locked_quota
+                           COALESCE(g.orphaned_locked_quota,0) AS orphaned_locked_quota,
+                           COALESCE(g.reclaimed_quota,0) AS reclaimed_quota,
+                           COALESCE(g.grant_gen,0) AS grant_gen, 'lottery' AS source
                        FROM lottery_applications a LEFT JOIN quota_grants g
                          ON g.discord_id=a.discord_id AND g.pt_date=a.pt_date AND g.window_idx=a.window_idx
                          AND g.bucket_id=a.bucket_id AND g.window_idx<>0
@@ -406,7 +397,8 @@ class LogsVpsMixin:
                        SELECT id, created_at, pt_date, window_idx, bucket_id, granted_quota, granted_quota,
                            'direct', CASE WHEN window_idx < 0 THEN '系统退票补偿' ELSE '管理员直发' END,
                            created_at, updated_at, used_valid, returned_quota, status,
-                           audit_status, calls_valid, orphaned_locked_quota
+                           audit_status, calls_valid, orphaned_locked_quota, reclaimed_quota, grant_gen,
+                           CASE WHEN window_idx < 0 THEN 'compensation' ELSE 'manual' END
                        FROM quota_grants WHERE discord_id=? AND window_idx<=0
                        ORDER BY ts DESC, id DESC LIMIT 60""", (did, did),
                 )]
@@ -476,6 +468,7 @@ class LogsVpsMixin:
                         "avatar_url": id_info["avatar_url"],
                         "protocol": r["protocol"],
                         "model": r["model"],
+                        "is_retired_model": _retired(r["model"], r["bucket_id"]),
                         "bucket_id": r["bucket_id"],
                         "upstream_account": r["upstream_account"],
                         "status_code": int(r["status_code"]),

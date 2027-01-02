@@ -380,6 +380,11 @@ class RotatorMatrixMixin:
 
         requested = {canonical_upstream_model(m) for m in models or []}
         observed = [m for m in default_models if not models or m in requested]
+        # Physical capacity is pool-wide even for a filtered matrix.
+        shared_models = ("gemini-4-neon", "gemini-helium")
+        evaluated = list(dict.fromkeys((*observed, *shared_models)))
+        paid_lanes: dict[str, int] = {}
+        free_helium: set[str] = set()
 
         def _tier_allows(model_name: str, tier: str) -> tuple[bool, str]:
             try:
@@ -435,7 +440,7 @@ class RotatorMatrixMixin:
             # Preserve the benefit label on the row, but use only the three capacity tiers.
             tier = capacity_tier(tier_str)
             cells: dict[str, dict[str, object]] = {}
-            for m in observed:
+            for m in evaluated:
                 norm_m = _rot.normalize_model_key(m) or m
                 m_st = st.daily_models.get(norm_m)
                 supported, req_tier = _tier_allows(norm_m, tier)
@@ -458,6 +463,13 @@ class RotatorMatrixMixin:
                     acc.enabled and supported and bucket["available"]
                     and rem > 0 and (tok_lim <= 0 or tok_rem > 0)
                 )
+                if acc_avail and m in shared_models:
+                    if tier in ("pro", "ultra"):
+                        paid_lanes[acc.id] = LANE_LIMIT - 1 if tier == "ultra" else LANE_LIMIT
+                    elif m == "gemini-helium":
+                        free_helium.add(acc.id)
+                if m not in observed:
+                    continue
                 if acc_avail:
                     available_tiers[m][tier] += 1
                     # Measure the remaining axes after reservations, only on usable accounts.
@@ -517,6 +529,7 @@ class RotatorMatrixMixin:
                     "name": acc.name or acc.email or acc.id,
                     "email": acc.email or "",
                     "tier": tier_str,
+                    "tier_checked_at": getattr(acc, "tier_checked_at", None),
                     "enabled": bool(acc.enabled),
                     "session_expired": bool(st.session_expired),
                     "verification_required": bool(st.verification_required),
@@ -569,6 +582,9 @@ class RotatorMatrixMixin:
             "launch_stagger_sec": self._launch_stagger_sec(),
             "healing_summary": self.healing_summary(),
             "pt_date": current_la,
+            "settled_lease_ids": sorted(self._leases_for_day(current_la)),
+            "shared_paid_non4c_lanes": sum(paid_lanes.values()),
+            "free_helium_lanes": len(free_helium) * LANE_LIMIT,
             "models": observed,
             "model_labels": label_map,
             "accounts": rows,

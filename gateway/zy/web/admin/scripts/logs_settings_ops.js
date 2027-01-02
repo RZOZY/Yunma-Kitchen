@@ -25,6 +25,11 @@ function syncGateRuleCount() {
     row.setAttribute('aria-label', `第 ${i + 1} 条登录页规则`);
   });
 }
+function setGateRuleEnabled(row, enabled) {
+  row.querySelector('[data-gate-toggle]').setAttribute('aria-checked', String(enabled));
+  row.classList.toggle('is-off', !enabled);
+  row.querySelector('.ann-item-state').textContent = enabled ? '启用' : '停用';
+}
 function appendGateRule(rule) {
   if (gateRulesList.childElementCount >= GATE_RULE_MAX) return;
   const row = document.createElement('div');
@@ -32,7 +37,7 @@ function appendGateRule(rule) {
   row.setAttribute('role', 'group');
   row.innerHTML = `<div class="ann-item-head">
     <span class="ann-item-no tnum"></span>
-    <button type="button" role="switch" class="g-switch" aria-label="启用规则"></button>
+    <button type="button" role="switch" class="g-switch" data-gate-toggle aria-label="启用规则"></button>
     <span class="muted ann-item-state"></span>
     <select aria-label="规则图标" style="width:auto;flex:1;min-width:5em;">
       ${Object.entries(GATE_RULE_ICONS).map(([key, name]) => `<option value="${key}">${name}</option>`).join('')}
@@ -40,21 +45,10 @@ function appendGateRule(rule) {
     <button type="button" class="btn btn-ghost btn-sm" data-gate-remove>删除</button>
   </div>
   <textarea class="ann-text" rows="2" maxlength="80" required placeholder="规则文案（1 至 80 字）" aria-label="规则文案"></textarea>`;
-  const toggle = row.querySelector('[role="switch"]');
   const text = row.querySelector('textarea');
   row.querySelector('select').value = rule.icon;
   text.value = rule.text;
-  function setEnabled(enabled) {
-    toggle.setAttribute('aria-checked', String(enabled));
-    row.classList.toggle('is-off', !enabled);
-    row.querySelector('.ann-item-state').textContent = enabled ? '启用' : '停用';
-  }
-  setEnabled(rule.enabled);
-  toggle.onclick = () => setEnabled(toggle.getAttribute('aria-checked') !== 'true');
-  row.querySelector('[data-gate-remove]').onclick = () => {
-    row.remove();
-    syncGateRuleCount();
-  };
+  setGateRuleEnabled(row, rule.enabled);
   gateRulesList.appendChild(row);
   syncGateRuleCount();
   return text;
@@ -70,8 +64,17 @@ function renderGateRules(raw) {
   rules.forEach(appendGateRule);
   syncGateRuleCount();
 }
-gateRuleAdd.onclick = () => appendGateRule({ icon: 'shield', text: '', enabled: true })?.focus();
-document.getElementById('gateRuleResetBtn').onclick = () => renderGateRules(DEFAULT_GATE_RULES);
+gateRulesList.addEventListener('click', e => {
+  const btn = e.target.closest('[data-gate-toggle], [data-gate-remove]');
+  const row = btn && btn.closest('.ann-item');
+  if (!row) return;
+  if (btn.hasAttribute('data-gate-remove')) {
+    row.remove();
+    syncGateRuleCount();
+  } else setGateRuleEnabled(row, btn.getAttribute('aria-checked') !== 'true');
+});
+gateRuleAdd.addEventListener('click', () => appendGateRule({ icon: 'shield', text: '', enabled: true })?.focus());
+document.getElementById('gateRuleResetBtn').addEventListener('click', () => renderGateRules(DEFAULT_GATE_RULES));
 function readGateRules() {
   return Array.from(gateRulesList.children, (row, i) => {
     const text = row.querySelector('textarea');
@@ -112,7 +115,8 @@ let ANN_PICK_IDX = -1;
 let SETTINGS_LOADED = false;
 let SETTINGS_LOAD_SEQ = 0;
 /* 自动持久化：单飞锁 + 合并重放；ANN_EDIT_VER 为本地编辑版本戳，用于判断请求在途期间是否有新改动 */
-const ANN_PERSIST = { busy: false, pending: null, waiters: [] };
+/* error 为最近一次落库失败的具体原因，供『保存』合并提示 */
+const ANN_PERSIST = { busy: false, pending: null, waiters: [], error: '' };
 let ANN_EDIT_VER = 0;
 /* 未保存检测基线：常规设置与登录页规则的原始值快照，以及最近一次已落库的公告版本戳 */
 let _SETTINGS_CLEAN_SNAP = null;
@@ -221,13 +225,21 @@ function annRenderKeepFocus() {
 async function annPersistOnce(toastMsg) {
   /* 纯空草稿仅保留在本地，不提交、不阻断其他公告（尤其是刚选好的配图）落库 */
   const valid = [];
+  const fail = (reason, msg) => { ANN_PERSIST.error = reason; toast(msg); return false; };
+  ANN_PERSIST.error = '';
   for (let i = 0; i < ANN_ITEMS.length; i++) {
     const it = ANN_ITEMS[i];
     if (!it) continue;
     const text = String(it.text || '').trim();
     if (!text && !it.image_webp) continue;
-    if (text.length > ANN_MAX_TEXT) { toast(`第 ${i + 1} 条公告文字超过 ${ANN_MAX_TEXT} 字，公告未自动保存`); return false; }
-    if (it.image_webp && !annValidWebp(it.image_webp)) { toast(`第 ${i + 1} 条公告配图不是有效的 WebP（或超过 64 KB），公告未自动保存`); return false; }
+    if (text.length > ANN_MAX_TEXT) {
+      const why = `第 ${i + 1} 条公告文字超过 ${ANN_MAX_TEXT} 字`;
+      return fail(why, `${why}，公告未自动保存`);
+    }
+    if (it.image_webp && !annValidWebp(it.image_webp)) {
+      const why = `第 ${i + 1} 条公告配图不是有效的 WebP（或超过 64 KB）`;
+      return fail(why, `${why}，公告未自动保存`);
+    }
     valid.push({ src: it, data: annNormItem(Object.assign({}, it, { text })) });
   }
   const ver = ANN_EDIT_VER;
@@ -251,8 +263,7 @@ async function annPersistOnce(toastMsg) {
     if (toastMsg && !ANN_PERSIST.pending) toast(toastMsg);
     return true;
   } catch (err) {
-    toast('公告自动保存失败: ' + err.message);
-    return false;
+    return fail(err.message, '公告自动保存失败: ' + err.message);
   }
 }
 async function persistAnnouncementsNow(toastMsg, opts) {
@@ -419,7 +430,7 @@ function syncMaintSwitchUi() {
   const sw = document.getElementById('set_site_maintenance_closed_sw');
   const badge = document.getElementById('maintStatusBadge');
   const card = document.getElementById('announcementSettingCard') || document.getElementById('maintSettingCard');
-  const closed = inp && String(inp.value) === '1';
+  const closed = !inp || String(inp.value) !== '0';
   if (sw) sw.setAttribute('aria-checked', closed ? 'true' : 'false');
   if (badge) {
     badge.className = 'badge ' + (closed ? 'b-warn' : 'b-ok');
@@ -430,7 +441,7 @@ function syncMaintSwitchUi() {
 function toggleMaintClosedSwitch() {
   const inp = document.getElementById('set_site_maintenance_closed');
   if (!inp) return;
-  inp.value = String(inp.value) === '1' ? '0' : '1';
+  inp.value = String(inp.value) !== '0' ? '0' : '1';
   syncMaintSwitchUi();
 }
 /* 直接读取控件原始值，不做校验：未填完的规则草稿同样算未保存修改 */
@@ -468,7 +479,8 @@ async function loadSettingsTab() {
         continue;
       }
       const el = document.getElementById('set_' + k);
-      if (el && s[k] !== undefined) el.value = s[k];
+      if (el && k === 'site_maintenance_closed') el.value = String(s[k]) === '0' ? '0' : '1';
+      else if (el && s[k] !== undefined) el.value = s[k];
     }
     const msgEl = document.getElementById('set_site_maintenance_message');
     if (msgEl && !String(msgEl.value || '').trim()) msgEl.value = DEFAULT_MAINT_MSG;
@@ -498,7 +510,7 @@ async function saveSettings() {
       el.focus();
       return toast(`${el.labels[0].textContent}最多 ${el.maxLength} 字`);
     }
-    if (el) payload[k] = el.value;
+    if (el) payload[k] = k === 'site_maintenance_closed' ? (String(el.value) === '0' ? '0' : '1') : el.value;
   }
   /* 须在公告持久化之前读取：persistAnnouncementsNow 成功后会重置 ANN_LEGACY_SEEDED */
   const legacyEl = document.getElementById('set_site_announcement');
@@ -511,7 +523,10 @@ async function saveSettings() {
   const submitted = settingsSnapshot();
   /* 先经单飞队列落公告（校验与空草稿过滤规则与自动保存完全一致），成功后再写常规设置 */
   const annOk = await persistAnnouncementsNow('');
-  if (!annOk) return;
+  if (!annOk) {
+    toast(`公告保存失败，常规设置未提交${ANN_PERSIST.error ? `：${ANN_PERSIST.error}` : ''}`);
+    return;
+  }
   try {
     await api('/__zy/admin/settings', {
       method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload)
@@ -520,7 +535,7 @@ async function saveSettings() {
     _SETTINGS_CLEAN_SNAP = submitted;
     if (secEl) secEl.value = '';
     toast('设置与公告已保存');
-  } catch (e) { toast('保存失败: ' + e.message); }
+  } catch (e) { toast(`公告已保存，但常规设置保存失败：${e.message}`); }
 }
 initCsrf().then(() => {
   /* 取令牌时已判定失权并开始跳转，不再发起任何首屏请求 */

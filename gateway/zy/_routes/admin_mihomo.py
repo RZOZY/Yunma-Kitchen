@@ -9,7 +9,8 @@ from .context import RouteContext
 
 
 def register_routes(router: APIRouter, deps: RouteContext) -> None:
-    # ------------------------------------------------------------------ Built-in FlClash (Full 5-Module Suite)
+    # Publish the startup block before the gateway accepts requests or starts its ticker.
+    routes.mihomo_mgr.sticky_state(routes.get_store())
 
     @router.get("/__zy/admin/mihomo/services")
     async def admin_services(request: Request) -> Any:
@@ -91,8 +92,18 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         if updates or sticky_node:
             state = mgr.sticky_state(store)
             async with state.lock:
+                previous = mgr._region_keywords(store)
+                keywords = updates.get("mihomo_region_allow_keywords", previous)
                 if sticky_node:
-                    keywords = updates.get("mihomo_region_allow_keywords") or mgr._region_keywords(store)
+                    from .._mihomo.failover import taiwan_node
+                    if not taiwan_node(sticky_node, keywords):
+                        return routes.JSONResponse({"ok": False, "detail": "仅允许选择台湾白名单节点"}, status_code=400)
+                if keywords != previous:
+                    state.policy_revision += 1
+                    state.set_egress_block("台湾出口授权策略已变更", "policy_changed")
+                    store.set_settings({"mihomo_region_allow_keywords": keywords})
+                    state.last_check = float("-inf")
+                if sticky_node:
                     ok, message = await mgr.select_locked(
                         client, state, sticky_node, None, keywords, strict=False, check_policy=True,
                     )

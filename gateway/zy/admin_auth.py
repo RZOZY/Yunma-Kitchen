@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import re
 import secrets
 import time
@@ -209,24 +210,22 @@ async def redeem_bridge(request, ticket, direction):
     proof = discord_auth.verify_portal_bridge_ticket(ticket, direction)
     invalid = JSONResponse({"ok": False, "error": "invalid_bridge_ticket", "detail": "直通票据无效、已过期或已被使用"},
                            status_code=403, headers=BRIDGE_HEADERS)
-    if not proof or proof["browser_bind_hash"] != request.state.browser_bind_hash:
+    if not proof or proof["browser_bind_hash"] != request.state.browser_bind_hash or not math.isfinite(proof["exp"]):
         raise AuthDenied(invalid)
     store = db.get_store()
+    def consume_bridge():
+        with store._lock:
+            fields = lease_fields(proof)
+            store.admin_change(proof["admin_ver"], ticket=proof,
+                               caller=dict(fields, browser_bind_hash=proof["browser_bind_hash"]))
+            return store.verify_admin_unlock_lease(**fields) if store.is_admin_discord(proof["did"]) else None
     try:
-        result = await rpc(store, "consume_nonce", admin_ver=proof["admin_ver"], ticket=proof)
+        lease = await asyncio.to_thread(consume_bridge)
     except ValueError:
         raise AuthDenied(invalid) from None
-    # The primary captures this snapshot under the same writer lock as nonce consumption.
-    # Never authorize from a separate, potentially stale standby read.
-    snapshot = result["snapshot"]
-    settings = {r["key"]: r["value"] for r in snapshot["system_settings"]}
-    lease = next((r for r in snapshot["admin_unlock_leases"] if r["lease_id"] == proof["lease_id"]), None)
-    if (not lease or lease["revoked_at"] or lease["expires_at"] <= time.time()
-            or lease_fields(lease) != lease_fields(proof) or proof["write_epoch"] != result["write_epoch"]
-            or lease["browser_bind_hash"] != proof["browser_bind_hash"]
-            or lease["discord_id"] not in ("", proof["did"])
-            or settings.get("admin_discord_id", "").strip() != proof["did"]
-            or not store.is_admin_discord(proof["did"])):
+    except (OSError, RuntimeError):
+        raise AuthDenied(unavailable()) from None
+    if not lease or lease["discord_id"] not in ("", proof["did"]):
         raise AuthDenied(invalid)
     return proof, lease
 

@@ -12,10 +12,11 @@ import pytest
 from fastapi.testclient import TestClient
 from starlette.requests import Request
 
-from gateway.zy.tests.matrix_samples import sample_capacity
+from gateway.zy.tests.matrix_samples import allow_tw_egress, sample_capacity
 from gateway.zy.tests.test_v21_phase2_backend import ADMIN, HOST, login_admin
 from gateway import gateway as gw
-from gateway.zy import db, peer_sync
+from gateway.zy import db
+from gateway.zy.local_runtime import LocalRuntime
 from gateway.zy._db.admin_settings import QUOTA_LOCK_MESSAGE, QuotaSettingsLocked
 
 CHAT = "/v1/chat/completions"
@@ -28,8 +29,9 @@ USAGE = {"prompt_tokens": 6, "completion_tokens": 7, "total_tokens": 13}
 
 @pytest.fixture
 def store(tmp_path, monkeypatch):
+    monkeypatch.setenv("SITE_MAINTENANCE_CLOSED", "0")
     store = db.ZyStore(tmp_path / "proxy.db", data_dir=tmp_path)
-    store.set_settings({"mihomo_proxy_enabled": "0"})
+    allow_tw_egress(store)
     monkeypatch.setattr(db, "_GLOBAL_STORE", store)
     monkeypatch.setattr(gw.zy_discord_auth, "maybe_schedule_background_reverify", Mock())
     monkeypatch.setattr(gw.log_store, "record", Mock())
@@ -68,13 +70,16 @@ def test_signed_identity_and_thinking(store, headers, upstream, monkeypatch, adm
     monkeypatch.setattr(gw, "UPSTREAM", "http://local.test/prefix")
     monkeypatch.setattr(gw, "FORCE_THINKING", "low")
     headers.update({"X-Egg-Is-Admin": str(int(not admin)), "X-Egg-Discord-Id": "fake",
-                    "X-Egg-Relay-Sig": "bad", "X-Relay-Source": "fake"})
+                    "X-Egg-Relay-Sig": "bad", "X-Relay-Source": "fake", "X-Zy-Lease-Id": "forged"})
     result = TestClient(gw.app).post(CHAT + "?alt=json", headers=headers,
                                      json={**BODY, "model": model, "reasoning_effort": "high"})
     assert result.status_code == 200
     args = upstream.request.await_args
     sent = httpx.Headers(args.kwargs["headers"])
     assert sent["X-Relay-Source"] == "sumo-gateway"
+    lease_id = store.peer.finish_request.await_args.args[0].lease_id
+    assert lease_id and lease_id != "forged"
+    assert sent.get_list("X-Zy-Lease-Id") == [lease_id]
     assert sent["X-Egg-Discord-Id"] == DID and sent["X-Egg-Is-Admin"] == str(int(admin))
     signed = f"{sent['X-Egg-Relay-Ts']}\n{int(admin)}\n{DID}\nPOST\n/prefix{CHAT}"
     assert hmac.compare_digest(sent["X-Egg-Relay-Sig"],
@@ -111,6 +116,9 @@ def test_unsigned_relay_never_forwards_privileges(store, headers, upstream, monk
     assert TestClient(gw.app).post(CHAT, headers=headers, json=BODY).status_code == 200
     sent = httpx.Headers(upstream.request.await_args.kwargs["headers"])
     assert sent["X-Relay-Source"] == "sumo-gateway"
+    lease_id = store.peer.finish_request.await_args.args[0].lease_id
+    assert lease_id and lease_id != "forged"
+    assert sent.get_list("X-Zy-Lease-Id") == [lease_id]
     assert not any(name.startswith("x-egg-") for name in sent)
 
 
@@ -309,7 +317,7 @@ def test_carbon_retry_at_response_tail(store, repeat_headers, monkeypatch, tail)
                     retry = asyncio.create_task(gw.proxy(second, CHAT[1:]))
                     await reserving.wait()
                 elif retry is None:
-                    assert not store.peer._settling
+                    assert not store.peer._leases._settling
 
             await response(first.scope, first.receive, send)
             assert retry is not None
@@ -338,7 +346,7 @@ def test_carbon_retry_during_generation_fails_immediately(store, repeat_headers,
             pending = asyncio.create_task(gw.proxy(first, CHAT[1:]))
             await generating.wait()
             try:
-                assert not store.peer._settling
+                assert not store.peer._leases._settling
                 second = _request(repeat_headers, False, asyncio.Event())
                 denied = await asyncio.wait_for(gw.proxy(second, CHAT[1:]), 1)
                 assert denied.status_code == 429
@@ -354,35 +362,36 @@ def test_carbon_retry_during_generation_fails_immediately(store, repeat_headers,
     store.peer.finish_request.assert_awaited_once()
 
 
-def test_peer_reservation_rechecks_role_after_settlement(store, headers, monkeypatch):
-    peer = store.peer
-    api_key = headers["Authorization"].removeprefix("Bearer ")
-    acquire = Mock()
+def test_local_reservation_waits_for_settlement(store, headers, monkeypatch):
+    key = headers["Authorization"].removeprefix("Bearer ")
+    acquire = Mock(wraps=store.acquire_quota_slot)
     monkeypatch.setattr(store, "acquire_quota_slot", acquire)
 
     async def scenario():
-        complete = peer.begin_settlement(api_key)
-        pending = asyncio.create_task(peer._reserve_primary(api_key, BODY["model"]))
+        complete = store.peer.begin_settlement(key)
+        pending = asyncio.create_task(store.peer.reserve_request(key, BODY["model"]))
         await asyncio.sleep(0)
         assert not pending.done()
-        monkeypatch.setattr(peer, "is_draw_primary", lambda: False)
-        complete()
-        with pytest.raises(PermissionError, match="not_primary"):
-            await pending
         acquire.assert_not_called()
+        complete()
+        decision = await pending
+        assert decision.allowed
+        acquire.assert_called_once()
+        await store.peer.finish_request(decision.reservation, False)
+        assert decision.reservation.released
 
-    asyncio.run(asyncio.wait_for(scenario(), 1))
+    asyncio.run(asyncio.wait_for(scenario(), 2))
 
 
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("offline", [False, True])
 def test_inflight_until_delivery_or_enqueue(store, headers, monkeypatch, stream, offline):
     reserve = store.peer.reserve_request
-    deliver = store.peer._deliver
-    persist = Mock(wraps=store.peer._persist_intent)
-    acknowledge = Mock(wraps=store.peer._acknowledge)
-    monkeypatch.setattr(store.peer, "_persist_intent", persist)
-    monkeypatch.setattr(store.peer, "_acknowledge", acknowledge)
+    deliver = store.peer._leases._deliver
+    persist = Mock(wraps=store.peer._leases._persist_intent)
+    acknowledge = Mock(wraps=store.peer._leases._acknowledge)
+    monkeypatch.setattr(store.peer._leases, "_persist_intent", persist)
+    monkeypatch.setattr(store.peer._leases, "_acknowledge", acknowledge)
     monkeypatch.setattr(gw.cache_store, "save", Mock())
 
     async def tracked_reserve(*args, **kwargs):
@@ -396,7 +405,7 @@ def test_inflight_until_delivery_or_enqueue(store, headers, monkeypatch, stream,
         return await deliver(payload)
 
     monkeypatch.setattr(store.peer, "reserve_request", tracked_reserve)
-    monkeypatch.setattr(store.peer, "_deliver", tracked_delivery)
+    monkeypatch.setattr(store.peer._leases, "_deliver", tracked_delivery)
 
     async def scenario():
         reply = (httpx.Response(200, content=_sse(OUTPUT, {"usage": USAGE}) + b"data: [DONE]\n\n")
@@ -409,7 +418,7 @@ def test_inflight_until_delivery_or_enqueue(store, headers, monkeypatch, stream,
             assert list(gw._inflight_ops.values()) == [lease_id]
             await response(request.scope, request.receive, AsyncMock())
             assert not gw._inflight_ops
-            assert not store.peer._settling
+            assert not store.peer._leases._settling
             assert persist.call_count == int(offline)
             acknowledge.assert_not_called()
             assert store.peer.pending_lease_ids() == ({lease_id} if offline else set())
@@ -425,7 +434,7 @@ def test_failed_settlement_retains_delivered_output_before_release(store, header
     delivered = failure != "cancel_before_output"
 
     def retain_while_owned(payload):
-        assert peer._settling and payload["lease_id"] in gw._inflight_ops.values()
+        assert peer._leases._settling and payload["lease_id"] in gw._inflight_ops.values()
         retain(payload)
 
     monkeypatch.setattr(peer, "retain_unsettled", retain_while_owned)
@@ -449,7 +458,7 @@ def test_failed_settlement_retains_delivered_output_before_release(store, header
             with pytest.raises(asyncio.CancelledError):
                 await caller
             peer.finish_request.assert_not_awaited()
-        assert not peer._settling and not gw._inflight_ops
+        assert not peer._leases._settling and not gw._inflight_ops
         res = settlement.zy_res
         assert peer._memory_pending[res.lease_id] == {
             "lease_id": res.lease_id, "state": "committed" if delivered else "released", "forwarded": True,
@@ -461,7 +470,7 @@ def test_failed_settlement_retains_delivered_output_before_release(store, header
     asyncio.run(asyncio.wait_for(scenario(), 3))
 
 
-def test_finish_request_writer_contention_keeps_loop_running(store, headers, monkeypatch):
+def test_finish_request_writer_contention_keeps_loop_running(store, headers):
     peer = store.peer
 
     async def scenario():
@@ -475,11 +484,6 @@ def test_finish_request_writer_contention_keeps_loop_running(store, headers, mon
                 loop.call_soon_threadsafe(held.set)
                 return release.wait(2)
 
-        def check_role():
-            with store._lock:
-                return True
-
-        monkeypatch.setattr(peer, "is_draw_primary", check_role)
         writer = asyncio.create_task(asyncio.to_thread(hold_writer))
         await held.wait()
         try:
@@ -593,7 +597,7 @@ def test_failed_first_content_send_is_free(store, headers, monkeypatch, stream, 
                 await response(request.scope, request.receive, send)
 
     asyncio.run(scenario())
-    assert not store.peer._settling
+    assert not store.peer._leases._settling
     assert not store.peer.finish_request.await_args.kwargs["commit"]
     assert store.query_logs()[0]["ticket_cost"] == 0
 
@@ -644,7 +648,7 @@ def test_disconnect_during_send_drain(store, headers, monkeypatch, mode):
     asyncio.run(asyncio.wait_for(scenario(), 3))
     log, = store.query_logs()
     assert (log["status_code"], log["ticket_cost"]) == ((200, 1) if mode == "completed" else (499, 0))
-    assert not store.peer._settling and not gw._inflight_ops
+    assert not store.peer._leases._settling and not gw._inflight_ops
 
 
 @pytest.mark.parametrize(("body_obj", "expected_commit"), [
@@ -973,22 +977,19 @@ def test_tool_only_response_settles_once_even_if_final_send_blocks(store, header
         assert tuple(conn.execute("SELECT used_valid,calls_valid FROM quota_grants").fetchone()) == (1, 1)
 
 
-def test_injected_standby_keeps_primary_and_fence_across_restart(tmp_path, monkeypatch):
-    monkeypatch.delenv("GATEWAY_DEFAULT_PRIMARY", raising=False)
-    cfg = peer_sync.PeerConfig("replica", "secondary", "https://primary.test", "fixture-peer-secret")
-    path = tmp_path / "replica.db"
-    replica = db.ZyStore(path, data_dir=tmp_path, peer_config=cfg)
-    assert replica.peer.enabled and not replica.peer.is_auth_primary()
-    replica.set_settings({"cluster_primary_node": "primary"})
-    with closing(replica._connect()) as conn, conn:
-        conn.execute("INSERT INTO gateway_local VALUES('fenced','1')")
-    peer = db.ZyStore(path, data_dir=tmp_path, peer_config=cfg).peer
-    assert peer.enabled and peer.is_fenced
-    assert peer.designated_primary() == "primary"
-    assert not peer.is_auth_primary() and not peer.is_draw_primary()
-    reply = {"ok": True, "write_epoch": peer.current_write_epoch, "snapshot": {"node_id": "primary"}}
-    post = AsyncMock(return_value=reply)
-    monkeypatch.setattr(peer, "_post_peer", post)
-    payload = {"read_only": True}
-    assert asyncio.run(peer.admin_auth_rpc("get_state", payload)) == reply
-    post.assert_awaited_once_with("admin-auth-rpc", {"target": "primary", "op": "get_state", "payload": payload})
+def test_legacy_peer_settings_cannot_redirect_local_auth_after_restart(tmp_path, monkeypatch):
+    monkeypatch.setenv("GATEWAY_NODE_ID", "yunmao-aws-jp")
+    monkeypatch.setenv("GATEWAY_PEER_URL", "https://retired.invalid")
+    path = tmp_path / "solo.db"
+    store = db.ZyStore(path, data_dir=tmp_path)
+    with closing(store._connect()) as conn, conn:
+        conn.execute("INSERT OR REPLACE INTO system_settings(key,value) VALUES('cluster_primary_node','old')")
+    restarted = db.ZyStore(path, data_dir=tmp_path)
+    runtime = restarted.peer
+    assert isinstance(runtime, LocalRuntime) and not runtime.enabled and not runtime.is_fenced
+    assert runtime.designated_primary() == "yunmao-aws-jp"
+    assert runtime.is_draw_primary() and runtime.is_auth_primary()
+    assert not restarted.get_setting("cluster_primary_node", "")
+    assert not hasattr(runtime, "_post_peer")
+    result = asyncio.run(runtime.admin_auth_rpc("get_state", {}))
+    assert result["ok"] and result["state"] == restarted.admin_state()

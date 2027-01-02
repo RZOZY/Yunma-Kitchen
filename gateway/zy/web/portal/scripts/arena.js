@@ -10,6 +10,8 @@ const ARENA_STATE = {
   simTimer: null,
   simSeq: 0,
   simBoundsKey: '',
+  /* 试算所依据的池容量与需求指纹，变化即作废服务端试算缓存 */
+  simPoolSig: '',
   busy: false,
   lastProb: null,
   lastDelta: 0,
@@ -26,6 +28,13 @@ const ARENA_PROB_HIST = [];
 /* 各容器上次写入的 HTML，内容未变时不重建节点 */
 const ARENA_DOM = Object.create(null);
 const ARENA_EMPTY_CAT = `<div class="empty-cat-pad">__SLEEPY_CAT_SVG__</div>`;
+const ARENA_PROB_LABEL = '实时快照试算概率';
+const ARENA_PROB_HINT = '基于当前只读快照实时试算';
+/* 开奖快照状态：awaiting 等待同步，void 超时流局。title / sub 用于休锅空态，badge 用于角标与按钮 */
+const ARENA_SNAP = {
+  awaiting: { title: '正在同步开奖快照…', sub: '快照就绪后自动开奖，无需操作。', badge: '快照同步' },
+  void: { title: '开奖快照超时免责流局', sub: '不计连黑、不计浪费惩罚，可继续参与后续锅次。', badge: '免责流局' },
+};
 const ARENA_PEER_HINT = '<div class="arena-peer-note">入锅报名后将为你匹配同池胜率 ±10% 内的相近对手</div>';
 
 function arenaNum(v, fb = 0) {
@@ -44,6 +53,23 @@ function arenaRemainSec(d) {
   const my = (d && d.my_state) || {};
   const w = (d && d.window) || {};
   return arenaNum(w.remaining_seconds ?? (d && d.remaining_seconds) ?? my.seconds_until_close ?? (d && d.seconds_until_close), 0);
+}
+function arenaSnapState(...states) {
+  if (states.includes('awaiting_snapshot')) return 'awaiting';
+  return states.includes('void_unsettled') || states.includes('cancelled_outage') ? 'void' : '';
+}
+function arenaWindowSnap(d) {
+  const w = (d && d.window) || {};
+  return d ? arenaSnapState(w.state, w.status, d.window_state, d.window_status) : '';
+}
+/* 休锅期展示状态：锅次优先；部分模型池流局时锅次仍为已开奖，以本人申请状态为准 */
+function arenaClosedSnap(d) {
+  const my = (d && d.my_state) || {};
+  return !d || d.window_open ? '' : (arenaWindowSnap(d) || arenaSnapState(my.status, my.application_status));
+}
+function arenaPoolSnap(pool) {
+  if (!pool) return '';
+  return pool.void_outage === true ? 'void' : arenaSnapState(pool.state, pool.status, pool.block_reason);
 }
 /* 当前开放锅次；未开窗时返回 null */
 function arenaOpenWindow(d) { return (d && d.window_open && d.window) || null; }
@@ -135,8 +161,12 @@ function arenaNormProb(v) {
   if (!Number.isFinite(n)) return 0;
   return Math.max(0, Math.min(100, n));
 }
+/* 本锅容量：window_pool 为规范字段，其余为旧接口别名 */
+function arenaPoolCap(pool) {
+  return arenaNum(pool && (pool.window_pool ?? pool.window_pool_available ?? pool.pool_available ?? pool.available_quota ?? pool.capacity), 0);
+}
 function arenaSimWinProb(pool, myBaseWeight, newQuota, alpha = 1.2, runs = 250) {
-  const cap = arenaNum(pool && (pool.window_pool_available ?? pool.pool_available ?? pool.available_quota ?? pool.capacity), 0);
+  const cap = arenaPoolCap(pool);
   const q = Math.max(1, Math.round(arenaNum(newQuota, 1)));
   if (cap <= 0 || q > cap) return 0;
   const a = Math.max(0.1, arenaNum(alpha, 1.2));
@@ -204,7 +234,7 @@ function arenaEcgSvg(hist) {
     grid += `<line x1="${L}" x2="${W - R}" y1="${yy}" y2="${yy}" stroke="currentColor" stroke-opacity="0.1" stroke-dasharray="3 4" vector-effect="non-scaling-stroke"/>`;
     grid += `<text x="${L - 5}" y="${(Number(yy) + 3).toFixed(1)}" text-anchor="end" font-size="9.5" fill="currentColor" fill-opacity="0.5">${t}%</text>`;
   });
-  return `<svg class="arena-ecg-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="实时中签率波形">
+  return `<svg class="arena-ecg-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="${ARENA_PROB_LABEL}波形">
     <defs>
       <linearGradient id="arenaEcgGrad" x1="0" y1="0" x2="0" y2="1">
         <stop offset="0%" style="stop-color:var(--primary);stop-opacity:0.28"/>
@@ -273,8 +303,9 @@ function arenaPoolBounds(pool, my) {
   const isHeadroom = Boolean(pool && !isExhausted && (pool.block_reason === 'insufficient_headroom'));
   const isPoolLow = Boolean(pool && !isExhausted && (pool.block_reason === 'insufficient_pool'));
   const canApply = pool ? pool.can_apply !== false : true;
-  const claimable = Boolean(pool) && canApply && !(rawMax <= 0 || rawMax < minQ || isExhausted || isCooldown || isUnknown || isHeadroom || isPoolLow);
-  return { minQ, maxQ: claimable ? Math.max(minQ, Math.floor(rawMax)) : minQ, claimable, sameInPool, isExhausted, isCooldown, isUnknown, isHeadroom, isPoolLow, canApply };
+  const snap = arenaPoolSnap(pool);
+  const claimable = Boolean(pool) && canApply && !snap && !(rawMax <= 0 || rawMax < minQ || isExhausted || isCooldown || isUnknown || isHeadroom || isPoolLow);
+  return { minQ, maxQ: claimable ? Math.max(minQ, Math.floor(rawMax)) : minQ, claimable, sameInPool, isExhausted, isCooldown, isUnknown, isHeadroom, isPoolLow, canApply, snap };
 }
 /* 持票状态：blocked 为旧票在本锅开奖后仍有效；early 为旧票用到开奖、可提前入锅 */
 function arenaHoldState(d) {
@@ -293,8 +324,11 @@ function arenaSyncSimQuota(pool, my, reset) {
   const slotKey = `${arenaOpenWindow(ARENA_STATE.data) ? ARENA_STATE.draftWindowKey : ''}|${arenaBucketId(pool)}`;
   const sameSlot = ARENA_STATE.simBoundsKey.startsWith(`${slotKey}:`);
   const boundsKey = `${slotKey}:${b.minQ}:${b.maxQ}:${b.claimable ? 1 : 0}`;
-  const boundsChanged = Boolean(ARENA_STATE.simBoundsKey && ARENA_STATE.simBoundsKey !== boundsKey);
+  /* 容量与需求单独成指纹，不并入 simBoundsKey：后者决定滑块节点能否复用 */
+  const poolSig = `${arenaPoolCap(pool)}:${pool.requested_sum ?? ''}:${pool.applicants_count ?? ''}`;
+  const boundsChanged = Boolean(ARENA_STATE.simBoundsKey && (ARENA_STATE.simBoundsKey !== boundsKey || ARENA_STATE.simPoolSig !== poolSig));
   ARENA_STATE.simBoundsKey = boundsKey;
+  ARENA_STATE.simPoolSig = poolSig;
   if (!b.claimable) {
     ARENA_STATE.simQuota = null;
     arenaResetSimProb();
@@ -340,7 +374,7 @@ window.leaveArenaPage = function () {
 window.resetArenaState = function () {
   window.leaveArenaPage();
   Object.assign(ARENA_STATE, {
-    data: null, error: '', selectedBucket: '', simQuota: null, simServerProb: null, simBoundsKey: '',
+    data: null, error: '', selectedBucket: '', simQuota: null, simServerProb: null, simBoundsKey: '', simPoolSig: '',
     busy: false, lastProb: null, lastDelta: 0, pulseDir: '', lastCloseAt: 0,
     draftWindowKey: '', needConfirm: '', clampNote: false,
   });
@@ -379,6 +413,8 @@ async function loadArenaData(silent = false) {
     }
     const d = await r.json();
     if (isStale()) return;
+    /* 等待开奖快照或已流局的锅次一律按关窗处理，不再接受投注 */
+    if (arenaWindowSnap(d)) d.window_open = false;
     const prevOpen = ARENA_STATE.data ? Boolean(ARENA_STATE.data.window_open) : null;
     ARENA_STATE.error = '';
     ARENA_STATE.data = d;
@@ -479,7 +515,8 @@ function arenaUpdateSimReadout() {
   if (!bnd.claimable || ARENA_STATE.simQuota == null) {
     let msg = '该池当前暂不可申领';
     const rLabel = simPool.next_reset_bjt_label || '16:00';
-    if (bnd.isExhausted) msg = `今日物理额度已耗尽（${rLabel} 刷新）`;
+    if (bnd.snap) msg = ARENA_SNAP[bnd.snap].title;
+    else if (bnd.isExhausted) msg = `今日物理额度已耗尽（${rLabel} 刷新）`;
     else if (bnd.isCooldown) msg = '当前号池临时冷却中（请稍后重试）';
     else if (bnd.isUnknown) msg = '上游状态同步中';
     else if (bnd.isHeadroom) msg = '本锅余量不足停发（已持票可继续短请求）';
@@ -500,9 +537,9 @@ function arenaUpdateSimReadout() {
     const diff = Math.round((est - cur) * 10) / 10;
     const cls = diff > 0.1 ? 'up' : (diff < -0.1 ? 'down' : '');
     const sign = diff > 0 ? '+' : '';
-    el.innerHTML = `试算改申 <b>${q}</b> 次 → 预计胜率 <b>${est.toFixed(1)}%</b> ${cls ? `<span class="arena-delta ${cls}">${sign}${diff.toFixed(1)}%</span>` : ''}`;
+    el.innerHTML = `试算改申 <b>${q}</b> 次 → 试算概率 <b>${est.toFixed(1)}%</b> ${cls ? `<span class="arena-delta ${cls}">${sign}${diff.toFixed(1)}%</span>` : ''}`;
   } else {
-    el.innerHTML = `${my.applied ? '试算转投' : '试算申领'} <b>${q}</b> 次 → 预计胜率 <b>${est.toFixed(1)}%</b>`;
+    el.innerHTML = `${my.applied ? '试算转投' : '试算申领'} <b>${q}</b> 次 → 试算概率 <b>${est.toFixed(1)}%</b>`;
   }
 }
 function arenaConfirmText() { return ARENA_STATE.needConfirm === 'pool' ? LOT_POOL_LOST_TEXT : LOT_WINDOW_CHANGED_TEXT; }
@@ -618,7 +655,8 @@ function arenaRenderPoolPills(d, selBid, myBid, applied) {
     const mine = applied && bid === myBid ? ' · 已入锅' : '';
     const bnd = arenaPoolBounds(p, d.my_state);
     let tag = '';
-    if (bnd.isExhausted) tag = ' · 已耗尽';
+    if (bnd.snap) tag = ` · ${ARENA_SNAP[bnd.snap].badge}`;
+    else if (bnd.isExhausted) tag = ' · 已耗尽';
     else if (bnd.isCooldown) tag = ' · 冷却中';
     return `<button type="button" class="btn ${cls} btn-sm" aria-pressed="${bid === selBid ? 'true' : 'false'}" data-arena-action="select" data-arena-bid="${escHtml(bid)}">${escHtml(arenaPoolLabel(p))}${escHtml(mine)}${tag}</button>`;
   }).join('');
@@ -650,7 +688,8 @@ function arenaRenderHero(d) {
   let disBtnLbl = '暂不可申领';
   if (!claimable) {
     const rLabel = selPool.next_reset_bjt_label || '16:00';
-    if (bnd.isExhausted) { disHint = `今日物理额度已耗尽（${rLabel} 刷新）`; disBtnLbl = '物理耗尽'; }
+    if (bnd.snap) { disHint = ARENA_SNAP[bnd.snap].title; disBtnLbl = ARENA_SNAP[bnd.snap].badge; }
+    else if (bnd.isExhausted) { disHint = `今日物理额度已耗尽（${rLabel} 刷新）`; disBtnLbl = '物理耗尽'; }
     else if (bnd.isCooldown) { disHint = '当前号池临时冷却中（请稍后重试）'; disBtnLbl = '临时冷却'; }
     else if (bnd.isUnknown) { disHint = '上游状态同步中'; disBtnLbl = '状态同步'; }
     else if (bnd.isHeadroom) { disHint = '本锅余量不足停发（已持票可继续短请求）'; disBtnLbl = '余量不足'; }
@@ -665,12 +704,13 @@ function arenaRenderHero(d) {
   const simKey = `${ARENA_STATE.simBoundsKey}|${applied ? 1 : 0}`;
   const simBox = `<div class="arena-sim-box">
         <div class="arena-sim-head">
-          <span>选中 <b>${escHtml(arenaPoolLabel(selPool))}</b> · <span data-arena-sim="readout">拖动滑块试算不同额度胜率</span></span>
+          <b style="flex:1 1 100%;" title="${ARENA_PROB_HINT}">${ARENA_PROB_LABEL}</b>
+          <span>选中 <b>${escHtml(arenaPoolLabel(selPool))}</b> · <span data-arena-sim="readout">拖动滑块试算不同额度概率</span></span>
           <span class="muted">当前试算 <b data-arena-sim="quota">${claimable ? `${curQ} 次` : '--'}</b></span>
         </div>
         <input type="range" class="arena-sim-range" data-sim-key="${escHtml(simKey)}" data-sim-bid="${escHtml(selBid)}" min="${minQ}" max="${maxQ}" step="1" value="${curQ}" aria-label="试算申领次数"${dis} />
         <div class="arena-sim-foot">
-          <span class="muted" style="font-size:0.74rem;">${claimable ? `范围 ${minQ}–${maxQ} 次 · 滑动试算 · 自动同步服务端精确概率` : escHtml(disHint)}</span>
+          <span class="muted" style="font-size:0.74rem;">${claimable ? `范围 ${minQ}–${maxQ} 次 · ${ARENA_PROB_HINT}` : escHtml(disHint)}</span>
           <div class="arena-sim-btns">
             <button type="button" class="btn btn-primary btn-sm" data-arena-action="apply" data-arena-bid="${escHtml(selBid)}"${dis}>${claimable ? primaryLbl : escHtml(disBtnLbl)}</button>
             ${cancelBtn}
@@ -697,6 +737,7 @@ function arenaRenderHero(d) {
             <b>${escHtml(poolName)}</b>
             ${arenaTitlePill(titleTxt)}
           </div>
+          <span class="arena-meta" title="${ARENA_PROB_HINT}">${ARENA_PROB_LABEL}</span>
           <div class="arena-prob-row">
             <span class="arena-prob-big${pulseCls}">${curP.toFixed(1)}%</span>
             ${deltaHtml}
@@ -708,7 +749,7 @@ function arenaRenderHero(d) {
           </div>
         </div>
         <div class="arena-ecg-wrap">
-          <div class="arena-ecg-top"><span>会话胜率轨迹</span><span>${ARENA_PROB_HIST.length}/24 点</span></div>
+          <div class="arena-ecg-top"><span title="${ARENA_PROB_HINT}">${ARENA_PROB_LABEL}</span><span>${ARENA_PROB_HIST.length}/24 点</span></div>
           ${arenaEcgSvg(ARENA_PROB_HIST)}
         </div>
       </div>
@@ -731,12 +772,13 @@ function arenaRenderPeers(d) {
   const pb = d && d.peer_band;
   let body = '';
   let meta = '';
+  const snap = arenaClosedSnap(d);
   if (!pb || !pb.active) {
-    body = ARENA_PEER_HINT;
+    body = snap ? `<div class="arena-peer-note">${ARENA_SNAP[snap].title}</div>` : ARENA_PEER_HINT;
   } else {
     const total = Math.max(0, Math.round(arenaNum(pb.total_in_band, 0)));
     const myP = pb.my_win_probability != null ? arenaNormProb(pb.my_win_probability) : null;
-    meta = myP != null ? `<span class="muted">我的胜率 <b>${escHtml(myP.toFixed(1))}%</b></span>` : '';
+    meta = myP != null ? `<span class="muted" title="${ARENA_PROB_HINT}">我的试算概率 <b>${escHtml(myP.toFixed(1))}%</b></span>` : '';
     if (pb.hidden_by_crowd === true) {
       body = `<div class="arena-peer-note strong">同池胜率 ±10% 内共 <b>${escHtml(String(total))}</b> 位相近对手，超过 25 人已自动隐藏名单</div>`;
     } else {
@@ -819,7 +861,7 @@ function arenaPutConsole(html) {
     if (fresh && !fresh.disabled) fresh.focus({ preventScroll: true });
   }
 }
-/* 五态（加载 / 错误 / 休锅 / 开窗未报名 / 已报名）都只写入两张常驻面板的内容区，不触碰面板外壳 */
+/* 各态（加载 / 错误 / 休锅 / 快照同步 / 流局 / 开窗未报名 / 已报名）都只写入两张常驻面板的内容区，不触碰面板外壳 */
 function renderArena() {
   arenaBindEvents();
   const root = document.getElementById('arenaRoot');
@@ -827,11 +869,12 @@ function renderArena() {
   const scrollers = Array.from(root.querySelectorAll('.zy-panel-body')).map(el => [el, el.scrollTop]);
   const d = ARENA_STATE.data;
   const open = Boolean(d && d.window_open);
+  const snap = ARENA_SNAP[arenaClosedSnap(d)] || null;
   ARENA_STATE.renderPending = false;
 
   let meta = '<span class="tnum" data-arena-cd></span>';
   if (open) meta = `<span class="arena-live-dot">2.5s 实时</span>${meta}`;
-  else if (d) meta = `<span class="arena-live-dot closed">休锅期</span>${meta}`;
+  else if (d) meta = `<span class="arena-live-dot closed">${snap ? snap.badge : '休锅期'}</span>${meta}`;
   arenaPutHtml('arenaHeadMeta', meta);
   const cdEl = root.querySelector('#arenaHeadMeta [data-arena-cd]');
   if (cdEl) {
@@ -842,6 +885,7 @@ function renderArena() {
   let main;
   if (!d) main = arenaEmptyHtml(ARENA_STATE.error || '正在同步博弈台...', ARENA_STATE.error ? '请稍后重试。' : '连接实时胜率引擎中。');
   else if (open) main = arenaRenderHero(d);
+  else if (snap) main = arenaEmptyHtml(snap.title, snap.sub);
   else main = arenaEmptyHtml('当前休锅中', '下一锅开窗后可入锅并实时追踪胜率（北京时间）。');
   arenaPutConsole(arenaFlow(main));
   if (open && !ARENA_STATE.renderPending) arenaUpdateSimReadout();

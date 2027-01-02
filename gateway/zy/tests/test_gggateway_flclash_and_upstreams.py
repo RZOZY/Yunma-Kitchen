@@ -30,14 +30,7 @@ from aistudio_api.application.chat_service import normalize_gemini_request  # no
 from aistudio_api.infrastructure.gateway.wire_types import ThinkingLevel  # noqa: E402
 from gateway.zy import db as zy_db, mihomo_mgr  # noqa: E402
 
-
-def sample_capacity(store, now=None, *, carbon=500, neon=500, helium=500):
-    counts = {"pg-gemini-4-carbon": carbon, "pg-gemini-4-neon": neon, "pg-gemini-helium": helium}
-    store.save_matrix_snapshots({
-        model: dict(limit=n, remaining=n, effective_remaining=n, settled_effective_remaining=n,
-                    available_accounts=int(n > 0))
-        for model, n in counts.items()
-    }, now=now)
+from gateway.zy.tests.matrix_samples import allow_tw_egress, sample_capacity  # noqa: E402
 
 
 def test_gggateway_catalog_thinking_levels_xhigh_wire_and_1to1_quotas() -> None:
@@ -119,6 +112,7 @@ def test_legacy_7_series_sqlite_seamless_migration_to_1to1_pg_entries(tmp_path: 
         assert (helium["granted_quota"], helium["used_valid"], helium["status"]) == (35, 3, "active")
         retired = grants["pg-gemini-3.1-pro-preview"]
         assert (retired["audit_status"], retired["status"]) == ("exempt_retired", "expired")
+    migrated.set_settings({"site_maintenance_closed": "0"})
     sample_capacity(migrated)
     dec = migrated.acquire_quota_slot(key_u["key_value"], "pg-gemini-4-carbon-high")
     assert dec.allowed and dec.bucket_id == "pg-gemini-4-carbon"
@@ -147,21 +141,21 @@ allow-lan: true
 tun:
   enable: true
 proxies:
-  - { name: "TW-Node-01", type: vless, server: tw1.example.com, port: 443, uuid: "111" }
-  - { name: "TW-Node-02", type: hysteria2, server: tw2.example.com, port: 443, password: "222" }
+  - { name: "TW Fixed 1", type: vless, server: tw1.example.com, port: 443, uuid: "111" }
+  - { name: "TW Fixed 2", type: hysteria2, server: tw2.example.com, port: 443, password: "222" }
   - { name: "US-Static-Residential-01", type: trojan, server: us1.example.com, port: 443, password: "333" }
 proxy-groups:
   - name: "AI 策略总组"
     type: select
-    proxies: ["Google 自动组", "Gemini 故障转移组", "TW-Node-01", "TW-Node-02", "DIRECT"]
+    proxies: ["Google 自动组", "Gemini 故障转移组", "TW Fixed 1", "TW Fixed 2", "DIRECT"]
   - name: "Google 自动组"
     type: url-test
     url: "https://aistudio.google.com/generate_204"
     interval: 300
-    proxies: ["US-Static-Residential-01", "TW-Node-01", "TW-Node-02"]
+    proxies: ["US-Static-Residential-01", "TW Fixed 1", "TW Fixed 2"]
   - name: "Gemini 故障转移组"
     type: fallback
-    proxies: ["US-Static-Residential-01", "TW-Node-01", "TW-Node-02"]
+    proxies: ["US-Static-Residential-01", "TW Fixed 1", "TW Fixed 2"]
   - name: "Claude 静态家宽"
     type: select
     proxies: ["US-Static-Residential-01"]
@@ -207,7 +201,7 @@ rules:
                             "upload": 12000,
                             "download": 84000,
                             "start": "2026-12-20T03:20:00Z",
-                            "chains": ["TW-Node-01", "Google 自动组", "AI 策略总组"],
+                            "chains": ["TW Fixed 2", "AI 策略总组"],
                             "rule": "DOMAIN-SUFFIX",
                             "rulePayload": "google.com",
                         }
@@ -227,42 +221,15 @@ rules:
                 ]},
                 request=httpx.Request("GET", url),
             )
+        if url.endswith("/delay"):
+            return httpx.Response(200, json={"delay": 68}, request=httpx.Request("GET", url))
         if url.endswith("/proxies"):
-            return httpx.Response(
-                200,
-                json={
-                    "proxies": {
-                        "AI 策略总组": {
-                            "type": "Selector",
-                            "now": self.selected.get("AI 策略总组", "Google 自动组"),
-                            "all": ["Google 自动组", "Gemini 故障转移组", "TW-Node-01", "TW-Node-02"],
-                        },
-                        "Google": {
-                            "type": "Selector", "now": self.selected.get("Google", "DIRECT"),
-                            "all": ["DIRECT", "TW-Node-01", "TW-Node-02"],
-                        },
-                        "Google 自动组": {
-                            "type": "URLTest",
-                            "now": "TW-Node-01",
-                            "all": ["TW-Node-01", "TW-Node-02"],
-                        },
-                        "Gemini 故障转移组": {
-                            "type": "Fallback",
-                            "now": "TW-Node-01",
-                            "all": ["TW-Node-01", "TW-Node-02"],
-                        },
-                        "Claude 静态家宽": {
-                            "type": "Selector",
-                            "now": self.selected.get("Claude 静态家宽", "US-Static-Residential-01"),
-                            "all": ["US-Static-Residential-01"],
-                        },
-                        "TW-Node-01": {"type": "Vless", "udp": True, "history": [{"delay": 68}]},
-                        "TW-Node-02": {"type": "Hysteria2", "udp": True, "history": [{"delay": 92}]},
-                        "US-Static-Residential-01": {"type": "Trojan", "udp": True, "history": [{"delay": 155}]},
-                    }
-                },
-                request=httpx.Request("GET", url),
-            )
+            config = yaml.safe_load(Path(self.reloaded_paths[-1]).read_text(encoding="utf-8"))
+            proxies = {p["name"]: {"type": p["type"], "udp": True} for p in config["proxies"]}
+            for group in config["proxy-groups"]:
+                name, choices = group["name"], group["proxies"]
+                proxies[name] = {"type": "Selector", "now": self.selected.get(name, choices[0]), "all": choices}
+            return httpx.Response(200, json={"proxies": proxies}, request=httpx.Request("GET", url))
         return httpx.Response(404, request=httpx.Request("GET", url))
 
     async def put(self, url: str, **kwargs) -> httpx.Response:
@@ -296,6 +263,8 @@ def test_flclash_multi_profiles_native_proxy_groups_mode_connections_and_logs(
     tmp_path: Path, monkeypatch
 ) -> None:
     monkeypatch.setenv("EGG_DATA_DIR", str(tmp_path / "data"))
+    store = zy_db.ZyStore(tmp_path / "profiles.db", data_dir=tmp_path / "data")
+    monkeypatch.setattr(zy_db, "_GLOBAL_STORE", store)
     mihomo_mgr._SPEED_HISTORY.clear()
     assert mihomo_mgr.clear_mihomo_logs() == {"ok": True, "count": 0}
     fake = _FakeFlClashController()
@@ -309,7 +278,7 @@ def test_flclash_multi_profiles_native_proxy_groups_mode_connections_and_logs(
             auto_update_minutes=360,
             activate=True,
         )
-        assert res1["ok"] is True
+        assert res1["ok"] is True, res1
         assert res1["profile"]["name"] == "主力精品专线"
         assert res1["group_count"] == 4
 
@@ -318,9 +287,10 @@ def test_flclash_multi_profiles_native_proxy_groups_mode_connections_and_logs(
         assert "allow-lan: false" in active_yaml
         assert "AI 策略总组" in active_yaml and "Claude 静态家宽" in active_yaml
         safe = yaml.safe_load(active_yaml)
+        assert all(g["type"] == "select" for g in safe["proxy-groups"])
         groups = {g["name"]: g["proxies"] for g in safe["proxy-groups"]}
         for name in ("AI 策略总组", "Google 自动组", "Gemini 故障转移组"):
-            assert groups[name] == ["TW-Node-01", "TW-Node-02"]
+            assert groups[name] == ["TW Fixed 1", "TW Fixed 2"]
         assert groups["Claude 静态家宽"] == ["US-Static-Residential-01"]
         google = [r for r in safe["rules"] if r.startswith("DOMAIN-SUFFIX,googleapis.com,")]
         assert google[0] == "DOMAIN-SUFFIX,googleapis.com,AI 策略总组"
@@ -328,9 +298,9 @@ def test_flclash_multi_profiles_native_proxy_groups_mode_connections_and_logs(
         # 2. Save Profile #2 (local backup YAML) without activating, then switch between profiles!
         backup_yaml = """
 proxies:
-  - { name: "TW-Backup-01", type: ss, server: backup.example.com, port: 443, cipher: aes-128-gcm, password: "pw" }
+  - { name: "TW 3", type: ss, server: backup.example.com, port: 443, cipher: aes-128-gcm, password: "pw" }
 proxy-groups:
-  - { name: "备用总组", type: select, proxies: ["TW-Backup-01", "DIRECT"] }
+  - { name: "备用总组", type: select, proxies: ["TW 3", "DIRECT"] }
 rules:
   - MATCH,备用总组
 """
@@ -348,19 +318,19 @@ rules:
         before = fake.flushes
         ok_sel, _ = await mihomo_mgr.select_mihomo_node(
             fake,  # type: ignore[arg-type]
-            "TW-Node-02",
+            "TW Fixed 2",
             group_name="AI 策略总组",
         )
         assert ok_sel and fake.flushes == before + 1
-        assert fake.selected["Google"] == fake.selected["AI 策略总组"] == "TW-Node-02"
+        assert all(fake.selected[name] == "TW Fixed 2" for name in ("AI 策略总组", "Google 自动组", "Gemini 故障转移组"))
 
-        # Switch to Profile #2 and back to Profile #1 -> replays selected_map (`TW-Node-02`)!
+        # Switch to Profile #2 and back to Profile #1 -> replays selected_map (`TW Fixed 2`)!
         p1_id = res1["profile"]["id"]
         p2_id = res2["profile"]["id"]
-        await mihomo_mgr.activate_profile(fake, p2_id)  # type: ignore[arg-type]
+        assert (await mihomo_mgr.activate_profile(fake, p2_id))["ok"]
         fake.selected["AI 策略总组"] = "Google 自动组"
-        await mihomo_mgr.activate_profile(fake, p1_id)  # type: ignore[arg-type]
-        assert fake.selected["AI 策略总组"] == "TW-Node-02"
+        assert (await mihomo_mgr.activate_profile(fake, p1_id))["ok"]
+        assert fake.selected["AI 策略总组"] == "TW Fixed 2"
 
         # 3. Override rules (e.g. pinning Claude OAuth upstream domain)
         ov_res = await mihomo_mgr.update_override_rules_and_reload(
@@ -371,7 +341,7 @@ rules:
         reloaded_text = mihomo_mgr.mihomo_config_path().read_text(encoding="utf-8")
         assert "DOMAIN-SUFFIX,anthropic.com,Claude 静态家宽" in reloaded_text
 
-        # The live controller has an extra Google selector and no locked GLOBAL route.
+        # No GLOBAL route can bypass the locked selectors.
         st = await mihomo_mgr.get_mihomo_status(fake)  # type: ignore[arg-type]
         assert st["reachable"] is True
         assert [g["name"] for g in st["groups"]] == [
@@ -379,7 +349,6 @@ rules:
             "Google 自动组",
             "Gemini 故障转移组",
             "Claude 静态家宽",
-            "Google",
         ]
         assert len(st["speed_history"]) >= 1
 
@@ -387,11 +356,11 @@ rules:
         assert not ok_m and fake.mode == "rule"
         assert (await mihomo_mgr.set_outbound_mode(fake, "rule"))[0]
 
-        # 5. Active connections chain (`AI 策略总组 -> Google 自动组 -> TW-Node-01`) & single close
+        # 5. Active connections chain (`AI 策略总组 -> TW Fixed 2`) & single close
         conns = await mihomo_mgr.get_active_connections(fake, search="google")  # type: ignore[arg-type]
         assert conns["count"] == 1
-        assert conns["connections"][0]["chains"] == ["AI 策略总组", "Google 自动组", "TW-Node-01"]
-        assert conns["connections"][0]["landing_node"] == "TW-Node-01"
+        assert conns["connections"][0]["chains"] == ["AI 策略总组", "TW Fixed 2"]
+        assert conns["connections"][0]["landing_node"] == "TW Fixed 2"
         ok_c, _ = await mihomo_mgr.close_single_connection(fake, "conn-1")  # type: ignore[arg-type]
         assert ok_c is True and fake.closed_ids == ["conn-1"]
 
@@ -509,9 +478,7 @@ def test_small_pool_smart_window_floor_and_stale_legacy_caps_migration(tmp_path:
     from gateway.zy import lottery_engine
 
     # 1. Pure algorithm test:
-    # Single Pro account on pg-gemini-4-neon (50 * 0.85 = 42 daily pool, max_claim = 30)
-    # Without floor, 42 / 4 = [10, 10, 11, 11] (collapsing Window 1 into 10~10!).
-    # With smart floor=30, Window 1 unlocks full 30 so users can pull the 10~30 slider freely!
+    # Standalone split helper still supports an explicit minimum floor.
     assert lottery_engine.split_daily_pool(42, 4, min_window_floor=30) == [30, 12, 0, 0]
     assert lottery_engine.cumulative_unlocked_pool(42, 1, 4, min_window_floor=30) == 30
     assert lottery_engine.cumulative_unlocked_pool(42, 2, 4, min_window_floor=30) == 42
@@ -525,12 +492,19 @@ def test_small_pool_smart_window_floor_and_stale_legacy_caps_migration(tmp_path:
 
     w1_ts = datetime(2026, 12, 19, 8, 5, 0, tzinfo=timezone.utc).timestamp()
     sample_capacity(store, w1_ts, neon=50, carbon=0)
+    store.tick_lottery_and_audits(now=w1_ts)
     st = store.get_portal_lottery_state(now=w1_ts)
     pools_by_id = {p["id"]: p for p in st["pools"]}
 
     # Live supply is divided over four remaining draws, including the next Beijing day.
     neon = pools_by_id["pg-gemini-4-neon"]
-    assert neon["daily_pool_total"] == 50
+    assert "daily_pool_total" not in neon
+    for age in (0, 6, 300):
+        pools = store.get_admin_lottery_activity(now=w1_ts + age)["pools"]
+        pool = next(p for p in pools if p["id"] == neon["id"])
+        assert pool["headroom"] == 50 and pool["window_pool"] == 12
+    stale = store.get_admin_lottery_activity(now=w1_ts + 301)["pools"]
+    assert all(p["snapshot_stale"] and p["window_pool"] == 0 for p in stale)
     assert neon["window_pool_available"] == 12
     assert neon["min_claim"] == 10 and neon["effective_max_claim"] == 12 and neon["can_apply"] is True
 
@@ -543,35 +517,35 @@ def test_small_pool_smart_window_floor_and_stale_legacy_caps_migration(tmp_path:
 def test_round5_manual_key_deduction_rollover_bonus_pot_and_easter_egg(tmp_path: Path) -> None:
     from datetime import datetime, timezone
 
-    # 1. Legacy 0.85 setting auto-migrates once to 1.0 on existing DBs
-    db_file = tmp_path / "round5.db"
-    store = zy_db.ZyStore(db_file)
-    assert store.get_lottery_config()["pool_safety_ratio"] == 1.0
-
-    store.upsert_bucket("pg-gemini-4-carbon", daily_pool_override=150)
-    store.upsert_bucket("pg-gemini-4-neon", daily_pool_override=100)
+    store = zy_db.ZyStore(tmp_path / "round5.db")
+    store.set_settings({"site_maintenance_closed": "0"})
+    assert "pool_safety_ratio" not in store.get_lottery_config()
+    assert all("daily_pool_override" not in bucket for bucket in store.list_buckets())
     # BJT 2026-12-19 16:05 (UTC 08:05) -> Window 1 open
     w1_open = datetime(2026, 12, 19, 8, 5, 0, tzinfo=timezone.utc).timestamp()
     sample_capacity(store, w1_open, carbon=150, neon=100)
-    st1 = store.get_portal_lottery_state(now=w1_open)
+    store.tick_lottery_and_audits(now=w1_open)
+    st1 = store.get_admin_lottery_activity(now=w1_open)
     pmap1 = {p["id"]: p for p in st1["pools"]}
-    assert pmap1["pg-gemini-4-carbon"]["raw_upstream_cap"] == 150
-    assert pmap1["pg-gemini-4-carbon"]["daily_pool_total"] == 150
+    assert pmap1["pg-gemini-4-carbon"]["u_snap"] == 150
+    assert pmap1["pg-gemini-4-carbon"]["headroom"] == 150
     assert pmap1["pg-gemini-4-carbon"]["window_pool_available"] == 37
     assert pmap1["pg-gemini-4-neon"]["window_pool_available"] == 25
     assert len(st1["windows"]) == 4
     for idx, uid in enumerate(("u1", "u2", "u3", "u4", "u5"), start=1):
         store.issue_or_get_discord_key(discord_id=f"90000{idx}", username=uid, global_name=f"Member{idx}")
 
-    # Pot 1 (16:05 BJT): pool=25. u1 claims 20 -> 5 left; then u1 returns remaining 5 early (used 15, returned 5) -> A = 5 + 5 = 10!
+    # The first winner uses 15 of 20 tickets and returns the rest before the bonus draw.
     store.submit_or_update_lottery_application("900001", "pg-gemini-4-neon", 20, now=w1_open)
-    w1_close = datetime(2026, 12, 19, 8, 35, 0, tzinfo=timezone.utc).timestamp()
+    w1_close = datetime(2026, 12, 19, 8, 30, 0, tzinfo=timezone.utc).timestamp()
     sample_capacity(store, w1_close, carbon=150, neon=100)
     store.tick_lottery_and_audits(now=w1_close)
     with store._connect() as conn:
         conn.execute("UPDATE quota_grants SET used_valid=15 WHERE discord_id='900001'")
         conn.commit()
-    ret_res = store.release_active_grant("900001", now=w1_close + 60)
+    grant = store.get_portal_lottery_state("900001", now=w1_close)["my_status"]["active_grant"]
+    ret_res = store.release_active_grant("900001", grant_id=grant["grant_id"], grant_gen=grant["grant_gen"],
+                                         now=w1_close + 60)
     assert ret_res["returned"] == 5 and ret_res["exempt"] is True
 
     # The bonus draw uses current remaining supply divided by three regular draws.
@@ -580,34 +554,37 @@ def test_round5_manual_key_deduction_rollover_bonus_pot_and_easter_egg(tmp_path:
     sample_capacity(store, r_open + 10, carbon=150, neon=85)
     st_r = store.get_portal_lottery_state(now=r_open + 10)
     neon_r = {p["id"]: p for p in st_r["pools"]}["pg-gemini-4-neon"]
-    assert neon_r["window_pool_available"] == 85 // 3 and neon_r["rollover_from_prev"] == 0
+    assert neon_r["window_pool_available"] == 85 // 3
     store.submit_or_update_lottery_application("900002", "pg-gemini-4-neon", 25, now=r_open + 10)
-    sample_capacity(store, r_open + 35 * 60, neon=85)
-    store.tick_lottery_and_audits(now=r_open + 35 * 60)
-    assert store.get_portal_lottery_state("900002", now=r_open + 35 * 60)["my_status"]["active_grant"]["granted_quota"] == 25
+    sample_capacity(store, r_open + 30 * 60, neon=85)
+    store.tick_lottery_and_audits(now=r_open + 30 * 60)
+    assert store.get_portal_lottery_state("900002", now=r_open + 30 * 60)["my_status"]["active_grant"]["granted_quota"] == 25
 
     # After 25 more calls, 60 remain for three draws.
     w2_open = datetime(2026, 12, 19, 12, 5, 0, tzinfo=timezone.utc).timestamp()
+    store.tick_lottery_and_audits(now=w2_open)
     sample_capacity(store, w2_open, neon=60)
     neon_2 = {p["id"]: p for p in store.get_portal_lottery_state(now=w2_open)["pools"]}["pg-gemini-4-neon"]
-    assert neon_2["window_pool_available"] == 20 and neon_2["rollover_from_prev"] == 0
+    assert neon_2["window_pool_available"] == 20
     store.submit_or_update_lottery_application("900003", "pg-gemini-4-neon", 20, now=w2_open)
-    sample_capacity(store, w2_open + 30 * 60, neon=60)
-    store.tick_lottery_and_audits(now=w2_open + 30 * 60)
+    sample_capacity(store, w2_open + 25 * 60, neon=60)
+    store.tick_lottery_and_audits(now=w2_open + 25 * 60)
 
     # At Beijing midnight the same PT budget has two remaining draws.
     w3_open = datetime(2026, 12, 19, 16, 5, 0, tzinfo=timezone.utc).timestamp()
+    store.tick_lottery_and_audits(now=w3_open)
     sample_capacity(store, w3_open, neon=40)
     neon_3 = {p["id"]: p for p in store.get_portal_lottery_state(now=w3_open)["pools"]}["pg-gemini-4-neon"]
     assert neon_3["window_pool_available"] == 20
-    sample_capacity(store, w3_open + 30 * 60, neon=40)
-    store.tick_lottery_and_audits(now=w3_open + 30 * 60)
+    sample_capacity(store, w3_open + 25 * 60, neon=40)
+    store.tick_lottery_and_audits(now=w3_open + 25 * 60)
 
     # The last draw uses the latest upstream sample, including any intervening usage.
     # AND test Easter-Egg Lucky Draw:
     # Neon splits 25 between one regular winner and one lucky loser.
     # Carbon has room for an additional 30 calls for its sole winner.
     w4_open = datetime(2026, 12, 20, 2, 5, 0, tzinfo=timezone.utc).timestamp()
+    store.tick_lottery_and_audits(now=w4_open)
     sample_capacity(store, w4_open, carbon=150, neon=25)
     st4 = store.get_portal_lottery_state(now=w4_open)
     pmap4 = {p["id"]: p for p in st4["pools"]}
@@ -618,13 +595,18 @@ def test_round5_manual_key_deduction_rollover_bonus_pot_and_easter_egg(tmp_path:
     store.submit_or_update_lottery_application("900005", "pg-gemini-4-neon", 20, now=w4_open)
     store.submit_or_update_lottery_application("900001", "pg-gemini-4-carbon", 20, now=w4_open)
 
-    w4_close = datetime(2026, 12, 20, 2, 35, 0, tzinfo=timezone.utc).timestamp()
+    w4_close = datetime(2026, 12, 20, 2, 30, 0, tzinfo=timezone.utc).timestamp()
     sample_capacity(store, w4_close, carbon=150, neon=25)
     store.tick_lottery_and_audits(now=w4_close)
 
     # Rolling schedule already exposes the next draw.
     st_after = store.get_portal_lottery_state("900005", now=w4_close + 60)
-    assert all(p["block_reason"] == "upcoming_window" and not p["can_apply"] for p in st_after["pools"])
+    assert st_after["current_open_window"] is None and st_after["next_window"]["state"] == "upcoming"
+    assert all(not p["can_apply"] for p in st_after["pools"])
+    assert {p["id"]: p["block_reason"] for p in st_after["pools"]} == {
+        "pg-gemini-4-carbon": "upcoming_window", "pg-gemini-4-neon": "insufficient_pool",
+        "pg-gemini-helium": "upcoming_window",
+    }
     u5_grant = st_after["my_status"]["active_grant"]
     assert u5_grant is not None
     # One of u4/u5 won normal draw and the other won the remaining Neon pool via Priority-1 Easter Egg!
@@ -652,7 +634,8 @@ def test_round5_manual_key_deduction_rollover_bonus_pot_and_easter_egg(tmp_path:
         conn.execute("UPDATE quota_grants SET used_valid=20 WHERE discord_id='900001' AND bucket_id='pg-gemini-4-carbon'")
         conn.commit()
     next_day_ts = datetime(2026, 12, 20, 8, 5, 0, tzinfo=timezone.utc).timestamp()
-    store.tick_lottery_and_audits(now=next_day_ts + 30*60)
+    sample_capacity(store, next_day_ts + 25*60)
+    store.tick_lottery_and_audits(now=next_day_ts + 25*60)
     egg_loser_did = "900005" if u5_grant["easter_egg_quota"] > 0 else "900004"
     assert store.get_discord_user(egg_loser_did)["penalty_stacks"] == 0
     assert store.get_discord_user("900001")["penalty_stacks"] == 0
@@ -716,8 +699,11 @@ def test_round6_dbsc_disable_osid_domain_passthrough_and_clean_v1_models(tmp_pat
     assert rpc_cookies["SAPISID"] == "sap_1" and rpc_cookies["SIDCC"] == "sidcc_new"
 
     # Only clean flagship IDs should appear for a Discord member.
+    monkeypatch.setenv("EGG_DATA_DIR", str(tmp_path))
     store = zy_db.reset_store_for_test(tmp_path / "clean_models.db")
     _, member_key = store.issue_or_get_discord_key(discord_id="610001", username="member")
+    store.set_settings({"site_maintenance_closed": "0"})
+    sample_capacity(store)
     store.grant_direct_ticket("610001", "pg-gemini-4-carbon", 5)
 
     # Seed a warm snapshot so filtering is exercised independently of the cold fallback.
@@ -772,6 +758,8 @@ def test_round7_warm_service_probe_rtt_and_manual_loopback_ua_exemption(tmp_path
 
     store = zy_db.ZyStore(tmp_path / "ua_exempt.db")
     _, key = store.issue_or_get_discord_key(discord_id="777001", username="member1")
+    store.set_settings({"site_maintenance_closed": "0"})
+    sample_capacity(store)
     store.grant_direct_ticket("777001", "pg-gemini-4-carbon", 5)
     local = store.check_non_gen_key_access(key, client_ua="Python-urllib/3.12", client_ip="127.0.0.1")
     assert local[:2] == (True, 200)
@@ -806,6 +794,7 @@ def test_helium_catalog_read_only_capacity_and_geo_headers(
     assert gggateway_catalog.is_excluded_upstream_model("gemini-3.1-pro-preview")
 
     # Retired models are denied even for admins.
+    monkeypatch.setenv("EGG_DATA_DIR", str(tmp_path))
     db_path = tmp_path / "v106_retire.db"
     store = zy_db.reset_store_for_test(db_path)
     assert [b["id"] for b in store.list_buckets()] == expected_3
@@ -911,13 +900,9 @@ def test_helium_catalog_read_only_capacity_and_geo_headers(
 def test_round10_v107_anti_dbsc_dynamic_rotate_and_maintenance_close(
     tmp_path: Path, monkeypatch
 ) -> None:
-    import time
-
-    from aistudio_api.infrastructure.gateway import egress_gate  # noqa: F401
     monkeypatch.setenv("EGG_DATA_DIR", str(tmp_path / "data"))
-    gate = tmp_path / "data" / "mihomo" / "egress_gate.json"
-    gate.parent.mkdir(parents=True, exist_ok=True)
-    gate.write_text(json.dumps({"blocked": False, "config_blocked": False, "updated_at": time.time()}), encoding="utf-8")
+    store = zy_db.ZyStore(tmp_path / "maint.db", data_dir=tmp_path / "data")
+    allow_tw_egress(store)
     from gateway.zy import local_login_script
     from aistudio_api.infrastructure.account.cookie_parser import rotate_google_cookies
 
@@ -965,8 +950,7 @@ def test_round10_v107_anti_dbsc_dynamic_rotate_and_maintenance_close(
     assert cookies["__Secure-1PSIDTS"] == "fresh_ts_val"
 
     # Verify Technical Maintenance Close blocks Discord community keys & exempts pending grants while allowing Discord admin keys
-    store = zy_db.ZyStore(tmp_path / "maint.db")
-    store.set_settings({"admin_discord_id": "999002"})
+    store.set_settings({"admin_discord_id": "999002", "site_maintenance_closed": "0"})
     _, admin_key = store.issue_or_get_discord_key(discord_id="999002", username="admin")
     _, dkey = store.issue_or_get_discord_key(discord_id="999001", username="member_maint")
     with store._connect() as conn:

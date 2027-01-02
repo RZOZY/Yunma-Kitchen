@@ -1,7 +1,7 @@
   <!-- ==================== 5. 概览与监控 ==================== -->
   <section id="tab-monitor" class="panel">
     <div class="zy-deck-host"><div class="zy-deck" data-surface="admin" data-page-id="monitor">
-    <!-- 01 节点 -->
+    <!-- 01 节点：单主力机服务链路 -->
     <div class="card peer-card zy-panel" id="peerClusterCard" data-panel-id="mon-cluster" data-panel-code="admin.monitor.01" data-default-pin="0">
       <div class="zy-panel-head">
         <h3><span class="h-title"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><rect x="8" y="8" width="8" height="8" rx="2"/><circle cx="12" cy="3.5" r="1.5"/><circle cx="12" cy="20.5" r="1.5"/><circle cx="3.5" cy="12" r="1.5"/><circle cx="20.5" cy="12" r="1.5"/><path d="M12 5v3M12 16v3M5 12h3M16 12h3"/></svg>节点</span></h3>
@@ -14,28 +14,19 @@
       </div>
     </div>
 
-    <!-- 02 概览：本机硬件指标 -->
-    <div class="card zy-panel" data-panel-id="mon-kpis" data-panel-code="admin.monitor.02" data-default-pin="0">
+    <!-- 02 主机资源：四项硬件指标 + 不与指标重复的运行信息 -->
+    <div class="card zy-panel" data-panel-id="mon-kpis" data-panel-code="admin.monitor.02" data-default-pin="1">
       <div class="zy-panel-head">
-        <h3><span class="h-title">概览</span></h3>
+        <h3><span class="h-title">主机资源</span></h3>
       </div>
       <div class="zy-panel-body">
         <div class="grid-4 vps-kpis-grid" id="vpsKpis"></div>
+        <div class="host-meta" id="vpsHostMeta"></div>
       </div>
     </div>
 
-    <!-- 03 主机资源与组件状态：面板头独立于 #dualNodesGrid 重绘区之外 -->
-    <div class="card zy-panel" data-panel-id="mon-dual-nodes" data-panel-code="admin.monitor.03" data-default-pin="1">
-      <div class="zy-panel-head">
-        <h3><span class="h-title">主机</span></h3>
-      </div>
-      <div class="zy-panel-body">
-        <div class="dual-nodes-grid" id="dualNodesGrid"><div class="card"><div class="muted" style="font-size:0.8rem;">读取中...</div></div></div>
-      </div>
-    </div>
-
-    <!-- 04 趋势：近 7 天负载 -->
-    <div class="card zy-panel" id="vpsHistoryCard" data-panel-id="mon-history" data-panel-code="admin.monitor.04" data-default-pin="1">
+    <!-- 03 趋势：近 7 天负载 -->
+    <div class="card zy-panel" id="vpsHistoryCard" data-panel-id="mon-history" data-panel-code="admin.monitor.03" data-default-pin="1">
       <div class="zy-panel-head">
         <h3><span class="h-title"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 15c2-4 3.5-6 5-6s2.5 3 4 3 2.5-3 4-5"/></svg>趋势</span></h3>
       </div>

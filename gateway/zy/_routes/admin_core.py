@@ -7,6 +7,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import Response
 
 from .. import admin_auth, routes
+from ..buckets import APPROVED_GOOGLE_MODELS, MODEL_RETIRED_MESSAGE, canonicalize_bucket_id
 from ..request_origin import _origin_key
 from . import admin_lottery_audit
 from .context import RouteContext
@@ -33,6 +34,16 @@ def _validate_site_settings(store, updates: dict[str, Any]) -> list[dict[str, An
         if not isinstance(tagline, str) or len(tagline.strip()) > 120:
             raise ValueError("站点标语必须为不超过 120 字的文本")
         updates["site_tagline"] = tagline.strip()
+    if "site_maintenance_closed" in updates and updates["site_maintenance_closed"] is not None:
+        val = updates["site_maintenance_closed"]
+        if isinstance(val, bool):
+            updates["site_maintenance_closed"] = "1" if val else "0"
+        elif isinstance(val, int) and val in (0, 1):
+            updates["site_maintenance_closed"] = str(val)
+        elif isinstance(val, str) and val in ("0", "1"):
+            updates["site_maintenance_closed"] = val
+        else:
+            raise ValueError("site_maintenance_closed 仅允许 '0'/'1' 或布尔值")
     if "site_announcements_json" in updates:
         items = store.normalize_announcements(updates["site_announcements_json"])
         updates["site_announcements_json"] = json.dumps(items, ensure_ascii=False, separators=(",", ":"))
@@ -129,68 +140,44 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             return deny
         client = deps.get_http_client()
         store = routes.get_store()
-        services = (
-            await routes.vps_monitor.check_services_health(
-                client,
-                upstream_url=deps.get_upstream_url(),
+
+        async def health():
+            if client is None:
+                return {}
+            return await routes.vps_monitor.check_services_health(
+                client, upstream_url=deps.get_upstream_url(),
                 mihomo_api_url=routes.mihomo_mgr.mihomo_controller_url(),
             )
-            if client is not None
-            else {}
-        )
-        peer = store.peer
-        peer.local_services = services
-        local = await routes.asyncio.to_thread(routes.vps_monitor.local_telemetry, store, sample=True)
-        matrix = await deps.fetch_upstream_matrix(sync_caps=True)
-        remote = peer.remote_telemetry
-        if peer.enabled and not remote:
-            try:
-                remote = await peer.fetch_remote_telemetry()
-            except (ValueError, routes.httpx.HTTPError, TimeoutError, KeyError):
-                pass
-        now = routes.time.time()
-        nodes = [dict(local, is_current=True, online=True, last_seen_at=now)]
-        previous = {} if remote else store.latest_vps_metrics(remote=True)
-        if remote or previous or peer.enabled:
-            seen = remote.get("captured_at", previous.get("ts", 0))
-            other_role = "secondary" if peer.config.role == "primary" else "primary"
-            nodes.append({
-                "node_id": remote.get("node_id") or peer.last_peer_node_id or previous.get("node_id") or "peer",
-                "role": remote.get("role") or other_role, "is_current": False,
-                "online": bool(remote and now-seen <= max(60, peer.config.interval*3)),
-                "last_seen_at": seen, "vps": remote.get("vps") or previous,
-                "services": remote.get("services") or {},
-            })
-        primary = peer.designated_primary()
-        for node in nodes:
-            node["is_primary"] = node["node_id"] == primary
-            node["tunnel_state"] = peer.tunnel_state if node["is_current"] else remote.get("tunnel_state")
-        nodes.sort(key=lambda n: not n["is_primary"])
-        return {"vps": local["vps"], "services": services, "nodes": nodes,
-                "summary": store.get_dashboard_summary(),
-                "peer_sync": peer.status(), "matrix": matrix}
 
-    @router.post("/__zy/admin/cluster/primary")
-    async def admin_cluster_primary(request: Request):
-        if deny := deps.require_admin_api(request):
-            return deny
-        peer = routes.get_store().peer
-        try:
-            body = await request.json()
-            target = str(body.get("node_id") or "").strip() if isinstance(body, dict) else ""
-            status = await peer.switch_primary(target, confirm_old_primary_halted=body.get("confirm_old_primary_halted") is True)
-        except ValueError as exc:
-            return routes.JSONResponse({"ok": False, "message": str(exc)}, status_code=400)
-        if status["primary_node"] != target:
-            return routes.JSONResponse({"ok": False, "message": "主站配置已变更，请刷新后重试"}, status_code=409)
-        return {"ok": True, "primary_node": target, "peer_sync": status, "message": f"已将 {target} 设为主站"}
+        local, matrix, signer, probes = await routes.asyncio.gather(
+            routes.asyncio.to_thread(routes.vps_monitor.local_telemetry, store, sample=False),
+            deps.fetch_upstream_matrix(sync_caps=False),
+            deps.fetch_signer_status(),
+            health(),
+        )
+        services = {**local["services"], **probes}
+        services.setdefault("gateway", {"online": True, "detail": "运行中"})
+        for name in ("cloudflared", "aistudio_api", "mihomo"):
+            services.setdefault(name, {"online": False, "detail": "未检测"})
+        if services["cloudflared"].get("standby"):
+            services["cloudflared"] = {"online": False, "detail": "未启用公网隧道"}
+        chain = {
+            "cloudflared": services["cloudflared"],
+            "gateway": services["gateway"],
+            "aistudio_api": services["aistudio_api"],
+            "waa_signer": signer,
+            "mihomo": dict(services["mihomo"], egress_gate=routes.mihomo_mgr.egress_gate_snapshot(store)),
+        }
+        node = dict(local, services=services, is_current=True, online=True, last_seen_at=local["captured_at"])
+        return {"vps": local["vps"], "vps_remote": None, "services": services, "nodes": [node],
+                "summary": store.get_dashboard_summary(), "peer_sync": store.peer.status(),
+                "matrix": matrix, **deps.matrix_age(matrix), "service_chain": chain}
 
     @router.get("/__zy/admin/vps/history")
     async def admin_vps_history(request: Request, range: str = "24h") -> Any:
         if deny := deps.require_admin_api(request):
             return deny
         store = routes.get_store()
-        await routes.asyncio.to_thread(routes.vps_monitor.local_telemetry, store, sample=True)
         return await routes.asyncio.to_thread(store.query_vps_metrics_history, range)
 
     @router.post("/__zy/admin/rotator/strategy")
@@ -341,14 +328,16 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             return deny
         body = await request.json()
         try:
+            bid = canonicalize_bucket_id(str(body.get("id") or ""))
+            if bid.removeprefix("pg-") not in APPROVED_GOOGLE_MODELS:
+                raise ValueError(MODEL_RETIRED_MESSAGE)
             b = routes.get_store().upsert_bucket(
-                str(body.get("id") or "").strip(),
+                bid,
                 display_name=body.get("display_name"),
                 match_patterns=body.get("match_patterns"),
                 default_daily_limit=body.get("default_daily_limit"),
                 min_claim=body.get("min_claim"),
                 max_claim=body.get("max_claim"),
-                daily_pool_override=body.get("daily_pool_override"),
                 enabled=body.get("enabled", True),
             )
         except ValueError as exc:
@@ -623,8 +612,9 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             return routes.JSONResponse({"error": "use admin auth endpoints"}, status_code=400)
         if ROLE_SETTINGS.intersection(body):
             return routes.JSONResponse({"error": "use primary-roles"}, status_code=400)
-        if "cluster_primary_node" in body and body.pop("cluster_primary_node") != store.peer.designated_primary():
-            return routes.JSONResponse({"error": "use cluster/primary"}, status_code=400)
+        body.pop("cluster_primary_node", None)
+        for retired in ("lottery_pool_safety_ratio", "pool_safety_ratio", "daily_pool_override"):
+            body.pop(retired, None)
         try:
             if "site_announcements_json" in body and not body.get("site_announcement"):
                 body["site_announcement"] = ""

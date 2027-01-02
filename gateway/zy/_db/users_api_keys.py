@@ -6,6 +6,7 @@ from typing import Any
 
 from .. import db
 from ..identity import member_token
+from ..time_utils import bjt_date_key
 from ..ua_security import UAVerdict
 from . import users_keys as _users
 
@@ -117,9 +118,10 @@ class UsersApiKeysMixin:
             grants = {g["discord_id"]: g for g in conn.execute(
                 f"SELECT * FROM quota_grants WHERE {self._ACTIVE_GRANT} ORDER BY id",
                 (db.pt_date_key(), db.time.time()))}
+            schedule_day = bjt_date_key()
             won = {r[0] for r in conn.execute("""SELECT discord_id FROM quota_grants WHERE pt_date=?
                     AND window_idx>0 UNION SELECT discord_id FROM lottery_applications WHERE pt_date=? AND status='won'""",
-                    (db.pt_date_key(), db.pt_date_key()))}
+                    (schedule_day, schedule_day))}
         for row in rows:
             u = dict(row)
             did = u["discord_id"]

@@ -24,7 +24,6 @@ from .db import UNLIMITED, get_store
 from .portal_ui import PORTAL_HTML
 from .legal_pages import PRIVACY_HTML, TERMS_HTML
 from .request_origin import same_origin_write
-from .peer_sync import register_peer_routes
 from .time_utils import quota_clock
 from ._routes import admin_accounts as _admin_accounts, admin_core as _admin_core
 from ._routes import admin_mihomo as _admin_mihomo, portal as _portal
@@ -48,7 +47,6 @@ def build_zy_router(
     get_quick_url: Callable[[], str] | None = None,
 ) -> APIRouter:
     router = APIRouter()
-    register_peer_routes(router, get_store)
     from .identity import BrowserRoute
     router.route_class = BrowserRoute
 

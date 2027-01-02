@@ -18,7 +18,7 @@ from fastapi.testclient import TestClient
 
 from gateway.zy.tests.matrix_samples import sample_capacity
 from gateway import gateway as gw
-from gateway.zy import admin_auth, db, discord_auth, peer_sync, time_utils, token_crypto
+from gateway.zy import admin_auth, db, discord_auth, time_utils, token_crypto
 from gateway.zy._db import admin_settings
 from gateway.zy._db.users_keys import is_destroyed_key_value
 from gateway.zy._routes import context
@@ -45,8 +45,7 @@ def store(tmp_path, monkeypatch):
     monkeypatch.setattr(gw, "GATEWAY_PUBLIC_SAME_ORIGIN_ADMIN", True)
     monkeypatch.setattr(gw, "_client", None)
     monkeypatch.setattr(discord_auth, "LOGIN_IP_LIMITER", db.SlidingWindowRateLimiter(window_seconds=60))
-    local = db.ZyStore(tmp_path / "gateway/egg.db", data_dir=tmp_path,
-                       peer_config=peer_sync.PeerConfig("solo", "primary", "", ""))
+    local = db.ZyStore(tmp_path / "gateway/egg.db", data_dir=tmp_path)
     monkeypatch.setattr(db, "_GLOBAL_STORE", local)
     return local
 
@@ -78,7 +77,7 @@ def sign_in(store, portal):
 def test_tier_reference_nonblocking_swr_and_forced_fallback(admin, monkeypatch):
     # Advance just the cache clock. Queue both upstream requests behind a barrier.
     stamp = 100.0
-    monkeypatch.setattr(context, "time", SimpleNamespace(monotonic=lambda: stamp))
+    monkeypatch.setattr(context, "time", SimpleNamespace(monotonic=lambda: stamp, time=time.time))
     calls = []
     tier = "Pro"
     release = asyncio.Event()
@@ -178,7 +177,12 @@ def share_browser(admin, portal):
 
 
 def assert_navigation_only(store, portal, target, location="/portal"):
-    before = store.peer.admin_snapshot()
+    def auth_rows():
+        with closing(store._connect()) as conn:
+            return (conn.execute("SELECT * FROM admin_auth_nonces ORDER BY nonce").fetchall(),
+                    conn.execute("SELECT * FROM admin_unlock_leases ORDER BY lease_id").fetchall())
+
+    before = auth_rows()
     cookies = dict(portal.cookies)
     response = portal.get(target)
     assert response.status_code == 302 and response.headers["location"] == location
@@ -186,7 +190,7 @@ def assert_navigation_only(store, portal, target, location="/portal"):
     assert not response.headers.get_list("set-cookie")
     assert dict(portal.cookies) == cookies
     assert not {"zy_portal_admin_lease", "gw_admin", "gw_csrf", "gw_stepup"} & set(portal.cookies)
-    assert store.peer.admin_snapshot() == before  # No nonce consumption or lease mutation.
+    assert auth_rows() == before  # No nonce consumption or lease mutation.
 
 
 def test_clean_slate_bridge_is_read_only_even_on_replay_and_prefetch(store, admin, portal):
@@ -438,17 +442,17 @@ def test_log_filters_avatar_daily_groups_and_clear(store, admin, portal, monkeyp
     assert admin.delete(path + "?all=1").json() == {"ok": True, "deleted": 0}
 
 
-def test_log_retention_exact_seven_day_boundary(store):
+def test_historical_logs_survive_writes_and_scheduler_until_explicit_clear(store):
     now = time.time()
     cutoff = now - 7 * 86400
     args = dict(key_id="key", key_name="k", model="carbon", duration_ms=10, status_code=200)
-    store.record_log(**args, now=cutoff - 1)
+    old = store.record_log(**args, now=cutoff - 1)
     boundary = store.record_log(**args, now=cutoff)
     recent = store.record_log(**args, now=now)
-    assert [row["id"] for row in store.query_logs()] == [recent, boundary]
-    assert store.prune_old_logs(now=now) == 0
-    assert store.prune_old_logs(now=now + 1) == 1
-    assert [row["id"] for row in store.query_logs()] == [recent]
+    store.tick_lottery_and_audits(now=now + 1)
+    assert [row["id"] for row in store.query_logs()] == [recent, boundary, old]
+    assert store.delete_logs(clear_all=True) == 3
+    assert not store.query_logs()
 
 
 DESTROYED = {"destroyed": True, "enabled": False, "key_value": "",
@@ -456,7 +460,6 @@ DESTROYED = {"destroyed": True, "enabled": False, "key_value": "",
 
 
 def use_one(store, value):
-    sample_capacity(store)
     slot = store.acquire_quota_slot(value, BUCKET, check_rpm=False)
     assert slot.allowed, slot.message
     store.commit_quota_slot(slot.reservation)
@@ -469,6 +472,7 @@ def test_destroy_me_regenerate_and_rotate_preserve_quota(store, portal, admin, m
     assert old.startswith("sk-egg-")
     assert portal.post("/api/portal/destroy-key", headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
     store.update_key(original["id"], {"save_payload": True})
+    sample_capacity(store)
     grant = store.grant_direct_ticket(DID, BUCKET, 10)
     use_one(store, old)
     notify = Mock()
@@ -554,48 +558,36 @@ def test_destroyed_key_stays_disabled_after_unban_and_missing_key_returns_404(st
         assert portal.post("/api/portal/" + route).status_code == 404
 
 
-def test_key_destroy_and_regeneration_peer_roundtrip(tmp_path, monkeypatch):
-    monkeypatch.setenv("EGG_DATA_DIR", str(tmp_path))
-
-    def node(name, role):
-        cfg = peer_sync.PeerConfig(name, role, "https://peer.kitchen.test", "test-only-peer-secret")
-        root = tmp_path / name
-        return db.ZyStore(root / "gateway/egg.db", data_dir=root, peer_config=cfg)
-
-    a, b = node("one", "primary"), node("two", "secondary")
-    _, key = a.issue_or_get_discord_key(discord_id=DID, username="member")
-    a.issue_or_get_discord_key(discord_id="99", username="second")
-    a.grant_direct_ticket(DID, BUCKET, 10)
-    use_one(a, key["key_value"])
-    active = a.peer.snapshot()
-    b.peer.merge(active)
-    assert b.get_key_by_value(key["key_value"])["total_used"] == 1
+def test_key_destroy_and_regeneration_survive_local_restart(store):
+    _, key = store.issue_or_get_discord_key(discord_id=DID, username="member")
+    store.issue_or_get_discord_key(discord_id="99", username="second")
+    sample_capacity(store)
+    store.grant_direct_ticket(DID, BUCKET, 10)
+    use_one(store, key["key_value"])
     ready = Barrier(2, timeout=5)
 
     def destroy(did):
         ready.wait()
-        return a.destroy_discord_key(did)
+        return store.destroy_discord_key(did)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        assert all(key["destroyed"] for key in pool.map(destroy, (DID, "99")))
-    destroyed = a.peer.snapshot()
-    placeholders = {row["key_value"] for row in destroyed["api_keys"]}
+        assert all(item["destroyed"] for item in pool.map(destroy, (DID, "99")))
+    with closing(store._connect()) as conn:
+        placeholders = {row[0] for row in conn.execute("SELECT key_value FROM api_keys")}
     assert len(placeholders) == 2 and all(v.startswith("destroyed:") for v in placeholders)
-    b.peer.merge(destroyed)
-    b.peer.merge(active)
-    assert b.get_discord_key(DID)["destroyed"] and b.get_key_by_value(key["key_value"]) is None
-    new = b.rotate_discord_key(DID)
-    a.peer.merge(b.peer.snapshot())
-    a.peer.merge(destroyed)
-    b.peer.merge(a.peer.snapshot())
-    for store in (a, b):
-        assert store.get_discord_key("99")["destroyed"]
-        assert store.get_key_by_value(key["key_value"]) is None
-        assert store.get_discord_key(DID)["key_value"] == new["key_value"]
-        current = store.get_key_by_value(new["key_value"])
-        assert current["enabled"] and current["total_used"] == 1
-        quota = store.get_quota_snapshot_for_key(current)
-        assert quota["daily_total_used"] == 1 and quota["daily_total_remaining"] == 9
+
+    restarted = db.ZyStore(store.db_path, data_dir=store.peer.root)
+    assert restarted.get_discord_key(DID)["destroyed"]
+    assert restarted.get_key_by_value(key["key_value"]) is None
+    new = restarted.rotate_discord_key(DID)
+    reopened = db.ZyStore(store.db_path, data_dir=store.peer.root)
+    assert reopened.get_discord_key("99")["destroyed"]
+    assert reopened.get_key_by_value(key["key_value"]) is None
+    assert reopened.get_discord_key(DID)["key_value"] == new["key_value"]
+    current = reopened.get_key_by_value(new["key_value"])
+    assert current["enabled"] and current["total_used"] == 1
+    quota = reopened.get_quota_snapshot_for_key(current)
+    assert quota["daily_total_used"] == 1 and quota["daily_total_remaining"] == 9
 
 
 WEBP = "data:image/webp;base64,"

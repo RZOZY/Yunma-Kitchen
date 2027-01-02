@@ -75,12 +75,61 @@ function accLaneText(lanes) {
   if (!lanes || typeof lanes !== 'object') return '';
   return `4C ${accNum(lanes.active_carbon)} · 非4C ${accNum(lanes.active_non_carbon)} / ${accNum(lanes.limit) || 3}`;
 }
-/* 邮箱前缀脱敏：文本中的每个 local@domain 独立脱敏（含逗号/括号相邻），保留前 2 位（<=2 位保留 1 位） */
+/* 邮箱前缀脱敏：文本中的每个 local@domain 独立脱敏（含逗号/括号相邻），保留前 2 位（<=2 位保留 1 位）；独立长数字 ID 整体遮蔽 */
 function accMaskEmail(raw) {
   return String(raw ?? '').replace(
     /([A-Za-z0-9._%+-]+)@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)/g,
     (_, local, domain) => `${local.slice(0, local.length <= 2 ? 1 : 2)}***@${domain}`
-  );
+  ).replace(/\b\d{15,22}\b/g, '已脱敏');
+}
+/* 服务端原因文案或名称可能夹带内部 ID：逐一遮蔽账号 ID（含短标识边界匹配）及通用内部标识形态 */
+function accScrubId(text, id) {
+  let s = String(text ?? '');
+  const raw = String(id ?? '').trim();
+  const key = raw.replace(/\.json$/i, '');
+  const tokens = [...new Set([raw, key].filter(t => t && !t.includes('@')))].sort((a, b) => b.length - a.length);
+  for (const tok of tokens) {
+    if (s.trim() === tok) { s = '已脱敏'; break; }
+    if (tok.length >= 6) {
+      s = s.split(tok).join('已脱敏');
+    } else {
+      const esc = tok.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      s = s.replace(new RegExp(`(^|[^A-Za-z0-9_])${esc}(?=$|[^A-Za-z0-9_])`, 'g'), '$1已脱敏');
+    }
+  }
+  s = s.replace(/(^|[^A-Za-z0-9_])(?:acc|acct|account)[_-][A-Za-z0-9._-]+/gi, '$1已脱敏')
+    .replace(/\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b/gi, '已脱敏')
+    .replace(/(^|[^A-Za-z0-9._-])[A-Za-z0-9._-]+\.json(?=$|[^A-Za-z0-9_-])/gi, '$1已脱敏');
+  return accMaskEmail(s);
+}
+/* 是否形似内部账号标识：纯数字、长数字 ID、UUID、.json 文件名、acc_ 类前缀，或与账号自身的非邮箱 ID 相同 */
+function accIsRawId(val, rawId) {
+  const s = String(val ?? '').trim();
+  if (!s) return false;
+  const raw = String(rawId ?? '').trim();
+  return /^\d{6,}$/.test(s) || /\d{15,22}/.test(s)
+    || /[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}/i.test(s)
+    || /\.json$/i.test(s) || /^(?:acc|acct|account)[_-]/i.test(s)
+    || (s === raw && !raw.includes('@'));
+}
+/* 账号对外展示名：名称（先清除内嵌内部 ID） > 脱敏邮箱 > 不透明编号，任何情况下都不返回原始 ID */
+function accDisplayLabel(acc, idx) {
+  const a = acc || {};
+  const rawId = String(a.id ?? a.account_id ?? '');
+  const rawName = String(a.name ?? '').trim();
+  if (rawName && rawName !== 'Google' && !accIsRawId(rawName, rawId)) {
+    const scrubbed = accScrubId(rawName, rawId);
+    const residue = scrubbed.replace(/已脱敏/g, '').replace(/Google/gi, '').replace(/[\s()（）\[\]【】·:：,，_-]+/g, '');
+    if (residue) return scrubbed;
+  }
+  const email = String(a.email ?? '').trim();
+  if (email.includes('@')) return accMaskEmail(email);
+  if (typeof accKeyFor === 'function' && rawId) return '账号 #' + accKeyFor(rawId).replace(/^k_/, '');
+  return Number.isInteger(idx) ? '账号 #' + (idx + 1) : '未命名账号';
+}
+function accOpaqueRef(id, idx) {
+  return '编号 #' + (Number.isInteger(idx) ? idx + 1
+    : (typeof accKeyFor === 'function' && id ? accKeyFor(id).replace(/^k_/, '') : '--'));
 }
 function accModelKey(m) { return String(m || '').replace(/^pg-/, ''); }
 function accTierKey(t) {
@@ -176,7 +225,7 @@ function accPoolCellStatus(acc, c, rem, tokRem) {
   return { cls: 'ok', html: escHtml(ACC_HEALTH.healthy.label) };
 }
 function accPoolAccRowHtml(acc, c) {
-  const em = accMaskEmail(acc.email || acc.name || acc.account_id || '--');
+  const em = accDisplayLabel(acc);
   const t = String(acc.tier || 'Free');
   const limit = accNum(c.limit);
   const tokLim = accNum(c.token_limit);
@@ -548,16 +597,12 @@ function tqDetailHtml(r, id) {
   const totals = (window._ACC_MATRIX && window._ACC_MATRIX.pool_totals) || {};
   const rawId = accModelKey(id);
   const accPt = totals[id] || totals[rawId] || totals[r.upstream_id] || null;
-  const lotPt = window._LOT_POOL_MAP?.[id] || window._LOT_POOL_MAP?.[rawId];
-  const eff = accPt?.effective_remaining ?? lotPt?.effective_remaining ?? accPt?.remaining ?? lotPt?.remaining ?? null;
+  const eff = accPt?.effective_remaining ?? accPt?.remaining ?? null;
   let dualInfo = '';
   if (eff != null) {
     const bits = [`有效余 ${accFmtLevel(eff)} 次`];
-    if (accPt && accPt.token_limit > 0) bits.push(`Token ${fmtTok(accPt.tokens_used ?? accPt.token_used ?? 0)}/${fmtTok(accPt.token_limit)}`);
-    const committed = lotPt?.outstanding_committed ?? accPt?.outstanding_committed;
-    if (committed != null) bits.push(`在途承诺 ${committed} 票`);
-    if (lotPt?.active_reserved_slots != null) bits.push(`物理槽位 ${lotPt.active_reserved_slots}`);
-    if (lotPt?.idle_unspent_grants != null) bits.push(`闲置未用 ${lotPt.idle_unspent_grants} 票`);
+    if (accPt.token_limit > 0) bits.push(`Token ${fmtTok(accPt.tokens_used ?? accPt.token_used ?? 0)}/${fmtTok(accPt.token_limit)}`);
+    if (accPt.outstanding_committed != null) bits.push(`在途承诺 ${accPt.outstanding_committed} 票`);
     dualInfo = `<span>号池双木桶：<b>${escHtml(bits.join(' · '))}</b></span>`;
   }
   return `<div class="tq-meta-line">
@@ -567,6 +612,12 @@ function tqDetailHtml(r, id) {
           ${r.min_tier ? `<span>最低门槛：<b>${escHtml(r.min_tier)}</b></span>` : ''}
         </div>`;
 }
+/* V3.2 口径说明：滑动标尺、理论日上限与单次输入上限互不混算 */
+const TQ_NOTE_HTML = `<div class="tq-meta-line" style="margin-top:10px; justify-content:center;">
+      <span>P75 标尺：冷启基准 → 12 笔先验 → 今日实测</span>
+      <span>理论日算力：账号数 × 单号日配额，仅作上限参考</span>
+      <span>Helium：单次输入硬上限 20 万（与日配额独立核算）</span>
+    </div>`;
 /* 硬表矩阵：3 主力模型 × 3 档位同屏，末尾折算当前号池理论日算力 */
 function renderTierQuotaPanel(d) {
   if (!d) return;
@@ -632,7 +683,7 @@ function renderTierQuotaPanel(d) {
         <tr><th scope="row">当前号池理论日算力</th>${byTier}</tr>
         <tr><td colspan="4"><div class="tq-roll-grid">${byModel}</div></td></tr>
       </tfoot>
-    </table>`;
+    </table>${TQ_NOTE_HTML}`;
 }
 
 /* 账号蓄池页静态控件的事件委托：只认显式白名单动作 */

@@ -119,6 +119,13 @@
   .rec-split { display: flex; align-items: stretch; background: var(--surface-low); border-radius: 10px; padding: 7px 0; }
   .rec-split > div { flex: 1; min-width: 0; text-align: center; display: flex; flex-direction: column; gap: 2px; }
   .rec-split > div + div { border-left: 1px solid var(--border); }
+  /* 四格（含到期回收）：窄面板 2×2，展开后单行四列 */
+  .rec-split-4 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 7px; }
+  .rec-split-4 > div:nth-child(3) { border-left: 0; }
+  @container zy-panel (min-width: 720px) {
+    .rec-split-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    .rec-split-4 > div:nth-child(3) { border-left: 1px solid var(--border); }
+  }
   .rec-split .l { font-size: 0.69rem; color: var(--muted); }
   .rec-split .v { font-size: 0.88rem; font-weight: 700; font-variant-numeric: tabular-nums; color: var(--text); }
   .rec-err {
@@ -291,11 +298,15 @@
   #p-page-ticket .metric-split { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: start; gap: 8px; }
   #p-page-ticket .metric-col { min-width: 0; padding: 0; }
   #p-page-ticket .metric-split .v-div { display: none; }
-  /* 统计格在窄态撑满面板，展开后恢复自然高度 */
-  #recStats { flex: 1 0 auto; grid-auto-rows: 1fr; }
-  #recStats .rec-stat { justify-content: center; align-items: center; text-align: center; padding: 13px 10px; }
+  /* 统计并入筛选面板：窄态标签与数值同行的紧凑 2×2，展开后四列竖排 */
+  #recStats { flex: none; gap: 8px; }
+  #recStats .rec-stat {
+    flex-flow: row wrap; justify-content: center; align-items: baseline; align-content: center;
+    gap: 1px 6px; padding: 7px 8px; border-radius: 12px; text-align: center; line-height: 1.3;
+  }
   #recStats .rec-stat > * { max-width: 100%; }
-  #recStats .rec-stat-sub { white-space: normal; }
+  #recStats .rec-stat-val { font-size: 1.02rem; }
+  #recStats .rec-stat-sub { flex: 1 0 100%; font-size: 0.69rem; white-space: normal; }
   /* 流水为空或加载中时在面板内居中；高度不定的单列态自动退回自然高度 */
   #recLotteryPane { min-height: 100%; display: grid; grid-template-columns: minmax(0, 1fr); }
   #recList:has(> .card, > .rec-loading), #recLotList:has(> .card, > .rec-loading) {
@@ -304,10 +315,12 @@
   @container zy-panel (min-width: 720px) {
     #p-page-ticket .metric-split { display: flex; align-items: center; gap: 12px; }
     #p-page-ticket .metric-split .v-div { display: block; }
-    #recStats { flex: 0 0 auto; }
-    #recStats .rec-stat { padding: 26px 14px; }
+    #recStats { gap: 10px; }
+    #recStats .rec-stat { flex-flow: column nowrap; align-items: center; gap: 3px; padding: 14px; border-radius: 16px; }
+    #recStats .rec-stat-val { font-size: 1.22rem; }
+    #recStats .rec-stat-sub { flex: none; font-size: 0.72rem; }
     [data-panel-id="rec-filters"] .zy-panel-flow {
       display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-content: space-evenly; align-items: center; gap: 14px 16px;
     }
-    [data-panel-id="rec-filters"] .rec-filter-row, [data-panel-id="rec-filters"] .rec-active { grid-column: 1 / -1; }
+    [data-panel-id="rec-filters"] .rec-filter-row, [data-panel-id="rec-filters"] .rec-active, #recStats { grid-column: 1 / -1; }
   }

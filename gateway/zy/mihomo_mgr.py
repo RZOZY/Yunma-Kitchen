@@ -8,14 +8,14 @@ Replicates desktop FlClash (``chen08209/FlClash``) capabilities on the VPS backe
    - Automatically migrates any pre-existing single subscription (`config.yaml` / `subscription_meta.json`)
      into the multi-profile store with zero data loss.
 2. **100% Native Proxy Groups & Rules Preservation (完整保留原订阅多策略组与分流规则)**:
-   - Preserves ALL original ``proxy-groups`` (`select`, `url-test`, `fallback`, `load-balance`, `relay`),
+   - Preserves subscription routing outside the protected Taiwan selectors, including
      ``proxies``, ``proxy-providers``, ``rule-providers``, and ``rules`` from the user's FlClash subscription.
    - Supports custom override prepend rules (e.g., pinning ``anthropic.com`` / ``claude.ai`` to a dedicated
      static residential group/node for Claude Code OAuth anti-ban protection).
    - Hardens listener settings (`bind-address: 127.0.0.1`, `allow-lan: false`, `external-controller: 127.0.0.1:9090`,
      strips `tun` / LAN ports) so the VPS never exposes an open proxy and never hijacks SSH.
 3. **Dashboard, Connections & Sticky Failover**:
-   - Outbound mode hot-switching (`rule` / `global` / `direct`).
+   - Rule-mode routing with a mandatory Google prefix.
    - 60-point ring buffer of live upload/download speed (`bps`) & core memory (`bytes`) for waveform sparklines.
    - Real-time active connections table (`rule -> proxy-group -> landing node` chains, search, single/all close).
    - Region-filtered sticky node selection with AI Studio latency probes.
@@ -36,6 +36,7 @@ import secrets
 import socket as socket
 import threading
 import time
+import uuid
 from collections import deque
 from pathlib import Path, PureWindowsPath
 from typing import Any
@@ -46,8 +47,7 @@ import yaml
 
 from .db import get_data_dir
 
-_READER_STARTED_AT = time.time()
-_GATE_MAX_AGE = 120
+_GATE_MAX_AGE = 120.0
 
 DEFAULT_PROXY_GROUP = "PROXY"
 LEGACY_PROXY_GROUP = "AI-PROXY"
@@ -65,7 +65,7 @@ TEST_URL_PRESETS: dict[str, str] = {
     "cloudflare": "https://cp.cloudflare.com/generate_204",
 }
 FLCLASH_USER_AGENT = "FlClash/v0.8.88 clash-verge/v2.0.2 clash.meta/1.19.35 mihomo/1.19.35"
-VALID_OUTBOUND_MODES = ("rule", "global", "direct")
+VALID_OUTBOUND_MODES = ("rule",)
 
 _PROFILE_LOCK = threading.RLock()
 
@@ -231,34 +231,46 @@ def merge_delay_cache(delays: dict[str, int]) -> None:
     record_delay_cache(delays)
 
 
-def egress_gate_snapshot(store, *, primary_group="", locked_groups=(), top_google_rule_ok=False):
-    """Read the published decision without initializing sticky state or renewing its lease."""
-    root = getattr(getattr(store, "peer", None), "root", None)
-    if not isinstance(root, (str, os.PathLike)):
-        root = get_data_dir()
-    try:
-        state = json.loads((Path(root) / "mihomo" / "egress_gate.json").read_bytes())
-    except (OSError, ValueError, RecursionError):
-        state = None
-    if not isinstance(state, dict):
-        state = {}
-    blocked = state.get("blocked") is not False
-    config_blocked = bool(state.get("config_blocked"))
-    updated = state.get("updated_at")
-    try:
-        verified_at = float(updated) if type(updated) in (float, int) else 0.0
-    except OverflowError:
-        verified_at = 0.0
-    if not math.isfinite(verified_at):
-        verified_at = 0.0
-    age = time.time() - verified_at
-    effective_ok = (not blocked and not config_blocked and verified_at > 0
-                    and verified_at >= _READER_STARTED_AT and 0 <= age <= _GATE_MAX_AGE)
-    reason = state.get("reason")
-    if not isinstance(reason, str) or not reason:
-        reason = "" if effective_ok else "台湾出口验证状态不可用或已过期"
+def _blocked_gate():
     return {
-        "blocked": blocked, "effective_ok": effective_ok, "reason": reason, "verified_at": verified_at,
+        "publisher_epoch": "", "revision": 0, "policy_revision": 0, "decision": "block",
+        "blocked": True, "config_blocked": False, "reason_code": "unavailable",
+        "reason": "台湾出口验证状态不可用", "selected_node": "", "live_leaf": "",
+        "last_verified_at": 0.0, "published_at": 0.0, "valid_until": 0.0,
+    }
+
+
+def _read_gate(path):
+    default = _blocked_gate()
+    try:
+        data = json.loads(path.read_bytes())
+        if not isinstance(data, dict):
+            return default
+        for key, value in default.items():
+            item = data.get(key)
+            if isinstance(value, float):
+                if type(item) not in (float, int) or not math.isfinite(item):
+                    return default
+            elif type(item) is not type(value):
+                return default
+        return {key: data[key] for key in default}
+    except (OSError, ValueError, RecursionError, OverflowError):
+        return default
+
+
+def egress_gate_snapshot(store, *, primary_group="", locked_groups=(), top_google_rule_ok=False):
+    """Read the same file as forwarding without starting a publisher or renewing its deadline."""
+    state = getattr(store, "_mihomo_sticky_state", None)
+    if isinstance(state, _StickyState):
+        gate = _read_gate(state._gate)
+    else:
+        root = getattr(getattr(store, "peer", None), "root", None)
+        gate = _read_gate(Path(root or get_data_dir()) / "mihomo" / "egress_gate.json")
+    now = time.time()
+    return {
+        **gate, "effective_ok": isinstance(state, _StickyState) and state.effective_ok(gate, now),
+        "verified_at": gate["last_verified_at"],
+        "grace_remaining_sec": max(0, int(gate["valid_until"] - now)),
         "primary_group": primary_group, "locked_groups": list(locked_groups),
         "top_google_rule_ok": top_google_rule_ok,
     }
@@ -277,17 +289,25 @@ def _write_gate(path: Path, payload: bytes) -> None:
 class _StickyState:
     """Serialize route changes and keep profile failures latched across selector repairs."""
 
-    def __init__(self, *, root: Path, enabled: bool) -> None:
+    def __init__(self, *, root: Path, enabled: bool = True) -> None:
+        # The legacy enabled argument cannot disable the mandatory gate.
         self.lock = asyncio.Lock()
         self.last_check = float("-inf")
         self.target = None
         self.streak = 0
-        self.enabled = enabled
-        self.route_block_reason = "等待验证台湾出口锁定" if enabled else ""
+        self.publisher_epoch = str(uuid.uuid4())
+        self.revision = 0
+        self.policy_revision = 0
+        self.route_block_reason = "等待验证台湾出口锁定"
         self.config_block_reason = ""
+        self.selected_node = self.live_leaf = ""
+        self.verified_keywords = ""
+        self.verified_config = None
+        self.last_verified_at = self.valid_until = 0.0
+        self.decision = "block"
+        self.reason_code = "startup"
+        self._expiry = None
         self._gate = root / "mihomo" / "egress_gate.json"
-        # Compose mounts only data/aistudio into the API container.
-        self._api_gate = root / "aistudio" / "mihomo" / "egress_gate.json"
         try:
             previous = json.loads(self._gate.read_bytes())
         except FileNotFoundError:
@@ -296,58 +316,144 @@ class _StickyState:
             previous = None
         if not isinstance(previous, dict) or previous.get("config_blocked"):
             self.config_block_reason = "需重新加载配置并验证台湾出口"
-        self.publish_gate()
+        try:
+            self.publish_gate()
+        finally:
+            (root / "aistudio" / "mihomo" / "egress_gate.json").unlink(missing_ok=True)
 
     @property
     def egress_block_reason(self) -> str:
         return self.config_block_reason or self.route_block_reason
 
+    def effective_ok(self, gate, now):
+        return (gate["publisher_epoch"] == self.publisher_epoch and gate["revision"] == self.revision
+                and gate["policy_revision"] == self.policy_revision
+                and gate["decision"] in ("allow", "grace") and gate["decision"] == self.decision
+                and not gate["blocked"] and not gate["config_blocked"] and not self.egress_block_reason
+                and gate["selected_node"] == gate["live_leaf"] == self.selected_node == self.live_leaf
+                and gate["last_verified_at"] == self.last_verified_at > 0
+                and gate["last_verified_at"] <= now <= gate["valid_until"] == self.valid_until
+                and self.config_unchanged(self.verified_config))
+
     @property
     def egress_blocked(self) -> bool:
-        return bool(self.egress_block_reason)
+        return not self.effective_ok(_read_gate(self._gate), time.time())
 
-    def set_egress_block(self, reason: str) -> None:
-        self.route_block_reason = reason
+    def _expire(self):
+        # Both readers enforce the inclusive deadline even if the event loop is delayed.
+        if self.decision == "block":
+            return
+        remaining = self.valid_until - time.time()
+        if remaining >= 0:
+            self._expiry = asyncio.get_running_loop().call_later(remaining + 0.001, self._expire)
+        else:
+            self.set_egress_block("台湾出口验证已过期", "expired")
+
+    def set_egress_block(self, reason: str, code="route_blocked") -> None:
+        if self._expiry:
+            self._expiry.cancel()
+            self._expiry = None
+        self.decision = "block"
+        self.last_verified_at = self.valid_until = 0.0
+        self.route_block_reason = reason or "等待验证台湾出口锁定"
+        self.reason_code = code
         self.publish_gate()
 
     def set_config_block(self, reason: str) -> None:
         self.config_block_reason = reason
-        self.publish_gate()
+        if reason:
+            self.policy_revision += 1
+            self.set_egress_block(reason, "config_error")
+        else:
+            self.publish_gate()
 
-    def publish_gate(self) -> None:
+    def config_stamp(self):
+        try:
+            stat = self._gate.with_name("config.yaml").stat()
+        except FileNotFoundError:
+            return None
+        return stat.st_ino, stat.st_mtime_ns, stat.st_size
+
+    def config_unchanged(self, stamp):
+        try:
+            return self.config_stamp() == stamp
+        except OSError:
+            return False
+
+    def verified(self, node, keywords, config_stamp):
+        from ._mihomo.failover import taiwan_node
+
+        if self.config_block_reason or not taiwan_node(node, keywords) or not self.config_unchanged(config_stamp):
+            self.set_egress_block("无法确认台湾出口锁定")
+            return False
+        self.selected_node = self.live_leaf = node
+        self.verified_keywords = keywords
+        self.verified_config = config_stamp
+        self.route_block_reason = ""
+        self.decision, self.reason_code = "allow", "verified"
+        self.last_verified_at = time.time()
+        self.valid_until = self.last_verified_at + _GATE_MAX_AGE
+        if self._expiry:
+            self._expiry.cancel()
+        self._expiry = asyncio.get_running_loop().call_later(_GATE_MAX_AGE + 0.001, self._expire)
+        self.publish_gate()
+        return True
+
+    def transient_failure(self, reason: str) -> bool:
+        if self.decision != "block" and not self.config_unchanged(self.verified_config):
+            self.set_egress_block("台湾出口配置已变更", "config_changed")
+            return False
+        if self.egress_blocked:
+            expired = self.valid_until and time.time() > self.valid_until
+            self.set_egress_block(reason, "expired" if expired else "unverified")
+            return False
+        self.decision, self.reason_code = "grace", "timeout"
+        self.publish_gate(reason)
+        return True
+
+    def publish_gate(self, reason="") -> None:
+        self.revision += 1
         payload = json.dumps({
-            "blocked": self.egress_blocked,
-            "config_blocked": bool(self.config_block_reason),
-            "reason": self.egress_block_reason,
-            "updated_at": time.time(),
+            "publisher_epoch": self.publisher_epoch, "revision": self.revision,
+            "policy_revision": self.policy_revision, "decision": self.decision,
+            "blocked": self.decision == "block", "config_blocked": bool(self.config_block_reason),
+            "reason_code": "config_error" if self.config_block_reason else self.reason_code,
+            "reason": self.egress_block_reason or reason,
+            "selected_node": self.selected_node, "live_leaf": self.live_leaf,
+            "last_verified_at": self.last_verified_at, "published_at": time.time(),
+            "valid_until": self.valid_until,
         }, ensure_ascii=False).encode("utf-8")
         try:
             _write_gate(self._gate, payload)
-            _write_gate(self._api_gate, payload)
         except OSError:
-            # Never leave a previous allow decision in place on a failed publish.
             self.route_block_reason = "无法发布台湾出口验证状态"
-            for path in (self._gate, self._api_gate):
-                try:
-                    path.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            self.decision = "block"
+            self.last_verified_at = self.valid_until = 0.0
+            self._gate.unlink(missing_ok=True)
             raise
-
-
-def sticky_enabled(store: Any) -> bool:
-    return store.get_setting("mihomo_proxy_enabled", "1") == "1"
 
 
 def sticky_state(store: Any) -> _StickyState:
     state = getattr(store, "_mihomo_sticky_state", None)
     if not isinstance(state, _StickyState):
-        state = store._mihomo_sticky_state = _StickyState(root=store.peer.root, enabled=sticky_enabled(store))
-    elif not state.enabled and sticky_enabled(store):
-        state.enabled = True
-        state.last_check = float("-inf")
-        state.set_egress_block("等待验证台湾出口锁定")
+        state = store._mihomo_sticky_state = _StickyState(root=Path(store.peer.root))
     return state
+
+
+def forwarding_blocked(store: Any) -> bool:
+    """Recheck the authoritative file at admission and immediately before each send."""
+    try:
+        state = sticky_state(store)
+        if not state.egress_blocked:
+            return False
+        if state.decision != "block":
+            if time.time() > state.valid_until:
+                state.set_egress_block("台湾出口验证已过期", "expired")
+            elif not state.config_unchanged(state.verified_config):
+                state.set_egress_block("台湾出口配置已变更", "config_changed")
+        return True
+    except OSError:
+        return True
 
 
 def clear_service_probe_cache() -> None:

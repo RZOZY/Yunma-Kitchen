@@ -3,6 +3,23 @@ from __future__ import annotations
 
 from typing import Any
 
+from ..token_estimator import GOVERNED, THRESHOLDS, pool_prefix
+
+
+_PUBLIC_MODEL_FIELDS = (
+    "health", "bottleneck_axis", "cooling_accounts", "available_accounts", "eligible_accounts",
+    "req_remaining_pct", "token_remaining_pct", "pool_remaining_pct", "block_reason",
+    "sampled_at", "next_reset_bjt_label",
+)
+
+
+def _public_model(bucket, capacity, available):
+    prefix = pool_prefix(bucket["id"])
+    return dict(id=bucket["id"], display_name=bucket["display_name"], window_pool=available,
+                ticket_tokens=THRESHOLDS[prefix + "_ticket_tokens"],
+                max_input_tokens=THRESHOLDS[prefix + "_hard_max"],
+                **{key: capacity[key] for key in _PUBLIC_MODEL_FIELDS})
+
 
 class LotteryViewsMixin:
     def standing_notice(self, did):
@@ -10,8 +27,7 @@ class LotteryViewsMixin:
 
         ts = _lottery.db.time.time()
         with self._lock, _lottery.db.closing(self._connect()) as conn, conn:
-            conn.execute("BEGIN IMMEDIATE")
-            self._decay_locked(conn, ts)
+            conn.execute("BEGIN")
             row = conn.execute("SELECT * FROM discord_users WHERE discord_id=?", (did,)).fetchone()
             if not row:
                 return {}
@@ -74,25 +90,58 @@ class LotteryViewsMixin:
         return dict(can_release=ok, is_exempt=ok, used_pct=used*100//max(total, 1),
                     free_deadline_ts=int(deadline), refundable_quota=rem if ok else 0, hint=hint)
 
+    def _grant_view(self, conn, row, ts, names, paused, early):
+        gid, gen, bid = row["id"], row["grant_gen"], row["bucket_id"]
+        idx = row["window_idx"]
+        limit = self.eff_limit(row)
+        remaining = max(0, limit - row["used_valid"])
+        frozen = self._get_gen_inflight_cost_locked(conn, gid, self.grant_key(row), gen)
+        preview = self.release_preview(row, ts, conn=conn)
+        if frozen or self.has_grant_inflight(gid, conn=conn):
+            preview.update(can_release=False, refundable_quota=0, hint="请等待生成中的请求结束后再退票。")
+        return dict(
+            id=gid, grant_id=gid, grant_gen=gen, pt_date=row["pt_date"], window_idx=idx,
+            bucket_id=bid, bucket_name=names.get(bid, bid), display_name=names.get(bid, bid),
+            granted_quota=row["granted_quota"], eff_limit=limit, used_valid=row["used_valid"],
+            returned_quota=row["returned_quota"], reclaimed_quota=row["reclaimed_quota"],
+            orphaned_locked_quota=row["orphaned_locked_quota"], inflight_reserved=frozen,
+            remaining_quota=remaining, remaining=remaining,
+            spendable_now=0 if paused else max(0, remaining - frozen),
+            status=row["status"], is_paused=paused, expires_at=row["expires_at"],
+            source="compensation" if idx < 0 else "manual" if idx == 0 else "lottery",
+            can_early_return=preview["can_release"], early_return_deadline_ts=preview["free_deadline_ts"],
+            release_preview=preview, early_return_exempt=preview["is_exempt"], can_apply_early=early,
+            shortened_exempt=bool(row["shortened_exempt"]), is_manual=idx == 0,
+            label_bjt=self._grant_label(idx), easter_egg_quota=row["easter_egg_quota"],
+            calls_valid=row["calls_valid"], junk_strikes=row["junk_strikes"],
+        )
+
+    def portal_pool_status(self):
+        return self._lottery_state(status_only=True)["pools"]
+
     def get_portal_lottery_state(self, discord_id: str | None = None, *, now: float | None = None) -> dict[str, Any]:
-        """Return Beijing schedule, live draw capacity and personal grant state."""
+        return self._lottery_state(discord_id, now=now)
+
+    def _lottery_state(self, discord_id=None, *, now=None, admin=False, status_only=False):
+        """Read schedule and balances from one snapshot, even before the first scheduler tick."""
         from . import lottery as _lottery
 
         ts = _lottery.db.time.time() if now is None else float(now)
-        self.tick_lottery_and_audits(now=ts)
-        pt_today = _lottery.bjt_date_key(ts)
+        bjt_today = _lottery.bjt_date_key(ts)
         cfg = self.get_lottery_config()
-        buckets = [b for b in self.list_buckets() if b.get("enabled", True)]
+        buckets = [b for b in self.list_buckets() if b["enabled"] and b["id"] in GOVERNED]
         b_name_map = {b["id"]: b["display_name"] for b in buckets}
 
         with self._lock:
             conn = self._connect()
             try:
                 conn.execute("BEGIN")
+                midnight = _lottery.db.bjt_now(ts).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
                 w_rows = conn.execute("""SELECT * FROM lottery_windows WHERE pt_date=?
-                    OR (pt_date<? AND status='pending' AND start_ts<=? AND end_ts>?)
+                    OR (pt_date<? AND (status='awaiting_snapshot' OR end_ts>=?
+                        OR (end_ts>=? AND settled_at>=?)))
                     OR (pt_date>? AND status='pending')
-                    ORDER BY start_ts, window_idx""", (pt_today, pt_today, ts, ts, pt_today)).fetchall()
+                    ORDER BY start_ts, window_idx""", (bjt_today, bjt_today, midnight, midnight-120, midnight, bjt_today)).fetchall()
 
                 windows_out: list[dict[str, Any]] = []
                 current_open: dict[str, Any] | None = None
@@ -103,12 +152,19 @@ class LotteryViewsMixin:
                     s_ts = float(r["start_ts"])
                     e_ts = float(r["end_ts"])
                     st_db = str(r["status"])
-                    if st_db == "settled" or ts >= e_ts:
-                        live_state = "closed"
+                    if st_db != "pending":
+                        live_state = st_db
+                    elif ts >= e_ts:
+                        live_state = "awaiting_snapshot"
                     elif ts >= s_ts:
                         live_state = "open"
                     else:
                         live_state = "upcoming"
+                    summary = _lottery.db._json_loads(r["summary_json"], {})
+                    if not admin:
+                        summary = {bid: {k: v for k, v in result.items() if k in (
+                            "applicants", "winners", "granted_sum", "void_outage")}
+                            for bid, result in summary.items() if isinstance(result, dict)}
                     item = {
                         "bjt_date": r["pt_date"],
                         "window_idx": w_idx,
@@ -120,11 +176,11 @@ class LotteryViewsMixin:
                         "settled": st_db == "settled",
                         "seed_hash": r["seed_hash"],
                         "server_seed": r["server_seed"] if st_db == "settled" else None,
-                        "summary": _lottery.db._json_loads(r["summary_json"], {}),
+                        "summary": summary,
                         "remaining_seconds": max(0, int(e_ts - ts)) if live_state == "open" else 0,
                         "seconds_until_open": max(0, int(s_ts - ts)) if live_state == "upcoming" else 0,
                     }
-                    if r["pt_date"] <= pt_today:
+                    if r["pt_date"] <= bjt_today:
                         windows_out.append(item)
                     # A manually opened window can overlap the automatic schedule.
                     if live_state == "open" and (current_open is None or s_ts > current_open["start_ts"]):
@@ -133,16 +189,20 @@ class LotteryViewsMixin:
                         next_upcoming = item
 
                 if current_open:
-                    current_open["expires_at"] = self._next_regular_end_locked(conn, current_open["end_ts"])
-                next_regular_end_ts = self._next_regular_end_locked(conn, ts)
+                    current_open["expires_at"] = self._next_regular_end_locked(conn, current_open["end_ts"], optional=True)
+                next_regular_end_ts = self._next_regular_end_locked(conn, ts, optional=True)
                 target_win = current_open or next_upcoming
                 t_idx = target_win["window_idx"] if target_win else 0
-                target_day = target_win["bjt_date"] if target_win else pt_today
+                target_day = target_win["bjt_date"] if target_win else bjt_today
                 day_settled = target_win is None
                 pools_calc = self._compute_window_bucket_pools_locked(
                     conn, draw_ts=target_win["end_ts"] if target_win else ts,
-                    buckets=buckets, safety_ratio=cfg["pool_safety_ratio"], ts=ts,
+                    buckets=buckets, ts=ts,
                 )
+
+                if status_only:
+                    return {"pools": [_public_model(b, pools_calc[b["id"]]["capacity"],
+                                                   pools_calc[b["id"]]["available"]) for b in buckets]}
 
                 agg_rows = conn.execute(
                     """
@@ -159,7 +219,7 @@ class LotteryViewsMixin:
                 for b in buckets:
                     bid = b["id"]
                     pinfo = pools_calc[bid]
-                    avail = pinfo["daily_remaining" if day_settled else "available"]
+                    avail = pinfo["available"]
                     app_cnt, req_sum = agg_map.get(bid, (0, 0))
                     min_c = int(b["min_claim"])
                     max_c = int(b["max_claim"])
@@ -174,23 +234,11 @@ class LotteryViewsMixin:
                     demand_ratio = round(req_sum / float(avail), 2) if avail > 0 else (99.0 if req_sum > 0 else 0.0)
                     pools_out.append(
                         {
-                            **pinfo["capacity"],
-                            "id": bid,
-                            "display_name": b["display_name"],
+                            **_public_model(b, pinfo["capacity"], avail),
                             "min_claim": min_c,
                             "max_claim": max_c,
                             "effective_max_claim": min(max_c, avail) if not day_settled and avail >= min_c else 0,
-                            "raw_upstream_cap": pinfo["raw_daily"],
-                            "raw_daily_pool": pinfo["raw_daily"],
-                            "manual_reserved": pinfo["manual_reserved"],
-                            "manual_reserved_quota": pinfo["manual_reserved"],
-                            "daily_pool_remaining": pinfo["daily_pool_remaining"],
-                            "daily_remaining": pinfo["daily_remaining"],
                             "block_reason": reason,
-                            "daily_pool_total": int(pinfo.get("daily_total", 0)),
-                            "window_base_share": int(pinfo.get("base_share", 0)),
-                            "rollover_from_prev": 0 if day_settled else pinfo["rollover"],
-                            "rem_pots": pinfo["rem_pots"],
                             "window_pool_available": avail,
                             "applicants_count": app_cnt,
                             "requested_sum": req_sum,
@@ -199,7 +247,10 @@ class LotteryViewsMixin:
                         }
                     )
 
-                has_later_window_today = bool(target_win and target_day == pt_today)
+                    if admin:
+                        pools_out[-1].update(pinfo["capacity"], rem_pots=pinfo["rem_pots"], available=avail)
+
+                has_later_window_today = bool(target_win and target_day == bjt_today)
 
                 my_status: dict[str, Any] | None = None
                 if discord_id:
@@ -214,7 +265,6 @@ class LotteryViewsMixin:
                         grants = self.active_grants(conn, ts, did, include_paused=True)
                         paused = self.exhausted_buckets(conn, ts)
                         usable = [g for g in grants if g["bucket_id"] not in paused]
-                        g_row = next(iter(usable), None)
                         blocked = any(g["expires_at"] <= 0 or g["expires_at"] > target_win["end_ts"]
                                       for g in usable) if target_win else bool(usable)
                         eligible = (not blocked and not u["application_frozen"] and not u["is_banned"]
@@ -224,48 +274,23 @@ class LotteryViewsMixin:
                             pool["can_apply"] = pool["can_apply"] and eligible
                         can_apply = any(pool["can_apply"] for pool in pools_out)
                         can_apply_early = bool(usable and can_apply)
-                        paused_grants = [dict(id=g["id"], bucket_id=g["bucket_id"], expires_at=g["expires_at"],
-                                              label_bjt=self._grant_label(g["window_idx"]),
-                                              remaining=self.eff_limit(g)-g["used_valid"])
-                                         for g in grants if g["bucket_id"] in paused]
-                        active_grant = None
-                        if g_row is not None:
-                            eff_g = self.eff_limit(g_row)
-                            used_g = int(g_row["used_valid"])
-                            rem_g = max(0, eff_g - used_g)
-                            if rem_g > 0:
-                                preview = self.release_preview(g_row, ts, conn=conn)
-                                active_grant = {
-                                    "expires_at": float(g_row["expires_at"] or 0),
-                                    "can_apply_early": can_apply_early,
-                                    "shortened_exempt": bool(g_row["shortened_exempt"]),
-                                    "is_manual": int(g_row["window_idx"]) == 0,
-                                    "id": int(g_row["id"]),
-                                    "window_idx": int(g_row["window_idx"]),
-                                    "label_bjt": self._grant_label(g_row["window_idx"]),
-                                    "bucket_id": g_row["bucket_id"],
-                                    "display_name": b_name_map.get(g_row["bucket_id"], g_row["bucket_id"]),
-                                    "granted_quota": eff_g,
-                                    "easter_egg_quota": int(g_row["easter_egg_quota"] or 0),
-                                    "used_valid": used_g,
-                                    "calls_valid": g_row["calls_valid"],
-                                    "remaining": rem_g,
-                                    "junk_strikes": int(g_row["junk_strikes"] or 0),
-                                    "early_return_exempt": preview["is_exempt"],
-                                    "release_preview": preview,
-                                }
+                        active_grants = [self._grant_view(conn, g, ts, b_name_map, g["bucket_id"] in paused,
+                                                         can_apply_early) for g in grants]
+                        active_grants.sort(key=lambda g: g["is_paused"])
+                        paused_grants = [g for g in active_grants if g["is_paused"]]
+                        active_grant = next((g for g in active_grants if not g["is_paused"]), None)
                         win = conn.execute("""
                             SELECT g.window_idx, g.bucket_id, g.granted_quota, g.easter_egg_quota,
                                    g.status, g.audit_status, g.expires_at, g.created_at, w.label_bjt, w.settled_at
                             FROM quota_grants g LEFT JOIN lottery_windows w
                               ON w.pt_date=g.pt_date AND w.window_idx=g.window_idx
-                            WHERE g.discord_id=? AND (g.pt_date=? OR (g.window_idx<0 AND g.pt_date=?)
+                            WHERE g.discord_id=? AND ((g.window_idx>0 AND g.pt_date=?) OR (g.window_idx<=0 AND g.pt_date=?)
                                 OR (g.status='active' AND g.expires_at>?)
                                 OR (g.status IN ('expired_upstream_exhausted','expired_reclaimed') AND g.updated_at>=?))
                               AND g.status IN ('active','exhausted','returned','expired_upstream_exhausted','expired_reclaimed')
                               AND g.audit_status != 'exempt_retired'
                             ORDER BY g.created_at DESC, g.id DESC LIMIT 1
-                        """, (did, pt_today, _lottery.db.pt_date_key(ts), ts,
+                        """, (did, bjt_today, _lottery.db.pt_date_key(ts), ts,
                               _lottery.db.next_pt_midnight_ts(ts-86400))).fetchone()
                         latest_win_notice = None
                         if win:
@@ -308,7 +333,7 @@ class LotteryViewsMixin:
                             WHERE a.pt_date IN (?, ?) AND a.discord_id=? AND a.status != 'pending'
                             ORDER BY a.window_idx DESC, a.id DESC
                             """,
-                            (pt_today, target_day, did),
+                            (bjt_today, target_day, did),
                         ).fetchall()
                         pen_rows = conn.execute(
                             "SELECT reason_code, delta_stacks, stacks_after, snapshot, created_at FROM penalty_events WHERE discord_id=? ORDER BY id DESC LIMIT 6",
@@ -325,6 +350,7 @@ class LotteryViewsMixin:
                             "blocked_by_active_grant": blocked,
                             "user_weight_multiplier": round(mult, 4),
                             "latest_win_notice": latest_win_notice,
+                            "active_grants": active_grants,
                             "active_grant": active_grant,
                             "paused_grants": paused_grants,
                             "current_application": cur_app,
@@ -497,13 +523,14 @@ class LotteryViewsMixin:
                     pools=pools, my_application=mine if mine["applied"] else None, my_state=mine,
                     simulation=simulation, sim_win_prob_pct=simulation["win_prob_pct"] if simulation else None,
                     peer_band=peer_band)
+
     def get_admin_lottery_activity(self, *, now: float | None = None) -> dict[str, Any]:
         """Return today's lottery state plus recent applications and active grants for Admin inspection."""
         from . import lottery as _lottery
 
         ts = _lottery.db.time.time() if now is None else float(now)
-        state = self.get_portal_lottery_state(None, now=ts)
-        pt_today = state["bjt_date"]
+        state = self._lottery_state(now=ts, admin=True)
+        bjt_today = state["bjt_date"]
         with self._lock:
             conn = self._connect()
             try:
@@ -516,19 +543,19 @@ class LotteryViewsMixin:
                     ORDER BY a.window_idx DESC, a.updated_at DESC
                     LIMIT 150
                     """,
-                    (pt_today, state["target_pool_bjt_date"]),
+                    (bjt_today, state["target_pool_bjt_date"]),
                 ).fetchall()
                 grants = conn.execute(
                     """
                     SELECT g.*, u.username, u.global_name, u.avatar
                     FROM quota_grants g
                     LEFT JOIN discord_users u ON u.discord_id = g.discord_id
-                    WHERE g.pt_date = ? OR (g.status='active' AND g.expires_at > ?)
+                    WHERE (g.window_idx>0 AND g.pt_date = ?) OR (g.status='active' AND g.expires_at > ?)
                        OR (g.window_idx<=0 AND g.pt_date=?)
                     ORDER BY g.id DESC
                     LIMIT 150
                     """,
-                    (pt_today, ts, state["pt_date"]),
+                    (bjt_today, ts, state["pt_date"]),
                 ).fetchall()
             finally:
                 conn.close()

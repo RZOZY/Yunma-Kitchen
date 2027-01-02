@@ -20,7 +20,12 @@ def gate(tmp_path, monkeypatch):
     path.parent.mkdir()
 
     def publish(blocked):
-        path.write_bytes(json.dumps({"blocked": blocked, "updated_at": time.time()}).encode())
+        verified = 0 if blocked else time.time()
+        path.write_bytes(json.dumps({
+            "decision": "block" if blocked else "allow",
+            "blocked": blocked, "config_blocked": False,
+            "last_verified_at": verified, "valid_until": verified + 120 if verified else 0,
+        }).encode())
 
     publish(True)
     return publish

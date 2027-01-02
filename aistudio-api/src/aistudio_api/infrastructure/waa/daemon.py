@@ -369,15 +369,18 @@ class LocalSignerProcess:
         params: dict[str, object] | None = None,
         *,
         timeout: float = 95.0,
+        manage_lifecycle: bool = True,
     ) -> dict[str, object]:
         """Send one IPC request over stdin and await its correlated response."""
-        await self.ensure_started()
-        loop = self._ensure_loop_primitives()
+        if manage_lifecycle:
+            await self.ensure_started()
+        loop = asyncio.get_running_loop()
+        if loop is not self._loop or self._write_lock is None:
+            raise TransportError("WAA IPC is unavailable on this event loop")
         proc = self._proc
         if proc is None or proc.stdin is None or proc.returncode is not None:
             raise TransportError("本地 WAA 签名进程不可用")
 
-        assert self._write_lock is not None
         self._next_id += 1
         req_id = self._next_id
         fut: asyncio.Future[dict[str, object]] = loop.create_future()
@@ -401,7 +404,8 @@ class LocalSignerProcess:
             raise TransportError(f"waa-signer IPC 请求超时 ({method})") from exc
         except (BrokenPipeError, ConnectionResetError, OSError) as exc:
             self._pending.pop(req_id, None)
-            await self.stop()
+            if manage_lifecycle:
+                await self.stop()
             raise TransportError(f"waa-signer IPC 管道中断: {exc}") from exc
         except Exception:
             self._pending.pop(req_id, None)
@@ -611,6 +615,32 @@ def mock_upstream_signer_disabled() -> bool:
     return os.getenv("AISTUDIO_DISABLE_WAA_SIGNER_FOR_MOCK_UPSTREAM", "").strip().lower() in {
         "1", "true", "yes", "on",
     }
+
+
+async def probe_waa_signer(*, timeout: float = 0.25) -> dict[str, str]:
+    """Check the existing IPC channel without creating, restarting or stopping the signer."""
+    if mock_upstream_signer_disabled():
+        return {"status": "mock_disabled", "detail": "Signer disabled for mock upstream"}
+    try:
+        # Bound the filesystem check, lock acquisition, pipe drain and correlated reply.
+        async with asyncio.timeout(timeout):
+            try:
+                ready = await asyncio.to_thread(is_signer_binary_ready)
+            except OSError:
+                ready = False
+            if not ready:
+                return {"status": "binary_missing", "detail": "Signer executable unavailable"}
+            pool = _signer_process
+            if pool is None or not pool.is_running:
+                return {"status": "daemon_down", "detail": "Signer process is not running"}
+            reply = await pool._shared.request("health", timeout=timeout, manage_lifecycle=False)
+        if reply.get("ok") is True:
+            return {"status": "ipc_healthy", "detail": "Signer IPC health check passed"}
+    except TimeoutError:
+        return {"status": "daemon_down", "detail": "Signer IPC health check timed out"}
+    except (TransportError, OSError, RuntimeError, ValueError):
+        return {"status": "daemon_down", "detail": "Signer IPC unavailable"}
+    return {"status": "daemon_down", "detail": "Signer rejected IPC health check"}
 
 
 async def ensure_signer_ready() -> None:

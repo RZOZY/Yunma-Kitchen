@@ -29,6 +29,7 @@ from aistudio_api.infrastructure.utils.logger import get_logger
 
 from .gggateway_catalog import capacity_tier
 from .model_lock_healing import ModelLockHealing
+from .request_log import request_lease_id
 from .rotator_matrix import BenchmarkBucket, RotatorMatrixMixin as _RotatorMatrixMixin
 from .rotator_models import (
     AccountModelDailyStats as AccountModelDailyStats,
@@ -160,6 +161,8 @@ class AccountRotator(_RotatorScoringMixin, _RotatorMatrixMixin):
         self.region_emergency_reason = ""
         self.region_emergency_at = 0.0
         self._stats: dict[str, AccountStats] = {}
+        self._settled_pt_date = get_pacific_date_key()
+        self._settled_lease_ids: set[str] = set()
         # 分模型号池指针：{模型名: 下次该使用的账号 id}
         # 每个模型各自独立，A 模型用了 1 号会指向 2 号，但 B 模型完全不受影响。
         self._model_cursor: dict[str, str] = {}
@@ -190,6 +193,16 @@ class AccountRotator(_RotatorScoringMixin, _RotatorMatrixMixin):
             if account.id not in self._stats:
                 self._stats[account.id] = AccountStats(account_id=account.id)
 
+    def _leases_for_day(self, pt_date: str) -> set[str]:
+        if self._settled_pt_date != pt_date:
+            self._settled_pt_date = pt_date
+            self._settled_lease_ids.clear()
+        return self._settled_lease_ids
+
+    @property
+    def settled_lease_ids(self) -> set[str]:
+        return self._leases_for_day(get_pacific_date_key())
+
     def load_state(self) -> None:
         """从持久化文件恢复账号统计状态。"""
         if not settings.persist_rotator:
@@ -201,9 +214,16 @@ class AccountRotator(_RotatorScoringMixin, _RotatorMatrixMixin):
             raw = state_file.read_text(encoding="utf-8")
             data = json.loads(raw)
             if isinstance(data, dict):
+                today = get_pacific_date_key()
+                leases = self._leases_for_day(today)
+                leases.clear()
+                settled = data.get("__settled_leases__")
+                if isinstance(settled, dict) and settled.get("pt_date") == today:
+                    ids = settled.get("ids")
+                    if isinstance(ids, list):
+                        leases.update(item.strip() for item in ids if isinstance(item, str) and item.strip())
                 benchmarks = data.get("__benchmarks__")
                 if isinstance(benchmarks, dict):
-                    today = get_pacific_date_key()
                     self._benchmarks.clear()
                     self._benchmark_cache.clear()
                     for model, raw_bucket in benchmarks.items():
@@ -213,7 +233,7 @@ class AccountRotator(_RotatorScoringMixin, _RotatorMatrixMixin):
                                 self._benchmarks[model] = bucket
                                 self._benchmark_bucket(model, today)
                 for acc_id, item in data.items():
-                    if acc_id in ("__model_cursor__", "__benchmarks__"):
+                    if acc_id in ("__model_cursor__", "__benchmarks__", "__settled_leases__"):
                         continue
                     if acc_id == "__region__" and isinstance(item, dict):
                         self.region_emergency_stop = bool(item.get("region_emergency_stop"))
@@ -221,7 +241,9 @@ class AccountRotator(_RotatorScoringMixin, _RotatorMatrixMixin):
                         self.region_emergency_at = float(item.get("region_emergency_at") or 0)
                         continue
                     if isinstance(item, dict):
-                        self._stats[str(acc_id)] = AccountStats.from_dict(item)
+                        stats = AccountStats.from_dict(item)
+                        stats._check_date_reset(today)
+                        self._stats[str(acc_id)] = stats
                 logger.info(
                     "加载账号统计: path=%s, 数量=%d",
                     state_file,
@@ -236,10 +258,14 @@ class AccountRotator(_RotatorScoringMixin, _RotatorMatrixMixin):
             return
         state_file = resolve_rotator_state_file()
         try:
-            payload: dict[str, object] = {
-                acc_id: stats.to_dict() for acc_id, stats in self._stats.items()
-            }
             today = get_pacific_date_key()
+            payload: dict[str, object] = {}
+            for acc_id, stats in self._stats.items():
+                stats._check_date_reset(today)
+                payload[acc_id] = stats.to_dict()
+            payload["__settled_leases__"] = {
+                "pt_date": today, "ids": sorted(self._leases_for_day(today)),
+            }
             payload["__benchmarks__"] = {
                 model: self._benchmark_bucket(model, today).to_dict() for model in self._benchmarks
             }
@@ -507,6 +533,13 @@ class AccountRotator(_RotatorScoringMixin, _RotatorMatrixMixin):
             stats.last_auth_verified_at = verified_at
             self._schedule_debounced_save()
 
+    def _commit_usage(self, pt_date: str, lease_id: str | None) -> None:
+        # The shared event dispatcher also serves callers without a gateway lease.
+        key = (request_lease_id.get() if lease_id is None else lease_id).strip()
+        if key:
+            self._leases_for_day(pt_date).add(key)
+        self._schedule_debounced_save()
+
     def record_success(
         self,
         account_id: str,
@@ -515,6 +548,7 @@ class AccountRotator(_RotatorScoringMixin, _RotatorMatrixMixin):
         *,
         attempt_pt_date: str | None = None,
         update_health: bool = True,
+        lease_id: str | None = None,
     ) -> None:
         if not _account_store_mod.is_primary_write_allowed():
             return
@@ -523,9 +557,13 @@ class AccountRotator(_RotatorScoringMixin, _RotatorMatrixMixin):
             return
         if account_id not in self._stats:
             self._stats[account_id] = AccountStats(account_id=account_id)
-        self._stats[account_id].record_success(
-            model, usage=usage, attempt_pt_date=attempt_pt_date, update_health=update_health
+        stats = self._stats[account_id]
+        before = stats.total_requests
+        stats.record_success(
+            model, usage=usage, attempt_pt_date=current_la, update_health=update_health
         )
+        if stats.total_requests == before:
+            return  # PT midnight between the outer check and the counter update.
         if model and usage:
             total = max(
                 int(str(usage.get("total_tokens") or 0)),
@@ -534,7 +572,7 @@ class AccountRotator(_RotatorScoringMixin, _RotatorMatrixMixin):
             if total > 0:
                 key = normalize_model_key(model) or "general"
                 self._benchmark_bucket(key, current_la).append(total)
-        self._schedule_debounced_save()
+        self._commit_usage(stats.daily_date_la, lease_id)
 
     def record_partial_usage(
         self,
@@ -544,13 +582,21 @@ class AccountRotator(_RotatorScoringMixin, _RotatorMatrixMixin):
         *,
         attempt_pt_date: str | None = None,
         had_error: bool = False,
+        lease_id: str | None = None,
     ) -> None:
+        if not _account_store_mod.is_primary_write_allowed():
+            return
+        current_la = get_pacific_date_key()
+        if attempt_pt_date is not None and attempt_pt_date != current_la:
+            return
         st = self.get_account_stats(account_id)
         if st:
+            before = st.total_requests
             st.record_partial_usage(
-                model, usage, attempt_pt_date=attempt_pt_date, had_error=had_error
+                model, usage, attempt_pt_date=current_la, had_error=had_error
             )
-            self._schedule_debounced_save()
+            if st.total_requests != before:
+                self._commit_usage(st.daily_date_la, lease_id)
 
     def record_rate_limited(
         self,

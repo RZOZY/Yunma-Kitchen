@@ -1,8 +1,13 @@
 """Lottery window administration, applications, grants and appeals."""
 from __future__ import annotations
 
+from contextlib import closing, contextmanager, nullcontext
 from datetime import date
 from typing import Any
+
+
+class GrantChangedError(ValueError):
+    pass
 
 
 class WindowChangedError(ValueError):
@@ -41,7 +46,7 @@ class LotteryOpsMixin:
 
         ts = _lottery.db.time.time() if now is None else float(now)
         self.tick_lottery_and_audits(now=ts)
-        pt_today = _lottery.bjt_date_key(ts)
+        bjt_day = _lottery.bjt_date_key(ts)
         dur = max(1, min(int(duration_minutes), 240)) * 60.0
         end_ts = ts + dur
         with self._lock:
@@ -53,7 +58,7 @@ class LotteryOpsMixin:
                     raise ValueError(f"当前第 {open_row['window_idx']} 锅正在开放中，无需重复加开。")
                 max_idx_row = conn.execute(
                     "SELECT COALESCE(MAX(window_idx), 0) FROM lottery_windows WHERE pt_date=?",
-                    (pt_today,),
+                    (bjt_day,),
                 ).fetchone()
                 next_idx = max(8, int(max_idx_row[0] or 0)) + 1
                 seed = _lottery.db.secrets.token_hex(32)
@@ -64,10 +69,10 @@ class LotteryOpsMixin:
                     (pt_date, window_idx, label_bjt, start_ts, end_ts, is_bonus, status, server_seed, seed_hash, summary_json, settled_at, created_at)
                     VALUES (?, ?, ?, ?, ?, 1, 'pending', ?, ?, '{}', 0, ?)
                     """,
-                    (pt_today, next_idx, label[:24] or "加开锅", ts, end_ts, seed, shash, ts),
+                    (bjt_day, next_idx, label[:24] or "加开锅", ts, end_ts, seed, shash, ts),
                 )
                 conn.commit()
-                return {"ok": True, "pt_date": pt_today, "window_idx": next_idx, "start_ts": ts, "end_ts": end_ts}
+                return {"ok": True, "pt_date": bjt_day, "window_idx": next_idx, "start_ts": ts, "end_ts": end_ts}
             finally:
                 conn.close()
 
@@ -112,8 +117,9 @@ class LotteryOpsMixin:
                 conn.commit()
             finally:
                 conn.close()
-            # Activity runs the normal due-window settlement at this same timestamp.
-            return {"ok": True, "activity": self.get_admin_lottery_activity(now=ts)}
+        if action == "settle_now":
+            self.tick_lottery_and_audits(now=ts)
+        return {"ok": True, "activity": self.get_admin_lottery_activity(now=ts)}
 
     def admin_force_settle_open_window(self, *, now: float | None = None) -> dict[str, Any]:
         """Close the currently open window immediately and execute the weighted lottery draw right now."""
@@ -139,6 +145,12 @@ class LotteryOpsMixin:
         res = self.tick_lottery_and_audits(now=ts)
         return {"ok": True, **res}
 
+    @contextmanager
+    def _direct_batch(self):
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            yield conn, {}
+
     def grant_direct_ticket(
         self,
         discord_id: str,
@@ -151,8 +163,9 @@ class LotteryOpsMixin:
         expire_mode: str | None = None,
         duration_minutes: int | None = None,
         now: float | None = None,
+        _batch=None,
     ) -> dict[str, Any]:
-        """Directly issue an active single-model quota ticket (used by admin manual grant & tests)."""
+        """Admit a manual ticket against live capacity before returning or replacing any grant."""
         from . import lottery as _lottery
 
         ts = _lottery.db.time.time() if now is None else float(now)
@@ -179,67 +192,65 @@ class LotteryOpsMixin:
         if _lottery.db.is_retired_ai_studio_model(bid):
             raise ValueError(_lottery.db.MODEL_RETIRED_MESSAGE)
         q = max(1, int(quota))
-        with self._lock:
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                if self.is_pre_blacklisted_locked(conn, did):
-                    raise _lottery.PreBlacklistError()
-                if expire_mode == "cycle":
-                    self._ensure_day_windows_locked(conn, self.get_lottery_config(), ts)
-                    expires_at = self._next_regular_end_locked(conn, ts)
-                    minutes = None
-                if compensate_from:
-                    kind, source_id = compensate_from
-                    table = {"applications": "lottery_applications", "grants": "quota_grants"}[kind]
-                    if not conn.execute(f"UPDATE {table} SET compensated=1,updated_at=? WHERE id=? AND discord_id=? AND compensated=0",
-                                        (ts, source_id, did)).rowcount:
-                        raise ValueError("已处理")
-                user = conn.execute("SELECT * FROM discord_users WHERE discord_id=?", (did,)).fetchone()
-                if not user or not bid:
-                    raise ValueError("用户不存在或模型为空。")
-                if user["is_banned"] or (not self.is_admin_discord(did) and (
-                    user["guild_status"] != "active" or user["activated_until"] <= ts
-                )):
-                    raise ValueError("成员当前已封禁或租约失效。")
-                for old in self.active_grants(conn, ts, did):
-                    if old["window_idx"] < 0 or window_idx < 0:
-                        continue
-                    if old["pt_date"] == pt_today and old["window_idx"] == 0 and old["bucket_id"] == bid and manual:
-                        continue
-                    conn.execute("""UPDATE quota_grants SET status='returned',
-                        returned_quota=MAX(0,granted_quota-used_valid-reclaimed_quota-orphaned_locked_quota),
-                        returned_eligible=MAX(0,granted_quota-used_valid-reclaimed_quota-orphaned_locked_quota), updated_at=?,
-                        audit_status=CASE WHEN window_idx=0 THEN 'exempt_manual' ELSE audit_status END WHERE id=?""",
-                        (ts, old["id"]))
-                cur = conn.execute(
-                    """
-                    INSERT INTO quota_grants
-                    (pt_date, window_idx, discord_id, bucket_id, granted_quota, used_valid,
-                     returned_quota, returned_eligible, junk_strikes, status, audit_status, created_at, updated_at, expires_at)
-                    VALUES (?, ?, ?, ?, ?, 0, 0, 0, 0, 'active', ?, ?, ?, ?)
-                    ON CONFLICT(pt_date,window_idx,discord_id,bucket_id) DO UPDATE SET
-                        grant_gen=grant_gen+1, gen_used_offset=used_valid,
-                        granted_quota=used_valid+orphaned_locked_quota+excluded.granted_quota,
-                        returned_quota=0, returned_eligible=0, reclaimed_quota=0, shortened_exempt=0,
-                        status='active', audit_status=excluded.audit_status,
-                        updated_at=excluded.updated_at, created_at=excluded.created_at, expires_at=excluded.expires_at
-                    WHERE window_idx=0 RETURNING id
-                    """,
-                    (pt_today, int(window_idx), did, bid, q, "exempt_manual" if window_idx <= 0 else "pending", ts, ts, expires_at),
-                )
-                issued = cur.fetchone()
-                if not issued:
-                    raise ValueError("该窗口已发票")
-                gid = issued[0]
-                if bid in self.exhausted_buckets(conn, ts):
-                    self._expire_exhausted_locked(conn, bid, _lottery.db.pt_date_key(ts), ts)
-                conn.commit()
-                return dict(id=gid, pt_date=pt_today, discord_id=did, bucket_id=bid, granted_quota=q,
-                            window_idx=int(window_idx), expires_at=expires_at, is_manual=manual,
-                            label_bjt=self._grant_label(window_idx), expire_mode=expire_mode, duration_minutes=minutes or None)
-            finally:
-                conn.close()
+        with self._direct_batch() if _batch is None else nullcontext(_batch) as (conn, remaining):
+            if self.is_pre_blacklisted_locked(conn, did):
+                raise _lottery.PreBlacklistError()
+            if expire_mode == "cycle":
+                self._ensure_day_windows_locked(conn, self.get_lottery_config(), ts)
+                expires_at = self._next_regular_end_locked(conn, ts)
+                minutes = None
+            if compensate_from:
+                kind, source_id = compensate_from
+                table = {"applications": "lottery_applications", "grants": "quota_grants"}[kind]
+                if not conn.execute(f"UPDATE {table} SET compensated=1,updated_at=? WHERE id=? AND discord_id=? AND compensated=0",
+                                    (ts, source_id, did)).rowcount:
+                    raise ValueError("已处理")
+            user = conn.execute("SELECT * FROM discord_users WHERE discord_id=?", (did,)).fetchone()
+            if not user or not bid:
+                raise ValueError("用户不存在或模型为空。")
+            if user["is_banned"] or (not self.is_admin_discord(did) and (
+                user["guild_status"] != "active" or user["activated_until"] <= ts
+            )):
+                raise ValueError("成员当前已封禁或租约失效。")
+            capacity = self.pool_capacity(conn, bid, ts)
+            # Replacements may release old quota. Never recycle it into the same batch.
+            available = min(capacity["headroom"], remaining.get(bid, capacity["headroom"]))
+            if capacity["block_reason"] or q > available:
+                raise ValueError("当前模型可用物理余量不足，拒绝超额直发")
+            for old in self.active_grants(conn, ts, did):
+                if old["window_idx"] < 0 or window_idx < 0:
+                    continue
+                if old["pt_date"] == pt_today and old["window_idx"] == 0 and old["bucket_id"] == bid and manual:
+                    continue
+                conn.execute("""UPDATE quota_grants SET status='returned',
+                    returned_quota=MAX(0,granted_quota-used_valid-reclaimed_quota-orphaned_locked_quota),
+                    returned_eligible=MAX(0,granted_quota-used_valid-reclaimed_quota-orphaned_locked_quota), updated_at=?,
+                    audit_status=CASE WHEN window_idx=0 THEN 'exempt_manual' ELSE audit_status END WHERE id=?""",
+                    (ts, old["id"]))
+            cur = conn.execute(
+                """
+                INSERT INTO quota_grants
+                (pt_date, window_idx, discord_id, bucket_id, granted_quota, used_valid,
+                 returned_quota, returned_eligible, junk_strikes, status, audit_status, created_at, updated_at, expires_at)
+                VALUES (?, ?, ?, ?, ?, 0, 0, 0, 0, 'active', ?, ?, ?, ?)
+                ON CONFLICT(pt_date,window_idx,discord_id,bucket_id) DO UPDATE SET
+                    grant_gen=grant_gen+1, gen_used_offset=used_valid,
+                    granted_quota=used_valid+orphaned_locked_quota+excluded.granted_quota,
+                    returned_quota=0, returned_eligible=0, reclaimed_quota=0, shortened_exempt=0,
+                    status='active', audit_status=excluded.audit_status,
+                    updated_at=excluded.updated_at, created_at=excluded.created_at, expires_at=excluded.expires_at
+                WHERE window_idx=0 RETURNING id
+                """,
+                (pt_today, int(window_idx), did, bid, q, "exempt_manual" if window_idx <= 0 else "pending", ts, ts, expires_at),
+            )
+            issued = cur.fetchone()
+            if not issued:
+                raise ValueError("该窗口已发票")
+            gid = issued[0]
+            remaining[bid] = available - q
+            return dict(id=gid, pt_date=pt_today, discord_id=did, bucket_id=bid, granted_quota=q,
+                        window_idx=int(window_idx), expires_at=expires_at, is_manual=manual,
+                        label_bjt=self._grant_label(window_idx), expire_mode=expire_mode, duration_minutes=minutes or None)
 
     def submit_or_update_lottery_application(
         self,
@@ -302,7 +313,7 @@ class LotteryOpsMixin:
 
                 if w_row is None:
                     raise ValueError("当前不在申请开放窗口期内，请留意门户下一锅开窗倒计时。")
-                pt_today = w_row["pt_date"]
+                bjt_day = w_row["pt_date"]
                 active_g = next(iter(self.active_grants(conn, ts, did, draw_ts=w_row["end_ts"])), None)
                 if active_g is not None:
                     rem_g = self.eff_limit(active_g) - active_g["used_valid"]
@@ -313,13 +324,13 @@ class LotteryOpsMixin:
                 w_idx = int(w_row["window_idx"])
                 already_won_this_win = conn.execute(
                     "SELECT id FROM quota_grants WHERE discord_id=? AND pt_date=? AND window_idx=? LIMIT 1",
-                    (did, pt_today, w_idx),
+                    (did, bjt_day, w_idx),
                 ).fetchone()
                 if already_won_this_win is not None:
                     raise ValueError("你在本窗口已领取过一次，请等待下一锅开放。")
 
                 pools = self._compute_window_bucket_pools_locked(
-                    conn, draw_ts=w_row["end_ts"], buckets=[b_spec], safety_ratio=cfg["pool_safety_ratio"], ts=ts,
+                    conn, draw_ts=w_row["end_ts"], buckets=[b_spec], ts=ts,
                 )
                 avail = pools[bid]["available"]
                 if pools[bid]["capacity"]["block_reason"] or avail < min_c:
@@ -335,7 +346,7 @@ class LotteryOpsMixin:
                     requested_quota=q_req,
                     min_claim=min_c,
                     alpha=cfg["weight_alpha"],
-                    loss_streak=urow["daily_loss_streak"] if urow["loss_streak_date"] == pt_today else 0,
+                    loss_streak=urow["daily_loss_streak"] if urow["loss_streak_date"] == bjt_day else 0,
                     pity_multiplier=cfg["pity_multiplier"],
                     penalty_stacks=user["penalty_stacks"],
                     penalty_factor=cfg["penalty_factor"],
@@ -353,7 +364,7 @@ class LotteryOpsMixin:
                         note='',
                         updated_at=excluded.updated_at
                     """,
-                    (pt_today, w_idx, did, bid, q_req, round(w_preview, 4), ts, ts),
+                    (bjt_day, w_idx, did, bid, q_req, round(w_preview, 4), ts, ts),
                 )
                 conn.commit()
             finally:
@@ -392,17 +403,17 @@ class LotteryOpsMixin:
                 _check_expected_window(w_row, expected)
                 if w_row is None:
                     raise ValueError("当前申请窗口已关闭，无法撤回。")
-                pt_today = w_row["pt_date"]
+                bjt_day = w_row["pt_date"]
                 cur = conn.execute(
                     """
                     UPDATE lottery_applications
                     SET status='cancelled', updated_at=?
                     WHERE pt_date=? AND window_idx=? AND discord_id=? AND status='pending'
                     """,
-                    (ts, pt_today, int(w_row["window_idx"]), did),
+                    (ts, bjt_day, int(w_row["window_idx"]), did),
                 )
                 if cur.rowcount:
-                    self.peer.tombstone(conn, "lottery_app", f"{pt_today}:{w_row['window_idx']}:{did}", ts)
+                    self.peer.tombstone(conn, "lottery_app", f"{bjt_day}:{w_row['window_idx']}:{did}", ts)
                 conn.commit()
                 if cur.rowcount <= 0:
                     raise ValueError("当前窗口没有待开奖的申请单。")
@@ -410,31 +421,27 @@ class LotteryOpsMixin:
             finally:
                 conn.close()
 
-    def release_active_grant(self, discord_id: str, *, grant_id: int | None = None,
+    def release_active_grant(self, discord_id: str, *, grant_id: int, grant_gen: int,
                              now: float | None = None) -> dict[str, Any]:
         """Voluntarily return remaining unused quota back to the daily pool."""
         from . import lottery as _lottery
 
-        ts = _lottery.db.time.time() if now is None else float(now)
-        self.tick_lottery_and_audits(now=ts)
+        if type(grant_id) is not int or type(grant_gen) is not int:
+            raise ValueError("请提供整数 grant_id 和 grant_gen")
         did = str(discord_id).strip()
         with self._lock:
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
-                grants = self.active_grants(conn, ts, did, include_paused=grant_id is not None)
-                g_row = next((g for g in grants if grant_id is None or g["id"] == grant_id), None)
+                ts = _lottery.db.time.time() if now is None else float(now)
+                grants = self.active_grants(conn, ts, did, include_paused=True)
+                g_row = next((g for g in grants if g["id"] == grant_id and g["grant_gen"] == grant_gen), None)
                 if g_row is None:
-                    raise ValueError("当前没有正在持有的有效模型额度。")
-                gid = int(g_row["id"])
+                    raise GrantChangedError("票据状态已变更，请刷新后重试")
+                gid = g_row["id"]
                 if self.has_grant_inflight(gid, conn=conn):
                     raise ValueError("当前有正在生成中的请求尚未结束，请等待对话完成后再退回。")
                 rem = max(0, self.eff_limit(g_row) - g_row["used_valid"])
-                if rem <= 0:
-                    conn.execute("UPDATE quota_grants SET status='exhausted', updated_at=? WHERE id=?", (ts, gid))
-                    conn.commit()
-                    return {"ok": True, "returned": 0, "exempt": True, "message": "额度已用完，无需退回。"}
-
                 preview = self.release_preview(g_row, ts, conn=conn)
                 if not preview["can_release"]:
                     raise ValueError(preview["hint"])

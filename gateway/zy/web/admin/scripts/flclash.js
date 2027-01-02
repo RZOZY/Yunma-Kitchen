@@ -7,13 +7,16 @@ function flDelayBadge(ms) {
   return `<span class="badge ${cls} tnum">${n} ms</span>`;
 }
 
+/* vals 中的 null 为缺失采样：跳过不画，其余点保持原有时间位置；仅一个有效点时按该真实值画平线 */
 function buildSmoothAreaPath(vals, w, h, maxVal, padTop) {
-  if (!vals.length) return { line: '', area: '' };
-  const pts = vals.map((v, i) => {
+  let pts = vals.map((v, i) => {
+    if (v === null) return null;
     const x = vals.length === 1 ? w : (i / (vals.length - 1)) * w;
     const y = h - (Math.min(maxVal, Math.max(0, v)) / maxVal) * (h - padTop);
     return [x, y];
-  });
+  }).filter(Boolean);
+  if (!pts.length) return { line: '', area: '' };
+  if (pts.length === 1) pts = [[0, pts[0][1]], [w, pts[0][1]]];
   let d = `M ${pts[0][0].toFixed(1)} ${pts[0][1].toFixed(1)}`;
   for (let i = 1; i < pts.length; i++) {
     const [x0, y0] = pts[i - 1];
@@ -32,6 +35,17 @@ function fmtCoreVer(raw) {
 function fcSetText(id, txt) {
   const el = document.getElementById(id);
   if (el) el.textContent = txt;
+}
+
+/* 遥测可选数值：缺失或非法返回 null，真实的 0 原样保留 */
+function fcOptNum(v) {
+  if (typeof v !== 'number' && (typeof v !== 'string' || !v.trim())) return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+function fcOptText(v, fmt) {
+  const n = fcOptNum(v);
+  return n === null ? '--' : fmt(n);
 }
 
 function renderFcDashboard(d) {
@@ -53,21 +67,22 @@ function renderFcDashboard(d) {
   const profEl = document.getElementById('fcDashProfile');
   if (profEl) profEl.title = sub.profile_title || '';
 
-  fcSetText('fcDashDown', `↓ ${fmtSpeed(tr.down_bps || 0)}`);
-  fcSetText('fcDashUp', `↑ ${fmtSpeed(tr.up_bps || 0)}`);
-  fcSetText('fcDashTotals', `累计 ↓ ${fmtBytes(tr.down_total || 0)} / ↑ ${fmtBytes(tr.up_total || 0)}`);
-  fcSetText('fcDashMem', fmtBytes(tr.memory_bytes || 0));
-  fcSetText('fcDashConnCnt', `${Number(tr.active_connections || 0)} 条活跃连接`);
+  fcSetText('fcDashDown', `↓ ${fcOptText(tr.down_bps, fmtSpeed)}`);
+  fcSetText('fcDashUp', `↑ ${fcOptText(tr.up_bps, fmtSpeed)}`);
+  fcSetText('fcDashTotals', `累计 ↓ ${fcOptText(tr.down_total, fmtBytes)} / ↑ ${fcOptText(tr.up_total, fmtBytes)}`);
+  fcSetText('fcDashMem', fcOptText(tr.memory_bytes, fmtBytes));
+  fcSetText('fcDashConnCnt', fcOptText(tr.active_connections, n => `${n} 条活跃连接`));
 
   // Dual-area smooth speed waveform SVG
-  const hist = (d.speed_history && d.speed_history.length) ? d.speed_history : [{ down_bps: 0, up_bps: 0 }, { down_bps: 0, up_bps: 0 }];
-  const downs = hist.map(x => Number(x.down_bps || 0));
-  const ups = hist.map(x => Number(x.up_bps || 0));
-  const maxSpd = Math.max(1024, ...downs, ...ups);
+  const hist = Array.isArray(d.speed_history) ? d.speed_history : [];
+  const downs = hist.map(x => fcOptNum(x?.down_bps));
+  const ups = hist.map(x => fcOptNum(x?.up_bps));
+  const valid = [...downs, ...ups].filter(v => v !== null);
+  const maxSpd = Math.max(1024, ...valid);
   const wDown = buildSmoothAreaPath(downs, 600, 112, maxSpd, 14);
   const wUp = buildSmoothAreaPath(ups, 600, 112, maxSpd, 14);
   const box = document.getElementById('fcSpeedWaveBox');
-  if (box) box.innerHTML = `
+  if (box) box.innerHTML = !valid.length ? '<div class="muted tc" style="padding:36px 0;font-size:0.78rem;">暂无网速采样数据</div>' : `
     <svg class="fc-wave-svg" viewBox="0 0 600 112" preserveAspectRatio="none">
       <defs>
         <linearGradient id="fcGradDown" x1="0" y1="0" x2="0" y2="1">
@@ -85,26 +100,104 @@ function renderFcDashboard(d) {
       <path d="${wUp.line}" fill="none" stroke="var(--info)" stroke-width="1.8"/>
     </svg>`;
 
-  renderFcEgressGate(d.egress_gate);
-  renderFcSticky(d.sticky_policy || null);
+  renderFcEgressGate(d.egress_gate, d.mode);
+  renderFcSticky(d.sticky_policy || null, d.egress_gate);
 }
 
 /* --- 台湾出口跨进程硬门禁总闸 --- */
 /* ok: true 亮绿 / false 亮红 / null 未知中性 */
-function fcSetLamp(id, ok, okText, errText, name) {
+function fcSetLamp(id, ok, okText, errText, name, idleText) {
   const el = document.getElementById(id);
   if (!el) return;
-  const text = ok === true ? okText : (ok === false ? errText : '待校验');
+  const text = ok === true ? okText : (ok === false ? errText : (idleText || '待校验'));
   el.dataset.lamp = ok === true ? 'ok' : (ok === false ? 'err' : 'idle');
   el.title = name ? `${text} · ${name}` : text;
   const sub = el.querySelector('.fc-lamp-sub');
   if (sub) sub.textContent = el.title;
 }
-function renderFcEgressGate(eg) {
+/* 归一为 allow / grace / block，空串表示尚未同步。以 decision 为准，缺失时回退旧字段；
+   任一阻断信号（含过期与校验失败）优先于宽限和放行，一律按失败关闭处理 */
+function fcGateRaw(g) {
+  const dec = String(g.decision || '').trim().toLowerCase();
+  if (g.blocked === true || g.config_blocked === true || g.stale === true || g.effective_ok === false || dec === 'block') return 'block';
+  if (dec) return dec === 'allow' || dec === 'grace' ? dec : '';
+  return (g.effective_ok === true || g.blocked === false) ? 'allow' : '';
+}
+/* 后端给出 valid_until 却非法、非正或已过去时视为到期；未给出则不设期限 */
+function fcGateExpired(g) {
+  if (g.valid_until == null) return false;
+  const until = Number(g.valid_until);
+  return !Number.isFinite(until) || until <= 0 || until * 1000 <= Date.now();
+}
+/* 最终判定：放行与宽限一旦到期，一律转为阻断。代理页与服务链路共用 */
+function fcGateDecision(g) {
+  const raw = fcGateRaw(g);
+  return (raw === 'allow' || raw === 'grace') && fcGateExpired(g) ? 'block' : raw;
+}
+/* 放行或宽限的权威截止时刻（Unix 秒），未给出或非法时为 0 */
+function fcGraceUntil(g) {
+  const n = Number(g.valid_until);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+/* 宽限倒计时：同一次真实核验只对应一个截止时刻，后续回包只能让它提前，不能延后 */
+const _FC_GRACE = { key: '', deadline: null, timer: null, gate: null, mode: '' };
+function fcGraceReset() {
+  clearTimeout(_FC_GRACE.timer);
+  Object.assign(_FC_GRACE, { key: '', deadline: null, timer: null, gate: null, mode: '' });
+}
+/* 返回 { left, expired }；left 为剩余整秒，后端未给出期限时为 null */
+function fcGraceSync(g, mode) {
+  const G = _FC_GRACE;
+  const now = Date.now();
+  const until = fcGraceUntil(g);
+  const capMs = until > 0 ? until * 1000 - now : Infinity;
+  const given = g.grace_remaining_sec == null ? NaN : Number(g.grace_remaining_sec);
+  const sec = Number.isFinite(given) ? given : (until > 0 ? capMs / 1000 : NaN);
+  const key = String(until || g.last_verified_at || '');
+  if (key !== G.key) { G.key = key; G.deadline = null; }
+  if (Number.isFinite(sec)) {
+    /* 剩余秒数不得越过 valid_until */
+    const next = now + Math.max(0, Math.min(120000, sec * 1000, capMs));
+    G.deadline = G.deadline === null ? next : Math.min(G.deadline, next);
+  }
+  G.gate = g;
+  G.mode = mode;
+  clearTimeout(G.timer);
+  G.timer = null;
+  if (G.deadline === null) return { left: null, expired: false };
+  const ms = G.deadline - now;
+  /* 越过 valid_until 立即按到期阻断；仅有剩余秒数时，归零后留 1 秒等待后端发布新决策 */
+  const expired = capMs <= 0 || ms <= -1000;
+  if (!expired) G.timer = setTimeout(fcGraceTick, ms > 0 ? (ms % 1000 || 1000) : ms + 1000);
+  return { left: Math.max(0, Math.ceil(ms / 1000)), expired };
+}
+/* 放行授权到期时重绘一次，不依赖下次轮询；setTimeout 上限为 2^31-1 毫秒，更远的期限分段等待 */
+function fcAllowWatch(g, mode) {
+  fcGraceReset();
+  const until = fcGraceUntil(g);
+  if (!until) return;
+  const ms = Math.min(2147483647, Math.max(1, Math.ceil(until * 1000 - Date.now())));
+  Object.assign(_FC_GRACE, { gate: g, mode, timer: setTimeout(fcGraceTick, ms) });
+}
+function fcGraceTick() {
+  _FC_GRACE.timer = null;
+  if (!_FC_GRACE.gate) return;
+  /* 离开本页即停表，返回后由状态轮询重新启动；已到期的仍须重绘，避免返回时残留放行 */
+  if (!fcGateExpired(_FC_GRACE.gate) && !document.getElementById('tab-mihomo')?.classList.contains('active')) return;
+  renderFcEgressGate(_FC_GRACE.gate, _FC_GRACE.mode);
+}
+function renderFcEgressGate(eg, rawMode) {
   const g = eg && typeof eg === 'object' ? eg : {};
-  /* 硬门禁按失败关闭呈现：任一阻断、失效或过期信号都不显示放行 */
-  const blocked = g.blocked === true || g.effective_ok === false || g.stale === true;
-  const passed = !blocked && (g.effective_ok === true || g.blocked === false);
+  const raw = fcGateRaw(g);
+  let decision = fcGateDecision(g);
+  let grace = null;
+  if (decision === 'grace') {
+    grace = fcGraceSync(g, rawMode);
+    if (grace.expired) decision = 'block';
+  } else if (decision === 'allow') fcAllowWatch(g, rawMode);
+  else fcGraceReset();
+  /* 原始决策并非阻断、最终却阻断，即为到期所致 */
+  const lapsed = decision !== 'block' ? '' : raw === 'allow' ? '门禁授权已到期' : raw === 'grace' ? '防抖宽限已到期' : '';
 
   const locked = (Array.isArray(g.locked_groups) ? g.locked_groups : []).map(x => String(x ?? '')).filter(Boolean);
   const primary = String(g.primary_group || '');
@@ -113,14 +206,21 @@ function renderFcEgressGate(eg) {
   fcSetLamp('fcLampPrimary', primaryOk, '已锁定', '未锁定', primary);
   const google = locked.find(n => /google|谷歌/i.test(n)) || '';
   const googleOk = g.google_group_ok === false ? false : ((g.google_group_ok === true || google) ? true : null);
-  fcSetLamp('fcLampGoogle', googleOk, '已锁定', '未锁定', google);
   const ruleOk = typeof g.top_google_rule_ok === 'boolean' ? g.top_google_rule_ok : null;
-  fcSetLamp('fcLampRule', ruleOk, '已置顶', '未置顶', '');
+  /* Global 模式全部流量只走主策略组的单一叶子，分流组与规则前缀不适用，不参与放行判定 */
+  const mode = String(rawMode || g.mode || '').trim().toLowerCase();
+  const isGlobal = mode ? mode === 'global' : /^global$/i.test(primary);
+  const leafOk = primaryOk === true ? true : null;
+  if (isGlobal && googleOk !== true) fcSetLamp('fcLampGoogle', leafOk, 'Global 单叶子', '', '', 'Global 单叶子');
+  else fcSetLamp('fcLampGoogle', googleOk, '已锁定', '未锁定', google);
+  if (isGlobal) fcSetLamp('fcLampRule', leafOk, 'Global 单叶子', '', '', 'Global 单叶子');
+  else fcSetLamp('fcLampRule', ruleOk, '已置顶', '未置顶', '');
 
-  /* 放行横幅以三项锁定校验为依据：全部确认才亮绿，明确失败告警，缺失保持中性 */
-  const locks = [primaryOk, googleOk, ruleOk];
-  const [gate, cls, text] = blocked ? ['err', 'b-err', '503 熔断阻断']
-    : !passed ? ['idle', 'b-dim', '门禁待同步']
+  /* 放行横幅以适用的锁定校验为依据：全部确认才亮绿，明确失败告警，缺失保持中性 */
+  const locks = isGlobal ? [primaryOk] : [primaryOk, googleOk, ruleOk];
+  const [gate, cls, text] = decision === 'block' ? ['err', 'b-err', '503 熔断阻断']
+    : decision === 'grace' ? ['warn', 'b-warn', '120s 防抖宽限中']
+    : decision !== 'allow' ? ['idle', 'b-dim', '门禁待同步']
     : locks.every(x => x === true) ? ['ok', 'b-ok', '门禁放行 · 已锁台湾白名单']
     : locks.includes(false) ? ['warn', 'b-warn', '门禁放行 · 锁定校验异常']
     : ['idle', 'b-info', '门禁放行 · 锁定待核验'];
@@ -131,11 +231,33 @@ function renderFcEgressGate(eg) {
     state.className = `badge ${cls} fc-gate-state`;
     state.textContent = text;
   }
-  const reason = blocked ? (String(g.reason || '') || (g.stale === true ? '门禁校验已过期' : '未返回阻断原因')) : '';
+  fcSetText('fcGateGrace', decision === 'grace' ? `剩余 ${grace.left === null ? '--' : grace.left} s` : '');
+  document.getElementById('fcGateGrace')?.classList.toggle('hidden', decision !== 'grace');
+
+  const code = String(g.reason_code || '');
+  const detail = String(g.reason || '');
+  let reason = '';
+  if (decision === 'block' || decision === 'grace') {
+    reason = detail && code && detail !== code ? `${detail}（${code}）` : (detail || code);
+  }
+  if (decision === 'block') {
+    if (lapsed) reason = reason ? `${lapsed} · ${reason}` : lapsed;
+    else if (!reason) reason = g.stale === true ? '门禁校验已过期' : '未返回阻断原因';
+  }
   fcSetText('fcGateReason', reason);
   document.getElementById('fcGateReason')?.classList.toggle('hidden', !reason);
-  const at = fmtBjtTs(g.verified_at);
+  const at = fmtBjtTs(g.last_verified_at || g.verified_at);
   fcSetText('fcGateAt', at === '--' ? '核验时间 --' : `核验于 ${at}（北京时间）`);
+
+  const leaf = String(g.live_leaf || '');
+  const saved = String(g.selected_node || '');
+  const leafEl = document.getElementById('fcLiveLeaf');
+  if (leafEl) {
+    const differs = Boolean(leaf && saved && leaf !== saved);
+    leafEl.textContent = leaf || '--';
+    leafEl.title = differs ? `${leaf} · 与已保存粘性节点不一致` : leaf;
+    leafEl.dataset.differs = differs ? '1' : '0';
+  }
 }
 
 /* --- 粘性出口与自动低延迟容灾 --- */
@@ -180,16 +302,20 @@ function bindFcStickyForm() {
 /* 首次渲染前的编辑也须计入世代与 dirty，故脚本加载即绑定（按 dataset.bound 幂等） */
 bindFcStickyForm();
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', bindFcStickyForm);
-function renderFcSticky(sp) {
+function renderFcSticky(sp, eg) {
   bindFcStickyForm();
-  if (!sp || typeof sp !== 'object') return;
-  window._FC_STICKY.policy = sp;
-  const node = String(sp.sticky_node || '');
-  fcSetText('fcStickyNode', node || '--');
+  const hasPolicy = Boolean(sp) && typeof sp === 'object';
+  /* 展示以门禁文件记录的节点为准；下方表单仍以策略节点为准，避免保存其他字段时误改节点 */
+  const node = String((hasPolicy && sp.sticky_node) || '');
+  const shown = String((eg && eg.selected_node) || node);
+  fcSetText('fcStickyNode', shown || '--');
   const nodeEl = document.getElementById('fcStickyNode');
-  if (nodeEl) nodeEl.title = node;
+  if (nodeEl) nodeEl.title = shown;
+  /* 延迟是策略节点的测速值，两处节点不同时不张冠李戴 */
   const delayEl = document.getElementById('fcStickyDelay');
-  if (delayEl) delayEl.innerHTML = flDelayBadge(sp.sticky_delay_ms);
+  if (delayEl) delayEl.innerHTML = flDelayBadge(hasPolicy && shown === node ? sp.sticky_delay_ms : 0);
+  if (!hasPolicy) return;
+  window._FC_STICKY.policy = sp;
   fcSetText('fcStickyCandCnt', String(Number(sp.candidate_count || 0)));
   fcSetText('fcStickyLastAt', fmtBjtTs(sp.last_failover_at));
   const reason = String(sp.last_failover_reason || '');
@@ -263,26 +389,6 @@ async function saveFcStickyPolicy(triggerFailover) {
   }
 }
 
-async function setFcOutboundMode(mode) {
-  try {
-    const r = await api('/__zy/admin/mihomo/mode', {
-      method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ mode })
-    });
-    toast(r.message || `已切换为 ${mode}`);
-    loadMihomoTab(false);
-  } catch (e) { toast(e.message); }
-}
-
-function maskIpStr(ip) {
-  if (!ip) return '--';
-  if (!window._FL_STATE.maskIp) return ip;
-  if (ip.includes('.')) {
-    const p = ip.split('.');
-    return p.length === 4 ? `${p[0]}.${p[1]}.*.*` : ip;
-  }
-  return ip.slice(0, 10) + '::****';
-}
-
 /* --- FlClash 服务状态 (Service Status): dashboard card (5 core links) --- */
 const FC_SVC_DEFS = [
   { id: 'gemini', label: 'Gemini' }, { id: 'claude', label: 'Claude' }, { id: 'chatgpt', label: 'ChatGPT' },
@@ -303,7 +409,7 @@ const FC_SVC_UI = {
   up: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m18 15-6-6-6 6"/></svg>',
   down: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>',
 };
-window._FC_SVC = { items: {}, probing: new Set(), probingAll: false, manage: false, note: '', noteWarn: false, loaded: false, loading: false };
+window._FC_SVC = { items: Object.create(null), probing: new Set(), probingAll: false, manage: false, note: '', noteWarn: false, loaded: false, loading: false };
 
 function fcSvcIds() { return FC_SVC_DEFS.map(d => d.id); }
 function fcSvcDef(id) { return FC_SVC_DEFS.find(d => d.id === id) || { id, label: id }; }
@@ -327,9 +433,15 @@ function fcSvcEnabledIds() {
   const cfg = fcSvcCfg();
   return cfg.order.filter(id => !cfg.disabled.includes(id));
 }
+/* 只认已定义的服务项；字典与条目均无原型，回包键名不会命中继承属性 */
+function fcSvcItem(id) {
+  const items = window._FC_SVC.items;
+  return Object.hasOwn(items, id) ? items[id] : null;
+}
 function fcSvcMerge(list) {
+  const ids = fcSvcIds();
   (Array.isArray(list) ? list : []).forEach(sv => {
-    if (sv && sv.id) window._FC_SVC.items[sv.id] = Object.assign({}, window._FC_SVC.items[sv.id] || {}, sv);
+    if (sv && ids.includes(sv.id)) window._FC_SVC.items[sv.id] = Object.assign(Object.create(null), fcSvcItem(sv.id), sv);
   });
 }
 function fcSvcSetNote(msg, warn) { window._FC_SVC.note = msg || ''; window._FC_SVC.noteWarn = Boolean(warn); }
@@ -420,12 +532,11 @@ function fcSvcDelayHtml(id, sv) {
   return `<span class="fc-svc-delay">${Number.isFinite(d) && sv.delay_ms != null ? Math.round(d) + ' ms' : '—'}</span>`;
 }
 function fcSvcListHtml() {
-  const S = window._FC_SVC;
   const ids = fcSvcEnabledIds();
   if (!ids.length) return '<div class="fc-svc-note">所有服务项均已停用，点击右上角调节按钮启用需要检测的服务。</div>';
   return `<div class="fc-svc-list">${ids.map(id => {
     const def = fcSvcDef(id);
-    const sv = S.items[id] || {};
+    const sv = fcSvcItem(id) || {};
     const st = sv.status || 'pending';
     const region = String(sv.region || '').trim().toUpperCase();
     const ip = String(sv.ip || '').trim();

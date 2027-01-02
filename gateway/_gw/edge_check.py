@@ -102,7 +102,7 @@ def _classify(request):
     if host in PUBLIC_HOSTS:
         return "public"
     if _is_peer_host(host):
-        return "peer"
+        return "unknown"
     if loopback or (host == "testserver" and getattr(request.client, "host", "") == "testclient"):
         return "loopback"
     if (is_public_host(request) or quick or host == gw().GATEWAY_ADMIN_HOST.rstrip(".").lower()
@@ -168,14 +168,10 @@ class PublicDomainGuard:
         path = scope["path"].rstrip("/") or "/"
         method = scope.get("method", "")
 
-        if host_class == "unknown":
+        if host_class == "unknown" or path.startswith("/__zy/peer") or path == "/__zy/admin/cluster/primary":
             return await _missing(scope, receive, send)
         if path == "/auth/discord/logout" and method != "POST":
             return await _missing(scope, receive, send)
-        if host_class == "peer":
-            if scope["type"] != "http" or method not in ("GET", "POST") or not path.startswith("/__zy/peer/"):
-                return await _missing(scope, receive, send)
-            return await self.app(scope, receive, send)
         if path in ("/api/portal/account-sync", "/__zy/admin/accounts/sync-by-token"):
             if scope["type"] != "http" or method != "POST":
                 return await _missing(scope, receive, send)
@@ -191,8 +187,6 @@ class PublicDomainGuard:
         if host_class == "loopback":
             return await self.app(scope, receive, send)
 
-        if path.startswith("/__zy/peer"):
-            return await _missing(scope, receive, send)
         if path == "/api/portal/admin" or path.startswith("/api/portal/admin/"):
             if not _portal_admin_ok(request):
                 return await _missing(scope, receive, send)
@@ -236,7 +230,8 @@ async def run_edge_check():
     hosts = sorted(_public_hosts() | {"peer-check." + parent, "127.0.0.1", "unknown.invalid"})
     for host in hosts:
         for state_no in range(1, 5):
-            for path in ("/", "/admin/zy", "/__zy/peer/ping", "/api/portal/account-sync"):
+            for path in ("/", "/admin/zy", "/__zy/peer/ping", "/__zy/admin/cluster/primary",
+                         "/api/portal/account-sync"):
                 for kind in ("http", "websocket"):
                     events = []
 
@@ -251,16 +246,12 @@ async def run_edge_check():
                               else (101 if events and events[0]["type"] == "websocket.accept" else 1008))
                     klass = _classify(HTTPConnection(scope))
                     allowed = klass == "loopback" and path != "/api/portal/account-sync"
-                    if klass == "peer":
-                        allowed = kind == "http" and path.startswith("/__zy/peer/")
-                    elif klass == "public":
-                        allowed = not path.startswith("/__zy/peer")
-                        if path == "/api/portal/account-sync":
-                            allowed = False
+                    if klass == "public":
+                        allowed = path != "/api/portal/account-sync"
                         if path.startswith(("/admin", "/__zy/admin", "/__gateway", "/api/token")):
                             allowed = (state_no == 4 and gw().GATEWAY_PUBLIC_SAME_ORIGIN_ADMIN
                                        and not host.startswith("www."))
-                    elif klass == "unknown":
+                    if klass == "unknown" or path.startswith("/__zy/peer") or path == "/__zy/admin/cluster/primary":
                         allowed = False
                     expected = 200 if allowed and kind == "http" else (101 if allowed else (404 if kind == "http" else 1008))
                     checks.append(dict(host=host, path=path, state=state_no, protocol=kind,

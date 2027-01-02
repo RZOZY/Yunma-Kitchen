@@ -130,7 +130,6 @@ def register_lottery_and_appeal_routes(router: APIRouter, deps: RouteContext) ->
         if deny is not None:
             return deny
         store = routes.get_store()
-        await deps.fetch_upstream_matrix()
         return store.get_admin_lottery_activity()
 
     @router.post("/__zy/admin/lottery/config")
@@ -142,7 +141,7 @@ def register_lottery_and_appeal_routes(router: APIRouter, deps: RouteContext) ->
         if not isinstance(body, dict):
             return routes.JSONResponse({"detail": "请求必须为 JSON 对象"}, status_code=400)
         updates = {}
-        for name in ("daily_window_count", "window_times_bjt", "window_minutes", "pool_safety_ratio"):
+        for name in ("daily_window_count", "window_times_bjt", "window_minutes"):
             setting = f"lottery_{name}"
             for key in (name, setting):
                 if key in (body or {}) and body[key] is not None:
@@ -152,6 +151,7 @@ def register_lottery_and_appeal_routes(router: APIRouter, deps: RouteContext) ->
             normalize_lottery_schedule(updates)
             if updates:
                 store.set_settings(updates)
+                store.tick_lottery_and_audits()
                 store.peer.schedule_notify()
         except ValueError as exc:
             return routes.JSONResponse({"detail": str(exc)}, status_code=400)
@@ -166,8 +166,7 @@ def register_lottery_and_appeal_routes(router: APIRouter, deps: RouteContext) ->
             if not isinstance(body, dict):
                 raise ValueError("无效的窗口操作")
             if body.get("action") == "settle_now":
-                await deps.fetch_upstream_matrix(sync_caps=True)
-                await routes.get_store().peer.pull(force=True, before_draw=True)
+                await routes.get_store().refresh_draw_snapshot()
             return routes.get_store().admin_window_action(
                 window_idx, str(body.get("action", "")), int(body.get("duration_minutes", 30)),
             )
@@ -182,7 +181,7 @@ def register_lottery_and_appeal_routes(router: APIRouter, deps: RouteContext) ->
         mins = int((body or {}).get("duration_minutes") or 30)
         label = str((body or {}).get("label") or "临时加开").strip()
         try:
-            await deps.fetch_upstream_matrix(sync_caps=True)
+            await routes.get_store().refresh_draw_snapshot()
             res = routes.get_store().admin_open_bonus_window(duration_minutes=mins, label=label)
             return res
         except ValueError as exc:
@@ -193,8 +192,7 @@ def register_lottery_and_appeal_routes(router: APIRouter, deps: RouteContext) ->
         if (deny := deps.require_admin_api(request)) is not None:
             return deny
         try:
-            await deps.fetch_upstream_matrix(sync_caps=True)
-            await routes.get_store().peer.pull(force=True, before_draw=True)
+            await routes.get_store().refresh_draw_snapshot()
             return routes.get_store().admin_force_settle_open_window()
         except ValueError as exc:
             return routes.JSONResponse({"detail": str(exc)}, status_code=400)
@@ -250,7 +248,7 @@ def register_lottery_and_appeal_routes(router: APIRouter, deps: RouteContext) ->
                             source: str = "", q: str = "", page: int = 1, page_size: int = 100):
         if deny := deps.require_admin_api(request):
             return deny
-        if kind not in ("applications", "grants") or source not in ("", "lottery", "manual"):
+        if kind not in ("applications", "grants") or source not in ("", "lottery", "manual", "compensation"):
             return routes.JSONResponse({"detail": "筛选条件无效"}, status_code=400)
         return panel(routes.get_store(), kind, page, page_size, q, status, bucket_id, source)
 
