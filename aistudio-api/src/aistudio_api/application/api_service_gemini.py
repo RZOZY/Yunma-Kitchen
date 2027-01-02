@@ -15,7 +15,6 @@ from asyncio import (
 )
 from collections.abc import AsyncGenerator as AsyncGenerator, Callable
 from contextlib import (
-    AsyncExitStack as AsyncExitStack,
     aclosing as aclosing,
     asynccontextmanager as asynccontextmanager,
 )
@@ -50,7 +49,8 @@ from aistudio_api.api.schemas import (
 from aistudio_api.api.state import runtime_state
 from aistudio_api.application.account_orchestrator import (
     MAX_RETRIES as MAX_RETRIES,
-    acquire_account_generation_slot as acquire_account_generation_slot,
+    reserve_generation as reserve_generation,
+    bind_reserved_account as bind_reserved_account,
     check_region_emergency as check_region_emergency,
     ensure_active_account,
     record_rotator_event as record_rotator_event,
@@ -79,7 +79,6 @@ from aistudio_api.domain.errors import (
     SessionExpiredError,
     StaleSessionError as StaleSessionError,
     TransportError,
-    UltraBusyYieldToProError as UltraBusyYieldToProError,
     UsageLimitExceeded as UsageLimitExceeded,
     is_account_verification_required_payload as is_account_verification_required_payload,
     is_model_unlocked_error_payload as is_model_unlocked_error_payload,
@@ -140,7 +139,7 @@ logger = get_logger("api.gemini")
 
 AUTH_403_MAX_RETRIES = 1
 
-GENERATION_TIMEOUT_SEC = 180
+GENERATION_TIMEOUT_SEC = int(os.getenv("AISTUDIO_GENERATION_TIMEOUT_SEC", "360"))
 STREAM_GENERATION_TIMEOUT_SEC = int(os.getenv("AISTUDIO_STREAM_TIMEOUT_SEC", "600"))
 
 WIRE_TO_GEMINI_FINISH_REASON: dict[int, str] = {
@@ -223,17 +222,17 @@ async def handle_gemini_decisions(
         try:
             async with state.open(attempt, client, auth_manager, decision=req) as prepared:
                 result = await client.create_decision(model=norm_model, prepared=prepared)
-            raw_usage = result.get("usage")
-            usage_map = raw_usage if isinstance(raw_usage, dict) else {}
-            prompt_tokens = int(str(usage_map.get("total_input_tokens") or 0))
-            total_tokens = int(str(usage_map.get("total_tokens") or prompt_tokens))
-            rotator_usage: dict[str, object] = {
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": 0,
-                "total_tokens": total_tokens,
-            }
-            state.usage = rotator_usage
-            rotator_usage = state.settle()
+                raw_usage = result.get("usage")
+                usage_map = raw_usage if isinstance(raw_usage, dict) else {}
+                prompt_tokens = int(str(usage_map.get("total_input_tokens") or 0))
+                total_tokens = int(str(usage_map.get("total_tokens") or prompt_tokens))
+                rotator_usage: dict[str, object] = {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": 0,
+                    "total_tokens": total_tokens,
+                }
+                state.usage = rotator_usage
+                rotator_usage = state.settle()
             runtime_state.record(
                 norm_model,
                 "success",
@@ -341,7 +340,7 @@ async def handle_gemini_count_tokens(
     last_error: Exception | None = None
     retry_limit = _retry_limit()
     for attempt in range(retry_limit):
-        ensured_ctx = await ensure_active_account(attempt, model=normalized.model, allow_ultra_spill=False)
+        ensured_ctx = await ensure_active_account(attempt, model=normalized.model)
         # 在请求进入客户端前绑定实际账号，失败时不读取已切换的全局会话。
         request_ctx = (
             ensured_ctx

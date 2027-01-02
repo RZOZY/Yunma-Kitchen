@@ -6,7 +6,7 @@ from typing import Any
 
 import httpx
 
-from .. import mihomo_mgr as _mgr
+from .. import db, mihomo_mgr as _mgr
 
 
 def parse_subscription_userinfo(header_val: str | None) -> dict[str, Any]:
@@ -598,48 +598,38 @@ async def update_profile_metadata(
 
 
 async def delete_profile(client: httpx.AsyncClient, profile_id: str) -> dict[str, Any]:
-    store = _mgr._load_profiles_store()
-    with _mgr._PROFILE_LOCK:
-        before = len(store["profiles"])
-        store["profiles"] = [p for p in store["profiles"] if p.get("id") != profile_id]
-        if len(store["profiles"]) == before:
-            raise ValueError(f"未找到配置 {profile_id}")
-        ypath = _mgr._profile_yaml_path(profile_id)
-        if ypath.is_file():
-            try:
-                ypath.unlink()
-            except OSError:
-                pass
-        was_active = store.get("active_profile_id") == profile_id
-        next_active = str(store["profiles"][0]["id"]) if (was_active and store["profiles"]) else ""
-        if was_active:
-            store["active_profile_id"] = next_active
-        _mgr._save_profiles_store(store)
+    from .config_builder import default_direct_config, reload_locked
 
-    if was_active:
-        if next_active:
-            await _mgr.activate_profile(client, next_active)
-        else:
-            _mgr.clear_delay_cache()
-            # Reset to clean direct config
-            cfg_path = _mgr.mihomo_config_path()
-            if cfg_path.is_file():
+    state = _mgr.sticky_state(db.get_store())
+    async with state.lock:
+        with _mgr._PROFILE_LOCK:
+            store = _mgr._load_profiles_store()
+            before = len(store["profiles"])
+            store["profiles"] = [p for p in store["profiles"] if p.get("id") != profile_id]
+            if len(store["profiles"]) == before:
+                raise ValueError(f"未找到配置 {profile_id}")
+            was_active = store.get("active_profile_id") == profile_id
+            if was_active:
+                state.set_config_block("正在删除当前配置并重新验证台湾出口")
+            ypath = _mgr._profile_yaml_path(profile_id)
+            if ypath.is_file():
                 try:
-                    cfg_path.unlink()
+                    ypath.unlink()
                 except OSError:
                     pass
-            _mgr.write_default_direct_config_if_missing()
-            _mgr._save_subscription_meta({})
-            try:
-                await client.put(
-                    f"{_mgr.mihomo_controller_url()}/configs?force=true",
-                    headers=_mgr._mihomo_headers(),
-                    json={"path": str(cfg_path.resolve())},
-                    timeout=5.0,
-                )
-            except Exception:
-                pass
-    return {"ok": True, "profiles": _mgr.list_profiles()}
+            next_active = str(store["profiles"][0]["id"]) if (was_active and store["profiles"]) else ""
+            if was_active:
+                store["active_profile_id"] = next_active
+            _mgr._save_profiles_store(store)
+
+        if not was_active:
+            return {"ok": True, "profiles": _mgr.list_profiles()}
+        if not next_active:
+            result = await reload_locked(client, state, default_direct_config(), [], meta={})
+            return {**result, "profiles": _mgr.list_profiles()}
+
+    # Activation obtains the same lock for its reload. Keep the latch set across the handoff.
+    return await _mgr.activate_profile(client, next_active)
 
 
 async def update_override_rules_and_reload(

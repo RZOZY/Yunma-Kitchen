@@ -523,7 +523,10 @@ def test_destroy_me_regenerate_and_rotate_preserve_quota(store, portal, admin, m
             patch.setattr(gw, "_MODELS_CACHE", {})
             upstream.request.return_value = httpx.Response(200, json={"data": [{"id": BUCKET}]})
             models = portal.get("/v1/models", headers={"Authorization": "Bearer " + value})
-            assert models.status_code == 200 and models.json()["data"] == [{"id": BUCKET}]
+            assert models.status_code == 200
+            assert [m["id"] for m in models.json()["data"]] == [
+                BUCKET, "pg-gemini-4-neon", "pg-gemini-helium",
+            ]
         old = value
     assert notify.call_count == 3
     use_one(store, value)

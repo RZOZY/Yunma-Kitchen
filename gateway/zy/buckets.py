@@ -36,9 +36,9 @@ DEFAULT_MODEL_BUCKETS: list[dict[str, Any]] = [
         "sort_order": 20,
     },
     {
-        "id": "pg-gemini-3.1-pro-preview",
-        "display_name": "pg-gemini-3.1-pro-preview",
-        "match_patterns": ["gemini-3.1-pro-preview", "pg-gemini-3.1-pro-preview"],
+        "id": "pg-gemini-helium",
+        "display_name": "pg-gemini-helium",
+        "match_patterns": ["gemini-helium", "pg-gemini-helium"],
         "default_daily_limit": 25,
         "min_claim": 10,
         "max_claim": 30,
@@ -50,10 +50,10 @@ DEFAULT_MODEL_BUCKETS: list[dict[str, Any]] = [
 
 APPROVED_GOOGLE_MODELS = frozenset(b["id"].removeprefix("pg-") for b in DEFAULT_MODEL_BUCKETS)
 RETIRED_GOOGLE_MODELS = frozenset({
-    "gemini-4-hydrogen", "gemini-helium", "gemini-4-helium", "gemini-3.8-flash",
+    "gemini-4-hydrogen", "gemini-3.1-pro-preview", "gemini-3.8-flash",
     "gemini-3.6-flash", "gemini-3-flash-preview", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite",
 })
-MODEL_RETIRED_MESSAGE = "该模型已下架，请切换至 pg-gemini-3.1-pro-preview 及以上主力模型。"
+MODEL_RETIRED_MESSAGE = "该模型已下架，请切换至 pg-gemini-helium、pg-gemini-4-neon 或 pg-gemini-4-carbon 主力模型。"
 
 # Legacy 7-series IDs -> GGGateway standardized 1:1 pg- IDs for seamless DB & API migration
 LEGACY_BUCKET_TO_PG_ID: dict[str, str] = {

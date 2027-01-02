@@ -27,11 +27,189 @@ async function logoutPortal() {
 }
 
 function syncCountdownText() {
-  const hc = document.getElementById('heroCountdown');
-  if (hc) hc.textContent = fmtCountdown(STATE.resetSec);
+  const text = fmtCountdown(STATE.resetSec);
+  ['heroCountdown', 'modelsCountdown'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = text;
+  });
+}
+
+/* 闭站维护：退回全屏门禁。首屏尚无门禁资料，须补拉一次站点标题、登录入口与公告；已登录时由 showGateView 自行补拉 */
+function enterMaintenanceGate(res) {
+  const coldStart = STATE.view !== 'portal' && STATE.view !== 'banned';
+  showGateView(Object.assign({}, STATE.lastGate, { maintenance_closed: true, maintenance_message: res?.message || STATE.maintenanceMessage }), 'site_maintenance', '');
+  if (coldStart) void refreshSessionGate('site_maintenance', '');
+}
+
+/* ---------- 模型页：各模型独立遥测舱，绝不跨模型合并平均 ---------- */
+const MODEL_FLAGSHIPS = ['pg-gemini-4-carbon', 'pg-gemini-4-neon', 'pg-gemini-helium'];
+const MODEL_HEALTH = {
+  ok: ['b-ok', '健康'],
+  busy: ['b-warn', '紧张'],
+  cooldown: ['b-info', '冷却'],
+  down: ['b-err', '耗尽'],
+  unknown: ['b-dim', '同步中'],
+};
+/* 缺失、空串与非数值一律视为未知，不得当作 0 */
+function modelNum(...values) {
+  for (const v of values) {
+    if (v === null || v === undefined || v === '' || typeof v === 'boolean') continue;
+    const n = Number(v);
+    if (Number.isFinite(n)) return n;
+  }
+  return null;
+}
+function modelHealthKey(b) {
+  /* 停用原因优先于余量：上游不可用时残留的正余量不代表可用 */
+  const reason = b.block_reason;
+  if (b.all_daily_exhausted === true || reason === 'upstream_daily_exhausted') return 'down';
+  if (reason === 'snapshot_unavailable') return 'unknown';
+  if (reason === 'upstream_unavailable') return modelNum(b.cooling_accounts) > 0 ? 'cooldown' : 'down';
+  if (Object.prototype.hasOwnProperty.call(MODEL_HEALTH, b.health)) return b.health;
+  if (reason === 'insufficient_headroom' || reason === 'insufficient_pool') return 'busy';
+  /* 旧接口不下发 health 时按余量推断 */
+  const left = modelNum(b.effective_remaining, b.remaining, b.pool_remaining_pct);
+  return left === null ? 'unknown' : (left > 0 ? 'ok' : 'down');
+}
+function modelPoolHealthText(keys) {
+  const has = k => keys.includes(k);
+  if (!keys.length) return '--';
+  if (keys.every(k => k === 'unknown')) return '同步中';
+  if (keys.every(k => k === 'down')) return '已耗尽';
+  if (keys.every(k => k === 'down' || k === 'cooldown')) return '全部冷却';
+  if (keys.every(k => k === 'busy')) return '紧张';
+  if (has('cooldown')) return '部分冷却';
+  if (has('down')) return '部分耗尽';
+  if (has('busy')) return '部分紧张';
+  return has('unknown') ? '部分同步' : '正常';
+}
+/* 余量向下取整，避免高估 */
+function fmtModelCount(n) { return Math.floor(n).toLocaleString('en-US'); }
+function fmtModelTokens(n) {
+  if (n < 10000) return Math.floor(n).toLocaleString('en-US');
+  const wan = n / 10000;
+  return `${(wan < 100 ? Math.floor(wan * 10) / 10 : Math.floor(wan)).toLocaleString('en-US')} 万`;
+}
+/* 返回 { text, pct }；pct 为 null 表示比例未知 */
+function modelAxis(left, cap, fallbackPct, fmt, unit, unknown) {
+  /* 快照缺失时后端以 0 占位，不能据此显示为耗尽 */
+  const synced = !(unknown && !left);
+  if (synced && cap !== null && cap < 0) return { text: '不限', pct: 100 };
+  const clamp = v => Math.max(0, Math.min(100, v));
+  const hasLeft = synced && left !== null;
+  const pct = hasLeft && cap > 0 ? clamp(left / cap * 100) : (synced && fallbackPct !== null ? clamp(fallbackPct) : null);
+  if (hasLeft) return { text: fmt(Math.max(0, left)) + (cap > 0 ? ` / ${fmt(cap)}` : '') + unit, pct };
+  return { text: pct === null ? '待同步' : `${Math.floor(pct)}%`, pct };
+}
+/* 余量条：pct 为 null 时画虚线空轨，表示未知而非耗尽 */
+function modelBarHtml(pct) {
+  if (pct === null) return '<div class="bar-track is-unknown" aria-hidden="true"></div>';
+  const tone = pct <= 0 ? ' err' : (pct < 20 ? ' warn' : '');
+  return `<div class="bar-track" aria-hidden="true"><div class="bar-fill${tone}" style="width:${pct.toFixed(1)}%"></div></div>`;
+}
+function modelAxisHtml(label, axis, isNeck) {
+  return `<div class="model-axis-row${isNeck ? ' is-neck' : ''}">
+      <div class="model-axis-meta"><span>${label}</span><b class="tnum">${escHtml(axis.text)}</b></div>
+      ${modelBarHtml(axis.pct)}
+    </div>`;
+}
+const MODEL_NECK = {
+  requests: ['b-warn', '次数受限'],
+  tokens: ['b-warn', 'Token 受限'],
+  balanced: ['b-ok', '双轴均衡'],
+  exhausted: ['b-err', '已耗尽'],
+};
+/* 短板轴以上游下发为准；缺失时仅在两轴比例都已知时推断，相差一成以内视为均衡，其余返回空串 */
+function modelNeckKey(b, unknown, reqPct, tokPct) {
+  if (b.all_daily_exhausted === true) return 'exhausted';
+  if (unknown) return '';
+  const given = String(b.bottleneck_axis || '').toLowerCase();
+  if (Object.prototype.hasOwnProperty.call(MODEL_NECK, given)) return given;
+  if (reqPct === null || tokPct === null) return '';
+  if (reqPct <= 0 || tokPct <= 0) return 'exhausted';
+  if (Math.abs(reqPct - tokPct) <= Math.max(reqPct, tokPct) * 0.1) return 'balanced';
+  return reqPct < tokPct ? 'requests' : 'tokens';
+}
+/* unit 为空表示 value 是状态文案而非数字 */
+function modelKpiHtml(label, value, unit, hint, cls) {
+  return `<div class="model-kpi${cls ? ` ${cls}` : ''}">
+        <span class="model-kpi-lbl">${escHtml(label)}</span>
+        <b class="model-kpi-val tnum${unit ? '' : ' is-text'}">${escHtml(value)}${unit ? `<i>${escHtml(unit)}</i>` : ''}</b>
+        <span class="model-kpi-hint tnum">${escHtml(hint)}</span>
+      </div>`;
+}
+/* 本锅可抽票数只取自摇号快照，与上游等效余量互不替代 */
+function modelPotKpiHtml(lot, id) {
+  const openW = lot.current_open_window || null;
+  const nextW = lot.next_window || null;
+  const label = !openW && nextW ? '下锅可抽票数' : '本锅可抽票数';
+  const lp = (STATE.lottery?.pools || []).find(p => p && p.id === id);
+  if (!lp) return modelKpiHtml(label, '暂无摇号池', '', '未参与本站摇号', 'is-pot');
+  const draw = lotDrawState(lp, openW, nextW);
+  return draw.blocked
+    ? modelKpiHtml(label, draw.text, '', draw.hint, `is-pot is-stop ${draw.tone}`)
+    : modelKpiHtml(label, fmtModelCount(draw.num), '票', draw.hint, 'is-pot');
+}
+function modelCardHtml(b) {
+  const key = modelHealthKey(b);
+  const [cls, label] = MODEL_HEALTH[key];
+  const unknown = key === 'unknown';
+  const lot = STATE.lottery && STATE.lottery.lottery_mode_enabled ? STATE.lottery : null;
+  const poolPct = modelNum(b.pool_remaining_pct);
+  /* 次数轴只反映原始剩余次数；Token 折算后的等效余量单独成格，二者不得混用 */
+  const reqLeft = modelNum(b.remaining);
+  const effLeft = modelNum(b.effective_remaining);
+  let reqCap = modelNum(b.limit);
+  /* 默认上限仅在没有其他比例来源、且不小于余量时才可作分母 */
+  if (!reqCap && poolPct === null) {
+    const def = modelNum(b.default_daily_limit);
+    if (def > 0 && reqLeft !== null && def >= reqLeft) reqCap = def;
+  }
+  const reqs = modelAxis(reqLeft, reqCap, poolPct, fmtModelCount, ' 次', unknown);
+  const toks = modelAxis(modelNum(b.tokens_remaining), modelNum(b.token_limit),
+    modelNum(b.tokens_remaining_pct, b.token_remaining_pct), fmtModelTokens, '', unknown);
+  const neck = modelNeckKey(b, unknown, reqs.pct, toks.pct);
+  const [neckCls, neckLabel] = neck ? MODEL_NECK[neck] : ['b-dim', '短板待同步'];
+  const effKnown = effLeft !== null && !(unknown && !effLeft);
+  const rule = lotTicketRule(lot ? lot.config : null, String(b.id || '').includes('carbon'));
+  const id = portalScrubText(b.id || b.display_name || '--');
+  return `<article class="model-axis-card">
+    <div class="model-axis-head">
+      <span class="model-axis-name mono" title="${escHtml(portalScrubText(b.display_name || id))}">${escHtml(id)}</span>
+      <span class="badge ${cls}">${label}</span>
+    </div>
+    <div class="model-kpis">
+      ${modelKpiHtml(lot ? '上游等效总余量' : '上游等效余量', effKnown ? fmtModelCount(Math.max(0, effLeft)) : '待同步', effKnown ? '次' : '', '全池双轴折算')}
+      ${lot ? modelPotKpiHtml(lot, b.id) : ''}
+    </div>
+    ${modelAxisHtml('次数余量', reqs, neck === 'requests')}
+    ${modelAxisHtml('Token 余量', toks, neck === 'tokens')}
+    <div class="model-pills">
+      <span class="badge ${neckCls}">${neckLabel}</span>
+      <span class="badge b-dim tnum">${escHtml(`${lotTicketUnitText(rule)} · 输入上限 ${lotFmtTokens(rule.hard).replace(/\s+/g, '')}`)}</span>
+    </div>
+    <div class="model-axis-reset tnum"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>${escHtml(b.next_reset_bjt_label || STATE.resetHm || '16:00')} 重置</div>
+  </article>`;
+}
+function portalEnabledBuckets(stRes) {
+  return (Array.isArray(stRes.buckets) ? stRes.buckets : []).filter(b => b && b.enabled !== false);
+}
+function renderModelsPage(stRes) {
+  const badge = document.getElementById('modelsResetBadge');
+  if (badge) badge.textContent = `北京时间 ${STATE.resetHm || '16:00'} 重置`;
+  syncCountdownText();
+  const grid = document.getElementById('modelsDualGrid');
+  if (!grid) return;
+  const all = Array.isArray(stRes.buckets) ? stRes.buckets.filter(Boolean) : [];
+  /* 主力模型固定在前；尚未下发时以「同步中」占位，已停用的不展示 */
+  const flagships = MODEL_FLAGSHIPS.map(id => all.find(b => b.id === id) || { id }).filter(b => b.enabled !== false);
+  const others = portalEnabledBuckets(stRes).filter(b => !MODEL_FLAGSHIPS.includes(b.id));
+  grid.innerHTML = flagships.concat(others).map(modelCardHtml).join('');
 }
 
 function renderStatus(stRes) {
+  STATE.lastStatus = stRes;
+  STATE.lastStatusAt = Date.now();
   if (stRes.site_title) document.title = stRes.site_title;
   const maintClosed = Boolean(stRes.maintenance_closed);
   const maintMsg = String(stRes.maintenance_message || '').trim() || '雲猫小锅饭当前处于技术性闭站维护与号池调优中，期间暂停摇号与社区调用（已中签未用额度自动豁免违规审计），整备完成后重新开锅！';
@@ -51,17 +229,15 @@ function renderStatus(stRes) {
   STATE.resetSec = Number(stRes.seconds_until_reset ?? STATE.resetSec ?? 0);
   STATE.resetHm = getBjtResetHm(stRes);
   syncResetHmLabels();
-  syncCountdownText();
+  renderModelsPage(stRes);
 
-  const poolModels = stRes.buckets || [];
-  const okCount = poolModels.filter(m => m.health !== 'cooldown').length;
+  const poolModels = portalEnabledBuckets(stRes);
+  const healthKeys = poolModels.map(modelHealthKey);
+  const okCount = healthKeys.filter(k => k === 'ok' || k === 'busy').length;
   const bmEl = document.getElementById('heroBucketMetric');
   if (bmEl) bmEl.textContent = `${okCount} / ${poolModels.length}`;
-  const pctValues = poolModels.map(m => m.pool_remaining_pct).filter(v => v != null).map(Number);
-  const ppEl = document.getElementById('heroPoolPct');
-  if (ppEl) ppEl.textContent = pctValues.length
-    ? Math.round(pctValues.reduce((a, b) => a + b, 0) / pctValues.length) + '%'
-    : '--%';
+  const phEl = document.getElementById('heroPoolHealth');
+  if (phEl) phEl.textContent = modelPoolHealthText(healthKeys);
 
   /* status 若携带信誉数据则同步刷新横幅；仅在已登录门户内生效 */
   if (stRes.standing_notice && typeof stRes.standing_notice === 'object') {
@@ -87,9 +263,56 @@ document.addEventListener('click', e => {
   switch (btn.dataset.bootAction) {
     case 'standing-appeal': openStandingAppeal(); break;
     case 'standing-fold': toggleStandingBanner(); break;
+    case 'probe-v1-models': probeV1Models(); break;
     default: break;
   }
 });
+
+/* ---------- /v1/models 连接实测：只展示本机真实往返耗时，失败如实报错 ---------- */
+const MODELS_PROBE_TIMEOUT_MS = 15000;
+let MODELS_PROBE_SEQ = 0;
+function setModelsProbe(cls, text, busy) {
+  const el = document.getElementById('modelsProbeStatus');
+  if (el) { el.className = `badge tnum ${cls}`; el.textContent = text; }
+  const btn = document.getElementById('modelsProbeBtn');
+  if (btn) btn.disabled = Boolean(busy);
+}
+/* 换 Key 或换账号后旧结果不再成立：作废在途实测并恢复默认文案 */
+function resetModelsProbe() {
+  MODELS_PROBE_SEQ++;
+  setModelsProbe('b-primary', '热快照秒连就绪', false);
+}
+window.resetV1ModelsProbe = resetModelsProbe;
+async function probeV1Models() {
+  const key = STATE.rawKey;
+  if (!key) { setModelsProbe('b-warn', '暂无可用 Key', false); return; }
+  const session = STATE.sessionSeq;
+  const seq = ++MODELS_PROBE_SEQ;
+  setModelsProbe('b-info', '实测中…', true);
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), MODELS_PROBE_TIMEOUT_MS);
+  let cls = 'b-err';
+  let text;
+  try {
+    const t0 = performance.now();
+    const r = await fetch('/v1/models', { headers: { Authorization: 'Bearer ' + STATE.rawKey }, cache: 'no-store', signal: ctl.signal });
+    const body = await r.text();
+    const ms = Math.max(1, Math.round(performance.now() - t0));
+    let list = null;
+    try { list = JSON.parse(body).data; } catch {}
+    if (r.status === 401) text = 'Key 未通过校验 · HTTP 401';
+    else if (!r.ok) text = `实测失败 · HTTP ${r.status}`;
+    else if (!Array.isArray(list)) text = '实测失败 · 返回异常';
+    else { cls = 'b-ok'; text = `实测 ${ms} ms`; }
+  } catch {
+    text = ctl.signal.aborted ? '实测失败 · 超时' : '实测失败 · 网络错误';
+  } finally {
+    clearTimeout(timer);
+  }
+  if (seq !== MODELS_PROBE_SEQ) return;
+  if (STATE.sessionSeq !== session || STATE.rawKey !== key) { resetModelsProbe(); return; }
+  setModelsProbe(cls, text, false);
+}
 
 function openStandingAppeal() {
   switchPortalPage('profile');
@@ -259,7 +482,9 @@ function renderConnectInfo(meRes, opts) {
   STATE.lastQuota = meRes.quota || {};
   STATE.activation = meRes.activation || null;
   STATE.keyDestroyed = Boolean(meRes.key.destroyed);
+  const keyBefore = STATE.rawKey;
   STATE.rawKey = STATE.keyDestroyed ? '' : (meRes.key.key_value || '');
+  if (STATE.rawKey !== keyBefore) resetModelsProbe();
   STATE.maskedKey = meRes.key.key_preview || 'sk-••••••••';
   STATE.showKey = false;
   STATE.resetSec = Number((meRes.quota && meRes.quota.seconds_until_reset) || 0);
@@ -316,6 +541,11 @@ async function loadPortal(preferredPage) {
   // 等待期间会话已被重置（退出或失效）时，丢弃这次迟到的身份响应。
   if (STATE.sessionSeq !== session) return;
 
+  if (meStatus === 503 && meRes?.error === 'site_maintenance') {
+    enterMaintenanceGate(meRes);
+    return;
+  }
+
   // 2) HTTP 401 or not logged_in -> render full-screen Gate View in-place (never call /api/portal/status).
   const meReason = typeof meRes.reason === 'string' ? meRes.reason : '';
   const meMessage = typeof meRes.message === 'string' ? meRes.message.trim() : '';
@@ -350,16 +580,25 @@ async function loadPortal(preferredPage) {
   }
 
   renderConnectInfo(meRes, { adminReqSeq });
-  renderQuotaBoxes('myQuotaGrid', meRes.quota);
   renderStandingNotice(meRes.standing_notice || (meRes.lottery && meRes.lottery.my_status && meRes.lottery.my_status.standing_notice) || null);
   renderLotterySnapshot(meRes.lottery || null);
   switchView('portal');
-  switchPortalPage(initPage || 'lottery', Boolean(initPage));
-  /* 视图与身份均就绪后，再按当前成员恢复树菜单钉住偏好 */
-  if (window.PORTAL_TREE_CTRL && typeof window.PORTAL_TREE_CTRL.syncIdentity === 'function') window.PORTAL_TREE_CTRL.syncIdentity();
-  startLotteryPoll();
+  /* 先占用单飞标记再切页：直达模型页时不重复请求 /api/portal/status */
+  const loading = { session };
+  STATE.statusLoading = loading;
+  try {
+    switchPortalPage(initPage || 'lottery', Boolean(initPage));
+    /* 视图与身份均就绪后，再按当前成员恢复树菜单钉住偏好 */
+    if (window.PORTAL_TREE_CTRL && typeof window.PORTAL_TREE_CTRL.syncIdentity === 'function') window.PORTAL_TREE_CTRL.syncIdentity();
+    startLotteryPoll();
+    await loadPortalStatus(session);
+  } finally {
+    if (STATE.statusLoading === loading) STATE.statusLoading = null;
+  }
+}
 
-  // 4) Fetch gated /api/portal/status after authentication succeeds.
+// 4) Fetch gated /api/portal/status after authentication succeeds.
+async function loadPortalStatus(session) {
   const isStale = () => STATE.sessionSeq !== session || STATE.view !== 'portal';
   try {
     const sr = await fetch('/api/portal/status', { cache: 'no-store' });
@@ -369,6 +608,14 @@ async function loadPortal(preferredPage) {
       if (isStale()) return;
       showGateView(STATE.lastGate, sj.reason || 'unauthenticated', sj.message || '登录态已失效，请重新登录。');
       return;
+    }
+    if (sr.status === 503) {
+      const sj = await sr.json().catch(() => ({}));
+      if (isStale()) return;
+      if (sj?.error === 'site_maintenance') {
+        enterMaintenanceGate(sj);
+        return;
+      }
     }
     if (sr.ok) {
       const stRes = await sr.json().catch(() => ({}));
@@ -454,6 +701,8 @@ async function submitBanAppeal() {
     return;
   }
   if (btn) { btn.disabled = true; btn.textContent = '提交中…'; }
+  const appealSession = STATE.sessionSeq;
+  const isStale = () => STATE.sessionSeq !== appealSession || STATE.view !== 'banned';
   try {
     const r = await fetch('/api/portal/appeals', {
       method: 'POST',
@@ -461,6 +710,8 @@ async function submitBanAppeal() {
       body: JSON.stringify({ reason }),
     });
     const j = await r.json().catch(() => ({}));
+    if (isStale()) return;
+    if (r.status === 503 && j?.error === 'site_maintenance') { clearPortalAppealDrafts(); enterMaintenanceGate(j); return; }
     if (r.status === 401) {
       clearPortalAppealDrafts();
       showGateView(STATE.lastGate, j.reason || 'unauthenticated', j.message || '登录态已失效，请重新登录。');
@@ -476,11 +727,13 @@ async function submitBanAppeal() {
       renderBannedView({ ban_info: (j && j.ban_info) || STATE.banInfo });
     } else if (typeof loadPortal === 'function') {
       await loadPortal();
+      if (STATE.sessionSeq !== appealSession) return;
     } else {
       renderBannedView({ ban_info: STATE.banInfo });
     }
     showToast(j.message || '申诉已提交，请耐心等待管理员审核');
   } catch {
+    if (isStale()) return;
     clearPortalAppealDrafts();
     if (input) input.disabled = false;
     showToast('网络错误，请稍后重试');

@@ -528,32 +528,56 @@ function logsMemberCell(l) {
   const name = admClean(l.display_name) || admClean(l.global_name) || admClean(l.username) || admClean(l.key_name) || '--';
   return admMemberHtml(l, name, 'logs-member');
 }
+/* 非负有限数，缺失或非法一律归 0，避免旧记录渲染出 NaN */
+function logsCount(v) {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+/* 可选遥测：缺失或非法返回 null（显示 --），明确上报的 0 原样保留 */
+function logsOptNum(v) {
+  if (typeof v !== 'number' && (typeof v !== 'string' || !v.trim())) return null;
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+/* 双轨核算：billed_tickets 为用户核销票数（旧记录回退 ticket_cost），upstream_* 为上游物理实耗与重试 */
+function logsBilledHtml(l) {
+  const raw = l.billed_tickets ?? l.ticket_cost;
+  if (raw == null) return '<span class="muted">--</span>';
+  const billed = logsCount(raw);
+  const estIn = logsCount(l.est_input_tokens);
+  const totTk = logsCount(l.total_tokens);
+  const tips = [`实际核销 ${billed} 票`];
+  if (totTk > 0) tips.push(`真实总量 ${totTk.toLocaleString()} Tokens`);
+  if (estIn > 0) tips.push(`估算输入 ${estIn.toLocaleString()} Tokens`);
+  return `<span class="badge ${billed > 0 ? 'b-primary' : 'b-dim'} tnum" title="${escAttr(tips.join(' · '))}">${billed} 票</span>`;
+}
+function logsTokensHtml(l) {
+  const tok = logsOptNum(l.total_tokens);
+  const upTok = logsCount(l.upstream_total_tokens);
+  const retries = logsCount(l.upstream_retries);
+  const sub = [];
+  if (upTok > 0) sub.push(`<span class="muted" title="${escAttr(`上游实耗 ${upTok.toLocaleString()} Tokens`)}">实耗 ${fmtTok(upTok)}</span>`);
+  if (retries > 0) sub.push(`<span class="badge b-warn">重试 ${retries}</span>`);
+  return (tok != null ? tok.toLocaleString() : '--') +
+    (sub.length ? `<div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:2px 6px;margin-top:2px;font-size:0.72rem;">${sub.join('')}</div>` : '');
+}
 function renderLogsTableHtml(items, emptyMsg) {
   const rows = (Array.isArray(items) ? items : []).map(l => {
     const ok = logsIsOk(l.status_code);
+    const dur = logsOptNum(l.duration_ms);
     const err = !ok && l.error_message ? ` title="${escAttr(admScrubText(l.error_message))}"` : '';
-    let costHtml = '<span class="muted">--</span>';
-    if (l.ticket_cost != null) {
-      const tc = Number(l.ticket_cost) || 0;
-      const estIn = Number(l.est_input_tokens) || 0;
-      const totTk = Number(l.total_tokens) || 0;
-      const tips = [`实际核销 ${tc} 票`];
-      if (totTk > 0) tips.push(`真实总量 ${totTk.toLocaleString()} Tokens`);
-      if (estIn > 0) tips.push(`估算输入 ${estIn.toLocaleString()} Tokens`);
-      costHtml = `<span class="badge ${tc > 0 ? 'b-primary' : 'b-dim'} tnum" title="${escAttr(tips.join(' · '))}">${tc} 票</span>`;
-    }
     return `<tr>
       <td class="tc muted nowrap tnum">${escAttr(fmtBjtTs(l.ts))}</td>
       <td class="tc">${logsMemberCell(l)}</td>
       <td class="tc nowrap"><span class="mono">${escAttr(admScrubText(l.model || l.bucket_id || '--'))}</span></td>
       <td class="tc nowrap"><span class="badge ${ok ? 'b-ok' : 'b-err'}"${err}>${escAttr(l.status_code)}</span></td>
-      <td class="tc nowrap">${costHtml}</td>
-      <td class="tc nowrap tnum">${Math.round(Number(l.duration_ms) || 0)} ms</td>
-      <td class="tc nowrap tnum">${Number(l.total_tokens) || 0}</td>
+      <td class="tc nowrap">${logsBilledHtml(l)}</td>
+      <td class="tc nowrap tnum">${dur != null ? Math.round(dur) + ' ms' : '--'}</td>
+      <td class="tc nowrap tnum">${logsTokensHtml(l)}</td>
     </tr>`;
   }).join('');
-  return '<colgroup><col style="width:16%" /><col style="width:18%" /><col /><col style="width:9%" /><col style="width:9%" /><col style="width:11%" /><col style="width:11%" /></colgroup>' +
-    '<thead><tr><th class="tc">时间</th><th class="tc">成员</th><th class="tc">模型</th><th class="tc">状态</th><th class="tc">核销</th><th class="tc">耗时</th><th class="tc">Tokens</th></tr></thead><tbody>' +
+  return '<colgroup><col style="width:15%" /><col style="width:17%" /><col /><col style="width:8%" /><col style="width:9%" /><col style="width:10%" /><col style="width:17%" /></colgroup>' +
+    '<thead><tr><th class="tc">时间</th><th class="tc">成员</th><th class="tc">模型</th><th class="tc">状态</th><th class="tc">核销</th><th class="tc">耗时</th><th class="tc">Token / 实耗</th></tr></thead><tbody>' +
     (rows || `<tr><td colspan="7" class="muted tc">${escAttr(emptyMsg || '暂无调用记录')}</td></tr>`) + '</tbody>';
 }
 function logsSyncFilterSummary() {
@@ -582,7 +606,7 @@ function renderLogsHistory() {
   if (!box) return;
   const groups = logsHistoryGroups();
   const meta = document.getElementById('logsHistoryMeta');
-  if (meta) meta.textContent = groups.length ? `${groups.length} 天有记录 · 默认折叠 · 点击日期按需加载` : '默认折叠 · 点击日期按需加载';
+  if (meta) meta.textContent = groups.length ? `近 7 天 · ${groups.length} 天有记录` : '近 7 天';
   [...LOGS_STATE.openDays].forEach(d => { if (!groups.some(g => g.pt_date === d)) LOGS_STATE.openDays.delete(d); });
   box.innerHTML = groups.length ? groups.map(g => {
     const day = String(g.pt_date);

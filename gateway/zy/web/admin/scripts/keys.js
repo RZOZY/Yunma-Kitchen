@@ -21,6 +21,26 @@ let DU_USERS = new Map();
 let DU_BUSY = false;
 let DU_LAST = null;
 const DU_STATE = { state: 'all', role: '', q: '', ticket_filter: 'all', debuff_filter: 'all', page: 1 };
+/* 主身份组下拉只向 DOM 写入不透明选项键，真实 role_id 仅存内存；映射只增不删，重绘后旧键仍指向同一身份组 */
+const DU_ROLE_OPT_TO_ID = new Map();
+const DU_ROLE_ID_TO_OPT = new Map();
+/* 空值与不含数字的哨兵值（如 __none__）原样保留 */
+function duRoleOptKey(roleId) {
+  const id = String(roleId ?? '');
+  if (!/\d/.test(id)) return id;
+  let key = DU_ROLE_ID_TO_OPT.get(id);
+  if (!key) {
+    key = 'role_' + (DU_ROLE_ID_TO_OPT.size + 1);
+    DU_ROLE_ID_TO_OPT.set(id, key);
+    DU_ROLE_OPT_TO_ID.set(key, id);
+  }
+  return key;
+}
+/* 未登记的键返回空串，由加载流程回落到默认身份组 */
+function duRoleIdOf(optKey) {
+  const key = String(optKey ?? '').trim();
+  return DU_ROLE_OPT_TO_ID.get(key) ?? (/\d/.test(key) ? '' : key);
+}
 const DU_PAGE_SIZE = 100;
 const DU_PAGE = { page: 1, pages: 1, total: 0 };
 let _duLoadSeq = 0;
@@ -31,7 +51,7 @@ const DU_ACTION_LABELS = {
   ban: '封禁', unban: '解封', kick_delete: '踢出重登', add_debuff: '加 1 层 DEBUFF',
   purge_member: '彻底删除档案与布局',
 };
-const DU_DEFAULT_BUCKETS = ['pg-gemini-4-carbon', 'pg-gemini-4-neon', 'pg-gemini-3.1-pro-preview'];
+const DU_DEFAULT_BUCKETS = ['pg-gemini-4-carbon', 'pg-gemini-4-neon', 'pg-gemini-helium'];
 
 /* ---------- 北京时间工具（全局复用） ---------- */
 function fmtBjtDate(d) {
@@ -379,7 +399,7 @@ function setDuState(st) {
   loadKeysTab();
 }
 function onDuRoleChange(v) {
-  DU_STATE.role = String(v || '').trim();
+  DU_STATE.role = duRoleIdOf(v);
   duClearRoleResults('正在加载身份组成员…');
   loadKeysTab();
 }
@@ -470,8 +490,8 @@ function renderDuRoleSelect(roles, minRanked) {
   const sel = document.getElementById('duRoleSel');
   if (!sel) return;
   sel.disabled = !list.length;
-  sel.innerHTML = list.map(r => `<option value="${duEsc(r.role_id)}">${duEsc(r.name || '未命名身份组')}</option>`).join('');
-  sel.value = DU_STATE.role;
+  sel.innerHTML = list.map(r => `<option value="${duEsc(duRoleOptKey(r.role_id))}">${duEsc(admScrubText(admClean(r.name)) || '未命名身份组')}</option>`).join('');
+  sel.value = duRoleOptKey(DU_STATE.role);
 }
 (function bindDuStateSeg() {
   const seg = document.getElementById('duStateSeg');

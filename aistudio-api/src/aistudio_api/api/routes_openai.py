@@ -46,11 +46,12 @@ from aistudio_api.infrastructure.gateway.client import AIStudioClient
 from aistudio_api.infrastructure.utils.logger import get_logger
 
 from .dependencies import _extract_request_token, get_client, get_runtime_state, trusted_caller
+from .routes_gemini import PoolStateRoute
 from .schemas import GeminiGenerateContentRequest
 from .state import RuntimeState
 
 logger = get_logger("routes.openai")
-router = APIRouter()
+router = APIRouter(route_class=PoolStateRoute)
 
 
 def _stream_preflight_seconds() -> float:
@@ -323,10 +324,10 @@ async def chat_completions(
             return await _wrap_segmented_response(resp, orig_model, stream)
         return resp
 
-    from aistudio_api.application.gggateway_catalog import is_excluded_upstream_model
+    from aistudio_api.application.gggateway_catalog import RETIRED_MODEL_MESSAGE, is_excluded_upstream_model
 
     if is_excluded_upstream_model(real_model):
-        return _openai_error(400, "该模型已下架，请切换至 pg-gemini-3.1-pro-preview 及以上主力模型。", "model_retired")
+        return _openai_error(400, RETIRED_MODEL_MESSAGE, "model_retired")
 
     # 缓存和独立上游无需本地客户端，在分流后再解析依赖。
     client_factory = request.app.dependency_overrides.get(get_client, get_client)
@@ -520,35 +521,51 @@ async def chat_completions(
     return resp
 
 
+_upstream_refresh: asyncio.Task[None] | None = None
+_refresh_after = 0.0
+
+
+async def _refresh_upstreams() -> None:
+    global _refresh_after
+    try:
+        await moon_upstream.fetch_all_prefixed_models()
+    except Exception:
+        logger.exception("后台独立上游目录刷新失败")
+    finally:
+        _refresh_after = time.monotonic() + 30
+
+
+def _hot_upstream_models():
+    global _upstream_refresh
+    # Read cached models and current access rules together, never cache caller decisions.
+    enabled = [up for up in moon_upstream.list_ui_upstreams() if up["enabled"]]
+    if enabled and time.monotonic() >= _refresh_after:
+        if _upstream_refresh is None or _upstream_refresh.done():
+            _upstream_refresh = asyncio.create_task(_refresh_upstreams(), name="refresh-upstreams")
+    return ((up, mid) for up in enabled for mid in up["models"])
+
+
+async def stop_catalog_refresh() -> None:
+    from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
+
+    await model_discovery.stop_refresh()
+    if _upstream_refresh is not None and not _upstream_refresh.done():
+        _upstream_refresh.cancel()
+        await asyncio.gather(_upstream_refresh, return_exceptions=True)
+
+
 @router.get("/v1/models")
 async def list_models(
     request: Request,
     runtime_state=Depends(get_runtime_state),
 ):
-    """列出模型（只暴露 3.6 / 3.8 / 4 系列）。
-
-    ``/v1beta/models`` 已经为每个模型展开了三个变体
-    （``抗截断-<model>`` / ``续写-<model>`` / ``<model>``），
-    这里只做字段映射 + 版本过滤，**不再二次加前缀**。
-
-    过滤环境变量：``AISTUDIO_OPENAI_MODEL_VERSIONS``（默认 ``3.6,3.8,4``，设 ``all`` 放开）
-    """
+    """Map the same filtered snapshot as /v1beta/models to OpenAI metadata."""
     from aistudio_api.api.routes_models import list_models as gemini_models
-    from aistudio_api.application import model_filter
 
     items: list[dict[str, Any]] = []
-    try:
-        payload = await gemini_models(runtime_state)
-        data = payload.model_dump(by_alias=True, exclude_none=True)
-    except Exception:
-        data = {}
-
-    for item in data.get("models", []):
-        model_id = item["name"].strip().removeprefix("models/")
-        base = split_model_alias(model_id)[0]
-        if not model_filter.is_allowed(base):
-            continue
-        is_alias = model_id != base
+    payload = await gemini_models(runtime_state)
+    for item in payload.models:
+        model_id = item.name.removeprefix("models/")
         items.append(
             {
                 "id": model_id,
@@ -556,13 +573,13 @@ async def list_models(
                 "created": 1700000000,
                 "owned_by": "google-aistudio-playground",
                 "permission": [],
-                "root": base,
-                "parent": base if is_alias else None,
+                "root": model_id,
+                "parent": None,
             }
         )
     seen = {item["id"] for item in items}
     is_admin_caller, caller_did = trusted_caller(request)
-    for up, moon_id in await moon_upstream.fetch_all_prefixed_models():
+    for up, moon_id in _hot_upstream_models():
         if not moon_upstream.is_caller_allowed(
             up,
             caller_discord_id=caller_did,

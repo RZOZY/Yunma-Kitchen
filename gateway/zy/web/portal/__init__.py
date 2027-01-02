@@ -37,6 +37,7 @@ VIEWS = (
     "views/page_ticket.html",    # #p-page-ticket
     "views/page_connect.html",   # #p-page-connect
     "views/page_profile.html",   # #p-page-profile (records + reputation sub-views)
+    "views/page_guide.html",     # #p-page-guide (接入 / 当量 / 审计 / 续期)
     "views/shell_close.html",    # closes <main> / #portalView
     "views/modals.html",         # #lotApplyModal, toast, tooltip portal
 )

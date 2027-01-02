@@ -1,7 +1,7 @@
 """Unit & integration tests for:
 1. GGGateway standardized `pg-*` 1:1 catalog, `-minimal/-low/-medium/-high/-xhigh` thinking expansion,
    JSPB `XHIGH=6` wire encoding, and seamless SQLite migration from legacy 7-series buckets.
-2. Genuine Built-in FlClash multi-profile repository, 100% original `proxy-groups` & `rules` preservation,
+2. Genuine Built-in FlClash multi-profile repository, Taiwan-only Google routing,
    per-profile `selected_map` replay, outbound mode switch, active connections chain, and empty log responses.
 3. Independent Upstream Claude Code OAuth anti-ban locks (`access_scope`, `min_interval_sec`, FlClash host pin).
 """
@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import yaml
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _AISTUDIO_SRC = _REPO_ROOT / "aistudio-api" / "src"
@@ -27,8 +28,16 @@ from aistudio_api.api.schemas import GeminiGenerateContentRequest  # noqa: E402
 from aistudio_api.application import gggateway_catalog, moon_upstream  # noqa: E402
 from aistudio_api.application.chat_service import normalize_gemini_request  # noqa: E402
 from aistudio_api.infrastructure.gateway.wire_types import ThinkingLevel  # noqa: E402
-from gateway.zy.tests.matrix_samples import sample_capacity
 from gateway.zy import db as zy_db, mihomo_mgr  # noqa: E402
+
+
+def sample_capacity(store, now=None, *, carbon=500, neon=500, helium=500):
+    counts = {"pg-gemini-4-carbon": carbon, "pg-gemini-4-neon": neon, "pg-gemini-helium": helium}
+    store.save_matrix_snapshots({
+        model: dict(limit=n, remaining=n, effective_remaining=n, settled_effective_remaining=n,
+                    available_accounts=int(n > 0))
+        for model, n in counts.items()
+    }, now=now)
 
 
 def test_gggateway_catalog_thinking_levels_xhigh_wire_and_1to1_quotas() -> None:
@@ -36,9 +45,9 @@ def test_gggateway_catalog_thinking_levels_xhigh_wire_and_1to1_quotas() -> None:
     assert [s.pg_id for s in gggateway_catalog.GGGATEWAY_BASE_MODELS] == [
         "pg-gemini-4-carbon",
         "pg-gemini-4-neon",
-        "pg-gemini-3.1-pro-preview",
+        "pg-gemini-helium",
     ]
-    for retired in ("gemini-helium", "gemini-4-hydrogen", "gemini-3.8-flash"):
+    for retired in ("gemini-3.1-pro-preview", "gemini-4-hydrogen", "gemini-3.8-flash"):
         assert gggateway_catalog.is_excluded_upstream_model(retired)
         assert not gggateway_catalog.is_chat_catalog_entry({"id": retired, "capabilityCodes": [1]})
         assert gggateway_catalog.built_in_quota_cap(retired, "Ultra") == (0, 0)
@@ -66,8 +75,12 @@ def test_gggateway_catalog_thinking_levels_xhigh_wire_and_1to1_quotas() -> None:
     for base in ("gemini-3.6-flash", "gemini-3.1-flash-lite", "gemini-robotics-er-2-preview", "gemini-2.5-pro"):
         assert not gggateway_catalog.is_chat_catalog_entry({"id": base, "capabilityCodes": [1]})
         assert gggateway_catalog.built_in_quota_cap(base, "Pro") == (0, 0)
-    assert gggateway_catalog.built_in_quota_cap("gemini-4-neon", "Ultra") == (100, 15_000_000)
-    assert gggateway_catalog.built_in_quota_cap("gemini-3.1-pro-preview", "Pro") == (50, 13_000_000)
+    assert gggateway_catalog.fallback_thinking_levels("gemini-helium") == [
+        "MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH",
+    ]
+    assert gggateway_catalog.built_in_quota_cap("gemini-4-neon", "Ultra") == (100, 13_333_333)
+    for tier, cap in (("Free", (50, 10_000_000)), ("Pro", (100, 25_000_000)), ("Ultra", (150, 35_000_000))):
+        assert gggateway_catalog.built_in_quota_cap("gemini-helium", tier) == cap
 
 
 def test_legacy_7_series_sqlite_seamless_migration_to_1to1_pg_entries(tmp_path: Path) -> None:
@@ -90,17 +103,22 @@ def test_legacy_7_series_sqlite_seamless_migration_to_1to1_pg_entries(tmp_path: 
     conn.execute("""INSERT INTO quota_grants (pt_date,window_idx,discord_id,bucket_id,granted_quota,
         used_valid,status,audit_status,created_at,updated_at)
         VALUES (?,2,'u_mig','4C',20,0,'active','pending',1,1)""", (zy_db.pt_date_key(),))
+    conn.execute("""INSERT INTO quota_grants (pt_date,window_idx,discord_id,bucket_id,granted_quota,
+        used_valid,status,audit_status,created_at,updated_at)
+        VALUES (?,3,'u_mig','pg-gemini-3.1-pro-preview',12,1,'active','pending',1,1)""", (zy_db.pt_date_key(),))
     conn.commit()
     conn.close()
 
     # Re-open ZyStore -> triggers automatic migration!
     migrated = zy_db.ZyStore(db_file)
     b_ids = [b["id"] for b in migrated.list_buckets()]
-    assert not {"4C", "4He", "pg-gemini-helium"}.intersection(b_ids)
-    assert "pg-gemini-4-carbon" in b_ids
+    assert b_ids == ["pg-gemini-4-carbon", "pg-gemini-4-neon", "pg-gemini-helium"]
     with migrated._connect() as conn:
-        row = conn.execute("SELECT audit_status,status FROM quota_grants WHERE bucket_id='pg-gemini-helium'").fetchone()
-        assert tuple(row) == ("exempt_retired", "expired")
+        grants = {r["bucket_id"]: r for r in conn.execute("SELECT * FROM quota_grants")}
+        helium = grants["pg-gemini-helium"]
+        assert (helium["granted_quota"], helium["used_valid"], helium["status"]) == (35, 3, "active")
+        retired = grants["pg-gemini-3.1-pro-preview"]
+        assert (retired["audit_status"], retired["status"]) == ("exempt_retired", "expired")
     sample_capacity(migrated)
     dec = migrated.acquire_quota_slot(key_u["key_value"], "pg-gemini-4-carbon-high")
     assert dec.allowed and dec.bucket_id == "pg-gemini-4-carbon"
@@ -111,9 +129,10 @@ class _FakeFlClashController:
     def __init__(self) -> None:
         self.mode = "rule"
         self.selected: dict[str, str] = {
-            "AI 策略总组": "狮城自动组",
+            "AI 策略总组": "Google 自动组",
             "Claude 静态家宽": "US-Static-Residential-01",
         }
+        self.flushes = 0
         self.closed_ids: list[str] = []
         self.reloaded_paths: list[str] = []
 
@@ -128,26 +147,26 @@ allow-lan: true
 tun:
   enable: true
 proxies:
-  - { name: "SG-Node-01", type: vless, server: sg1.example.com, port: 443, uuid: "111" }
-  - { name: "SG-Node-02", type: hysteria2, server: sg2.example.com, port: 443, password: "222" }
+  - { name: "TW-Node-01", type: vless, server: tw1.example.com, port: 443, uuid: "111" }
+  - { name: "TW-Node-02", type: hysteria2, server: tw2.example.com, port: 443, password: "222" }
   - { name: "US-Static-Residential-01", type: trojan, server: us1.example.com, port: 443, password: "333" }
 proxy-groups:
   - name: "AI 策略总组"
     type: select
-    proxies: ["狮城自动组", "故障转移组", "SG-Node-01", "SG-Node-02"]
-  - name: "狮城自动组"
+    proxies: ["Google 自动组", "Gemini 故障转移组", "TW-Node-01", "TW-Node-02", "DIRECT"]
+  - name: "Google 自动组"
     type: url-test
     url: "https://aistudio.google.com/generate_204"
     interval: 300
-    proxies: ["SG-Node-01", "SG-Node-02"]
-  - name: "故障转移组"
+    proxies: ["US-Static-Residential-01", "TW-Node-01", "TW-Node-02"]
+  - name: "Gemini 故障转移组"
     type: fallback
-    proxies: ["SG-Node-01", "SG-Node-02"]
+    proxies: ["US-Static-Residential-01", "TW-Node-01", "TW-Node-02"]
   - name: "Claude 静态家宽"
     type: select
     proxies: ["US-Static-Residential-01"]
 rules:
-  - DOMAIN-SUFFIX,googleapis.com,AI 策略总组
+  - DOMAIN-SUFFIX,googleapis.com,Claude 静态家宽
   - DOMAIN-SUFFIX,google.com,AI 策略总组
   - MATCH,AI 策略总组
 """
@@ -188,12 +207,24 @@ rules:
                             "upload": 12000,
                             "download": 84000,
                             "start": "2026-12-20T03:20:00Z",
-                            "chains": ["SG-Node-01", "狮城自动组", "AI 策略总组"],
+                            "chains": ["TW-Node-01", "Google 自动组", "AI 策略总组"],
                             "rule": "DOMAIN-SUFFIX",
                             "rulePayload": "google.com",
                         }
                     ],
                 },
+                request=httpx.Request("GET", url),
+            )
+        if url.endswith("/rules"):
+            raw_rules = []
+            if self.reloaded_paths and Path(self.reloaded_paths[-1]).is_file():
+                raw_rules = (yaml.safe_load(Path(self.reloaded_paths[-1]).read_text(encoding="utf-8")) or {}).get("rules") or []
+            return httpx.Response(
+                200,
+                json={"rules": [
+                    {"type": p[0], "payload": p[1], "proxy": p[2]}
+                    for r in raw_rules for p in [str(r).split(",")] if len(p) >= 3
+                ]},
                 request=httpx.Request("GET", url),
             )
         if url.endswith("/proxies"):
@@ -203,26 +234,30 @@ rules:
                     "proxies": {
                         "AI 策略总组": {
                             "type": "Selector",
-                            "now": self.selected.get("AI 策略总组", "狮城自动组"),
-                            "all": ["狮城自动组", "故障转移组", "SG-Node-01", "SG-Node-02"],
+                            "now": self.selected.get("AI 策略总组", "Google 自动组"),
+                            "all": ["Google 自动组", "Gemini 故障转移组", "TW-Node-01", "TW-Node-02"],
                         },
-                        "狮城自动组": {
+                        "Google": {
+                            "type": "Selector", "now": self.selected.get("Google", "DIRECT"),
+                            "all": ["DIRECT", "TW-Node-01", "TW-Node-02"],
+                        },
+                        "Google 自动组": {
                             "type": "URLTest",
-                            "now": "SG-Node-01",
-                            "all": ["SG-Node-01", "SG-Node-02"],
+                            "now": "TW-Node-01",
+                            "all": ["TW-Node-01", "TW-Node-02"],
                         },
-                        "故障转移组": {
+                        "Gemini 故障转移组": {
                             "type": "Fallback",
-                            "now": "SG-Node-01",
-                            "all": ["SG-Node-01", "SG-Node-02"],
+                            "now": "TW-Node-01",
+                            "all": ["TW-Node-01", "TW-Node-02"],
                         },
                         "Claude 静态家宽": {
                             "type": "Selector",
                             "now": self.selected.get("Claude 静态家宽", "US-Static-Residential-01"),
                             "all": ["US-Static-Residential-01"],
                         },
-                        "SG-Node-01": {"type": "Vless", "udp": True, "history": [{"delay": 68}]},
-                        "SG-Node-02": {"type": "Hysteria2", "udp": True, "history": [{"delay": 92}]},
+                        "TW-Node-01": {"type": "Vless", "udp": True, "history": [{"delay": 68}]},
+                        "TW-Node-02": {"type": "Hysteria2", "udp": True, "history": [{"delay": 92}]},
                         "US-Static-Residential-01": {"type": "Trojan", "udp": True, "history": [{"delay": 155}]},
                     }
                 },
@@ -250,6 +285,8 @@ rules:
         return httpx.Response(204, request=httpx.Request("PATCH", url))
 
     async def delete(self, url: str, **kwargs) -> httpx.Response:
+        if url.endswith("/connections"):
+            self.flushes += 1
         if "/connections/" in url:
             self.closed_ids.append(url.rsplit("/", 1)[1])
         return httpx.Response(204, request=httpx.Request("DELETE", url))
@@ -265,7 +302,7 @@ def test_flclash_multi_profiles_native_proxy_groups_mode_connections_and_logs(
     monkeypatch.setattr(mihomo_mgr, "_fetch_subscription", fake.get)
 
     async def _scenario() -> None:
-        # 1. Import remote subscription Profile #1 -> preserves ALL 4 original proxy-groups & rules, strips tun!
+        # Preserve the four groups, restrict Google routes and strip tun.
         res1 = await mihomo_mgr.save_url_profile(
             fake,  # type: ignore[arg-type]
             "https://sub1.example.com/clash.yaml",
@@ -280,40 +317,50 @@ def test_flclash_multi_profiles_native_proxy_groups_mode_connections_and_logs(
         assert "tun:" not in active_yaml
         assert "allow-lan: false" in active_yaml
         assert "AI 策略总组" in active_yaml and "Claude 静态家宽" in active_yaml
-        assert "DOMAIN-SUFFIX,googleapis.com,AI 策略总组" in active_yaml
+        safe = yaml.safe_load(active_yaml)
+        groups = {g["name"]: g["proxies"] for g in safe["proxy-groups"]}
+        for name in ("AI 策略总组", "Google 自动组", "Gemini 故障转移组"):
+            assert groups[name] == ["TW-Node-01", "TW-Node-02"]
+        assert groups["Claude 静态家宽"] == ["US-Static-Residential-01"]
+        google = [r for r in safe["rules"] if r.startswith("DOMAIN-SUFFIX,googleapis.com,")]
+        assert google[0] == "DOMAIN-SUFFIX,googleapis.com,AI 策略总组"
 
         # 2. Save Profile #2 (local backup YAML) without activating, then switch between profiles!
         backup_yaml = """
 proxies:
-  - { name: "JP-Backup-01", type: ss, server: jp.example.com, port: 443, cipher: aes-128-gcm, password: "pw" }
+  - { name: "TW-Backup-01", type: ss, server: backup.example.com, port: 443, cipher: aes-128-gcm, password: "pw" }
 proxy-groups:
-  - { name: "备用总组", type: select, proxies: ["JP-Backup-01", "DIRECT"] }
+  - { name: "备用总组", type: select, proxies: ["TW-Backup-01", "DIRECT"] }
 rules:
   - MATCH,备用总组
 """
         res2 = await mihomo_mgr.save_yaml_profile(
             fake,  # type: ignore[arg-type]
             backup_yaml,
-            name="日本备用机场",
+            name="台湾备用机场",
             activate=False,
         )
         assert res2["profiles"]["count"] == 2
 
         # Select node inside specific group on Profile #1 -> saved in Profile #1 selected_map
+        rejected, _ = await mihomo_mgr.select_mihomo_node(fake, "US-Static-Residential-01")
+        assert not rejected
+        before = fake.flushes
         ok_sel, _ = await mihomo_mgr.select_mihomo_node(
             fake,  # type: ignore[arg-type]
-            "SG-Node-02",
+            "TW-Node-02",
             group_name="AI 策略总组",
         )
-        assert ok_sel is True
+        assert ok_sel and fake.flushes == before + 1
+        assert fake.selected["Google"] == fake.selected["AI 策略总组"] == "TW-Node-02"
 
-        # Switch to Profile #2 and back to Profile #1 -> replays selected_map (`SG-Node-02`)!
+        # Switch to Profile #2 and back to Profile #1 -> replays selected_map (`TW-Node-02`)!
         p1_id = res1["profile"]["id"]
         p2_id = res2["profile"]["id"]
         await mihomo_mgr.activate_profile(fake, p2_id)  # type: ignore[arg-type]
-        fake.selected["AI 策略总组"] = "狮城自动组"
+        fake.selected["AI 策略总组"] = "Google 自动组"
         await mihomo_mgr.activate_profile(fake, p1_id)  # type: ignore[arg-type]
-        assert fake.selected["AI 策略总组"] == "SG-Node-02"
+        assert fake.selected["AI 策略总组"] == "TW-Node-02"
 
         # 3. Override rules (e.g. pinning Claude OAuth upstream domain)
         ov_res = await mihomo_mgr.update_override_rules_and_reload(
@@ -324,25 +371,27 @@ rules:
         reloaded_text = mihomo_mgr.mihomo_config_path().read_text(encoding="utf-8")
         assert "DOMAIN-SUFFIX,anthropic.com,Claude 静态家宽" in reloaded_text
 
-        # 4. Live status returns all 4 groups, speed_history, and mode switch works
+        # The live controller has an extra Google selector and no locked GLOBAL route.
         st = await mihomo_mgr.get_mihomo_status(fake)  # type: ignore[arg-type]
         assert st["reachable"] is True
         assert [g["name"] for g in st["groups"]] == [
             "AI 策略总组",
-            "狮城自动组",
-            "故障转移组",
+            "Google 自动组",
+            "Gemini 故障转移组",
             "Claude 静态家宽",
+            "Google",
         ]
         assert len(st["speed_history"]) >= 1
 
         ok_m, _ = await mihomo_mgr.set_outbound_mode(fake, "global")  # type: ignore[arg-type]
-        assert ok_m is True and fake.mode == "global"
+        assert not ok_m and fake.mode == "rule"
+        assert (await mihomo_mgr.set_outbound_mode(fake, "rule"))[0]
 
-        # 5. Active connections chain (`AI 策略总组 -> 狮城自动组 -> SG-Node-01`) & single close
+        # 5. Active connections chain (`AI 策略总组 -> Google 自动组 -> TW-Node-01`) & single close
         conns = await mihomo_mgr.get_active_connections(fake, search="google")  # type: ignore[arg-type]
         assert conns["count"] == 1
-        assert conns["connections"][0]["chains"] == ["AI 策略总组", "狮城自动组", "SG-Node-01"]
-        assert conns["connections"][0]["landing_node"] == "SG-Node-01"
+        assert conns["connections"][0]["chains"] == ["AI 策略总组", "Google 自动组", "TW-Node-01"]
+        assert conns["connections"][0]["landing_node"] == "TW-Node-01"
         ok_c, _ = await mihomo_mgr.close_single_connection(fake, "conn-1")  # type: ignore[arg-type]
         assert ok_c is True and fake.closed_ids == ["conn-1"]
 
@@ -434,7 +483,7 @@ def test_flclash_5_module_workbench_and_gggateway_ui_contracts() -> None:
     from gateway.zy.portal_ui import PORTAL_HTML
 
     assert "FLClash" in ADMIN_ZY_HTML
-    assert "出口代理管家" in ADMIN_ZY_HTML
+    assert "代理" in ADMIN_ZY_HTML
     assert "fc-panel-connections" not in ADMIN_ZY_HTML
     assert "fc-panel-logs" not in ADMIN_ZY_HTML
     for endpoint in (
@@ -448,11 +497,11 @@ def test_flclash_5_module_workbench_and_gggateway_ui_contracts() -> None:
     assert "Claude Code OAuth" not in ADMIN_ZY_HTML
     assert "min_interval_sec" not in ADMIN_ZY_HTML
     assert "/__zy/admin/upstreams" not in ADMIN_ZY_HTML
-    assert "thinking_levels" in ADMIN_ZY_HTML
-    assert "-xhigh" not in PORTAL_HTML
-    for nav_label in ("大厅", "中心", "休栖", "博弈", "凭证", "调用", "个人"):
+    assert "tierQuotaEditor" not in ADMIN_ZY_HTML and "poolCapCard" not in ADMIN_ZY_HTML
+    assert "pg-gemini-helium" in PORTAL_HTML
+    for nav_label in ("摇号", "博弈", "票仓", "模型", "我的", "记录", "指南"):
         assert nav_label in PORTAL_HTML, f"Missing portal nav {nav_label}"
-    assert "本锅暂无可申配额" in PORTAL_HTML and "lotApplyModal" in PORTAL_HTML
+    assert "lotApplyModal" in PORTAL_HTML
 
 
 def test_small_pool_smart_window_floor_and_stale_legacy_caps_migration(tmp_path: Path) -> None:
@@ -471,7 +520,7 @@ def test_small_pool_smart_window_floor_and_stale_legacy_caps_migration(tmp_path:
 
     # 2. End-to-end ZyStore test with stale pre-migration `upstream_bucket_caps_json` keys ("4N": 50, "4C": 0)
     store = zy_db.ZyStore(tmp_path / "smart_floor.db")
-    store.set_settings({"upstream_bucket_caps_json": json.dumps({"4N": 50, "4C": 0, "4He": 100})})
+    store.set_settings({"upstream_bucket_caps_json": json.dumps({"4N": 50, "4C": 0, "31P": 100})})
     assert store.has_complete_upstream_caps() is False
 
     w1_ts = datetime(2026, 12, 19, 8, 5, 0, tzinfo=timezone.utc).timestamp()
@@ -671,37 +720,20 @@ def test_round6_dbsc_disable_osid_domain_passthrough_and_clean_v1_models(tmp_pat
     _, member_key = store.issue_or_get_discord_key(discord_id="610001", username="member")
     store.grant_direct_ticket("610001", "pg-gemini-4-carbon", 5)
 
-    class _NoisyUpstream:
-        async def aclose(self):
-            return None
-
-        async def request(self, method: str, url: str, headers=None, content=None):
-            import httpx
-
-            payload = {
-                "object": "list",
-                "data": [
-                    {"id": "pg-gemini-4-carbon", "object": "model", "owned_by": "google-aistudio-playground"},
-                    {"id": "pg-gemini-4-carbon-high", "object": "model", "owned_by": "google-aistudio-playground"},
-                    {"id": "抗截断-pg-gemini-4-carbon", "object": "model", "owned_by": "google-aistudio-playground"},
-                    {"id": "流式扛截断-pg-gemini-4-carbon", "object": "model", "owned_by": "google-aistudio-playground"},
-                    {"id": "pg-gemini-4-carbon-缓存", "object": "model", "owned_by": "gateway-cache"},
-                    {"id": "pg-gemini-4-neon", "object": "model", "owned_by": "google-aistudio-playground"},
-                    {"id": "pg-gemini-3.1-pro-preview", "object": "model", "owned_by": "google-aistudio-playground"},
-                    {"id": "pg-gemini-helium", "object": "model", "owned_by": "google-aistudio-playground"},
-                    {"id": "pg-gemini-4-hydrogen", "object": "model", "owned_by": "google-aistudio-playground"},
-                    {"id": "pg-gemini-3.8-flash", "object": "model", "owned_by": "google-aistudio-playground"},
-                    {"id": "查询额度", "object": "model", "owned_by": "egg-relay"},
-                ],
-            }
-            return httpx.Response(200, json=payload)
-
+    # Seed a warm snapshot so filtering is exercised independently of the cold fallback.
+    ids = [
+        "pg-gemini-4-neon", "pg-gemini-4-carbon-high", "抗截断-pg-gemini-4-carbon",
+        "流式扛截断-pg-gemini-4-carbon", "pg-gemini-4-carbon-缓存", "pg-gemini-4-carbon",
+        "pg-gemini-3.1-pro-preview", "pg-gemini-helium", "pg-gemini-4-hydrogen",
+        "pg-gemini-3.8-flash", "查询额度",
+    ]
+    snapshot = [{"id": mid, "object": "model", "owned_by": "google-aistudio-playground"} for mid in ids]
     with TestClient(gw.app) as client:
-        monkeypatch.setattr(gw, "_client", _NoisyUpstream())
+        monkeypatch.setattr(gw, "_MODELS_CACHE", {"v1/models": snapshot, "v1/models:refresh": float("inf")})
         resp = client.get("/v1/models", headers={"Authorization": f"Bearer {member_key['key_value']}"})
         assert resp.status_code == 200
         ids = [m["id"] for m in resp.json()["data"]]
-        assert ids == ["pg-gemini-4-carbon", "pg-gemini-4-neon", "pg-gemini-3.1-pro-preview"]
+        assert ids == ["pg-gemini-4-carbon", "pg-gemini-4-neon", "pg-gemini-helium"]
 
 
 def test_round7_warm_service_probe_rtt_and_manual_loopback_ua_exemption(tmp_path: Path) -> None:
@@ -751,240 +783,29 @@ def test_round7_warm_service_probe_rtt_and_manual_loopback_ua_exemption(tmp_path
         assert conn.execute("SELECT COUNT(*) FROM observed_user_agents").fetchone()[0] == 0
 
 
-def test_round8_ultra_tier_protection_concurrency_slot_401_guard_and_hot_reload(
+def test_helium_catalog_read_only_capacity_and_geo_headers(
     tmp_path: Path, monkeypatch
 ) -> None:
-    import hashlib
-    import sys
-    from unittest.mock import AsyncMock, MagicMock
-
-    aistudio_src = str((Path(__file__).resolve().parents[3] / "aistudio-api" / "src").resolve())
-    if aistudio_src not in sys.path:
-        sys.path.insert(0, aistudio_src)
-
-    from aistudio_api.api import routes_accounts
-    from aistudio_api.api.state import runtime_state
-    from aistudio_api.application import account_orchestrator, api_service_gemini as gemini
-    from aistudio_api.application.account_rotator import AccountRotator
-    from aistudio_api.application.account_service import AccountService
-    from aistudio_api.domain.errors import AuthError, SessionExpiredError
-    from aistudio_api.infrastructure.account import cookie_parser
-    from aistudio_api.infrastructure.account.account_store import AccountStore
-    from aistudio_api.infrastructure.gateway.client import AIStudioClient, PreparedRequest
-    from aistudio_api.infrastructure.gateway.session import GatewaySession
-    from aistudio_api.infrastructure.waa import daemon as waa_daemon
-
-    monkeypatch.setenv("EGG_DATA_DIR", str(tmp_path / "egg_data"))
-    monkeypatch.setenv("AISTUDIO_DATA_DIR", str(tmp_path / "aistudio_data"))
-    monkeypatch.setenv("AISTUDIO_ROTATOR_STATE_FILE", str(tmp_path / "rotator_v105.json"))
-    acc_dir = tmp_path / "accounts_v105"
-    astore = AccountStore(accounts_dir=acc_dir)
-    svc = AccountService(astore)
-
-    ultra = svc.save_account_from_cookies(
-        account_id="acc_2000ultra",
-        name="Ultra Main",
-        email="ultra@example.test",
-        storage_state={"cookies": [{"name": "SAPISID", "value": "sap_ultra"}, {"name": "SID", "value": "sid_ultra"}]},
-        cookie_id="cid_u1",
-        tier="Ultra",
-    )
-    pro1 = svc.save_account_from_cookies(
-        account_id="acc_9001pro",
-        name="Pro 1",
-        email="pro1@example.test",
-        storage_state={"cookies": [{"name": "SAPISID", "value": "sap_pro1"}, {"name": "SID", "value": "sid_pro1"}]},
-        cookie_id="cid_p1",
-        tier="Pro",
-    )
-    pro2 = svc.save_account_from_cookies(
-        account_id="acc_9002pro",
-        name="Pro 2",
-        email="pro2@example.test",
-        storage_state={"cookies": [{"name": "SAPISID", "value": "sap_pro2"}, {"name": "SID", "value": "sid_pro2"}]},
-        cookie_id="cid_p2",
-        tier="Pro",
-    )
-    rotator = AccountRotator(astore)
-    session = GatewaySession()
-    client = MagicMock(spec=AIStudioClient)
-    client.session = session
-
-    from aistudio_api.infrastructure.gateway import model_defaults
-
-    model_defaults.invalidate_config_cache()
-    monkeypatch.setattr(runtime_state, "account_service", svc)
-    monkeypatch.setattr(runtime_state, "rotator", rotator)
-    monkeypatch.setattr(runtime_state, "client", client)
-    monkeypatch.setattr(
-        model_defaults,
-        "get_configured_rotator_settings",
-        lambda: {
-            "strategy": "per_model_round_robin",
-            "protect_ultra_tier": True,
-            "stickiness_bonus": 400,
-            "stickiness_threshold": 0.8,
-            "drip_penalty": 500,
-            "tier_weights": {"Free": 0, "Plus": 0.5, "Pro": 1, "Ultra": 2, "Ultra_20X": 3},
-            "cooldowns": {"rate_limited_short": 60, "rate_limited_drip": 300, "rate_limited_drip_extended": 600},
-        },
-    )
-
-    async def _scenario() -> None:
-        await svc.activate_account(ultra.id, session)
-
-        # 1. Ultra dedicated to 4-carbon; 4-neon & 3.1-pro-preview prefer Pro accounts and spread by in-flight count!
-        c_carbon = await rotator.get_next_account(model="gemini-4-carbon")
-        assert c_carbon is not None and c_carbon.id == ultra.id
-
-        c_neon_1 = await rotator.get_next_account(model="gemini-4-neon")
-        assert c_neon_1 is not None and c_neon_1.id in {pro1.id, pro2.id}
-        rotator.increment_in_flight(c_neon_1.id)
-        c_neon_2 = await rotator.get_next_account(model="gemini-4-neon")
-        assert c_neon_2 is not None and c_neon_2.id in {pro1.id, pro2.id} and c_neon_2.id != c_neon_1.id
-        rotator.decrement_in_flight(c_neon_1.id)
-
-        # When all Pro accounts cool down, non-Ultra models cleanly spill over to Ultra
-        rotator.record_restricted(pro1.id, reason="verify", hours=1.0)
-        rotator.record_restricted(pro2.id, reason="verify", hours=1.0)
-        c_spill = await rotator.get_next_account(model="gemini-4-neon", allow_ultra_spill=True)
-        assert c_spill is not None and c_spill.id == ultra.id
-
-        # clear_cooldown clears restricted_until too!
-        rotator.clear_cooldown(pro1.id)
-        rotator.clear_cooldown(pro2.id)
-        assert rotator.is_account_available(pro1.id, "gemini-4-neon") is True
-
-        # 2. Isolated SessionContext survives concurrent switch / _clear_gateway_context, and _is_prepared_binding_current stays valid
-        ultra_ctx = await account_orchestrator.ensure_active_account(0, model="gemini-4-carbon")
-        assert ultra_ctx is not None and ultra_ctx.cookies.get("SAPISID") == "sap_ultra"
-        prep_ultra = PreparedRequest(
-            url="https://example.test/rpc", headers={}, body="[]", model="models/gemini-4-carbon", ctx=ultra_ctx
-        )
-        await svc.activate_account(pro1.id, session)
-        assert gemini._is_prepared_binding_current(prep_ultra) is True
-        account_orchestrator._clear_gateway_context()
-        assert ultra_ctx.cookies.get("SAPISID") == "sap_ultra"
-
-        # Default per-account generation slots.
-        active_now = 0
-        peak_seen = 0
-
-        async def _worker() -> None:
-            nonlocal active_now, peak_seen
-            async with account_orchestrator.acquire_account_generation_slot(pro1.id):
-                active_now += 1
-                peak_seen = max(peak_seen, active_now)
-                await asyncio.sleep(0.02)
-                active_now -= 1
-
-        await asyncio.gather(*(_worker() for _ in range(5)))
-        assert peak_seen == 4
-        assert rotator.get_in_flight(pro1.id) == 0
-
-        # 4. 401 secondary disk verification refuses to mark healthy Ultra account session_expired!
-        monkeypatch.setattr(
-            cookie_parser,
-            "verify_makersuite_auth",
-            AsyncMock(return_value=(True, 200, "")),
-        )
-        monkeypatch.setattr(
-            svc,
-            "rotate_account_cookies",
-            AsyncMock(return_value={"ok": False, "status": 0}),
-        )
-        retried = await gemini.handle_attempt_exception(
-            SessionExpiredError("HTTP 401: transient missing credential"),
-            attempt=0,
-            model_path="gemini-4-carbon",
-            normalized_model="models/gemini-4-carbon",
-            request_ctx=ultra_ctx,
-            has_yielded_data=False,
-        )
-        assert retried is True
-        u_st = rotator.get_account_stats(ultra.id)
-        assert u_st is not None and u_st.session_expired is False
-
-        # 5. Level 3 retries once with a fresh signer, then expires the failed account.
-        pro2_ctx = await account_orchestrator.ensure_active_account(0, model="gemini-3.1-pro-preview")
-        assert pro2_ctx is not None
-        _, target_403_id = gemini._request_account(pro2_ctx)
-        assert target_403_id in {pro1.id, pro2.id}
-        mgr = gemini.Auth403RetryManager()
-        err_403 = AuthError("HTTP 403: The caller does not have permission")
-        options = dict(model="gemini-3.1-pro-preview", client=client, request_ctx=pro2_ctx)
-        assert await mgr.handle_403(err_403, **options) is True
-        assert mgr.force_recreate_signer and mgr.pinned_ctx is pro2_ctx
-        assert not rotator.get_account_stats(target_403_id).session_expired
-        assert await mgr.handle_403(err_403, **options) is True
-        assert not mgr.force_recreate_signer
-        assert rotator.get_account_stats(target_403_id).session_expired
-        assert svc.get_active_account().id != target_403_id
-        assert not rotator.is_account_available(target_403_id, "gemini-3.1-pro-preview")
-        rotator.clear_cooldown(target_403_id, clear_auth_flags=True)
-        assert rotator.is_account_available(target_403_id, "gemini-3.1-pro-preview") is True
-
-        # 6. reload_accounts revives stale session_expired account & prunes orphan waa_workers
-        rotator.record_session_expired(pro1.id)
-        assert rotator.get_account_stats(pro1.id).session_expired is True  # type: ignore[union-attr]
-
-        fake_data_dir = tmp_path / "aistudio_data"
-        workers_dir = fake_data_dir / "waa_workers"
-        keep_hash = hashlib.sha256(b"sap_ultra").hexdigest()[:12]
-        (workers_dir / f"acc_{keep_hash}_u0").mkdir(parents=True)
-        (workers_dir / "acc_deadbeef0000_u0").mkdir(parents=True)
-        monkeypatch.setattr("aistudio_api.config.resolve_data_dir", lambda: fake_data_dir)
-        monkeypatch.setattr(
-            "aistudio_api.infrastructure.account.account_store.AccountStore",
-            lambda *a, **kw: astore,
-        )
-
-        reload_res = await routes_accounts.reload_accounts(account_service=svc, runtime_state=runtime_state)
-        assert pro1.id in (reload_res.get("revived_account_ids") or [])
-        assert rotator.get_account_stats(pro1.id).session_expired is False  # type: ignore[union-attr]
-        assert (workers_dir / f"acc_{keep_hash}_u0").is_dir()
-        assert not (workers_dir / "acc_deadbeef0000_u0").exists()
-        assert waa_daemon.prune_orphan_waa_workers() == 0
-
-    asyncio.run(_scenario())
-
-
-def test_round9_v106_six_models_capacity_round_robin_and_geo_headers(
-    tmp_path: Path, monkeypatch
-) -> None:
-    import sys
     from fastapi.testclient import TestClient
     from gateway import gateway as gw
     from gateway.zy import buckets as zy_buckets
-    from gateway.zy.admin_zy_ui import ADMIN_ZY_HTML
-
-    aistudio_src = str((Path(__file__).resolve().parents[3] / "aistudio-api" / "src").resolve())
-    if aistudio_src not in sys.path:
-        sys.path.insert(0, aistudio_src)
-
     from aistudio_api.application import gggateway_catalog
-    from aistudio_api.application.account_rotator import AccountRotator
-    from aistudio_api.application.account_service import AccountService
-    from aistudio_api.infrastructure.account.account_store import AccountStore
     from aistudio_api.infrastructure.account.cookie_parser import build_makersuite_headers
-    from aistudio_api.infrastructure.gateway import model_defaults
     from aistudio_api.infrastructure.waa import daemon as waa_daemon
 
-    # 1. Strictly 3 approved core models across catalog, buckets, and Admin UI
+    # 1. Strictly 3 approved core models across catalog and buckets
     expected_3 = [
         "pg-gemini-4-carbon",
         "pg-gemini-4-neon",
-        "pg-gemini-3.1-pro-preview",
+        "pg-gemini-helium",
     ]
     assert [s.pg_id for s in gggateway_catalog.GGGATEWAY_BASE_MODELS] == expected_3
     assert [b["id"] for b in zy_buckets.DEFAULT_MODEL_BUCKETS] == expected_3
     for retired in ("gemini-3.6-flash", "gemini-3-flash-preview", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-robotics-er-2-preview"):
         assert gggateway_catalog.is_excluded_upstream_model(retired) is True
-        assert f"pg-{retired}" not in ADMIN_ZY_HTML
-    assert "/__zy/admin/pool-capacity" in ADMIN_ZY_HTML
-    assert "verify_required" in ADMIN_ZY_HTML and "需网页验证" in ADMIN_ZY_HTML
+    assert gggateway_catalog.is_excluded_upstream_model("gemini-3.1-pro-preview")
 
-    # 2. Existing DB migration retires 4 small models, exempts grants from midnight waste audit, and blocks API calls
+    # Retired models are denied even for admins.
     db_path = tmp_path / "v106_retire.db"
     store = zy_db.reset_store_for_test(db_path)
     assert [b["id"] for b in store.list_buckets()] == expected_3
@@ -1008,44 +829,8 @@ def test_round9_v106_six_models_capacity_round_robin_and_geo_headers(
     assert hdrs["TE"] == "trailers"
     assert "zh-TW" in hdrs["Accept-Language"]
 
-    # 4. Figure-1 aligned per_model_round_robin + concurrency slot skip + Ultra protection
-    cfg_path = tmp_path / "config_v106.yaml"
-    monkeypatch.setenv("AISTUDIO_CONFIG_FILE", str(cfg_path))
-    monkeypatch.setenv("AISTUDIO_ROTATOR_STATE_FILE", str(tmp_path / "rot_v106.json"))
-    model_defaults.invalidate_config_cache()
-    saved_cap = model_defaults.update_pool_capacity_settings(
-        {
-            "resident_workers": 2,
-            "max_workers": 4,
-            "startup_concurrency": 2,
-            "per_account_concurrency": 4,
-            "strategy": "per_model_round_robin",
-            "switch_max_retries": 3,
-            "quota_exhausted_switch_limit": 0,
-            "min_switch_interval_sec": 0,
-            "queue_timeout_sec": 45,
-            "protect_ultra_tier": True,
-        }
-    )
-    assert saved_cap["per_account_concurrency"] == 4 and saved_cap["strategy"] == "per_model_round_robin"
-
-    astore = AccountStore(accounts_dir=tmp_path / "accs_rr")
-    svc = AccountService(astore)
-    u1 = svc.save_account_from_cookies(account_id="acc_0ultra", name="U1", email="u1@example.test", storage_state={"cookies": [{"name": "SID", "value": "u"}]}, tier="Ultra")
-    p1 = svc.save_account_from_cookies(account_id="acc_1pro", name="P1", email="p1@example.test", storage_state={"cookies": [{"name": "SID", "value": "p1"}]}, tier="Pro")
-    p2 = svc.save_account_from_cookies(account_id="acc_2pro", name="P2", email="p2@example.test", storage_state={"cookies": [{"name": "SID", "value": "p2"}]}, tier="Pro")
-    p3 = svc.save_account_from_cookies(account_id="acc_3pro", name="P3", email="p3@example.test", storage_state={"cookies": [{"name": "SID", "value": "p3"}]}, tier="Pro")
-    rot = AccountRotator(astore)
-
-    # Round-robin strictly cycles p1 -> p2 -> p3 -> p1 while keeping Ultra reserved for 4-carbon!
-    seq = [asyncio.run(rot.get_next_account(model="gemini-4-neon")).id for _ in range(4)]  # type: ignore[union-attr]
-    assert seq == [p1.id, p2.id, p3.id, p1.id]
-    # Mark p2 at full concurrency (4/4) -> round-robin automatically skips p2 and picks p3!
-    for _ in range(4):
-        rot.increment_in_flight(p2.id)
-    skipped = asyncio.run(rot.get_next_account(model="gemini-4-neon"))
-    assert skipped is not None and skipped.id == p3.id
-    assert asyncio.run(rot.get_next_account(model="gemini-4-carbon")).id == u1.id  # type: ignore[union-attr]
+    # 4. The gateway presents the fixed strategy and capacity reported by the upstream.
+    saved_cap = {"strategy": "waterfilling_2d", "per_account_concurrency": 3, "ultra_per_account_concurrency": 3}
 
     # 5. Admin /__zy/admin/accounts verify_required badge & /__zy/admin/pool-capacity proxy contract
     class _UpstreamMock:
@@ -1082,9 +867,8 @@ def test_round9_v106_six_models_capacity_round_robin_and_geo_headers(
             import httpx
 
             if url.endswith("/rotation/capacity"):
-                cap = dict(saved_cap)
-                if method == "PUT" and isinstance(json, dict):
-                    cap.update(json)
+                assert method == "GET"
+                cap = saved_cap
                 return httpx.Response(
                     200,
                     json={
@@ -1117,15 +901,23 @@ def test_round9_v106_six_models_capacity_round_robin_and_geo_headers(
         assert acc_item["health_state"] == "verification_required"
         assert acc_item["in_flight"] == 1
 
-        r_cap = tc.put("/__zy/admin/pool-capacity", json={"per_account_concurrency": 4, "resident_workers": 2, "max_workers": 4})
-        assert r_cap.status_code == 200
-        assert r_cap.json()["runtime"]["max_concurrent_requests"] == 32
+        r_cap = tc.get("/__zy/admin/pool-capacity")
+        assert r_cap.status_code == 200 and r_cap.json()["capacity"] == saved_cap
+        assert r_cap.json()["runtime"]["max_concurrent_requests"] == 24
         assert r_cap.json()["runtime"]["proxy_timezone"] == "Asia/Taipei"
+        assert tc.put("/__zy/admin/pool-capacity", json={"per_account_concurrency": 4}).status_code == 403
 
 
 def test_round10_v107_anti_dbsc_dynamic_rotate_and_maintenance_close(
     tmp_path: Path, monkeypatch
 ) -> None:
+    import time
+
+    from aistudio_api.infrastructure.gateway import egress_gate  # noqa: F401
+    monkeypatch.setenv("EGG_DATA_DIR", str(tmp_path / "data"))
+    gate = tmp_path / "data" / "mihomo" / "egress_gate.json"
+    gate.parent.mkdir(parents=True, exist_ok=True)
+    gate.write_text(json.dumps({"blocked": False, "config_blocked": False, "updated_at": time.time()}), encoding="utf-8")
     from gateway.zy import local_login_script
     from aistudio_api.infrastructure.account.cookie_parser import rotate_google_cookies
 

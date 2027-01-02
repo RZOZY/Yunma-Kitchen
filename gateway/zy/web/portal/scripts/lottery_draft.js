@@ -40,8 +40,14 @@ window.commitLotGet = function (tok) {
 async function refreshLotterySilent() {
   if (STATE.view !== 'portal') return;
   const session = STATE.sessionSeq;
+  const userBefore = STATE.lastUser;
+  const subjBefore = window.ZyLayoutPrefs && typeof window.ZyLayoutPrefs.subjectKey === 'function' ? window.ZyLayoutPrefs.subjectKey('portal') : '';
   const tok = window.beginLotGet();
-  const isStale = () => STATE.sessionSeq !== session || STATE.view !== 'portal';
+  const isStale = () => {
+    const subjNow = window.ZyLayoutPrefs && typeof window.ZyLayoutPrefs.subjectKey === 'function' ? window.ZyLayoutPrefs.subjectKey('portal') : '';
+    return STATE.sessionSeq !== session || STATE.view !== 'portal'
+      || (typeof portalSameAccount === 'function' && !portalSameAccount(userBefore, subjBefore, STATE.lastUser, subjNow));
+  };
   try {
     const r = await fetch('/api/portal/lottery', { cache: 'no-store' });
     if (isStale()) return;
@@ -49,6 +55,12 @@ async function refreshLotterySilent() {
       const sj = await r.json().catch(() => ({}));
       if (isStale()) return;
       showGateView(STATE.lastGate, sj.reason || 'unauthenticated', sj.message || '登录态已失效，请重新登录。');
+      return;
+    }
+    if (r.status === 503) {
+      const sj = await r.json().catch(() => ({}));
+      if (isStale()) return;
+      if (sj?.error === 'site_maintenance') enterMaintenanceGate(sj);
       return;
     }
     if (r.ok) {
@@ -563,7 +575,7 @@ function renderLotteryApplyBox(force = false) {
 
   const unitRule = lotTicketRule(wCfg, String(pool.id || '').includes('carbon'));
   const newExp = openW && Number(openW.expires_at) > 0 ? fmtBjtDateTime(openW.expires_at) : '';
-  const tierRuleText = `每票 ${lotFmtTokens(unitRule.unit)} 总 Token（输入 + 输出 + 思考），多退少补 · 单次输入上限 ${lotFmtTokens(unitRule.hard)}${newExp ? ` · 中签后可用至 ${escHtml(newExp)}` : ''}`;
+  const tierRuleText = `每票 ${lotFmtTokens(unitRule.unit)} 总 Token（输入 + 输出 + 思考），多退少补 · 输入上限 ${lotFmtTokens(unitRule.hard)}${newExp ? ` · 中签后可用至 ${escHtml(newExp)}` : ''}`;
 
   const draftNotes = [];
   if (STATE.lotDraftReconfirm) draftNotes.push(LOT_WINDOW_CHANGED_TEXT);

@@ -16,6 +16,7 @@ from aistudio_api.domain.errors import (
 )
 from aistudio_api.domain.models import ModelOutput
 from aistudio_api.infrastructure.account.cookie_parser import get_tier_header_value
+from aistudio_api.infrastructure.gateway.egress_gate import require_egress
 from aistudio_api.infrastructure.gateway.headers import (
     merge_header_case_insensitive,
 )
@@ -107,6 +108,7 @@ class AIStudioClient:
         force_recreate_signer: bool = False,
         ctx: SessionContext | None = None,
     ) -> PreparedRequest:
+        require_egress()
         active_ctx = (
             ctx
             if isinstance(ctx, SessionContext)
@@ -194,6 +196,7 @@ class AIStudioClient:
             generation_config_overrides=generation_config_overrides,
             force_recreate_signer=force_recreate_signer,
         )
+        require_egress()
         async with aclosing(
             self._streaming_gateway.stream_chat(
                 request=effective_prep,
@@ -211,6 +214,7 @@ class AIStudioClient:
                 yield event
 
     async def _send_prepared(self, prepared: PreparedRequest) -> tuple[int, bytes]:
+        require_egress()
         with track_rpc(prepared):
             return await self._session.send_request(
                 body=prepared.body, url=prepared.url, headers=prepared.headers, ctx=prepared.ctx,
@@ -292,6 +296,7 @@ class AIStudioClient:
         force_recreate_signer: bool = False,
         ctx: SessionContext | None = None,
     ) -> PreparedRequest:
+        require_egress()
         active_ctx = (
             ctx
             if isinstance(ctx, SessionContext)
@@ -366,6 +371,7 @@ class AIStudioClient:
         contents: list[AistudioContent],
         ctx: SessionContext | None = None,
     ) -> dict[str, object]:
+        require_egress()
         active_ctx = (
             ctx
             if isinstance(ctx, SessionContext)
@@ -373,6 +379,7 @@ class AIStudioClient:
         )
         body = encode_count_tokens_body(model=model, contents=contents)
         headers = self._build_upstream_headers(active_ctx)
+        require_egress()
         status, raw = await self._session.send_request(
             body=body,
             url=get_count_tokens_url(),

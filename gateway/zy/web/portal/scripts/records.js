@@ -26,6 +26,12 @@ function reloadRecordsFromTop() {
 }
 
 function recNum(v) { const n = Number(v); return Number.isFinite(n) ? n : 0; }
+/* 缺失、空串、布尔与非数值返回 null，明确的 0 予以保留 */
+function recOptNum(v) {
+  if (v === null || v === undefined || v === '' || typeof v === 'boolean') return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
 function recTrim0(str) { return str.endsWith('.0') ? str.slice(0, -2) : str; }
 function recCompact(v) {
   const n = recNum(v);
@@ -118,11 +124,16 @@ async function loadRecords() {
   let note = '';
   let isAuth401 = false;
   let auth401 = null;
+  let maint503 = null;
   try {
     const r = await fetch('/api/portal/records?' + qs.toString(), { cache: 'no-store' });
     if (r.status === 401) {
       isAuth401 = true;
       auth401 = await r.json().catch(() => null);
+    } else if (r.status === 503) {
+      const payload = await r.json().catch(() => null);
+      if (payload?.error === 'site_maintenance') maint503 = payload;
+      else note = `调用记录加载失败（HTTP ${r.status}），请稍后点击刷新重试。`;
     } else if (r.status === 404) note = '调用记录服务即将上线，暂时没有可展示的数据。';
     else if (!r.ok) note = `调用记录加载失败（HTTP ${r.status}），请稍后点击刷新重试。`;
     else data = await r.json().catch(() => null);
@@ -139,6 +150,7 @@ async function loadRecords() {
     showGateView((payload && payload.gate) || STATE.lastGate, reason, (payload && payload.message) || getReasonMessage(reason) || '登录态已失效，请重新登录。');
     return;
   }
+  if (maint503) { enterMaintenanceGate(maint503); return; }
   REC.loaded = true;
   REC.data = recNormalize(data);
   REC.note = note;
@@ -288,24 +300,53 @@ function recStatusBadge(r) {
   if (code === 429) return '<span class="badge b-warn tnum">429 限流</span>';
   return `<span class="badge b-err tnum">${code || 'ERR'} 失败</span>`;
 }
+/* 核销票数胶囊：后端未返回票数字段时不渲染 */
+function recTicketCap(r) {
+  const rawCost = r.billed_tickets ?? r.ticket_cost;
+  if (rawCost == null) return '';
+  const cost = recNum(rawCost);
+  const total = recNum(r.total_tokens);
+  const est = recNum(r.est_input_tokens);
+  const tip = [total > 0 ? `真实总量 ${total.toLocaleString()} Tokens` : '',
+    est > 0 ? `估算输入 ${est.toLocaleString()} Tokens` : ''].filter(Boolean).join(' · ');
+  const tone = cost === 0 ? 'b-dim' : (cost === 1 ? 'b-ok' : 'b-warn');
+  const txt = cost === 0 ? (r.ok ? '0 票 · 未扣' : '0 票 · 免扣') : `核销 ${cost} 票`;
+  return `<span class="rec-cap rec-cap-ticket ${tone}"${tip ? ` title="${escHtml(tip)}"` : ''}><span class="rec-cap-val">${escHtml(txt)}</span></span>`;
+}
+/* Token 胶囊：思考 / 工具仅在记录真实返回有限数值时出现，缺失时不补 0 */
+function recTokenCaps(r) {
+  const prompt = recOptNum(r.prompt_tokens);
+  const completion = recOptNum(r.completion_tokens);
+  const thinking = recOptNum(r.thinking_tokens ?? r.reasoning_tokens ?? r.thoughts_token_count);
+  const tool = recOptNum(r.tool_tokens ?? r.tool_use_prompt_tokens);
+  const rawTotal = recOptNum(r.total_tokens);
+  const items = [];
+  if (prompt !== null) items.push(['输入', prompt]);
+  if (completion !== null) items.push(['输出', completion]);
+  /* 上游总计优先；缺失时仅在输入输出齐备时推算，否则不展示 */
+  if (rawTotal !== null) items.push(['总计', rawTotal]);
+  else if (prompt !== null && completion !== null) items.push(['总计', prompt + completion + (thinking ?? 0) + (tool ?? 0)]);
+  if (thinking !== null) items.push(['思考', thinking]);
+  if (tool !== null) items.push(['工具', tool]);
+  if (items.length === 0) return '';
+  return items.map(([lbl, n]) =>
+    `<span class="rec-cap"><span class="rec-cap-lbl">${lbl}</span> <span class="rec-cap-val">${escHtml(n.toLocaleString())}</span></span>`
+  ).join('');
+}
+/* 错误文案脱敏：先遮蔽邮箱前缀再抹去数字 ID，避免 ID 被替换后邮箱残段漏遮 */
+function recScrubError(s) {
+  const masked = String(s ?? '').replace(/([A-Za-z0-9._%+-]+)@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)/g,
+    (_, local, domain) => `${local.slice(0, local.length <= 2 ? 1 : 2)}***@${domain}`);
+  return portalScrubText(masked);
+}
 function recRowHtml(r) {
   const meta = [];
   meta.push(`<span class="badge b-dim">${r.is_stream ? '流式' : '非流'}</span>`);
   if (r.is_cache) meta.push('<span class="badge b-info">缓存命中</span>');
-  if (r.ticket_cost != null) {
-    const cost = recNum(r.ticket_cost);
-    const est = recNum(r.est_input_tokens);
-    const estTip = [recNum(r.total_tokens) > 0 ? `真实总量 ${recNum(r.total_tokens).toLocaleString()} Tokens` : '',
-      est > 0 ? `估算输入 ${est.toLocaleString()} Tokens` : ''].filter(Boolean).join(' · ');
-    const tcCls = cost === 0 ? 'b-dim' : (cost === 1 ? 'b-ok' : 'b-warn');
-    const tcTxt = cost === 0 ? (r.ok ? '0 票 (未扣)' : '0 票 (免扣)') : `实际核销 ${cost} 票`;
-    meta.push(`<span class="badge ${tcCls} tnum" title="${escHtml(estTip)}">${escHtml(tcTxt)}</span>`);
-  }
+  const caps = recTicketCap(r) + (r.ok ? recTokenCaps(r) : '');
   let detail = '';
-  if (r.ok) {
-    detail = `<div class="rec-split"><div><span class="l">输入 Token</span><span class="v">${recNum(r.prompt_tokens).toLocaleString()}</span></div><div><span class="l">输出 Token</span><span class="v">${recNum(r.completion_tokens).toLocaleString()}</span></div>${recNum(r.total_tokens) > 0 ? `<div><span class="l">真实总 Token</span><span class="v">${recNum(r.total_tokens).toLocaleString()}</span></div>` : ''}</div>`;
-  } else {
-    const msg = [r.error_type, r.error_message].filter(Boolean).join(' · ') || '请求失败，未返回详细错误信息';
+  if (!r.ok) {
+    const msg = recScrubError([r.error_type, r.error_message].filter(Boolean).join(' · ') || '请求失败，未返回详细错误信息');
     detail = `<div class="rec-err" title="${escHtml(msg)}">${escHtml(msg)}</div>`;
   }
   const [dv, du] = recDurParts(r.duration_ms);
@@ -315,6 +356,7 @@ function recRowHtml(r) {
   return `<div class="rec-row">
     <div class="rec-top">${recStatusBadge(r)}<span class="rec-model" title="${escHtml(r.model)}">${escHtml(r.model || '未知模型')}</span><span class="rec-time">${recClock(r.ts)}</span></div>
     <div class="rec-meta">${meta.join('')}</div>
+    ${caps ? `<div class="rec-capsules">${caps}</div>` : ''}
     ${detail}
     ${foot.length ? `<div class="rec-foot">${foot.join(' · ')}</div>` : ''}
   </div>`;

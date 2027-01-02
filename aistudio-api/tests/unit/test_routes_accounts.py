@@ -111,23 +111,10 @@ def test_auth_history_survives_errors_and_old_state():
     assert not restored.session_expired and not restored.session_expired_reason
 
 
-def test_standby_does_not_update_auth_history(monkeypatch, setup_mock_account_service):
-    monkeypatch.setenv("EGG_PEER_ROLE", "standby")
-    write = MagicMock()
-    monkeypatch.setattr("aistudio_api.application.account_rotator.atomic_write_json", write)
-    rotator = AccountRotator(setup_mock_account_service)
-    rotator.mark_auth_verified("acc_1", ts=123.5)
-    rotator.record_session_expired("acc_1")
-    rotator.record_success("acc_1")
-    rotator.save_state()
-    stats = rotator.get_account_stats("acc_1")
-    assert stats.last_auth_verified_at == 0.0 and not stats.session_expired
-    write.assert_not_called()
-
-
 @pytest.mark.asyncio
-async def test_auth_history_persisted_and_exposed(monkeypatch, setup_mock_account_service):
-    monkeypatch.setenv("EGG_PEER_ROLE", "primary")
+@pytest.mark.parametrize("role", ["primary", "standby"])
+async def test_auth_history_persisted_and_exposed(monkeypatch, setup_mock_account_service, role):
+    monkeypatch.setenv("EGG_PEER_ROLE", role)
     monkeypatch.setattr(settings, "persist_rotator", True)
     rotator = AccountRotator(setup_mock_account_service)
     rotator.mark_auth_verified("acc_1", ts=123.5)

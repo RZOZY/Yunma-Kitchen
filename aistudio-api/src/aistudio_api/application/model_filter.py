@@ -29,14 +29,15 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from aistudio_api.application.gggateway_catalog import APPROVED_UPSTREAM_MODELS
+from aistudio_api.application.gggateway_catalog import APPROVED_UPSTREAM_MODELS, RETIRED_MODEL, canonical_upstream_model
 from aistudio_api.config import resolve_data_dir
 from aistudio_api.infrastructure.utils.common import atomic_write_json
 from aistudio_api.infrastructure.utils.logger import get_logger
 
 logger = get_logger("model_filter")
 
-DEFAULT_VERSIONS = ("3.1", "3.8", "4")
+DEFAULT_VERSIONS = ("4", "helium")
+_PREVIOUS_CATALOG = {"gemini-4-carbon", "gemini-4-neon", RETIRED_MODEL}
 _LEGACY_8_SET = frozenset(
     {
         "gemini-3.1-flash-lite",
@@ -88,7 +89,10 @@ def load() -> dict[str, Any]:
             data = json.loads(path.read_text(encoding="utf-8"))
             loaded_mode = str(data.get("mode") or "gggateway").lower()
             loaded_models = [str(m) for m in (data.get("models") or [])]
-            if loaded_mode == "explicit" and {m.lower() for m in loaded_models} == _LEGACY_8_SET:
+            if loaded_mode == "explicit" and (
+                {m.lower() for m in loaded_models} == _LEGACY_8_SET
+                or {canonical_upstream_model(m) for m in loaded_models} == _PREVIOUS_CATALOG
+            ):
                 cfg = _default_config()
             else:
                 cfg = {
@@ -136,7 +140,6 @@ def save(cfg: dict[str, Any]) -> dict[str, Any]:
 def is_allowed(base_model: str) -> bool:
     """``base_model`` 是去掉抗截断前缀后的模型名（支持 pg- 与思考后缀）。"""
     from aistudio_api.application.gggateway_catalog import (
-        canonical_upstream_model,
         is_excluded_upstream_model,
     )
 
@@ -152,6 +155,8 @@ def is_allowed(base_model: str) -> bool:
         return name in allowed_set
     for ver in cfg["versions"]:
         v = ver.lower()
+        if v == "4" and name == "gemini-helium":
+            return True
         if f"-{v}-" in name or f"-{v}." in name or name.endswith(f"-{v}"):
             return True
     return False

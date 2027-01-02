@@ -1,12 +1,18 @@
-      <!-- ==================== 页面 4：调用 (#records) ==================== -->
+      <!-- ==================== 页面 5.5：记录 (#records) ==================== -->
       <section id="p-page-records" class="p-page" data-deck-page="1" aria-label="调用记录">
+        <div class="p-page-head">
+          <div class="rec-seg" role="tablist" aria-label="个人切换">
+            <button type="button" role="tab" data-portal-nav="profile" aria-controls="p-page-profile" aria-selected="false">我的</button>
+            <button type="button" role="tab" class="active" data-portal-nav="records" aria-controls="p-page-records" aria-selected="true">记录</button>
+          </div>
+        </div>
         <div id="recNotice" class="notice notice-info hidden"></div>
 
         <div id="recCallsPane" class="zy-deck-host">
           <div class="zy-deck" data-surface="portal" data-page-id="records">
             <!-- ① 筛选与检索 -->
             <div class="card zy-panel" data-panel-id="rec-filters" data-panel-code="portal.records.01" data-default-pin="0">
-              <div class="zy-panel-head"><h3 class="sec-title">筛选与检索</h3></div>
+              <div class="zy-panel-head"><h3 class="sec-title">筛选</h3></div>
               <div class="zy-panel-body">
                 <div class="zy-panel-flow">
                   <div class="rec-search">
@@ -24,7 +30,7 @@
 
             <!-- ② 周期调用统计 -->
             <div class="card zy-panel" data-panel-id="rec-overview" data-panel-code="portal.records.02" data-default-pin="0">
-              <div class="zy-panel-head"><h3 class="sec-title">周期调用统计</h3></div>
+              <div class="zy-panel-head"><h3 class="sec-title">统计</h3></div>
               <div class="zy-panel-body">
                 <div class="zy-panel-flow">
                   <div class="rec-stats" id="recStats"></div>
@@ -34,7 +40,7 @@
 
             <!-- ③ 调用明细流水：默认固定横排 -->
             <div class="card zy-panel" data-panel-id="rec-call-list" data-panel-code="portal.records.03" data-default-pin="1">
-              <div class="zy-panel-head"><h3 class="sec-title">调用明细流水</h3></div>
+              <div class="zy-panel-head"><h3 class="sec-title">明细</h3></div>
               <div class="zy-panel-body">
                 <div id="recList"><div class="rec-loading">正在加载调用记录...</div></div>
                 <div class="rec-more hidden" id="recMoreWrap">
@@ -46,13 +52,19 @@
         </div>
       </section>
 
-      <!-- ==================== 页面 5：个人 (#profile) ==================== -->
+      <!-- ==================== 页面 5：我的 (#profile) ==================== -->
       <section id="p-page-profile" class="p-page" data-deck-page="1" aria-label="个人中心">
+        <div class="p-page-head">
+          <div class="rec-seg" role="tablist" aria-label="个人切换">
+            <button type="button" role="tab" class="active" data-portal-nav="profile" aria-controls="p-page-profile" aria-selected="true">我的</button>
+            <button type="button" role="tab" data-portal-nav="records" aria-controls="p-page-records" aria-selected="false">记录</button>
+          </div>
+        </div>
         <div class="zy-deck-host">
           <div class="zy-deck" data-surface="portal" data-page-id="profile">
             <!-- ① 成员身份与信誉概况 -->
             <div class="card zy-panel prof-card" data-panel-id="prof-identity" data-panel-code="portal.profile.01" data-default-pin="0">
-              <div class="zy-panel-head"><h3 class="sec-title">成员身份与信誉概况</h3></div>
+              <div class="zy-panel-head"><h3 class="sec-title">名片</h3></div>
               <div class="zy-panel-body">
                 <div class="zy-panel-flow">
                   <div class="prof-main">
@@ -73,7 +85,7 @@
 
             <!-- ② 外观与当前会话 -->
             <div class="card zy-panel" id="portalAppearSessionCard" data-panel-id="prof-appearance" data-panel-code="portal.profile.02" data-default-pin="0">
-              <div class="zy-panel-head"><h3 class="sec-title">外观与当前会话</h3></div>
+              <div class="zy-panel-head"><h3 class="sec-title">外观</h3></div>
               <div class="zy-panel-body">
                 <div class="zy-panel-flow">
                   <div class="prof-group">
@@ -93,28 +105,11 @@
               </div>
             </div>
 
-            <!-- ③ 信誉规则与违约申诉：面板头位于 #lotAppealCard 重绘区之外 -->
+            <!-- ③ 惩罚记录与申诉（规则说明见指南页）：面板头位于 #lotAppealCard 重绘区之外 -->
             <section class="card zy-panel prof-view" id="p-page-reputation" data-panel-id="prof-standing-appeal" data-panel-code="portal.profile.03" data-default-pin="0" aria-label="信誉与申诉">
-              <div class="zy-panel-head"><h3 class="sec-title">信誉规则与违约申诉</h3></div>
+              <div class="zy-panel-head"><h3 class="sec-title">信誉</h3></div>
               <div class="zy-panel-body">
                 <div class="zy-panel-flow">
-                  <div class="prof-rules">
-                    <div class="prof-view-note muted">信誉与申诉 · 公开透明的防浪费与保底机制</div>
-                    <div class="rep-rules-grid">
-                      <div class="rep-rule-tile">
-                        <b><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 20A7 7 0 0 1 9.8 6.1C15.5 5 17 4.5 19 2c1 2 2 4.2 2 8 0 5.5-4.8 10-10 10Z"/><path d="M2 21c0-3 1.9-5.4 5.2-6"/></svg>良性履约自动消层</b>
-                        <span>日结浪费度 &le; 40% 且正常对话履约，系统自动逐步消除历史惩罚层数。</span>
-                      </div>
-                      <div class="rep-rule-tile">
-                        <b><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 3v6h-6"/></svg>提前退回免计浪费</b>
-                        <span>下一锅开窗前退回剩余额度，并入下锅且免计浪费度。</span>
-                      </div>
-                      <div class="rep-rule-tile">
-                        <b><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>满 3 层冻结可随时申诉</b>
-                        <span>若因临时断网、误判或特殊原因触发 DEBUFF 或冻结，可在此提交申诉由管理员复核减免。</span>
-                      </div>
-                    </div>
-                  </div>
                   <div id="lotAppealCard" class="appeal-card"></div>
                 </div>
               </div>

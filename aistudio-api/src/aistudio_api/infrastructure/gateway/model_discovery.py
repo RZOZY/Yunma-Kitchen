@@ -10,11 +10,16 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from aistudio_api.infrastructure.gateway.session import GatewaySession
 
+from aistudio_api.application.gggateway_catalog import (
+    BASE_SPEC_BY_UPSTREAM, RETIRED_MODEL, built_in_quota_cap, canonical_upstream_model,
+    fallback_thinking_levels, is_chat_catalog_entry,
+)
 from aistudio_api.infrastructure.account.cookie_parser import (
     build_makersuite_headers,
     get_cookie_id_from_meta,
     load_cookies_from_auth_file,
 )
+from aistudio_api.infrastructure.gateway.egress_gate import egress_blocked, require_egress
 from aistudio_api.infrastructure.gateway.transport import _sync_response_cookies
 from aistudio_api.infrastructure.utils.logger import get_logger
 
@@ -104,12 +109,16 @@ _FALLBACK_MODELS = [
         "thinkingLevels": [1, 2, 3, 5],
     },
     {
-        "id": "gemini-3.1-pro-preview",
-        "displayName": "Gemini 3.1 Pro Preview",
-        "description": "Pro capabilities with complex reasoning",
-        "accessModes": [3],
+        "id": "gemini-helium",
+        "displayName": "Gemini Helium",
+        "description": "Google Gemini Helium",
+        "aliases": ["gemini-4-helium", "4he"],
+        "paid": False,
+        "inputTokenLimit": 1048576,
+        "outputTokenLimit": 65536,
         "capabilityCodes": [1, 10, 12, 25, 52],
-        "thinkingLevels": [1, 2, 3],
+        "thinkingLevels": [4, 1, 2, 3, 5],
+        "thinkingLevelNames": fallback_thinking_levels("gemini-helium"),
     },
 ]
 
@@ -124,6 +133,40 @@ class ModelDiscoveryService:
         self._quota_family_map: dict[str, str] = {}
         self._quota_family_members: dict[str, list[str]] = {}
         self._lock = asyncio.Lock()
+        self._refresh_task: asyncio.Task[None] | None = None
+        self._retry_at = 0.0
+
+    def hot_models(self, session: GatewaySession | None = None) -> dict[str, dict[str, object]]:
+        """Read the last complete catalog. Never join the discovery lock or an RPC."""
+        stale = not self._cached_models or time.time() - self._last_fetched_at >= self._cache_ttl
+        if stale and time.monotonic() >= self._retry_at and not egress_blocked():
+            if self._refresh_task is None or self._refresh_task.done():
+                self._refresh_task = asyncio.create_task(self._refresh(session), name="refresh-models")
+
+        # Preserve catalog order and fill gaps in tier-specific ListModels responses.
+        result = {str(row["id"]): dict(row) for row in _FALLBACK_MODELS}
+        for row in self._cached_models:
+            model = canonical_upstream_model(str(row.get("id") or row.get("name") or ""))
+            if model in result and is_chat_catalog_entry(row):
+                result[model].update(row, id=model)
+        helium = result["gemini-helium"]
+        helium.update(inputTokenLimit=1048576, outputTokenLimit=65536,
+                      thinkingLevelNames=fallback_thinking_levels("gemini-helium"))
+        return result
+
+    async def _refresh(self, session: GatewaySession | None) -> None:
+        try:
+            await self.get_models(session=session)
+        except Exception:
+            logger.exception("后台模型目录刷新失败")
+        finally:
+            # Back off after a failed refresh while continuing to serve the last snapshot.
+            self._retry_at = time.monotonic() + min(30, self._cache_ttl)
+
+    async def stop_refresh(self) -> None:
+        if self._refresh_task is not None and not self._refresh_task.done():
+            self._refresh_task.cancel()
+            await asyncio.gather(self._refresh_task, return_exceptions=True)
 
     async def get_models(
         self,
@@ -152,6 +195,9 @@ class ModelDiscoveryService:
                 and (time.time() - self._last_fetched_at < self._cache_ttl)
             ):
                 return self._cached_models
+
+            if egress_blocked():
+                return self._cached_models or [dict(m) for m in _FALLBACK_MODELS]
 
             # 1. 通过直接 HTTP 协议拉取
             effective_cookies = cookies
@@ -201,6 +247,8 @@ class ModelDiscoveryService:
                         self._last_fetched_at = time.time()
                         logger.info("已更新上游模型列表: count=%d", len(models))
                         try:
+                            if egress_blocked():
+                                return models
                             await self._fetch_quota_models_via_http(
                                 effective_cookies,
                                 effective_auth_user,
@@ -224,7 +272,7 @@ class ModelDiscoveryService:
     ) -> Mapping[str, object] | None:
         """根据 model_id 或模型别名获取单个模型元数据（含保底匹配）。"""
         discovered = await self.get_models(session=session)
-        clean_target = model_id.removeprefix("models/")
+        clean_target = canonical_upstream_model(model_id)
         for model_info in discovered:
             model_raw_id = str(model_info.get("id") or model_info.get("name") or "")
             model_clean_id = model_raw_id.removeprefix("models/")
@@ -242,7 +290,7 @@ class ModelDiscoveryService:
 
     def get_cached_model_info(self, model_id: str) -> Mapping[str, object] | None:
         """同步查询已缓存的模型元数据（不触发网络请求）。"""
-        clean_target = model_id.removeprefix("models/").lower()
+        clean_target = canonical_upstream_model(model_id)
         for model_info in self._cached_models:
             model_raw_id = str(model_info.get("id") or model_info.get("name") or "")
             if model_raw_id.removeprefix("models/").lower() == clean_target:
@@ -256,12 +304,14 @@ class ModelDiscoveryService:
 
     def resolve_quota_family(self, model_id: str) -> str:
         """解析模型所属的上游共享配额桶标识；未知时返回规范化模型名。"""
-        clean = model_id.strip().removeprefix("models/").lower()
+        clean = canonical_upstream_model(model_id)
+        if clean in BASE_SPEC_BY_UPSTREAM:
+            return clean
         return self._quota_family_map.get(clean, clean)
 
     def get_quota_family_siblings(self, model_id: str) -> tuple[str, ...]:
         """返回与目标模型共享同一上游配额桶的模型列表（含自身）。"""
-        clean = model_id.strip().removeprefix("models/").lower()
+        clean = canonical_upstream_model(model_id)
         if not clean:
             return ()
         family = self._quota_family_map.get(clean)
@@ -278,6 +328,9 @@ class ModelDiscoveryService:
             normalize_benefit_tier,
         )
 
+        model = canonical_upstream_model(model_id)
+        if model in BASE_SPEC_BY_UPSTREAM or model == RETIRED_MODEL:
+            return built_in_quota_cap(model, tier)[0] > 0
         req_tiers = self.get_required_tiers(model_id)
         if req_tiers:
             norm_tier = normalize_benefit_tier(tier).lower()
@@ -310,7 +363,9 @@ class ModelDiscoveryService:
             get_configured_paid_model_rules,
         )
 
-        clean_m = model_id.removeprefix("models/").lower()
+        clean_m = canonical_upstream_model(model_id)
+        if clean_m in BASE_SPEC_BY_UPSTREAM:
+            return BASE_SPEC_BY_UPSTREAM[clean_m].requires_paid_plan
         rules = get_configured_paid_model_rules()
         for rule_cfg in rules.values():
             if not isinstance(rule_cfg, dict):
@@ -358,7 +413,11 @@ class ModelDiscoveryService:
 
     def get_required_tiers(self, model_id: str) -> list[str]:
         """获取目标模型所允许调用的账号层级列表（由 upstream accessModes 与 config.yaml 共同驱动）。"""
-        clean_m = model_id.removeprefix("models/").lower()
+        clean_m = canonical_upstream_model(model_id)
+        if clean_m in BASE_SPEC_BY_UPSTREAM:
+            if not BASE_SPEC_BY_UPSTREAM[clean_m].requires_paid_plan:
+                return []
+            return [t for t in ("Pro", "Ultra", "Ultra_20X") if built_in_quota_cap(clean_m, t)[0]]
         info = self.get_cached_model_info(clean_m)
         if info:
             modes = info.get("accessModes")
@@ -433,6 +492,7 @@ class ModelDiscoveryService:
             proxy=settings.proxy_url,
             trust_env=not bool(settings.proxy_url),
         ) as client:
+            require_egress()
             resp = await client.post(url, headers=headers, content="[]")
             await _sync_response_cookies(resp, auth_file, cookies, expected_cookie_id)
             if resp.status_code == 200:
@@ -469,6 +529,7 @@ class ModelDiscoveryService:
             proxy=settings.proxy_url,
             trust_env=not bool(settings.proxy_url),
         ) as client:
+            require_egress()
             resp = await client.post(url, headers=headers, content="[]")
             await _sync_response_cookies(resp, auth_file, cookies, expected_cookie_id)
             if resp.status_code == 200:
@@ -492,7 +553,7 @@ class ModelDiscoveryService:
                 or not isinstance(entry[0], str)
             ):
                 continue
-            family_id = entry[0].strip().lower()
+            family_id = canonical_upstream_model(entry[0])
             if not family_id:
                 continue
             raw_instances = (
@@ -505,9 +566,10 @@ class ModelDiscoveryService:
                     or not isinstance(inst[0], str)
                 ):
                     continue
-                clean_id = inst[0].strip().removeprefix("models/").lower()
-                if clean_id:
-                    family_map[clean_id] = family_id
+                clean_id = canonical_upstream_model(inst[0])
+                if clean_id and clean_id != RETIRED_MODEL:
+                    # Never let discovery collapse two independent managed pools.
+                    family_map[clean_id] = clean_id if clean_id in BASE_SPEC_BY_UPSTREAM else family_id
         if family_map:
             # 由最终归属重建成员，合并重复家族并移除跨家族的过期关联。
             family_members: dict[str, list[str]] = {}
@@ -536,7 +598,10 @@ class ModelDiscoveryService:
             if not isinstance(item, list) or not item or not isinstance(item[0], str):
                 continue
             raw_id = item[0]  # e.g. "models/gemini-3.7-flash"
-            model_id = raw_id.replace("models/", "")
+            model_id = raw_id.removeprefix("models/")
+            canonical = canonical_upstream_model(model_id)
+            if canonical == RETIRED_MODEL:
+                continue
             version = (
                 str(item[2]).strip()
                 if len(item) > 2 and isinstance(item[2], str) and item[2].strip()
@@ -620,6 +685,14 @@ class ModelDiscoveryService:
                 has_thinking_capability=(52 in capability_codes),
                 upstream_model=model_id,
             )
+
+            if canonical == "gemini-helium":
+                model_id, raw_id = canonical, f"models/{canonical}"
+                aliases = list(dict.fromkeys([*aliases, "gemini-4-helium", "4he"]))
+                input_token_limit, output_token_limit = 1048576, 65536
+                thinking_levels = [4, 1, 2, 3, 5]
+                thinking_level_names = fallback_thinking_levels(canonical)
+                paid = False
 
             # 过滤支持内容生成或决策评估的模型
             if not any(

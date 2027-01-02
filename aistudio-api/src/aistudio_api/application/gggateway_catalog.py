@@ -61,7 +61,11 @@ THINKING_RANK: dict[str, int] = {
 
 NON_CHAT_CAPABILITY_CODES: frozenset[int] = frozenset({19, 20, 21, 22, 26, 37, 53})
 
+RETIRED_MODEL_MESSAGE = "该模型已下架，请切换至 pg-gemini-helium、pg-gemini-4-neon 或 pg-gemini-4-carbon 主力模型。"
+RETIRED_MODEL = "gemini-3.1-pro-preview"
+
 LEGACY_UPSTREAM_ALIASES: dict[str, str] = {
+    "4he": "gemini-helium",
     "gemini-4-helium": "gemini-helium",
 }
 
@@ -102,9 +106,9 @@ GGGATEWAY_BASE_MODELS: tuple[BaseModelSpec, ...] = (
         sort_order=20,
     ),
     BaseModelSpec(
-        upstream_model="gemini-3.1-pro-preview",
-        display_title="pg-gemini-3.1-pro-preview",
-        min_tier="Pro",
+        upstream_model="gemini-helium",
+        display_title="pg-gemini-helium",
+        min_tier="Free",
         requires_paid_plan=False,
         default_min_claim=10,
         default_max_claim=30,
@@ -130,6 +134,8 @@ class ParsedGGModel:
 def fallback_thinking_levels(upstream_model: str) -> list[str]:
     """Exact port of GGGateway ``PlaygroundModelCatalog.fallbackThinkingLevels(for:)``."""
     lower = canonical_upstream_model(upstream_model)
+    if lower == "gemini-helium":
+        return list(CANONICAL_THINKING_LEVELS)
     if lower == "gemini-4-neon":
         return ["LOW", "MEDIUM", "HIGH", "XHIGH"]
     if lower.startswith("gemini-3") or lower.startswith("gemini-4"):
@@ -164,6 +170,8 @@ def effective_thinking_levels(
 ) -> list[str]:
     """Resolve supported thinking levels for ``upstream_model`` from live discovery or fallback."""
     clean = canonical_upstream_model(upstream_model)
+    if clean == "gemini-helium":
+        return fallback_thinking_levels(clean)
     if discovered_info is not None:
         raw_named = discovered_info.get("thinkingLevelNames")
         if isinstance(raw_named, list) and raw_named:
@@ -227,6 +235,10 @@ def parse_model_name(raw_name: str | None) -> ParsedGGModel | None:
     lower_name = name.lower()
     # Extended effort labels only apply to the three known pools.
     base = lower_name.removeprefix("pg-")
+    for alias, target in LEGACY_UPSTREAM_ALIASES.items():
+        if base.startswith(alias + "-"):
+            base = target + base[len(alias):]
+            break
     for pool in APPROVED_UPSTREAM_MODELS:
         if base.startswith(pool + "-"):
             effort = base[len(pool) + 1:].replace("-", "_")
@@ -299,32 +311,85 @@ def is_chat_catalog_entry(model_info: Mapping[str, Any]) -> bool:
     return True
 
 
+def capacity_tier(tier: str | None) -> str:
+    """Only exact benefit labels grant paid capacity."""
+    label = str(tier or "").strip().lower()
+    if label in ("ultra", "ultra_20x"):
+        return "ultra"
+    return "pro" if label == "pro" else "free"
+
+
 def built_in_quota_cap(upstream_model: str, tier: str | None) -> tuple[int, int]:
     """Return ``(max_requests, max_tokens)`` per account per PT day matching GGGateway ``ModelQuotaStore``."""
     m = canonical_upstream_model(upstream_model)
-    t_raw = str(tier or "Free").strip().lower()
-    if "ultra" in t_raw:
-        eff = "ultra"
-    elif "pro" in t_raw:
-        eff = "pro"
-    else:
-        eff = "free"
+    eff = capacity_tier(tier)
+    return DAILY_CAPS[m][eff] if m in DAILY_CAPS else (0, 0)
 
-    table: dict[str, dict[str, tuple[int, int]]] = {
-        "gemini-4-carbon": {
-            "free": (0, 0),
-            "pro": (0, 0),
-            "ultra": (150, 20_000_000),
-        },
-        "gemini-4-neon": {
-            "free": (0, 0),
-            "pro": (50, 15_000_000),
-            "ultra": (100, 15_000_000),
-        },
-        "gemini-3.1-pro-preview": {
-            "free": (0, 0),
-            "pro": (50, 13_000_000),
-            "ultra": (100, 16_000_000),
-        },
-    }
-    return table[m][eff] if m in table else (0, 0)
+
+DAILY_CAPS: dict[str, dict[str, tuple[int, int]]] = {
+    "gemini-4-carbon": {
+        "free": (0, 0),
+        "pro": (0, 0),
+        "ultra": (150, 20_000_000),
+    },
+    "gemini-4-neon": {
+        "free": (0, 0),
+        "pro": (50, 15_000_000),
+        "ultra": (100, 13_333_333),
+    },
+    "gemini-helium": {
+        "free": (50, 10_000_000),
+        "pro": (100, 25_000_000),
+        "ultra": (150, 35_000_000),
+    },
+}
+
+
+def quota_rules_for_tier(tier: str) -> dict[str, dict[str, object]]:
+    """Project the hard caps into the legacy YAML rule shape."""
+    rules = {}
+    for model in DAILY_CAPS:
+        requests, tokens = built_in_quota_cap(model, tier)
+        if requests:
+            pool = model.rsplit("-", 1)[1]
+            rules[f"{pool}_models"] = {
+                "match": {"contains": [pool]},
+                "daily_limit": requests,
+                "daily_token_limit": tokens,
+            }
+    return rules
+
+
+def default_tier_quotas() -> dict[str, object]:
+    """Retain soft defaults for other RPCs alongside the locked catalog."""
+    def rule(name: str, limit: int, tokens: int | None = None) -> dict[str, object]:
+        values: dict[str, object] = {"match": {"contains": [name]}, "daily_limit": limit}
+        if tokens is not None:
+            values["daily_token_limit"] = tokens
+        return values
+
+    result: dict[str, object] = {}
+    for tier, default, flash, pro, hydrogen in (
+        ("Free", 20, (50, 5_000_000), (10, None), (50, 10_000_000)),
+        ("Plus", 50, (100, 10_000_000), (30, None), (50, 10_000_000)),
+        ("Pro", 50, (100, 25_000_000), (50, 13_000_000), (100, 25_000_000)),
+        ("Ultra", 200, (150, 30_000_000), (100, 16_000_000), (150, 35_000_000)),
+        ("Ultra_20X", 200, (150, 30_000_000), (100, 16_000_000), (150, 35_000_000)),
+    ):
+        rules = quota_rules_for_tier(tier)
+        rules["hydrogen_models"] = rule("hydrogen", *hydrogen)
+        if tier in ("Pro", "Ultra", "Ultra_20X"):
+            rules["image_models"] = {
+                "match": {"contains": ["image", "imagen", "nano-banana"]},
+                "daily_limit": 50 if tier == "Pro" else 200,
+            }
+        if tier.startswith("Ultra"):
+            rules["video_models"] = rule("veo", 50)
+        result[tier] = {
+            **rules,
+            "flash_models": rule("flash", *flash),
+            "pro_models": rule("pro", *pro),
+            "default_limit": default,
+        }
+    result["overrides"] = {}
+    return result

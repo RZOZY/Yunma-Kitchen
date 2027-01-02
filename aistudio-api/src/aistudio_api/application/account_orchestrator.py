@@ -14,7 +14,9 @@ from zoneinfo import ZoneInfo
 from fastapi import HTTPException
 
 from aistudio_api.api.state import runtime_state
-from aistudio_api.domain.errors import UltraBusyYieldToProError
+from aistudio_api.application.rotator_models import (
+    AttemptReservation, LANE_LIMIT, NoEligibleAccount, QuotaExhausted,
+)
 from aistudio_api.infrastructure.gateway.model_defaults import get_pool_capacity_settings
 from aistudio_api.infrastructure.gateway.session import GatewaySession, SessionContext
 from aistudio_api.infrastructure.utils.logger import get_logger
@@ -33,7 +35,7 @@ def _env_int(name: str, default: int) -> int:
 
 
 MAX_RETRIES = _env_int("AISTUDIO_MAX_RETRIES", 3)
-PER_ACCOUNT_CONCURRENCY = _env_int("AISTUDIO_PER_ACCOUNT_CONCURRENCY", 4)
+PER_ACCOUNT_CONCURRENCY = LANE_LIMIT
 
 _switch_lock: asyncio.Lock | None = None
 _switch_lock_loop: asyncio.AbstractEventLoop | None = None
@@ -54,147 +56,63 @@ def is_ultra_account(account_id: str | None = None, tier: str | None = None) -> 
 
 
 def account_concurrency_limit(account_id: str | None = None, tier: str | None = None) -> int:
-    if is_ultra_account(account_id, tier):
-        default = max(1, int(get_pool_capacity_settings().get("ultra_per_account_concurrency", 1)))
-        return _env_int("AISTUDIO_ULTRA_PER_ACCOUNT_CONCURRENCY", default)
-    if PER_ACCOUNT_CONCURRENCY != 4 or os.getenv("AISTUDIO_PER_ACCOUNT_CONCURRENCY"):
-        return PER_ACCOUNT_CONCURRENCY
-    return max(1, int(get_pool_capacity_settings()["per_account_concurrency"]))
-
-
-class _SlotWaiter:
-    __slots__ = ("is_carbon", "seq", "granted", "fut")
-
-    def __init__(self, is_carbon: bool, seq: int, fut: asyncio.Future[bool]) -> None:
-        self.is_carbon = is_carbon
-        self.seq = seq
-        self.granted = False
-        self.fut = fut
-
-
-class _GenerationQueue:
-    def __init__(self) -> None:
-        self.active = 0
-        self.active_carbon = 0
-        self.waiters: list[_SlotWaiter] = []
-        self._seq = 0
-
-    @property
-    def waiting_carbon(self) -> int:
-        return sum(1 for w in self.waiters if w.is_carbon and not w.fut.done())
-
-    def drain_waiters(self, account_id: str) -> None:
-        limit = account_concurrency_limit(account_id=account_id)
-        is_ultra = is_ultra_account(account_id)
-        while self.active < limit:
-            # 严格优先唤醒 4C，同一优先级按入队顺序授予名额。
-            eligible = next(
-                (w for w in self.waiters if w.is_carbon and not w.fut.done()), None
-            )
-            if eligible is None:
-                if is_ultra and self.active_carbon > 0:
-                    break
-                eligible = next((w for w in self.waiters if not w.fut.done()), None)
-            if eligible is None:
-                break
-            self.waiters.remove(eligible)
-            eligible.granted = True
-            self.active += 1
-            if eligible.is_carbon:
-                self.active_carbon += 1
-            eligible.fut.set_result(True)
-
-
-_queues: dict[str, _GenerationQueue] = {}
-_queue_loop: asyncio.AbstractEventLoop | None = None
+    return LANE_LIMIT
 
 
 def notify_capacity_change() -> None:
-    for acc_id, queue in list(_queues.items()):
-        queue.drain_waiters(acc_id)
+    if runtime_state.rotator is not None:
+        runtime_state.rotator._generation_queue.notify()
+
+
+@asynccontextmanager
+async def reserve_generation(
+    model: str, w_plus: int, *, preferred_account_id: str | None = None,
+    target_account_id: str | None = None,
+    required_tiers: tuple[str, ...] | None = None,
+    excluded_ids: set[str] | None = None,
+) -> AsyncIterator[AttemptReservation]:
+    """Acquire before binding. Never queue or stagger while holding the switch lock."""
+    check_region_emergency()
+    rotator = runtime_state.rotator
+    if rotator is None:
+        raise HTTPException(503, detail="Account pool unavailable.")
+    try:
+        lease = await rotator.reserve_attempt(
+            model, w_plus, preferred_account_id=preferred_account_id,
+            target_account_id=target_account_id, required_tiers=required_tiers,
+            excluded_ids=excluded_ids,
+        )
+    except NoEligibleAccount as exc:
+        check_region_emergency()
+        if cooldown := _cooldown_rate_limit_exception(model):
+            raise cooldown from exc
+        if not any(rotator._tier_allowed(model, a.tier) for a in rotator._store.list_accounts()):
+            raise HTTPException(403, detail={"type": "permission_denied", "message": "模型订阅等级不足。"}) from exc
+        raise HTTPException(503, detail="No available accounts for this request.") from exc
+    except (TimeoutError, QuotaExhausted) as exc:
+        message = ("当前模型并发队列繁忙，请稍后重试。" if isinstance(exc, TimeoutError)
+                   else "当前模型当日剩余配额不足。")
+        raise HTTPException(429, detail={"message": message, "type": "rate_limit_exceeded"}) from exc
+    try:
+        yield lease
+    finally:
+        if not lease.released:
+            lease.release()
 
 
 @asynccontextmanager
 async def acquire_account_generation_slot(
-    account_id: str | None,
-    *,
-    model: str | None = None,
-    spill_lease_id: str | None = None,
+    account_id: str | None, *, model: str | None = None,
 ) -> AsyncIterator[None]:
-    """按账号排队，Ultra 上的非 4C 请求仅可使用即时空闲名额。"""
-    global _queue_loop
+    """Compatibility entry for an already-bound account, using the same pool gate."""
     check_region_emergency()
     if not account_id:
         yield
         return
-    loop = asyncio.get_running_loop()
-    if loop is not _queue_loop:
-        _queues.clear()
-        _queue_loop = loop
-    queue = _queues.setdefault(account_id, _GenerationQueue())
-    ultra = is_ultra_account(account_id)
-    is_carbon = bool(model and "carbon" in model.lower())
-    rotator = runtime_state.rotator
-    if ultra and is_carbon and rotator is not None:
-        rotator.invalidate_ultra_spills()
-    if ultra and not is_carbon:
-        limit = account_concurrency_limit(account_id=account_id)
-        if (
-            queue.active >= limit
-            or queue.active_carbon > 0
-            or queue.waiting_carbon > 0
-            or (
-                spill_lease_id is not None
-                and rotator is not None
-                and not rotator.is_ultra_spill_lease_valid(spill_lease_id)
-            )
-        ):
-            raise UltraBusyYieldToProError("Ultra 繁忙或凭证无效，回退 Pro")
-
-    waiter = _SlotWaiter(is_carbon, queue._seq, loop.create_future())
-    queue._seq += 1
-    queue.waiters.append(waiter)
-    try:
-        queue.drain_waiters(account_id)
-        if not waiter.granted:
-            settings = get_pool_capacity_settings()
-            timeout_setting = (
-                settings.get("ultra_queue_timeout_sec", 35) if ultra else settings["queue_timeout_sec"]
-            )
-            timeout = float(str(timeout_setting))
-            try:
-                await asyncio.wait_for(asyncio.shield(waiter.fut), timeout=timeout)
-            except TimeoutError as exc:
-                raise HTTPException(429, detail={
-                    "message": (
-                        "当前唯一 4C Ultra 灶台正由其他成员深思占用中，请约 1~2 分钟后再试（本次不扣饭票）。"
-                        if ultra else "当前模型并发队列繁忙，请稍后重试。"
-                    ),
-                    "type": "rate_limit_exceeded",
-                }) from exc
+    async with reserve_generation(model or "gemini-helium", 0, target_account_id=account_id) as lease:
+        await lease.wait_for_launch()
         check_region_emergency()
-        if ultra and spill_lease_id and rotator is not None:
-            rotator.confirm_ultra_spill(spill_lease_id)
-        if rotator is not None and hasattr(rotator, "increment_in_flight"):
-            rotator.increment_in_flight(account_id)
-        try:
-            yield
-        finally:
-            if rotator is not None and hasattr(rotator, "decrement_in_flight"):
-                rotator.decrement_in_flight(account_id)
-    finally:
-        # 授予名额后、协程恢复前也可能被取消，统一在这里归还名额。
-        if waiter.granted:
-            queue.active = max(0, queue.active - 1)
-            if is_carbon:
-                queue.active_carbon = max(0, queue.active_carbon - 1)
-            queue.drain_waiters(account_id)
-        else:
-            if waiter in queue.waiters:
-                queue.waiters.remove(waiter)
-            if not waiter.fut.done():
-                waiter.fut.cancel()
-            queue.drain_waiters(account_id)
+        yield
 
 
 def _get_switch_lock() -> asyncio.Lock:
@@ -304,21 +222,19 @@ def check_region_emergency() -> None:
         })
 
 
-async def _bind_selection(account_id: str, lease_id: str | None) -> SessionContext | None:
-    """Transfer a pending lease to an isolated snapshot or refund it on bind failure."""
-    rotator = runtime_state.rotator
-    try:
-        check_region_emergency()
-        if not await _ensure_bound_account(account_id):
-            return None
-        ctx = _clone_active_session_context()
-        if ctx is not None:
-            ctx.spill_lease_id = lease_id
-            lease_id = None
+async def _bind_selection(account_id: str) -> SessionContext | None:
+    check_region_emergency()
+    if not await _ensure_bound_account(account_id):
+        return None
+    return _clone_active_session_context()
+
+
+async def bind_reserved_account(lease: AttemptReservation) -> SessionContext:
+    async with _get_switch_lock():
+        ctx = await _bind_selection(lease.account_id)
+        if ctx is None:
+            raise HTTPException(503, detail="Account credentials unavailable.")
         return ctx
-    finally:
-        if lease_id and rotator is not None:
-            rotator.cancel_ultra_spill(lease_id)
 
 
 async def _try_switch_account_with_context(
@@ -329,7 +245,7 @@ async def _try_switch_account_with_context(
     is_session_expired: bool = False,
     immediate: bool = False,
     expected_cookie_id: str | None = None,
-    allow_ultra_spill: bool = False,
+    excluded_ids: set[str] | None = None,
 ) -> tuple[bool, SessionContext | None]:
     """尝试切换到下一个对目标 model 可用的账号，并在锁内原子返回隔离的 SessionContext。"""
     global _last_switch_time
@@ -366,11 +282,10 @@ async def _try_switch_account_with_context(
                 return False, None
 
             current_active = account_service.get_active_account()
+            # Exclusions also apply to every fast path that reuses a concurrent switch.
+            if current_active and excluded_ids and current_active.id in excluded_ids:
+                current_active = None
             current_id = current_active.id if current_active else None
-            reusable = not (
-                current_active and is_ultra_account(tier=current_active.tier)
-                and "carbon" not in (model or "").lower()
-            )
 
             # 等待切号锁期间可能已重新导入，旧认证结果不得处罚新代际。
             if (
@@ -391,7 +306,7 @@ async def _try_switch_account_with_context(
                         or normalize_benefit_tier(current_active.tier).lower()
                         in allowed_tier_keys
                     )
-                    and reusable and rotator.is_account_available(current_id, model=model)
+                    and rotator.is_account_available(current_id, model=model)
                 ):
                     ok = await _ensure_bound_account(current_id)
                     return ok, (_clone_active_session_context() if ok else None)
@@ -419,7 +334,7 @@ async def _try_switch_account_with_context(
                         in allowed_tier_keys
                     )
                 )
-                and reusable and rotator.is_account_available(current_id, model=model)
+                and rotator.is_account_available(current_id, model=model)
             ):
                 logger.info(
                     "复用并发已切换账号: account=%s, model=%s",
@@ -441,7 +356,7 @@ async def _try_switch_account_with_context(
                         in allowed_tier_keys
                     )
                 )
-                and reusable and rotator.is_account_available(current_id, model=model)
+                and rotator.is_account_available(current_id, model=model)
             ):
                 logger.info(
                     "复用并发已切换账号: account=%s, model=%s",
@@ -461,11 +376,8 @@ async def _try_switch_account_with_context(
                 failed_account_id=failed_account_id,
                 required_tiers=required_tiers,
                 is_session_expired=is_session_expired,
-                allow_ultra_spill=allow_ultra_spill,
+                excluded_ids=excluded_ids,
             )
-            if next_account and getattr(next_account, "spill_lease_id", None):
-                ctx = await _bind_selection(next_account.id, next_account.spill_lease_id)
-                return ctx is not None, ctx
             check_region_emergency()
             if immediate and next_account and next_account.id == failed_account_id:
                 return False, None
@@ -528,7 +440,7 @@ async def _try_switch_account_with_context(
                         in allowed_tier_keys
                     )
                 )
-                and reusable and rotator.is_account_available(current_id, model=model)
+                and rotator.is_account_available(current_id, model=model)
             ):
                 ok = await _ensure_bound_account(current_id)
                 return ok, (_clone_active_session_context() if ok else None)
@@ -544,6 +456,7 @@ async def try_switch_account(
     is_session_expired: bool = False,
     immediate: bool = False,
     expected_cookie_id: str | None = None,
+    excluded_ids: set[str] | None = None,
 ) -> bool:
     """尝试切换到下一个对目标 model 可用的账号。防止并发级联切号。"""
     ok, _ = await _try_switch_account_with_context(
@@ -553,6 +466,7 @@ async def try_switch_account(
         is_session_expired=is_session_expired,
         immediate=immediate,
         expected_cookie_id=expected_cookie_id,
+        excluded_ids=excluded_ids,
     )
     return ok
 
@@ -586,8 +500,8 @@ def _rotator_strategy() -> str:
     try:
         cfg = get_configured_rotator_settings()
     except Exception:  # noqa: BLE001
-        return "sticky"
-    return str(cfg.get("strategy") or "per_model_round_robin").strip().lower()
+        return "waterfilling_2d"
+    return str(cfg.get("strategy") or "waterfilling_2d").strip().lower()
 
 
 def _cooldown_rate_limit_exception(
@@ -675,8 +589,7 @@ def _cooldown_rate_limit_exception(
 
 
 async def ensure_active_account(
-    attempt: int, model: str | None = None, *, allow_ultra_spill: bool = False,
-    excluded_ids: set[str] | None = None,
+    attempt: int, model: str | None = None,
 ) -> SessionContext | None:
     """每次尝试核对真实会话绑定并返回 SessionContext 快照，权益不足时抢切，无可用账号时立即拒绝。"""
     check_region_emergency()
@@ -685,20 +598,6 @@ async def ensure_active_account(
     current = account_svc.get_active_account() if account_svc else None
     req_tier: str | None = None
     allowed_tiers: set[str] | None = None
-
-    if excluded_ids:
-        # A yielded Ultra slot must never be reacquired via sticky or concurrent reuse.
-        if rotator is not None:
-            async with _get_switch_lock():
-                best = await rotator.get_next_account(
-                    model=model, required_tiers=("Pro",), excluded_ids=excluded_ids,
-                    allow_ultra_spill=False,
-                )
-                if best is not None:
-                    ctx = await _bind_selection(best.id, None)
-                    if ctx is not None:
-                        return ctx
-        raise HTTPException(503, detail="No available Pro account.")
 
     # 核心拦截：检测目标模型是否为 Paid 模型且当前账号层级不满足要求（含重试期间被并发请求切到 Free 的场景）
     if model:
@@ -731,7 +630,6 @@ async def ensure_active_account(
                 )
                 switched, switched_ctx = await _try_switch_account_with_context(
                     model=model,
-                    allow_ultra_spill=allow_ultra_spill,
                     required_tiers=tuple(req_tiers)
                     if req_tiers
                     else tuple(allowed_tiers),
@@ -768,7 +666,8 @@ async def ensure_active_account(
         and rotator is not None
         and model
         and attempt == 0
-        and (allow_ultra_spill or _rotator_strategy() in (
+        and _rotator_strategy() in (
+            "waterfilling_2d",
             "quota_balanced",
             "balanced",
             "least_used",
@@ -776,7 +675,7 @@ async def ensure_active_account(
             "round-robin",
             "rr",
             "per_model_round_robin",
-        ))
+        )
     ):
         # 动态按模型选号（额度均衡 / 最少使用 / 分模型轮换）：取号、绑定与独立快照均在切号锁内原子完成
         async with _get_switch_lock():
@@ -786,10 +685,9 @@ async def ensure_active_account(
                 model=model,
                 current_account_id=latest.id if latest else current.id,
                 required_tiers=tuple(allowed_tiers) if allowed_tiers else None,
-                allow_ultra_spill=allow_ultra_spill,
             )
             if best is not None:
-                ctx = await _bind_selection(best.id, getattr(best, "spill_lease_id", None))
+                ctx = await _bind_selection(best.id)
                 if ctx is not None:
                     return ctx
 
@@ -808,7 +706,6 @@ async def ensure_active_account(
                     not allowed_tiers
                     or normalize_benefit_tier(current.tier).lower() in allowed_tiers
                 )
-                and ("carbon" in (model or "").lower() or not is_ultra_account(tier=current.tier))
                 and rotator.is_account_available(current.id, model=model)
             ):
                 if _is_session_bound_to_account(current.id):
@@ -825,7 +722,6 @@ async def ensure_active_account(
     switched_ok, switched_ctx = await _try_switch_account_with_context(
         model=model,
         failed_account_id=current.id if current else None,
-        allow_ultra_spill=allow_ultra_spill,
     )
     if not switched_ok:
         if not getattr(rotator, "region_emergency_stop", False):

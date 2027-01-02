@@ -45,7 +45,7 @@ class LotteryScheduleMixin:
         with self._lock, _lottery.db.closing(self._connect()) as conn:
             conn.execute("BEGIN")
             settings = dict(conn.execute("SELECT key,value FROM system_settings"))
-            limits = _lottery.db.thresholds(settings, self.pool_min_benchmarks(conn))
+            limits = _lottery.db.thresholds()
 
         def _f(key: str, default: float, lo: float, hi: float) -> float:
             try:

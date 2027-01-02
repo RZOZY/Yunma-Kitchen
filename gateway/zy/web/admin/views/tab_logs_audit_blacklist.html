@@ -1,10 +1,10 @@
   <!-- ==================== 6. 调用日志 ==================== -->
   <section id="tab-logs" class="panel">
     <div class="zy-deck-host"><div class="zy-deck" data-surface="admin" data-page-id="logs">
-    <!-- 01 今日调用日志 -->
+    <!-- 01 日志：今日 -->
     <div class="card logs-today-card zy-panel" data-panel-id="log-today" data-panel-code="admin.logs.01" data-default-pin="1">
       <div class="zy-panel-head">
-        <h3><span class="h-title">今日调用日志</span></h3>
+        <h3><span class="h-title">日志</span></h3>
         <div class="zy-panel-head-tools is-row">
           <span class="badge b-dim tnum" id="logsTodayMeta">--</span>
           <button type="button" class="btn btn-ghost btn-sm" id="logsClearTodayBtn" data-log-action="today-clear">清空今日</button>
@@ -15,12 +15,12 @@
       </div>
     </div>
 
-    <!-- 02 历史调用日志 -->
+    <!-- 02 历史：近 7 天 -->
     <div class="card logs-history-card zy-panel" data-panel-id="log-history" data-panel-code="admin.logs.02" data-default-pin="1">
       <div class="zy-panel-head">
-        <h3><span class="h-title">历史调用日志（近 7 天）</span></h3>
+        <h3><span class="h-title">历史</span></h3>
         <div class="zy-panel-head-tools is-row">
-          <span class="muted tnum" id="logsHistoryMeta" style="font-size:0.78rem;">默认折叠 · 点击日期按需加载</span>
+          <span class="muted tnum" id="logsHistoryMeta" style="font-size:0.78rem;">近 7 天</span>
         </div>
       </div>
       <div class="zy-panel-body">
@@ -36,14 +36,14 @@
           <option value="">全部模型</option>
           <option value="pg-gemini-4-carbon">pg-gemini-4-carbon</option>
           <option value="pg-gemini-4-neon">pg-gemini-4-neon</option>
-          <option value="pg-gemini-3.1-pro-preview">pg-gemini-3.1-pro-preview</option>
+          <option value="pg-gemini-helium">pg-gemini-helium</option>
         </select>
         <select id="logsFilterStatus" aria-label="状态筛选" data-log-change="logs-filter">
           <option value="all">全部状态</option>
           <option value="ok">成功</option>
           <option value="err">异常</option>
         </select>
-        <input id="logsFilterMember" type="search" aria-label="成员筛选" placeholder="搜索成员昵称 / 用户名 / ID..." data-log-input="logs-member" />
+        <input id="logsFilterMember" type="search" aria-label="成员筛选" placeholder="搜成员 / 用户名 / ID" data-log-input="logs-member" />
       </div>
       <div class="du-actions">
         <span class="muted tnum" id="logsFilterSummary" style="font-size:0.76rem;"></span>
@@ -57,19 +57,19 @@
     <div class="zy-deck-host"><div class="zy-deck" data-surface="admin" data-page-id="audit">
     <div class="card zy-panel" data-panel-id="aud-workspace" data-panel-code="admin.audit.01" data-default-pin="1">
       <div class="zy-panel-head">
-        <h3><span class="h-title">用户审计</span></h3>
+        <h3><span class="h-title">审计</span></h3>
         <div class="zy-panel-head-tools is-row">
           <div class="seg-ctrl" role="tablist" aria-label="用户审计视图">
-            <button type="button" class="active" id="auditSegAppeals" role="tab" aria-selected="true" data-log-action="audit-view" data-log-key="appeals">申诉工单</button>
-            <button type="button" id="auditSegPenalty" role="tab" aria-selected="false" data-log-action="audit-view" data-log-key="penalty">违规调控</button>
-            <button type="button" id="auditSegPreBlacklist" role="tab" aria-selected="false" data-log-action="audit-view" data-log-key="pre_blacklist">预设禁入</button>
+            <button type="button" class="active" id="auditSegAppeals" role="tab" aria-selected="true" data-log-action="audit-view" data-log-key="appeals">申诉</button>
+            <button type="button" id="auditSegPenalty" role="tab" aria-selected="false" data-log-action="audit-view" data-log-key="penalty">风控</button>
+            <button type="button" id="auditSegPreBlacklist" role="tab" aria-label="黑名单" aria-selected="false" data-log-action="audit-view" data-log-key="pre_blacklist">禁入</button>
           </div>
         </div>
       </div>
       <div class="zy-panel-body">
         <div class="audit-view" id="auditAppealsView">
           <h3>
-            <span class="h-title"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.5 5h13l3.5 7v6a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-6z"/></svg>申诉工单 <span class="tip" tabindex="0" data-tip="审批封禁与 DEBUFF 申诉">?</span></span>
+            <span class="h-title"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.5 5h13l3.5 7v6a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-6z"/></svg>申诉</span>
             <span class="badge b-warn tnum" id="secPendingAppealsBadge">0 待审</span>
           </h3>
           <div class="du-left audit-filter-bar" role="toolbar" aria-label="申诉筛选">
@@ -91,7 +91,7 @@
 
         <div class="audit-view hidden" id="auditPenaltyView">
           <h3>
-            <span class="h-title"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/></svg>违规调控 <span class="tip" tabindex="0" data-tip="带 DEBUFF、防码告警、被冻结或封禁的成员">?</span></span>
+            <span class="h-title"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/></svg>风控</span>
           </h3>
           <div class="du-left audit-filter-bar" role="toolbar" aria-label="违规筛选">
             <div class="seg-ctrl" id="penFilterSeg" role="tablist" aria-label="违规状态"></div>
@@ -102,11 +102,11 @@
         </div>
 
         <div class="audit-view hidden" id="auditPreBlacklistView">
-          <h3><span class="h-title"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg>预设禁入名单 <span class="tip" tabindex="0" data-tip="支持预先录入 Discord 永久数字用户 ID 或站内成员 @username，首次尝试登录即前置一票否决并自动焊死，改名无法绕过">?</span></span><span class="badge b-dim tnum" id="preBlacklistCountBadge">0 条</span></h3>
+          <h3 aria-label="黑名单"><span class="h-title"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg>禁入</span><span class="badge b-dim tnum" id="preBlacklistCountBadge">0 条</span></h3>
           <div class="pre-bl-form" role="group" aria-label="添加预设禁入">
-            <textarea id="preBlacklistTargetsInput" rows="3" aria-label="禁入目标" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="输入 Discord 永久数字用户 ID（开启 DC 开发者模式 → 右键复制用户 ID，支持逗号/空格/换行批量；站内已有成员亦支持填 @username 自动转数字 ID）"></textarea>
+            <textarea id="preBlacklistTargetsInput" rows="3" aria-label="禁入目标" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Discord 数字 ID 或 @username，支持批量"></textarea>
             <div class="pre-bl-form-row">
-              <input id="preBlacklistReasonInput" type="text" aria-label="禁入原因" autocomplete="off" placeholder="禁入原因（选填，如：黄牛号 / 恶意滥用）" maxlength="160" />
+              <input id="preBlacklistReasonInput" type="text" aria-label="禁入原因" autocomplete="off" placeholder="禁入原因（选填）" maxlength="160" />
               <button type="button" class="btn btn-primary" id="preBlacklistSubmitBtn" data-log-action="pre-bl-submit">添加禁入</button>
             </div>
           </div>

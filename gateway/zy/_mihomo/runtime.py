@@ -5,7 +5,8 @@ from typing import Any
 
 import httpx
 
-from .. import mihomo_mgr as _mgr
+from .. import db, mihomo_mgr as _mgr
+from .failover import taiwan_node
 
 
 async def _ordered_group_names(proxies: dict[str, Any], *, global_mode: bool = False) -> list[str]:
@@ -32,11 +33,11 @@ async def _live_primary_group(client: httpx.AsyncClient, proxies: dict[str, Any]
     # Match the dashboard's GLOBAL selector only when global routing is active.
     global_mode = False
     if "GLOBAL" in proxies:
-        try:
-            cfg = await client.get(f"{_mgr.mihomo_controller_url()}/configs", headers=_mgr._mihomo_headers(), timeout=2.0)
-            global_mode = cfg.status_code == 200 and str(cfg.json().get("mode")).lower() == "global"
-        except (_mgr.httpx.HTTPError, TimeoutError, ValueError, AttributeError):
-            pass
+        cfg = await client.get(f"{_mgr.mihomo_controller_url()}/configs", headers=_mgr._mihomo_headers(), timeout=2.0)
+        mode = str(cfg.json().get("mode")).lower() if cfg.status_code == 200 else ""
+        if mode not in ("rule", "global"):
+            raise ValueError("无法确认台湾出口路由模式")
+        global_mode = mode == "global"
     names = await _mgr._ordered_group_names(proxies, global_mode=global_mode)
     return _mgr._primary_group_name(proxies, names)
 
@@ -61,12 +62,21 @@ def _resolve_leaf(proxies, name, delays, *, history=True):
 async def get_mihomo_status(
     client: httpx.AsyncClient, *, legacy_url_hint: str = "", store: Any = None,
 ) -> dict[str, Any]:
-    result = await _mgr._read_mihomo_status(client, legacy_url_hint=legacy_url_hint)
+    result = await _mgr._read_mihomo_status(client, legacy_url_hint=legacy_url_hint, store=store)
     result["sticky_policy"] = _mgr.build_sticky_policy_snapshot(result, store)
+    if "egress_gate" not in result:
+        result["egress_gate"] = _mgr.egress_gate_snapshot(store, primary_group=result.get("primary_group") or "")
     return result
 
 
-async def _read_mihomo_status(client: httpx.AsyncClient, *, legacy_url_hint: str) -> dict[str, Any]:
+async def _status_rules(client, base, headers):
+    # Keep the optional request and decoding inside gather's exception isolation.
+    reply = await client.get(f"{base}/rules", headers=headers, timeout=2.0)
+    if reply.status_code == 200:
+        return reply.json().get("rules")
+
+
+async def _read_mihomo_status(client: httpx.AsyncClient, *, legacy_url_hint: str, store=None) -> dict[str, Any]:
     """Query live FlClash/Mihomo controller for mode, all proxy-groups, delays, profiles, and waveform telemetry."""
     base = _mgr.mihomo_controller_url()
     hdrs = _mgr._mihomo_headers()
@@ -114,11 +124,12 @@ async def _read_mihomo_status(client: httpx.AsyncClient, *, legacy_url_hint: str
         "error": "",
     }
     try:
-        r_prox, r_ver, r_conn, r_cfg = await _mgr.asyncio.gather(
+        r_prox, r_ver, r_conn, r_cfg, rules = await _mgr.asyncio.gather(
             client.get(f"{base}/proxies", headers=hdrs, timeout=2.5),
             client.get(f"{base}/version", headers=hdrs, timeout=2.0),
             client.get(f"{base}/connections", headers=hdrs, timeout=2.0),
             client.get(f"{base}/configs", headers=hdrs, timeout=2.0),
+            _status_rules(client, base, hdrs),
             return_exceptions=True,
         )
         if isinstance(r_prox, Exception):
@@ -133,6 +144,7 @@ async def _read_mihomo_status(client: httpx.AsyncClient, *, legacy_url_hint: str
             version = str((r_ver.json() or {}).get("version") or "").strip()
             result["version"] = "v" + version.lstrip("vV") if version.startswith(("v", "V")) else version
 
+        cfg_json = {}
         if not isinstance(r_cfg, Exception) and r_cfg.status_code == 200:
             cfg_json = r_cfg.json() or {}
             result["mode"] = str(cfg_json.get("mode") or "rule").lower()
@@ -243,9 +255,221 @@ async def _read_mihomo_status(client: httpx.AsyncClient, *, legacy_url_hint: str
             result["auto_resolved_node"] = auto_g["now"]
         if fb_g:
             result["fallback_resolved_node"] = fb_g["now"]
+        keywords = _mgr._region_keywords(store) if store is not None else _mgr.DEFAULT_REGION_KEYWORDS
+        result["egress_gate"] = _mgr.egress_gate_snapshot(
+            store, primary_group=primary_name,
+            locked_groups=_locked_groups(proxies, ordered_group_names, keywords),
+            top_google_rule_ok=_top_google_rule_ok(rules, primary_name, cfg_json.get("mode")),
+        )
     except Exception as exc:
         result["error"] = str(exc)[:120]
     return result
+
+
+def _leaf_allowed(proxies, name, keywords):
+    info = proxies.get(name, {})
+    return (info.get("type") not in _mgr._GROUP_TYPES and not info.get("all") and not info.get("now")
+            and str(info.get("type", "")).lower() not in ("direct", "reject", "pass")
+            and taiwan_node(name, keywords))
+
+
+def _automatic_choices(proxies, info, keywords):
+    if info.get("type") in ("URLTest", "Fallback", "LoadBalance"):
+        choices = info.get("all") or []
+        if all(_leaf_allowed(proxies, c, keywords) for c in choices):
+            return choices
+    return ()
+
+
+def _locked_groups(proxies, names, keywords):
+    """Check live selector chains independently, including Taiwan-only automatic groups."""
+    def locked(name):
+        seen = set()
+        while name not in seen:
+            seen.add(name)
+            info = proxies.get(name, {})
+            target = info.get("now")
+            if info.get("type") != "Selector":
+                return (_leaf_allowed(proxies, name, keywords)
+                        or bool(target and target in _automatic_choices(proxies, info, keywords)))
+            if not isinstance(target, str) or target not in (info.get("all") or ()):
+                return False
+            name = target
+        return False
+
+    return [name for name in names
+            if (proxies[name].get("type") == "Selector" or _mgr.re.search("google|gemini|ai", name, _mgr.re.I))
+            and locked(name)]
+
+
+def _top_google_rule_ok(rules, primary, mode):
+    from .config_builder import LAN_RULES, _google_rules
+
+    if not primary or str(mode).lower() != "rule":
+        return False
+    return _rule_prefix_matches(rules, [*LAN_RULES, *_google_rules(primary)])
+
+
+def taiwan_candidates(proxies, primary, keywords):
+    """Walk only controllable selectors and Taiwan-only automatic groups."""
+    pending, seen, leaves = [primary], set(), []
+    while pending:
+        name = pending.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        info = proxies.get(name, {})
+        if info.get("type") == "Selector":
+            pending.extend(reversed(info.get("all") or []))
+        elif _leaf_allowed(proxies, name, keywords):
+            leaves.append(name)
+        else:
+            pending.extend(reversed(_automatic_choices(proxies, info, keywords)))
+    return leaves
+
+
+def selector_routes(proxies, node, keywords=_mgr.DEFAULT_REGION_KEYWORDS):
+    """Resolve selectors from the leaf upwards. Never traverse a mixed automatic group."""
+    if node != "REJECT" and not _leaf_allowed(proxies, node, keywords):
+        return {}
+    parents = {}
+    for name, info in proxies.items():
+        if info.get("type") == "Selector":
+            for child in info.get("all") or []:
+                if isinstance(child, str):
+                    parents.setdefault(child, []).append(name)
+    reachable = [node]
+    reachable.extend(name for name, info in proxies.items()
+                     if node in _automatic_choices(proxies, info, keywords))
+    routes = {}
+    for child in reachable:
+        for parent in parents.get(child, ()):
+            if parent not in routes:
+                routes[parent] = child
+                reachable.append(parent)
+    return routes
+
+
+def needs_lock(proxies, routes):
+    return any(proxies[name].get("now") != target for name, target in routes.items())
+
+
+async def read_routes(client):
+    reply = await client.get(f"{_mgr.mihomo_controller_url()}/proxies",
+                             headers=_mgr._mihomo_headers(), timeout=2.5)
+    if reply.status_code != 200:
+        raise ValueError(f"FlClash HTTP {reply.status_code}")
+    proxies = {k: v for k, v in reply.json()["proxies"].items() if isinstance(v, dict)}
+    return proxies, await _mgr._live_primary_group(client, proxies)
+
+
+async def live_policy_matches(client, config, *, proxies=None, primary=None):
+    """Compare the controller's ordered rule prefix, not merely its selected node."""
+    from .config_builder import LAN_RULES, _google_rules, policy_prefix
+
+    if proxies is None:
+        proxies, primary = await read_routes(client)
+    if config is None:
+        # An externally provisioned controller can have no local profile.
+        if _mgr._profiles_index_path().is_file() and _mgr._load_profiles_store().get("active_profile_id"):
+            return False
+        expected = [*LAN_RULES, *_google_rules(primary)]
+    else:
+        try:
+            expected = policy_prefix(config)
+            if not expected or config.get("mode") != "rule" or config.get("rules", [])[:len(expected)] != expected:
+                return False
+        except (KeyError, TypeError, AttributeError, ValueError):
+            return False
+
+    base, headers = _mgr.mihomo_controller_url(), _mgr._mihomo_headers()
+    mode = await client.get(f"{base}/configs", headers=headers, timeout=2.5)
+    routing_mode = mode.json().get("mode", "").lower() if mode.status_code == 200 else ""
+    if routing_mode not in ("rule", "global") or (routing_mode == "global") != (primary == "GLOBAL"):
+        return False
+    target = expected[-1].split(",")[-1]
+    if target != "REJECT" and target != primary and primary != "GLOBAL":
+        return False
+    for name, info in proxies.items():
+        if not _mgr.re.search("google|gemini|ai", name, _mgr.re.I):
+            continue
+        if info.get("type") in ("Fallback", "URLTest", "LoadBalance"):
+            choices = _automatic_choices(proxies, info, _mgr.DEFAULT_REGION_KEYWORDS)
+            if info.get("all") == ["REJECT"] and info.get("now") == "REJECT":
+                continue
+            if not choices or (info.get("now") and info["now"] not in choices):
+                return False
+    reply = await client.get(f"{base}/rules", headers=headers, timeout=3.0)
+    if reply.status_code != 200:
+        return False
+    return _rule_prefix_matches(reply.json().get("rules"), expected)
+
+
+def _rule_prefix_matches(rules, expected):
+    if not isinstance(rules, list) or len(rules) < len(expected):
+        return False
+    for rule, required in zip(rules, expected):
+        kind, payload, proxy = required.split(",")[:3]
+        if (not isinstance(rule, dict)
+                or str(rule.get("type")).replace("-", "").upper() != kind.replace("-", "")
+                or rule.get("payload") != payload or rule.get("proxy") != proxy):
+            return False
+    return True
+
+
+async def fail_closed(client, state, reason, *, flush=True):
+    reason = reason or "无法确认台湾出口锁定"
+    state.set_egress_block(reason)
+    if flush:
+        flushed, detail = await _mgr.close_all_connections(client)
+        if not flushed:
+            reason = f"{reason}，{detail}"
+            state.set_egress_block(reason)
+    return False, reason
+
+
+def routes_verified(proxies, primary, routes, keywords):
+    if primary not in routes:
+        return False
+    for group, target in routes.items():
+        info = proxies.get(group, {})
+        if (info.get("type") != "Selector" or info.get("now") != target
+                or target not in (info.get("all") or ())):
+            return False
+        if target in routes or target == "REJECT" or _leaf_allowed(proxies, target, keywords):
+            continue
+        # A selector pointing at an automatic group must also have a safe live leaf.
+        info = proxies.get(target, {})
+        if info.get("now") not in _automatic_choices(proxies, info, keywords):
+            return False
+    leaf, _ = _mgr._resolve_leaf(proxies, primary, {}, history=False)
+    return leaf == "REJECT" or _leaf_allowed(proxies, leaf, keywords)
+
+
+async def apply_routes(client, proxies, routes, *, state=None, keywords=_mgr.DEFAULT_REGION_KEYWORDS):
+    """Block forwarding through partial updates until controller readback and flush succeed."""
+    if state is None:
+        state = _mgr.sticky_state(db.get_store())
+    state.set_egress_block("正在验证台湾出口锁定")
+    try:
+        base, headers = _mgr.mihomo_controller_url(), _mgr._mihomo_headers()
+        for group, target in routes.items():
+            if proxies[group].get("now") == target:
+                continue
+            reply = await client.put(f"{base}/proxies/{_mgr.quote(group, safe='')}",
+                                     headers=headers, json={"name": target}, timeout=5.0)
+            if reply.status_code not in (200, 204):
+                return await fail_closed(client, state, f"策略组锁定失败：{group} HTTP {reply.status_code}")
+        live, primary = await read_routes(client)
+        if not routes_verified(live, primary, routes, keywords):
+            return await fail_closed(client, state, "无法确认台湾出口锁定")
+    except Exception as exc:
+        return await fail_closed(client, state, f"策略组锁定失败：{exc}")
+    flushed, message = await _mgr.close_all_connections(client)
+    if not flushed:
+        return await fail_closed(client, state, message or "清理连接失败", flush=False)
+    state.set_egress_block("")
+    return True, message
 
 
 async def select_mihomo_node(
@@ -253,55 +477,66 @@ async def select_mihomo_node(
     node_name: str,
     *,
     group_name: str | None = None,
+    keywords: str = _mgr.DEFAULT_REGION_KEYWORDS,
+    store: Any = None,
 ) -> tuple[bool, str]:
-    """Select an outbound node inside any FlClash Selector proxy-group and persist to active profile."""
-    base = _mgr.mihomo_controller_url()
-    hdrs = _mgr._mihomo_headers()
-    target_group = (group_name or "").strip()
-    if not target_group:
-        # Auto-detect primary Selector group from live core
-        try:
-            r_p = await client.get(f"{base}/proxies", headers=hdrs, timeout=2.5)
-            if r_p.status_code == 200:
-                proxies = (r_p.json() or {}).get("proxies") or {}
-                target_group = await _mgr._live_primary_group(client, proxies)
-        except Exception:
-            pass
-    if not target_group:
-        target_group = _mgr.DEFAULT_PROXY_GROUP
-
-    try:
-        r = await client.put(
-            f"{base}/proxies/{_mgr.quote(target_group, safe='')}",
-            headers=hdrs,
-            json={"name": node_name},
-            timeout=5.0,
+    """Pin every selector that can reach this whitelisted leaf, including nested groups."""
+    state = _mgr.sticky_state(db.get_store() if store is None else store)
+    async with state.lock:
+        return await select_locked(
+            client, state, node_name, group_name, keywords, strict=store is not None, check_policy=True,
         )
-        if r.status_code in (200, 204):
-            # Save into active profile's `selected_map`
-            store = _mgr._load_profiles_store()
-            active_id = store.get("active_profile_id")
-            if active_id:
-                with _mgr._PROFILE_LOCK:
-                    prof = next((p for p in store["profiles"] if p.get("id") == active_id), None)
-                    if prof is not None:
-                        smap = dict(prof.get("selected_map") or {})
-                        smap[target_group] = node_name
-                        prof["selected_map"] = smap
-                        _mgr._save_profiles_store(store)
-            return True, f"策略组「{target_group}」已切换至：{node_name}"
-        return False, f"切换失败（HTTP {r.status_code}）: {r.text[:120]}"
+
+
+async def select_locked(client, state, node_name, group_name, keywords, *, strict=True, check_policy=True):
+    """Caller holds the same lock as profile replacement through readback and flush."""
+    if not taiwan_node(node_name, keywords):
+        return False, "仅允许选择台湾白名单节点"
+    try:
+        proxies, primary = await read_routes(client)
+        if check_policy and node_name in taiwan_candidates(proxies, primary, keywords):
+            from .config_builder import ensure_policy_locked
+
+            upgrade = await ensure_policy_locked(client, state, proxies, primary)
+            if upgrade:
+                if not upgrade["ok"]:
+                    return False, upgrade["reload_message"]
+                proxies, primary = await read_routes(client)
+        routes = selector_routes(proxies, node_name, keywords)
+        if primary not in routes or (group_name and group_name not in routes):
+            if strict or not taiwan_candidates(proxies, primary, keywords):
+                return await fail_closed(client, state, "策略组无法锁定至所选台湾白名单节点")
+            return False, "策略组无法锁定至所选台湾白名单节点"
+        ok, message = await apply_routes(client, proxies, routes, state=state, keywords=keywords)
+        if not ok:
+            return False, message
+        with _mgr._PROFILE_LOCK:
+            profiles = _mgr._load_profiles_store()
+            active = profiles.get("active_profile_id")
+            if active:
+                profile = next((p for p in profiles["profiles"] if p.get("id") == active), None)
+                if profile is not None:
+                    profile["selected_map"] = {**(profile.get("selected_map") or {}), **routes}
+                    _mgr._save_profiles_store(profiles)
+        return True, f"已将 {len(routes)} 个策略组锁定至台湾节点：{node_name}"
     except Exception as exc:
-        return False, f"连接 FlClash 内核失败: {exc}"
+        return await fail_closed(client, state, f"连接 FlClash 内核失败: {exc}")
 
 
 async def set_outbound_mode(client: httpx.AsyncClient, mode: str) -> tuple[bool, str]:
-    """Hot-switch FlClash outbound mode between ``rule``, ``global``, and ``direct``."""
+    """Do not let a mode switch bypass the protected Google rules."""
     clean = (mode or "").strip().lower()
-    if clean not in _mgr.VALID_OUTBOUND_MODES:
-        return False, f"不支持的出站模式: {mode}（仅支持 rule / global / direct）"
+    if clean not in ("rule", "global"):
+        return False, "台湾出口锁定期间仅支持规则模式或已锁定的全局模式"
     base = _mgr.mihomo_controller_url()
     try:
+        if clean == "global":
+            reply = await client.get(f"{base}/proxies", headers=_mgr._mihomo_headers(), timeout=2.5)
+            proxies = reply.json()["proxies"] if reply.status_code == 200 else {}
+            node, _ = _mgr._resolve_leaf(proxies, "GLOBAL", {}, history=False)
+            routes = selector_routes(proxies, node)
+            if "GLOBAL" not in routes or node == "REJECT" or needs_lock(proxies, routes):
+                return False, "请先将全局策略组锁定至台湾白名单节点"
         r = await client.patch(
             f"{base}/configs",
             headers=_mgr._mihomo_headers(),
@@ -309,7 +544,7 @@ async def set_outbound_mode(client: httpx.AsyncClient, mode: str) -> tuple[bool,
             timeout=5.0,
         )
         if r.status_code in (200, 204):
-            labels = {"rule": "规则 (Rule)", "global": "全局 (Global)", "direct": "直连 (Direct)"}
+            labels = {"rule": "规则 (Rule)", "global": "全局 (Global)"}
             return True, f"已切换出站模式为：{labels[clean]}"
         return False, f"切换出站模式失败（HTTP {r.status_code}）"
     except Exception as exc:

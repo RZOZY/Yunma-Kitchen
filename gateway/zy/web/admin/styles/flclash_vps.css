@@ -76,6 +76,41 @@
   /* 主备集群：窄态 2×2 指标，宽态四列 */
   #peerClusterBody > * { margin-top: 0; margin-bottom: 0; min-width: 0; }
   #peerClusterBody .peer-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  /* 五核心单元拓扑：窄态纵向链路，宽态横向流水线 */
+  .topo-chain { display: flex; flex-direction: column; align-items: stretch; gap: 1px; }
+  .topo-unit {
+    display: flex; align-items: center; gap: 9px; min-width: 0; min-height: 34px; padding: 4px 8px 4px 6px; box-sizing: border-box;
+    border-radius: 12px; border: 1px solid color-mix(in srgb, var(--primary) 18%, var(--glass-border));
+    background: var(--liquid-sheen), color-mix(in srgb, var(--surface-low) 55%, transparent);
+    box-shadow: inset 0 1px 0 var(--liquid-edge-top), inset 0 -1px 0 var(--liquid-edge-bottom);
+  }
+  .topo-unit.err { border-color: color-mix(in srgb, var(--err) 38%, transparent); }
+  .topo-ico {
+    flex: none; width: 24px; height: 24px; border-radius: 8px; display: inline-flex; align-items: center; justify-content: center;
+    color: var(--primary-ink); background: var(--primary-soft);
+  }
+  .topo-ico svg, .topo-link svg { display: block; width: 15px; height: 15px; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+  .topo-name { flex: 1; min-width: 0; font-size: 0.8rem; font-weight: 650; line-height: 1.25; color: var(--text); overflow-wrap: anywhere; }
+  .topo-link { flex: none; display: flex; align-items: center; justify-content: center; height: 12px; color: var(--muted); }
+  .topo-link svg { width: 12px; height: 12px; transform: rotate(90deg); }
+  .topo-cap {
+    flex: none; display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px; box-sizing: border-box;
+    font-size: 0.7rem; font-weight: 600; line-height: 1.4; white-space: nowrap;
+    color: var(--muted); background: color-mix(in srgb, var(--surface-high) 62%, transparent); border: 1px solid var(--glass-border);
+  }
+  .topo-cap::before { content: ""; flex: none; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+  .topo-cap.ok { color: var(--ok); background: var(--ok-soft); }
+  .topo-cap.err { color: var(--err); background: var(--err-soft); }
+  .topo-cap.standby { color: color-mix(in srgb, var(--info) 70%, var(--muted)); background: var(--info-soft); }
+  /* 未独立上报的签名器没有在线信号，不显示状态点 */
+  .topo-cap.inline::before { display: none; }
+  .topo-strip { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; }
+  .topo-strip .topo-cap b { color: var(--text); font-weight: 650; }
+  #peerClusterBody .peer-ledger { gap: 8px; }
+  .peer-ledger .peer-metric { padding: 7px 10px; gap: 2px; justify-content: center; box-shadow: inset 0 1px 0 var(--liquid-edge-top), inset 0 -1px 0 var(--liquid-edge-bottom); }
+  .peer-ledger .peer-metric .v { max-width: 100%; font-size: 0.86rem; line-height: 1.35; }
+  .peer-ledger .peer-metric:last-child { grid-column: 1 / -1; }
+  .peer-ledger .peer-metric:last-child .v { font-size: 0.8rem; white-space: normal; overflow-wrap: anywhere; }
   /* 硬件指标：窄态 2×2 铺满面板，宽态四列居中 */
   #vpsKpis { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-rows: minmax(96px, 1fr); gap: 9px; min-height: 100%; margin-bottom: 0; }
   #vpsKpis > .kpi { padding: 12px 8px; }
@@ -86,6 +121,16 @@
   }
   @container zy-panel (min-width: 720px) {
     #peerClusterBody .peer-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    #peerClusterBody .peer-grid.peer-ledger { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.6fr); gap: 11px; }
+    .peer-ledger .peer-metric { padding: 12px 14px; }
+    .peer-ledger .peer-metric:last-child { grid-column: auto; }
+    .topo-chain { flex-direction: row; gap: 4px; }
+    .topo-unit { flex: 1 1 0; flex-direction: column; justify-content: center; gap: 8px; min-height: 132px; padding: 14px 6px; border-radius: 16px; text-align: center; }
+    .topo-ico { width: 38px; height: 38px; border-radius: 12px; }
+    .topo-ico svg { width: 20px; height: 20px; }
+    .topo-name { flex: none; max-width: 100%; }
+    .topo-link { width: 18px; height: auto; }
+    .topo-link svg { width: 16px; height: 16px; transform: none; }
     #vpsKpis { grid-template-columns: repeat(4, minmax(0, 1fr)); grid-auto-rows: minmax(140px, auto); align-content: center; gap: 11px; }
     #vpsKpis > .kpi { padding: 15px 14px; }
     #vpsKpis .val { font-size: 1.24rem; }

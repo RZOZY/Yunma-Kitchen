@@ -8,75 +8,20 @@ from starlette.datastructures import UploadFile
 from starlette.requests import ClientDisconnect
 
 from .. import admin_auth, routes
-from ..token_estimator import THRESHOLDS
+from .._db.admin_settings import QUOTA_LOCK_MESSAGE
 from .context import RouteContext
 
 
 _MODELS = {
     "carbon": "gemini-4-carbon",
     "neon": "gemini-4-neon",
-    "pro": "gemini-3.1-pro-preview",
+    "helium": "gemini-helium",
 }
 _TIER_DEFAULTS = {
     "carbon": {"ultra": (150, 20_000_000)},
-    "neon": {"pro": (50, 15_000_000), "ultra": (100, 15_000_000)},
-    "pro": {"pro": (50, 13_000_000), "ultra": (100, 16_000_000)},
+    "neon": {"pro": (50, 15_000_000), "ultra": (100, 13_333_333)},
+    "helium": {"free": (50, 10_000_000), "pro": (100, 25_000_000), "ultra": (150, 35_000_000)},
 }
-_LIMITS = {"daily_limit": (1, 100_000), "daily_token_limit": (100_000, 1_000_000_000)}
-
-
-def _quota_patch(body):
-    if not isinstance(body, dict):
-        raise ValueError("理论上限必须为对象")
-    pending = body.pop("pending_ticket_tokens", {})
-    if (not isinstance(pending, dict) or pending.keys() - {"carbon_ticket_tokens", "neon_pro_ticket_tokens"}
-            or any(type(value) is not int or value < 10000 for value in pending.values())):
-        raise ValueError("拟同步的单票当量必须为至少 10000 的整数")
-    if len(body) == 1:
-        body = body.get("editable_quotas", body.get("tier_quotas", body))
-    if not isinstance(body, dict) or not body or body.keys() - _MODELS.keys():
-        raise ValueError("请提供受管模型的理论上限")
-    changes = {}
-    for model, tiers in body.items():
-        if not isinstance(tiers, dict) or not tiers:
-            raise ValueError("请提供模型档位")
-        changes[model] = {}
-        for name, patch in tiers.items():
-            tier = name.lower()
-            if tier not in _TIER_DEFAULTS[model] or tier in changes[model]:
-                raise ValueError("模型档位无效或重复")
-            if not isinstance(patch, dict) or not patch or patch.keys() - _LIMITS.keys():
-                raise ValueError("请提供每日请求次数或 Token 上限")
-            for key, value in patch.items():
-                low, high = _LIMITS[key]
-                if type(value) is not int or not low <= value <= high:
-                    raise ValueError(f"{key} 必须为 {low} 至 {high} 的整数")
-            changes[model][tier] = patch
-    return changes, pending
-
-
-def _affected_pools(changes, pending):
-    for pool, models in (("carbon", ("carbon",)), ("neon_pro", ("neon", "pro"))):
-        if pool + "_ticket_tokens" in pending or any(model in changes for model in models):
-            yield pool, models
-
-
-def _check_ticket_units(store, changes, pending, current):
-    for pool, models in _affected_pools(changes, pending):
-        key = pool + "_ticket_tokens"
-        benchmarks = []
-        for model in models:
-            for tier in _TIER_DEFAULTS[model]:
-                limits = {**current.get(model, {}).get(tier, {}), **changes.get(model, {}).get(tier, {})}
-                requests, tokens = limits["daily_limit"], limits["daily_token_limit"]
-                if type(requests) is not int or requests <= 0 or type(tokens) is not int or tokens <= 0:
-                    raise ValueError("上游档位缺少有效的每日次数或 Token 上限")
-                if bm := tokens // requests:
-                    benchmarks.append(bm)
-        benchmark = min(benchmarks, default=0)
-        unit = pending[key] if key in pending else int(store.get_setting(key, str(THRESHOLDS[key])))
-        if unit > benchmark:
-            raise ValueError(f"{pool} 单票当量 {unit} 超过新理论上限的单次基准 {benchmark} Token，请同步调低单票当量")
 
 
 def _quota_text(rule):
@@ -100,16 +45,16 @@ def _reference_rows(quotas):
             rule = (tier_dict.get(key) if isinstance(tier_dict, dict) else {}) or {}
             editable[tier] = {
                 field: rule[field] if type(rule.get(field)) is int and rule[field] > 0 else default
-                for field, default in zip(_LIMITS, defaults)
+                for field, default in zip(("daily_limit", "daily_token_limit"), defaults)
             }
-        free_dict = quotas.get("Free")
         plus_dict = quotas.get("Plus")
         rows.append({
             "model_id": "pg-" + upstream, "upstream_id": upstream, "family": "pg-" + upstream,
-            "thinking_levels": "low / medium / high" + (" / xhigh" if model == "neon" else ""),
-            "min_tier": "Ultra (付费)" if model == "carbon" else "Pro+ (付费)" if model == "neon" else "Pro+",
+            "thinking_levels": ("minimal / low / medium / high / xhigh" if model == "helium"
+                                else "low / medium / high" + (" / xhigh" if model == "neon" else "")),
+            "min_tier": "Ultra (付费)" if model == "carbon" else "Pro+ (付费)" if model == "neon" else "Free",
             "editable": editable,
-            "free": _quota_text(free_dict.get(key) if isinstance(free_dict, dict) else None),
+            "free": _quota_text(editable.get("free")),
             "plus": _quota_text(plus_dict.get(key) if isinstance(plus_dict, dict) else None),
             "pro": _quota_text(editable["pro"]), "ultra": _quota_text(editable["ultra"]),
         })
@@ -119,27 +64,24 @@ def _reference_rows(quotas):
 def register_routes(router: APIRouter, deps: RouteContext) -> None:
     # ------------------------------------------------------------------ Native Upstream Account Pool
 
-    @router.get("/__zy/admin/pool-capacity")
     @router.put("/__zy/admin/pool-capacity")
+    @router.put("/__zy/admin/tier-quotas")
+    async def reject_quota_write(request: Request) -> Response:
+        if deny := deps.require_admin_api(request):
+            return deny
+        return routes.JSONResponse({"detail": QUOTA_LOCK_MESSAGE}, status_code=403)
+
+    @router.get("/__zy/admin/pool-capacity")
     async def admin_pool_capacity(request: Request) -> Response:
         if deny := deps.require_admin_api(request):
             return deny
         client = deps.get_http_client()
         if client is None:
             return routes.JSONResponse({"detail": "client not ready"}, status_code=503)
-        payload = None
-        if request.method == "PUT":
-            try:
-                body = await request.json()
-                payload = body.get("capacity", body) if isinstance(body, dict) else None
-            except ValueError:
-                payload = None
-            if not isinstance(payload, dict):
-                return routes.JSONResponse({"detail": "capacity 必须为对象"}, status_code=400)
         try:
             response = await client.request(
-                request.method, f"{deps.get_upstream_url().rstrip('/')}/rotation/capacity",
-                headers=deps.upstream_headers(), json=payload, timeout=20.0,
+                "GET", f"{deps.get_upstream_url().rstrip('/')}/rotation/capacity",
+                headers=deps.upstream_headers(), timeout=20.0,
             )
             result = response.json()
         except (routes.httpx.HTTPError, ValueError, TimeoutError):
@@ -149,15 +91,9 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         if not (isinstance(result, dict) and result.get("ok") is True
                 and isinstance(result.get("capacity"), dict) and isinstance(result.get("runtime"), dict)):
             return routes.JSONResponse({"detail": "上游容量响应格式错误"}, status_code=502)
-        if request.method == "PUT":
-            store = routes.get_store()
-            store.set_settings({"pool_capacity_json": routes.json.dumps(result["capacity"], ensure_ascii=False)})
-            store.peer.schedule_notify()
         return routes.JSONResponse({"ok": True, "capacity": result["capacity"], "runtime": result["runtime"]})
 
-
     @router.get("/__zy/admin/tier-quotas")
-    @router.put("/__zy/admin/tier-quotas")
     async def admin_tier_quotas(request: Request) -> Response:
         if deny := deps.require_admin_api(request):
             return deny
@@ -165,47 +101,16 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         if client is None:
             return routes.JSONResponse({"detail": "client not ready"}, status_code=503)
         url = f"{deps.get_upstream_url().rstrip('/')}/rotation/tier-quotas"
-
-        async def upstream(method, payload=None):
-            response = await client.request(method, url, headers=deps.upstream_headers(), json=payload, timeout=20.0)
-            result = response.json()
-            if not response.is_success:
-                return routes.JSONResponse(result, status_code=response.status_code)
-            if not (isinstance(result, dict) and result.get("ok") is True
-                    and isinstance(result.get("editable_quotas"), dict) and isinstance(result.get("tier_quotas"), dict)):
-                raise ValueError("上游理论上限响应格式错误")
-            return result
-
         try:
-            if request.method == "GET":
-                result = await upstream("GET")
-            else:
-                store = routes.get_store()
-                try:
-                    changes, pending = _quota_patch(await request.json())
-                except ValueError as exc:
-                    return routes.JSONResponse({"detail": str(exc)}, status_code=400)
-                # Partial updates need the untouched tiers from the same upstream,
-                # especially when only one of the two shared-pool models changes.
-                current = {}
-                if any(changes.get(model, {}).get(tier, {}).keys() != _LIMITS.keys()
-                       for _, models in _affected_pools(changes, pending)
-                       for model in models for tier in _TIER_DEFAULTS[model]):
-                    before = await upstream("GET")
-                    if isinstance(before, Response):
-                        return before
-                    current = before["editable_quotas"]
-                try:
-                    _check_ticket_units(store, changes, pending, current)
-                except ValueError as exc:
-                    return routes.JSONResponse({"detail": str(exc)}, status_code=400)
-                result = await upstream("PUT", changes)
-                if not isinstance(result, Response):
-                    await store.refresh_upstream_matrix(sync_caps=True)
-                    store.peer.schedule_notify()
-        except (routes.httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError, TimeoutError):
+            response = await client.request("GET", url, headers=deps.upstream_headers(), timeout=20.0)
+            result = response.json()
+        except (routes.httpx.HTTPError, ValueError, TimeoutError):
             return routes.JSONResponse({"detail": "无法获取上游理论上限"}, status_code=502)
-        return result if isinstance(result, Response) else routes.JSONResponse(result)
+        if not response.is_success:
+            return routes.JSONResponse(result, status_code=response.status_code)
+        if not (isinstance(result, dict) and result.get("ok") is True and isinstance(result.get("tier_quotas"), dict)):
+            return routes.JSONResponse({"detail": "上游理论上限响应格式错误"}, status_code=502)
+        return routes.JSONResponse(result)
 
     @router.get("/__zy/admin/accounts")
     async def admin_list_accounts(request: Request) -> Any:

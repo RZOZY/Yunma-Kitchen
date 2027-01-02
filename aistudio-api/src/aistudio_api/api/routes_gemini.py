@@ -12,8 +12,11 @@ from __future__ import annotations
 
 import json
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import StreamingResponse
+from fastapi.routing import APIRoute
+from starlette.datastructures import MutableHeaders
+from starlette.types import Message, Receive, Scope, Send
 
 from aistudio_api.api.response_models import (
     GeminiCountTokensResponse,
@@ -37,7 +40,7 @@ from aistudio_api.application.transport_tool import (
 from aistudio_api.infrastructure.gateway.client import AIStudioClient
 from aistudio_api.infrastructure.utils.logger import get_logger
 
-from .dependencies import _extract_request_token, get_client, is_trusted_admin_request
+from .dependencies import _extract_request_token, get_client, get_runtime_state, is_trusted_admin_request
 from .schemas import (
     GeminiCountTokensRequest,
     GeminiCreateDecisionRequest,
@@ -45,7 +48,24 @@ from .schemas import (
 )
 
 logger = get_logger("routes.gemini")
-router = APIRouter()
+
+
+class PoolStateRoute(APIRoute):
+    """Stamp the final JSON, error or stream headers without buffering the body."""
+
+    async def handle(self, scope: Scope, receive: Receive, send: Send) -> None:
+        async def send_with_version(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                rotator = get_runtime_state().rotator
+                if rotator is not None:
+                    headers = MutableHeaders(scope=message)
+                    headers["X-AiStudio-Pool-State-Version"] = rotator.state_version_token()
+            await send(message)
+
+        await super().handle(scope, receive, send_with_version)
+
+
+router = APIRouter(route_class=PoolStateRoute)
 
 
 def _prepare_payload(
@@ -75,6 +95,7 @@ async def generate_content(
     model_path: str,
     req: GeminiGenerateContentRequest,
     request: Request,
+    response: Response,
     client: AIStudioClient = Depends(get_client),
 ):
     # 先剥别名：后续所有环节（轮换、上游调用）都用真实模型名
@@ -90,6 +111,7 @@ async def generate_content(
     cached = response_cache.take(real_model)
     if cached:
         logger.info("响应缓存命中(重放): model=%s, %d 字", real_model, len(cached["text"]))
+        response.headers["X-Aistudio-Cache"] = "hit"
         return response_cache.build_gemini_payload(
             cached["text"], cached.get("finish_reason"), cached.get("usage")
         )

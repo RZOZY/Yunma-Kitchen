@@ -4,6 +4,7 @@ import json
 import os
 import signal
 import sqlite3
+import threading
 import time
 from contextlib import asynccontextmanager, closing
 from threading import Event
@@ -11,9 +12,11 @@ from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
+from anyio.to_thread import current_default_thread_limiter
 from fastapi.testclient import TestClient
 
 from gateway.zy.tests.matrix_samples import sample_capacity
+from gateway.zy.tests.test_v24_proxy import BODY, _request, headers, upstream  # noqa: F401
 from gateway import gateway as gw
 from gateway.zy import db, routes
 
@@ -26,10 +29,12 @@ DONE = b"data: [DONE]\n\n"
 @pytest.fixture
 def store(tmp_path, monkeypatch):
     instance = db.ZyStore(tmp_path / "stage2b.db", data_dir=tmp_path)
+    instance.set_settings({"mihomo_proxy_enabled": "0"})
     monkeypatch.setattr(db, "_GLOBAL_STORE", instance)
     monkeypatch.setattr(gw.zy_discord_auth, "maybe_schedule_background_reverify", Mock())
     monkeypatch.setattr(gw.quota_store, "consume", Mock())
     monkeypatch.setattr(gw.log_store, "record", Mock())
+    monkeypatch.setattr(gw.cache_store, "take", Mock(return_value=None))
     return instance
 
 
@@ -238,7 +243,7 @@ def test_ticker_continues_after_independent_failures(store, monkeypatch):
     assert gw.vps_monitor.check_services_health.await_count == 13
     assert store.refresh_upstream_matrix.await_count == 3
     assert store.peer.tick.await_count == 13
-    assert mihomo_mgr.maybe_run_sticky_failover.await_count == 2
+    assert mihomo_mgr.maybe_run_sticky_failover.await_count == 3
     mihomo_mgr.maybe_auto_refresh_due_profiles.assert_awaited_once()
 
 
@@ -310,7 +315,8 @@ def test_late_errors_never_charge(ticket, monkeypatch, stream, status):
     check()
 
 
-def test_heartbeats_preserve_split_json_and_crlf(ticket, monkeypatch):
+@pytest.mark.parametrize("null_headers", [False, True])
+def test_heartbeats_preserve_split_json_and_crlf(ticket, monkeypatch, null_headers):
     headers, check = ticket
 
     async def frames():
@@ -321,8 +327,12 @@ def test_heartbeats_preserve_split_json_and_crlf(ticket, monkeypatch):
         yield EVENT[22:-2] + b"\r\n\r"
         yield b"\n" + DONE
 
-    monkeypatch.setattr(gw, "_client", Upstream(frames=frames))
+    upstream = Upstream(frames=frames)
+    if null_headers:
+        upstream.headers = None
+    monkeypatch.setattr(gw, "_client", upstream)
     response = TestClient(gw.app).post(CHAT, headers=headers, json=body(True))
+    assert response.status_code == 200
     ping = b": ping\n\n"
     assert response.content.startswith(EVENT + ping)
     assert response.content.replace(ping, b"").replace(b"\r\n", b"\n") == EVENT * 2 + DONE
@@ -507,3 +517,204 @@ def test_public_boundary_and_edge_report(store, monkeypatch, require_portal):
     assert unlisted.get("/__zy/admin/edge-check").status_code == 404
     report = asyncio.run(gw.run_edge_check())
     assert report["ok"] and report["checks"], report
+
+
+@pytest.mark.parametrize("fault", ["sqlite", "sidecar", "demoted", "standby", "sqlite_link", "sidecar_link"])
+def test_deferred_settlement_repairs_log(store, headers, upstream, monkeypatch, fault):
+    peer = store.peer
+    monkeypatch.setattr(gw.cache_store, "save", Mock())
+    sidecar = fault.startswith("sidecar")
+    if fault.endswith("_link"):
+        link = peer.link_pending_log
+
+        def fail_link_write(lease_id, log_id):
+            with monkeypatch.context() as disk:
+                if sidecar:
+                    disk.setattr(peer, "_save_sidecar", Mock(side_effect=OSError("disk full")))
+                else:
+                    disk.setattr(store, "_connect", Mock(side_effect=sqlite3.OperationalError("busy")))
+                link(lease_id, log_id)
+            assert peer._pending_log_links[lease_id] == log_id
+
+        monkeypatch.setattr(peer, "link_pending_log", fail_link_write)
+
+    async def scenario():
+        request = _request(headers, False, asyncio.Event())
+        response = await gw.proxy(request, CHAT[1:])
+        res = response.settlement.zy_res
+
+        async def offline(endpoint, payload):
+            assert endpoint == "settle-lease"
+            assert payload["lease_id"] == res.lease_id
+            assert peer.pending_lease_ids() == {res.lease_id}
+            raise httpx.ConnectError("offline")
+
+        with monkeypatch.context() as patch:
+            post = AsyncMock(side_effect=offline)
+            patch.setattr(peer, "_post_peer", post)
+            if fault == "standby":
+                patch.setattr(peer, "is_draw_primary", lambda: False)
+            elif fault == "demoted":
+                patch.setattr(peer, "_settle_local", Mock(return_value=None))
+            else:
+                patch.setattr(store, "settle_lease", Mock(side_effect=sqlite3.OperationalError("busy")))
+                if sidecar:
+                    patch.setattr(peer, "_enqueue", Mock(side_effect=sqlite3.OperationalError("busy")))
+            await response(request.scope, request.receive, AsyncMock())
+            assert post.await_count == int(fault in ("demoted", "standby"))
+
+        assert not peer._settling
+        assert peer.pending_lease_ids() == {res.lease_id}
+        assert peer._sidecar_path(res.lease_id).exists() == sidecar
+        assert not res.committed and store.query_logs()[0]["ticket_cost"] == 0
+        await peer.retry_settlements()
+        assert not peer.pending_lease_ids()
+        assert not peer._pending_log_links
+        log, = store.query_logs()
+        assert res.committed and log["ticket_cost"] == log["billed_tickets"] == 1
+
+    asyncio.run(asyncio.wait_for(scenario(), 3))
+
+
+@pytest.mark.parametrize("still_full", [False, True])
+def test_memory_settlement_survives_boot_release_and_repairs_log(store, headers, upstream, monkeypatch, still_full):
+    peer = store.peer
+    monkeypatch.setattr(peer, "node_boot_seq", 1)
+    monkeypatch.setattr(gw.cache_store, "save", Mock())
+
+    async def scenario():
+        request = _request(headers, False, asyncio.Event())
+        response = await gw.proxy(request, CHAT[1:])
+        res = response.settlement.zy_res
+        with monkeypatch.context() as disk:
+            disk.setattr(peer, "_enqueue", Mock(side_effect=sqlite3.OperationalError("database or disk is full")))
+            disk.setattr(peer, "_save_sidecar", Mock(side_effect=OSError("disk full")))
+            with monkeypatch.context() as writer:
+                writer.setattr(store, "settle_lease", Mock(side_effect=sqlite3.OperationalError("busy")))
+                await response(request.scope, request.receive, AsyncMock())
+            assert peer.pending_lease_ids() == {res.lease_id}
+            assert res.lease_id in peer.snapshot()["pending_lease_ids"]
+            assert peer._memory_pending[res.lease_id]["local_log_id"]
+            store.release_current_boot()
+            assert not res.released and not res.committed
+            if still_full:
+                await peer.retry_settlements(limit=1)
+        if not still_full:
+            await peer.retry_settlements()
+        log, = store.query_logs()
+        assert res.committed and log["ticket_cost"] == log["billed_tickets"] == 1
+        assert not peer._memory_pending and not peer.pending_lease_ids()
+
+    asyncio.run(asyncio.wait_for(scenario(), 3))
+
+
+@pytest.mark.parametrize("log_first", [True, False])
+def test_replay_during_request_logging_preserves_cost(store, headers, upstream, monkeypatch, log_first):
+    peer = store.peer
+
+    async def scenario():
+        request = _request(headers, False, asyncio.Event())
+        response = await gw.proxy(request, CHAT[1:])
+        res = response.settlement.zy_res
+        loop = asyncio.get_running_loop()
+        paused, resume = asyncio.Event(), threading.Event()
+        target = store if log_first else response.settlement
+        method = "record_log" if log_first else "_record_log"
+        original = getattr(target, method)
+        acknowledge = peer._acknowledge
+        observed = []
+
+        def pause_log(**fields):
+            loop.call_soon_threadsafe(paused.set)
+            assert resume.wait(2)
+            return original(**fields)
+
+        def ack(payload, result):
+            if log_first:
+                # Replay has reached acknowledgement while record_log is paused.
+                acquired = store._lock.acquire(blocking=False)
+                if acquired:
+                    store._lock.release()
+                observed.append(not acquired)
+                resume.set()
+            acknowledge(payload, result)
+            observed.append(res.committed)
+
+        monkeypatch.setattr(target, method, pause_log)
+        monkeypatch.setattr(peer, "_acknowledge", ack)
+        monkeypatch.setattr(peer, "_settle_local", Mock(return_value=None))
+        monkeypatch.setattr(peer, "_post_peer", AsyncMock(side_effect=httpx.ConnectError("offline")))
+        sender = asyncio.create_task(response(request.scope, request.receive, AsyncMock()))
+        try:
+            await paused.wait()
+            peer._post_peer.side_effect = None
+            peer._post_peer.return_value = {"state": "committed", "actual_cost": 1}
+            await peer.retry_settlements()
+        finally:
+            resume.set()
+            await sender
+        assert observed == ([True, True] if log_first else [True])
+        assert not peer.pending_lease_ids()
+        assert store.query_logs()[0]["ticket_cost"] == 1
+
+    asyncio.run(asyncio.wait_for(scenario(), 4))
+
+
+@pytest.mark.parametrize("cancel_worker", [False, True])
+def test_repeated_cancellation_waits_for_durable_fallback(store, headers, upstream, monkeypatch, cancel_worker):
+    peer = store.peer
+    monkeypatch.setattr(peer, "_deliver", AsyncMock(side_effect=sqlite3.OperationalError("busy")))
+
+    async def scenario():
+        request = _request(headers, False, asyncio.Event())
+        response = await gw.proxy(request, CHAT[1:])
+        settlement = response.settlement
+        lease_id = settlement.zy_res.lease_id
+        limiter = current_default_thread_limiter()
+        monkeypatch.setattr(limiter, "total_tokens", 1)
+        async with limiter:
+            sender = asyncio.create_task(response(request.scope, request.receive, AsyncMock()))
+            while not limiter.statistics().tasks_waiting:
+                await asyncio.sleep(0)
+            for _ in range(3):
+                sender.cancel()
+                if cancel_worker:
+                    settlement._task.cancel()
+                await asyncio.sleep(0)
+                assert not settlement._task.done()
+                assert peer._settling and lease_id in gw._inflight_ops.values()
+                assert not peer.pending_lease_ids()
+        with pytest.raises(asyncio.CancelledError):
+            await sender
+        assert peer.pending_lease_ids() == {lease_id}
+        assert not peer._settling and not gw._inflight_ops
+
+    asyncio.run(asyncio.wait_for(scenario(), 3))
+
+
+def test_standby_reserve_cancellation_persists_release_intent(store, headers, monkeypatch):
+    peer = store.peer
+    key = headers["Authorization"].removeprefix("Bearer ")
+    lease_id = "standby-cancel-lease-1"
+    monkeypatch.setattr(peer, "is_draw_primary", lambda: False)
+    monkeypatch.setattr(peer, "_post_peer", AsyncMock(side_effect=httpx.ReadTimeout("lost reply")))
+
+    async def scenario():
+        limiter = current_default_thread_limiter()
+        monkeypatch.setattr(limiter, "total_tokens", 1)
+        async with limiter:
+            reserve = asyncio.create_task(
+                peer.reserve_request(key, BODY["model"], request_body=json.dumps(BODY).encode(), lease_id=lease_id)
+            )
+            while not limiter.statistics().tasks_waiting:
+                await asyncio.sleep(0)
+            for _ in range(3):
+                reserve.cancel()
+                await asyncio.sleep(0)
+                assert not reserve.done()
+                assert not peer.pending_lease_ids()
+        with pytest.raises(asyncio.CancelledError):
+            await reserve
+        assert peer.pending_lease_ids() == {lease_id}
+
+    asyncio.run(asyncio.wait_for(scenario(), 3))

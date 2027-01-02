@@ -2,16 +2,26 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 
 from .buckets import normalize_base_model
 
 CARBON = "pg-gemini-4-carbon"
-GOVERNED = {CARBON, "pg-gemini-4-neon", "pg-gemini-3.1-pro-preview"}
+GOVERNED = {CARBON, "pg-gemini-4-neon", "pg-gemini-helium"}
 THRESHOLDS = {
     "carbon_ticket_tokens": 80000, "carbon_hard_max": 120000,
     "neon_pro_ticket_tokens": 100000, "neon_pro_hard_max": 200000,
 }
-POOL_MIN_BM = {"carbon": 133333, "neon_pro": 150000}
+POOL_MIN_BM = {"carbon": 133333, "neon_pro": 133333}
+MAX_OUTPUT_TOKENS = 65_536
+
+# Ideographs, punctuation, kana, Hangul, compatibility and fullwidth forms.
+_CJK = re.compile(
+    r"[\u1100-\u11ff\u2e80-\u2fff\u3000-\u31ff\u3400-\u4dbf\u4e00-\u9fff"
+    r"\ua960-\ua97f\uac00-\ud7ff\uf900-\ufaff\ufe30-\ufe4f\uff01-\uffef"
+    r"\U0001b000-\U0001b16f\U00020000-\U0002fa1f\U00030000-\U000323af]"
+)
 
 
 def pool_prefix(bucket_id):
@@ -19,30 +29,20 @@ def pool_prefix(bucket_id):
 
 
 def snapshot_benchmark(snapshot):
-    raw = snapshot.get("min_benchmark_tokens") if isinstance(snapshot, dict) else None
-    if isinstance(raw, str) and raw.isdecimal() and len(raw) <= 18:
-        raw = int(raw)
-    return raw if type(raw) is int and 0 < raw < 2**63 else 0
+    if not isinstance(snapshot, dict):
+        return 0
+    for key in ("sliding_benchmark_tokens", "p75_benchmark_tokens", "min_benchmark_tokens"):
+        raw = snapshot.get(key)
+        if isinstance(raw, str) and raw.isdecimal() and len(raw) <= 18:
+            raw = int(raw)
+        if type(raw) in (int, float) and 1 <= raw < 2**63:
+            return int(raw)
+    return 0
 
 
-def thresholds(settings, pool_min_bm=None):
-    values = {}
-    for key, default in THRESHOLDS.items():
-        if key.endswith("_ticket_tokens"):
-            default = settings.get(key.replace("_ticket_tokens", "_tier1_max"), default)
-        raw = str(settings.get(key, default)).strip()
-        if not raw.isdecimal() or len(raw) > 10 or not 0 < int(raw) <= 2**31 - 1:
-            raise ValueError("Token 阈值必须为正整数")
-        values[key] = int(raw)
-    for prefix, fallback in POOL_MIN_BM.items():
-        unit = values[prefix + "_ticket_tokens"]
-        benchmark = (pool_min_bm or {}).get(prefix) or fallback
-        if ((prefix + "_ticket_tokens" in settings and prefix + "_tier1_max" not in settings) and unit < 10000) or unit > benchmark:
-            raise ValueError(f"{prefix} 单票当量须在 10000 至 {benchmark} Token 之间且小于输入硬上限")
-        if unit >= values[prefix + "_hard_max"]:
-            raise ValueError(f"{prefix} 单票当量须小于输入硬上限")
-        values[prefix + "_tier1_max"] = unit
-    return values
+def thresholds(settings=None, pool_min_bm=None):
+    """Legacy display names mirror the fixed ticket units. Overrides are ignored."""
+    return {**THRESHOLDS, **{p + "_tier1_max": THRESHOLDS[p + "_ticket_tokens"] for p in POOL_MIN_BM}}
 
 
 def _serialized(value):
@@ -50,7 +50,11 @@ def _serialized(value):
         return 0
     if not isinstance(value, str):
         value = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-    return (len(value) + 3) // 4
+    if value.isascii():
+        return (len(value) + 3) // 4
+    ascii_chars = len(value.encode("ascii", "ignore"))
+    non_ascii = len(value) - ascii_chars
+    return (ascii_chars + 3) // 4 + 2 * non_ascii - len(_CJK.findall(value))
 
 
 def _parts(value):
@@ -85,16 +89,38 @@ def request_budget(request_body, protocol="openai"):
         data = {}
     if not isinstance(data, dict):
         return 0, 0
-    config = data.get("generationConfig") or data.get("generation_config") or {}
-    options = [data.get("max_tokens"), data.get("max_completion_tokens"), data.get("max_output_tokens")]
-    if isinstance(config, dict):
-        options.extend((config.get("maxOutputTokens"), config.get("max_output_tokens")))
-    maximum = max((int(x) for x in options if str(x).isdecimal() and len(str(x)) < 19), default=0)
-    return estimate_input_tokens(data, protocol), maximum
+    limit = None
+    if protocol == "openai":
+        limit = data.get("max_completion_tokens")
+        if limit is None:
+            limit = data.get("max_tokens")
+    elif protocol == "gemini":
+        # AliasChoices uses the first present key, even when its value is null or empty.
+        config = data.get("generationConfig", data.get("generation_config"))
+        if isinstance(config, dict):
+            limit = config.get("maxOutputTokens", config.get("max_output_tokens"))
+    if limit is None:
+        limit = 0
+    elif type(limit) is not int or limit <= 0:
+        # Upstream may coerce an explicit value above the configured floor.
+        limit = MAX_OUTPUT_TOKENS
+    return estimate_input_tokens(data, protocol), limit
+
+
+def _effective_output_limit(output_limit):
+    """Mirror AI Studio's output_policy for governed text models, including pre-parsed budgets."""
+    try:
+        floor = int(os.getenv("AISTUDIO_MAX_OUTPUT_TOKENS", str(MAX_OUTPUT_TOKENS)))
+    except ValueError:
+        floor = MAX_OUTPUT_TOKENS
+    if floor > 0:
+        output_limit = max(output_limit, floor)
+    # Without a floor or an explicit limit, the model can still use its full budget.
+    return min(output_limit, MAX_OUTPUT_TOKENS) if output_limit > 0 else MAX_OUTPUT_TOKENS
 
 
 def worst_total_tokens(est_input_tokens, output_limit):
-    output_cap = min(output_limit, 65536) if output_limit > 0 else 65536
+    output_cap = _effective_output_limit(output_limit)
     return (5 * est_input_tokens + 3) // 4 + output_cap + 8192
 
 

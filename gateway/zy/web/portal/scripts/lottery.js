@@ -4,6 +4,8 @@ function renderLotterySnapshot(lot) {
   renderMyTicketSection(lot);
   renderReputationSection(lot);
   syncNavBadges();
+  /* 模型页的本锅可抽票数取自摇号快照，须随快照同步 */
+  if (STATE.lastStatus && typeof renderModelsPage === 'function') renderModelsPage(STATE.lastStatus);
 }
 
 function updateLotteryState(lot) {
@@ -18,17 +20,55 @@ function updateLotteryState(lot) {
   if (lot.reset_bjt_hm || lot.seconds_until_reset) STATE.resetHm = getBjtResetHm(lot);
 }
 
+/* 本锅可抽口径（摇号页与模型页共用）：停抽时只给出原因，绝不展示不可抽的票数 */
+function lotDrawState(p, openW, nextW) {
+  const reason = p.block_reason || '';
+  const resetLabel = p.next_reset_bjt_label || STATE.resetHm || '16:00';
+  const stop = (text, tone, hint) => ({ blocked: true, text, tone, hint, num: null });
+  if (reason === 'day_settled' || (!openW && !nextW)) return stop('今日已收锅', '', `${STATE.resetHm || '16:00'} 新周期刷新`);
+  if (p.all_daily_exhausted === true || reason === 'all_daily_exhausted' || reason === 'upstream_daily_exhausted') return stop('物理耗尽', 'err', `${resetLabel} 刷新`);
+  if (reason === 'snapshot_unavailable' || p.health === 'unknown') return stop('同步中', '', '上游状态同步中');
+  if (reason === 'upstream_unavailable' || p.health === 'cooldown' || p.health === 'down') return stop('暂不可抽', 'warn', '号池临时冷却中');
+  if (reason === 'insufficient_headroom') return stop('停发短求', 'warn', '已持票可继续短请求');
+  if (reason === 'insufficient_pool') return stop('低于起申线', 'warn', `起申线 ${Number(p.min_claim || 1)} 次`);
+  const num = modelNum(p.window_pool_available);
+  if (num === null) return stop('同步中', '', '上游状态同步中');
+  return { blocked: false, text: '', tone: '', hint: openW ? '本锅可抽' : '下锅可抽', num: Math.max(0, Math.floor(num)) };
+}
+/* 单票当量紧凑写法，如 8万/票 */
+function lotTicketUnitText(rule) {
+  return `${lotFmtTokens(rule.unit).replace(/\s+/g, '')}/票`;
+}
+/* 摇号卡微型双轨条：比例未知时显示虚线空轨，不补满 */
+function lotMiniAxisHtml(label, axis) {
+  const pct = axis.pct;
+  const short = pct === null || axis.text === '不限' ? axis.text : (pct > 0 && pct < 1 ? '<1%' : `${Math.floor(pct)}%`);
+  return `<div class="lot-axis-row" title="${escHtml(`${label}余量 ${axis.text}`)}">
+            <span>${escHtml(label)}</span>
+            ${modelBarHtml(pct)}
+            <b class="tnum">${escHtml(short)}</b>
+          </div>`;
+}
+/* 快照缺失或未启用摇号：保留两个面板，仅呈现空态 */
+function renderLotteryEmpty(lot) {
+  const put = (id, txt) => { const el = document.getElementById(id); if (el) el.textContent = txt; };
+  ['lotTimeline', 'lotBannerMeta'].forEach(id => document.getElementById(id)?.replaceChildren());
+  ['lotWeightSummary', 'lotEarlyNotice'].forEach(id => document.getElementById(id)?.classList.add('hidden'));
+  document.getElementById('lotWindowBanner')?.classList.add('closed');
+  put('lotBannerTitle', lot ? '摇号暂未开放' : '正在同步摇号窗口…');
+  put('lotBannerClock', '--:--');
+  put('lotBannerSub', '');
+  const grid = document.getElementById('lotPoolsGrid');
+  if (grid) grid.innerHTML = `<div class="card"><div class="empty-state"><div class="empty-cat-pad">__SLEEPY_CAT_SVG__</div><div class="empty-title">${lot ? '摇号暂未开放' : '摇号快照待同步'}</div><div class="empty-sub">${lot ? '开放后将在此展示模型池。' : '同步完成后自动展示模型池。'}</div></div></div>`;
+  renderLotteryApplyBox();
+}
+
 function renderLotteryHall(lot) {
   updateLotteryState(lot);
-  const sec = document.getElementById('lotterySection');
-  const legacyQuota = document.getElementById('myQuotaSection');
   if (!lot || !lot.lottery_mode_enabled) {
-    sec.classList.add('hidden');
-    legacyQuota.classList.remove('hidden');
+    renderLotteryEmpty(lot);
     return;
   }
-  sec.classList.remove('hidden');
-  legacyQuota.classList.add('hidden');
 
   const cfg = lot.config || {};
   const my = lot.my_status || {};
@@ -54,14 +94,14 @@ function renderLotteryHall(lot) {
   if (openW) {
     const wName = openW.is_bonus ? `临时加开锅 (${openW.label_bjt || ''})` : `第 ${openW.window_idx} 锅 (${openW.label_bjt || ''})`;
     document.getElementById('lotBannerTitle').textContent = `${wName} 正在接受申请 · 关窗统一摇号倒计时`;
-    document.getElementById('lotBannerSub').textContent = '关窗瞬间按加权随机算法一次性开奖，申请份数越少中签权重越高';
+    document.getElementById('lotBannerSub').textContent = '申请份数越少，中签权重越高';
   } else if (nextW) {
     const nName = nextW.is_bonus ? `加开锅 (${nextW.label_bjt || ''})` : `第 ${nextW.window_idx} 锅 (${nextW.label_bjt || ''})`;
     document.getElementById('lotBannerTitle').textContent = `距离 ${nName} 开锅还有`;
-    document.getElementById('lotBannerSub').textContent = '开奖时先收回上一锅余票，再按剩余容量重新抽签';
+    document.getElementById('lotBannerSub').textContent = '开奖时收回上一锅余票';
   } else {
     document.getElementById('lotBannerTitle').textContent = `今日 ${Number(cfg.daily_window_count) || wins.length} 锅已全部开奖完毕`;
-    document.getElementById('lotBannerSub').textContent = `距北京时间 ${STATE.resetHm || '16:00'} 总池刷新`;
+    document.getElementById('lotBannerSub').textContent = `北京时间 ${STATE.resetHm || '16:00'} 刷新`;
   }
   renderLotteryClockOnly();
 
@@ -95,10 +135,10 @@ function renderLotteryHall(lot) {
   // 3) Model pool grid
   const curApp = my.current_application || null;
   const setRule = (id, txt) => { const el = document.getElementById(id); if (el) el.textContent = txt; };
-  [['ruleC', true], ['ruleNP', false]].forEach(([id, isCarbon]) => {
+  [['ruleC', true], ['ruleNP', false], ['ruleH', false]].forEach(([id, isCarbon]) => {
     const rule = lotTicketRule(cfg, isCarbon);
     setRule(`${id}Unit`, `${lotFmtTokens(rule.unit)} Token / 票`);
-    setRule(`${id}Hard`, `单次输入上限 ${lotFmtTokens(rule.hard)}`);
+    setRule(`${id}Hard`, `输入上限 ${lotFmtTokens(rule.hard)}`);
   });
   document.querySelectorAll('[data-rule-waste]').forEach(el => { el.textContent = String(wastePct); });
 
@@ -127,7 +167,7 @@ function renderLotteryHall(lot) {
   }
   if (pools.length) {
     gridEl.innerHTML = pools.map(p => {
-      const ratio = Number(p.demand_ratio || 0);
+      const ratio = modelNum(p.demand_ratio);
       const avail = Number(p.window_pool_available || 0);
       const rMin = Number(p.min_claim || 1);
       const rMax = Number(p.max_claim || rMin);
@@ -136,8 +176,8 @@ function renderLotteryHall(lot) {
       const remDaily = Number(p.daily_pool_remaining ?? dailyTot) || 0;
       const man = Number(p.manual_reserved ?? p.manual_reserved_quota ?? 0) || 0;
       const rollover = Number(p.rollover_from_prev || 0);
-      const isAllExhausted = Boolean(p.all_daily_exhausted === true);
-      const isCooldown = Boolean(!isAllExhausted && (p.health === 'cooldown' || p.health === 'down' || p.block_reason === 'upstream_unavailable' || p.block_reason === 'upstream_daily_exhausted'));
+      const isAllExhausted = Boolean(p.all_daily_exhausted === true || p.block_reason === 'all_daily_exhausted' || p.block_reason === 'upstream_daily_exhausted');
+      const isCooldown = Boolean(!isAllExhausted && (p.health === 'cooldown' || p.health === 'down' || p.block_reason === 'upstream_unavailable'));
       const isUnknown = Boolean(p.health === 'unknown' || p.block_reason === 'snapshot_unavailable');
       const isHeadroomInsufficient = Boolean(!isAllExhausted && p.block_reason === 'insufficient_headroom');
       const isPoolLow = Boolean(!isAllExhausted && p.block_reason === 'insufficient_pool');
@@ -145,7 +185,12 @@ function renderLotteryHall(lot) {
       const daySettled = p.block_reason === 'day_settled' || (!openW && !nextW);
       const upcoming = p.block_reason === 'upcoming_window' || (!openW && Boolean(nextW));
       const isApplied = Boolean(curApp && curApp.bucket_id === p.id);
-      const canJoin = Boolean(openW) && !hold.blocked && !frozen && avail >= rMin && effMax >= rMin && p.can_apply !== false && !isAllExhausted && !isCooldown && !isUnknown && !isHeadroomInsufficient && !isPoolLow;
+      const draw = lotDrawState(p, openW, nextW);
+      const canJoin = Boolean(openW) && !draw.blocked && !hold.blocked && !frozen && avail >= rMin && effMax >= rMin && p.can_apply !== false && !isAllExhausted && !isCooldown && !isUnknown && !isHeadroomInsufficient && !isPoolLow;
+      /* 竞争热度只在开窗且本锅可抽时成立；缺少比值时不推断 */
+      const heat = openW && !draw.blocked && avail > 0 && ratio !== null
+        ? [ratio <= 1.0 ? 'b-ok' : (ratio <= 2.0 ? 'b-warn' : 'b-err'), `${ratio <= 1.0 ? '充裕' : (ratio <= 2.0 ? '竞争' : '火爆')} ${ratio.toFixed(2)}x`]
+        : null;
 
       let stCls = 'b-dim', stTxt = '余量不足', ctaCls = 'b-dim', ctaHint = '本锅余量不足起申线';
       if (isAllExhausted) {
@@ -161,8 +206,7 @@ function renderLotteryHall(lot) {
       } else if (isApplied) {
         stCls = 'b-ok'; stTxt = '已报名'; ctaCls = 'b-ok'; ctaHint = '已报名 · 点击修改';
       } else if (canJoin) {
-        stCls = ratio <= 1.0 ? 'b-ok' : (ratio <= 2.0 ? 'b-warn' : 'b-err');
-        stTxt = (ratio <= 1.0 ? '充裕' : (ratio <= 2.0 ? '竞争' : '火爆')) + ' ' + ratio.toFixed(2) + 'x';
+        stCls = 'b-primary'; stTxt = '可申领';
         ctaCls = 'b-primary'; ctaHint = hold.early ? '持票可提前报名' : '点击弹出申报台';
       } else if (openW && frozen) {
         stCls = 'b-err'; stTxt = '已冻结'; ctaCls = 'b-err'; ctaHint = '申领权限冻结中';
@@ -177,22 +221,34 @@ function renderLotteryHall(lot) {
         ctaHint = (nextW && nextW.label_bjt) ? `${nextW.label_bjt} 开锅可申` : '等待下一锅开放';
       }
 
-      const mainNum = daySettled ? remDaily : avail;
-      const mainUnit = openW ? '次本锅可抽' : (nextW ? '次下锅可抽' : (remDaily > 0 ? '次今日余量' : '次 · 今日收锅'));
-      const dailyLine = man > 0
-        ? (remDaily >= dailyTot ? `今日总上限 ${dailyTot} 次（直发占 ${man}）` : `总上限 ${dailyTot} 次 · 余 ${remDaily} 次（直发占 ${man}）`)
-        : (remDaily >= dailyTot ? `今日总上限 ${dailyTot} 次` : `总上限 ${dailyTot} 次 · 余 ${remDaily} 次`);
+      const mainHtml = draw.blocked
+        ? `<div class="lot-pool-avail is-stop ${draw.tone}">${escHtml(draw.text)}</div>`
+        : `<div class="lot-pool-avail tnum">${escHtml(draw.num.toLocaleString('en-US'))} <span class="lot-pool-unit">${openW ? '次本锅可抽' : '次下锅可抽'}</span></div>`;
+      const dailyLine = isUnknown && dailyTot <= 0
+        ? '今日总上限待同步'
+        : (remDaily >= dailyTot ? `今日总上限 ${dailyTot} 次` : `总上限 ${dailyTot} 次 · 余 ${remDaily} 次`) + (man > 0 ? `（直发占 ${man}）` : '');
+      const reqAxis = modelAxis(modelNum(p.remaining), modelNum(p.limit), modelNum(p.pool_remaining_pct), fmtModelCount, ' 次', isUnknown);
+      const tokAxis = modelAxis(modelNum(p.tokens_remaining), modelNum(p.token_limit), modelNum(p.tokens_remaining_pct), fmtModelTokens, '', isUnknown);
+      const unitRule = lotTicketRule(cfg, String(p.id || '').includes('carbon'));
+      /* 主行已写明停抽原因时不再重复同义徽标；可申领时由热度徽标代表状态 */
+      const tags = [
+        draw.text.includes(stTxt) || (canJoin && heat) ? '' : `<span class="badge ${stCls}">${escHtml(stTxt)}</span>`,
+        heat ? `<span class="badge tnum ${heat[0]}">${escHtml(heat[1])}</span>` : '',
+        `<span class="badge b-dim tnum" title="单票 Token 当量">${escHtml(lotTicketUnitText(unitRule))}</span>`,
+        rollover > 0 && !daySettled ? `<span class="badge b-info tnum">+${escHtml(rollover)} 滚存</span>` : '',
+      ].join('');
       const isSel = STATE.selectedBucketId === p.id;
       const fullTitle = p.display_name || p.id;
       const shortTitle = shortBucketTitle(p.display_name, p.id);
       return `<div class="lot-pool-card ${isSel ? 'selected' : ''} ${isApplied ? 'applied' : ''}" data-bid="${escHtml(p.id)}" data-lot-action="pool-select">
         <div class="lot-pool-name" title="${escHtml(fullTitle)}">${escHtml(shortTitle)}</div>
-        <div class="lot-pool-avail tnum">${escHtml(mainNum)} <span style="font-size:0.74rem;font-weight:500;color:var(--muted);">${mainUnit}</span></div>
-        <div class="lot-pool-sub tnum" style="font-weight:600;color:var(--text);">${dailyLine}</div>
-        <div class="lot-pool-tags">
-          <span class="badge ${stCls}">${escHtml(stTxt)}</span>
-          ${rollover > 0 && !daySettled ? `<span class="badge b-info tnum">+${escHtml(rollover)} 滚存</span>` : ''}
+        ${mainHtml}
+        <div class="lot-pool-sub lot-pool-daily tnum">${escHtml(dailyLine)}</div>
+        <div class="lot-axis">
+          ${lotMiniAxisHtml('次数', reqAxis)}
+          ${lotMiniAxisHtml('Token', tokAxis)}
         </div>
+        <div class="lot-pool-tags">${tags}</div>
         <div class="lot-pool-sub">${escHtml(p.applicants_count || 0)} 人报名 · 申领 ${escHtml(p.requested_sum || 0)} 次</div>
         <div class="lot-pool-sub">规则区间 ${escHtml(rMin)} ~ ${escHtml(rMax)} 次</div>
         <span class="badge ${ctaCls}" style="margin-top:2px;font-size:0.7rem;">${escHtml(ctaHint)}</span>
@@ -237,7 +293,6 @@ function renderMyTicketSection(lot) {
         <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
         <span>饭票暂停使用 · 已解锁健康池改抽</span>
       </div>
-      <div class="muted" style="font-size:0.75rem;margin-bottom:6px;">以下饭票在上游池物理耗尽期间暂停扣减，跨日余额原样保留，不阻碍今日申领其他可用号池：</div>
       ${pRows}
     </div>`;
   }
@@ -272,10 +327,10 @@ function renderMyTicketSection(lot) {
       ? '<span class="badge b-primary">我的碗里饭票 · 管理员直发</span>'
       : `<span class="badge b-primary">我的碗里饭票 · 第 ${escHtml(grant.window_idx)} 锅中签</span>`;
     const bowlWarn = isComp
-      ? '<div class="bowl-warn">系统退票补偿饭票 · 24 小时有效，到期未用完免计浪费度惩罚。刷新 <code class="inline">/v1/models</code> 即可选用 <code class="inline">pg-*</code> 模型。</div>'
+      ? '<div class="bowl-warn">24 小时有效，到期未用完免计浪费。</div>'
       : isManual
-      ? '<div class="bowl-warn">管理员直发饭票 · 到期未用完免计浪费度惩罚。刷新 <code class="inline">/v1/models</code> 即可选用 <code class="inline">pg-*</code> 模型。</div>'
-      : `<div class="bowl-warn">刷新 <code class="inline">/v1/models</code> 即可选用中签 <code class="inline">pg-*</code> 模型。${grant.shortened_exempt ? '本票因排班提前而缩短，到点收回时免审计。' : `到点未用余票自动收回：0 使用 +2 层，浪费超过 ${wastePct}% +1 层 DEBUFF，不超过 ${wastePct}% 免罚。`}</div>`;
+      ? '<div class="bowl-warn">到期未用完免计浪费。</div>'
+      : `<div class="bowl-warn">${grant.shortened_exempt ? '本票因排班提前而缩短，到点收回时免审计。' : `0 使用 +2 层，浪费 > ${wastePct}% +1 层。`}</div>`;
     bowlEl.className = 'bowl-card';
     bowlEl.innerHTML = `
       <div style="display:flex;align-items:center;justify-content:center;gap:6px;flex-wrap:wrap;">
@@ -304,15 +359,15 @@ function renderMyTicketSection(lot) {
     bowlEl.innerHTML = `
       <div class="bowl-model">今日未持有效饭票</div>
       ${pausedHtml}
-      <button class="btn btn-primary btn-sm" type="button" style="margin-top:8px;" data-lot-action="goto-lottery">前往休栖厅申领健康号池</button>
+      <button class="btn btn-primary btn-sm" type="button" style="margin-top:8px;" data-lot-action="goto-lottery">前往摇号申领健康号池</button>
     `;
   } else {
     bowlEl.className = 'card';
     bowlEl.innerHTML = `<div class="empty-state">
       <div class="empty-cat-pad">__SLEEPY_CAT_SVG__</div>
       <div class="empty-title">碗里还没有中签饭票</div>
-      <div class="empty-sub">前往休栖厅选择心仪的标准 pg-* 模型并调节份数，申请越少中签权重越高。</div>
-      <button class="btn btn-primary btn-sm" type="button" style="margin-top:6px;" data-lot-action="goto-lottery">前往休栖厅</button>
+      <div class="empty-sub">申请份数越少，中签权重越高。</div>
+      <button class="btn btn-primary btn-sm" type="button" style="margin-top:6px;" data-lot-action="goto-lottery">前往摇号</button>
     </div>`;
   }
 
@@ -476,13 +531,14 @@ async function submitLotteryApply() {
     });
     const j = await r.json().catch(() => ({}));
     if (isStale()) return;
+    if (r.status === 503 && j?.error === 'site_maintenance') { enterMaintenanceGate(j); return; }
     if (r.status === 401) {
       showGateView(STATE.lastGate, j.reason || 'unauthenticated', j.message || '登录态已失效，请重新登录。');
       return;
     }
     if (r.status === 409 && j.code === 'window_changed') { await handleLotWindowChanged(j); return; }
     if (!r.ok || j.ok === false) return showToast(j.message || j.detail || '报名失败');
-    showToast(`${j.message || '志愿已提交，关窗时统一公平摇号'} · 正在进入凭证页`);
+    showToast(`${j.message || '志愿已提交，关窗时统一公平摇号'} · 正在进入票仓`);
     closeApplyModal();
     window.bumpLotStateEpoch();
     if (j.lottery) renderLotterySnapshot(j.lottery);
@@ -520,6 +576,7 @@ async function cancelLotteryApply() {
     });
     const j = await r.json().catch(() => ({}));
     if (STATE.sessionSeq !== session || STATE.view !== 'portal') return;
+    if (r.status === 503 && j?.error === 'site_maintenance') { enterMaintenanceGate(j); return; }
     if (r.status === 409 && j.code === 'window_changed') { await handleLotWindowChanged(j); return; }
     if (!r.ok || j.ok === false) return showToast(j.message || j.detail || '撤回失败');
     showToast(j.message || '已撤回本锅申请');
@@ -553,12 +610,13 @@ async function releaseLotteryGrant() {
     const r = await fetch('/api/portal/lottery/release', { method: 'POST' });
     const j = await r.json().catch(() => ({}));
     if (STATE.sessionSeq !== session || STATE.view !== 'portal') return;
+    if (r.status === 503 && j?.error === 'site_maintenance') { enterMaintenanceGate(j); return; }
     if (!r.ok || j.ok === false) return showToast(j.message || j.detail || '退回失败');
     showToast(j.message || '已退回剩余额度');
     window.bumpLotStateEpoch();
     if (j.lottery) renderLotterySnapshot(j.lottery);
     else await refreshLotterySilent();
-    /* 退票在凭证页操作，同步更新下方摇号流水 */
+    /* 退票在票仓操作，同步更新下方摇号流水 */
     if (STATE.view === 'portal' && STATE.activePage === 'ticket') loadRecords();
   } catch {
     if (STATE.sessionSeq === session && STATE.view === 'portal') showToast('网络错误，请重试');
@@ -582,6 +640,7 @@ async function submitAppeal() {
     });
     const j = await r.json().catch(() => ({}));
     if (STATE.sessionSeq !== session || STATE.view !== 'portal') return;
+    if (r.status === 503 && j?.error === 'site_maintenance') { enterMaintenanceGate(j); return; }
     if (r.status === 401) {
       showGateView(STATE.lastGate, j?.reason || 'unauthenticated', j?.message || '登录态已失效，请重新登录。');
       return;

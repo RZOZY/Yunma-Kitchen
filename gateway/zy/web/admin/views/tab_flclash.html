@@ -4,7 +4,7 @@
     <!-- 01 内核状态 -->
     <div class="card zy-panel" data-panel-id="flc-kernel" data-panel-code="admin.mihomo.01" data-default-pin="0">
       <div class="zy-panel-head">
-        <h3><span class="h-title">内核状态</span></h3>
+        <h3><span class="h-title">内核</span></h3>
         <div class="zy-panel-head-tools">
           <span class="dot-st dot-err" id="fcDashReachDot">未启动</span>
         </div>
@@ -21,15 +21,28 @@
       </div></div>
     </div>
 
-    <!-- 02 粘性出口与自动低延迟容灾 -->
+    <!-- 02 台湾出口跨进程硬门禁总闸：门禁状态 / 三重锁定校验灯 / 节点锁定与容灾 -->
     <div class="card zy-panel" data-panel-id="flc-sticky-failover" data-panel-code="admin.mihomo.02" data-default-pin="0">
       <div class="zy-panel-head">
-        <h3><span class="h-title">粘性出口与自动低延迟容灾</span></h3>
+        <h3><span class="h-title">出口</span></h3>
         <div class="zy-panel-head-tools is-row">
           <span class="badge b-dim" id="fcStickyAutoBadge">--</span>
         </div>
       </div>
       <div class="zy-panel-body"><div class="zy-panel-flow">
+        <div class="fc-gate" id="fcEgressGate" data-gate="idle">
+          <svg class="ico fc-gate-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 5 6v5c0 4.6 2.9 8.3 7 10 4.1-1.7 7-5.4 7-10V6z"/><path d="M9.5 11V9.8a2.5 2.5 0 0 1 5 0V11M8.8 11h6.4v4.4H8.8z"/></svg>
+          <div class="fc-gate-main">
+            <span class="fc-gate-cap">台湾出口跨进程硬门禁总闸</span>
+            <b class="badge b-dim fc-gate-state" id="fcGateState">门禁待同步</b>
+            <div class="fc-gate-meta"><span class="fc-gate-reason hidden" id="fcGateReason"></span><span class="tnum" id="fcGateAt">核验时间 --</span></div>
+          </div>
+        </div>
+        <div class="fc-lamps" role="list" aria-label="三重锁定校验灯">
+          <div class="fc-lamp" id="fcLampPrimary" data-lamp="idle" role="listitem"><span class="fc-lamp-name">主策略组</span><span class="fc-lamp-sub">待校验</span></div>
+          <div class="fc-lamp" id="fcLampGoogle" data-lamp="idle" role="listitem"><span class="fc-lamp-name">Google 策略组</span><span class="fc-lamp-sub">待校验</span></div>
+          <div class="fc-lamp" id="fcLampRule" data-lamp="idle" role="listitem"><span class="fc-lamp-name">置顶 Google 规则</span><span class="fc-lamp-sub">待校验</span></div>
+        </div>
         <div class="fc-sticky-stats">
           <div class="fc-sticky-stat">
             <span class="muted">当前锁定节点</span>
@@ -74,7 +87,7 @@
     <!-- 03 订阅配置管理：面板头独立于 #fcProfilesGrid 重绘区之外 -->
     <div class="card zy-panel" data-panel-id="flc-profiles" data-panel-code="admin.mihomo.03" data-default-pin="0">
       <div class="zy-panel-head">
-        <h3><span class="h-title">订阅配置管理</span></h3>
+        <h3><span class="h-title">订阅</span></h3>
         <div class="row-flex fc-prof-actions zy-panel-head-tools is-row">
           <button class="btn btn-primary btn-sm" type="button" data-fl-action="profile-url-add">新增订阅</button>
           <button class="btn btn-tonal btn-sm" type="button" data-fl-action="profile-yaml-import">导入 YAML</button>
@@ -92,7 +105,7 @@
     <!-- 04 实时网速波形：面板头独立于 #fcSpeedWaveBox 重绘区之外 -->
     <div class="card zy-panel" data-panel-id="flc-speed-wave" data-panel-code="admin.mihomo.04" data-default-pin="1">
       <div class="zy-panel-head">
-        <h3><span class="h-title">实时网速波形</span></h3>
+        <h3><span class="h-title">网速</span></h3>
         <div class="row-flex tnum zy-panel-head-tools is-row" style="font-size:0.84rem;font-weight:700;">
           <span style="color:var(--primary-ink);" id="fcDashDown">↓ 0 B/s</span>
           <span style="color:var(--info);" id="fcDashUp">↑ 0 B/s</span>
@@ -112,7 +125,7 @@
     <!-- 05 五项核心链路探测：面板头独立于 #fcSvcDash 重绘区之外 -->
     <div class="card zy-panel" data-panel-id="flc-service-probe" data-panel-code="admin.mihomo.05" data-default-pin="1">
       <div class="zy-panel-head">
-        <h3><span class="h-title">五项核心链路探测</span></h3>
+        <h3><span class="h-title">探测</span></h3>
       </div>
       <div class="zy-panel-body">
         <div id="fcSvcDash" class="fc-svc-host"></div>

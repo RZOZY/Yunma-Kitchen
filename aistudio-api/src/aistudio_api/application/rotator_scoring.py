@@ -1,98 +1,36 @@
-"""Candidate filtering, dispatch strategies, cursors and Ultra spill leases."""
+"""Eligibility, lane admission and two-dimensional water filling."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-if TYPE_CHECKING:
-    from fractions import Fraction
+from .gggateway_catalog import capacity_tier
+from .rotator_models import CARBON, LANE_LIMIT, NoEligibleAccount, QuotaExhausted
 
+if TYPE_CHECKING:
     from aistudio_api.infrastructure.account.account_store import AccountMeta
 
-    from .rotator_models import AccountStats
+    from .rotator_matrix import WaterBalance
+    from .gggateway_catalog import capacity_tier
+from .rotator_models import AccountStats
+
+
+def waterfilling_utility(
+    balance: WaterBalance, w_plus: int, load: int, *,
+    large: int = 120_000, alpha: float = 0.35, beta: float = 0.25, gamma: float = 0.40,
+) -> float:
+    post = balance.after(1, w_plus)
+    delta_h = balance.height - post.height
+    delta_l = balance.envelope(large) - post.envelope(large)
+    return (
+        post.height
+        - alpha * max(0.0, delta_h - 1)
+        - beta * max(0, delta_l - int(w_plus >= large))
+        - gamma * load / LANE_LIMIT
+    )
 
 
 class RotatorScoringMixin:
-    def has_ultra_carbon_pressure(self, ultra_id: str | None = None) -> bool:
-        """检查指定或全部 Ultra 账号上正在生成或等待名额的 4C 请求。"""
-        from aistudio_api.application.account_orchestrator import (
-            _queues,
-            is_ultra_account,
-        )
-
-        return any(
-            (ultra_id is None or account.id == ultra_id)
-            and is_ultra_account(tier=account.tier)
-            and (queue := _queues.get(account.id)) is not None
-            and (queue.active_carbon > 0 or queue.waiting_carbon > 0)
-            for account in self._store.list_accounts()
-        )
-
-    def reset_ultra_spill_epoch(self, norm_m: str) -> None:
-        from . import account_rotator as _rot
-
-        self._ultra_spill_epoch[norm_m] = self._ultra_spill_epoch.get(norm_m, 1) + 1
-        self._ultra_spill_available_credit[norm_m] = _rot.Fraction(0)
-        for lease in self._ultra_spill_leased.pop(norm_m, {}):
-            self._ultra_spill_owner.pop(lease, None)
-        self._ultra_spill_active[norm_m] = False
-
-    def invalidate_ultra_spills(self) -> None:
-        for norm_m in self._ultra_spill_epoch:
-            self.reset_ultra_spill_epoch(norm_m)
-
-    def _check_ultra_spill_day(self) -> None:
-        from . import account_rotator as _rot
-
-        current_la = _rot.get_pacific_date_key()
-        if self._ultra_spill_pt_date != current_la:
-            self.invalidate_ultra_spills()
-            self._ultra_spill_pt_date = current_la
-
-    def issue_pending_ultra_spill_lease(self, model: str, account_id: str) -> str:
-        from . import account_rotator as _rot
-
-        self._check_ultra_spill_day()
-        norm_m = _rot.normalize_model_key(model) or "general"
-        cur_epoch = self._ultra_spill_epoch.setdefault(norm_m, 1)
-        lease_id = f"spill-{_rot.uuid.uuid4().hex[:16]}"
-        self._ultra_spill_leased.setdefault(norm_m, {})[lease_id] = cur_epoch
-        self._ultra_spill_owner[lease_id] = account_id
-        _rot.logger.debug("签发 Ultra 溢出凭证: model=%s account=%s epoch=%d", norm_m, account_id, cur_epoch)
-        return lease_id
-
-    def is_ultra_spill_lease_valid(self, spill_lease_id: str) -> bool:
-        self._check_ultra_spill_day()
-        for norm_m, leases in self._ultra_spill_leased.items():
-            if spill_lease_id in leases:
-                return (
-                    leases[spill_lease_id] == self._ultra_spill_epoch.get(norm_m, 1)
-                    and self._ultra_spill_active.get(norm_m, False) is True
-                )
-        return False
-
-    def confirm_ultra_spill(self, spill_lease_id: str) -> None:
-        self._check_ultra_spill_day()
-        self._ultra_spill_owner.pop(spill_lease_id, None)
-        for leases in self._ultra_spill_leased.values():
-            if leases.pop(spill_lease_id, None) is not None:
-                return
-
-    def cancel_ultra_spill(self, spill_lease_id: str) -> None:
-        from . import account_rotator as _rot
-
-        self._check_ultra_spill_day()
-        self._ultra_spill_owner.pop(spill_lease_id, None)
-        for norm_m, leases in self._ultra_spill_leased.items():
-            issue_epoch = leases.pop(spill_lease_id, None)
-            if issue_epoch is None:
-                continue
-            if issue_epoch == self._ultra_spill_epoch.get(norm_m, 1):
-                self._ultra_spill_available_credit[norm_m] = (
-                    self._ultra_spill_available_credit.get(norm_m, _rot.Fraction(0)) + _rot.Fraction(1)
-                )
-            return
-
     def is_account_available(self, account_id: str, model: str | None = None) -> bool:
         """检查指定账号在特定模型下是否可用（遵循使能开关、ACL、登录态与真 429 冷却）。"""
         from . import account_rotator as _rot
@@ -131,7 +69,7 @@ class RotatorScoringMixin:
     def _tier_allowed(model: str, tier: str) -> bool:
         from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
 
-        return model_discovery.is_model_allowed_for_tier(model, tier)
+        return model_discovery.is_model_allowed_for_tier(model, capacity_tier(tier))
 
     def _get_eligible_candidates(
         self,
@@ -147,12 +85,8 @@ class RotatorScoringMixin:
         accounts = self._store.list_accounts()
         candidates: list[tuple[AccountMeta, AccountStats]] = []
 
-        from aistudio_api.infrastructure.account.cookie_parser import (
-            normalize_benefit_tier,
-        )
-
         allowed_tier_keys = (
-            {normalize_benefit_tier(t).lower() for t in required_tiers}
+            {capacity_tier(t) for t in required_tiers}
             if required_tiers
             else set()
         )
@@ -164,11 +98,7 @@ class RotatorScoringMixin:
             if active_groups and account.group not in active_groups:
                 continue
             # 3. 目标模型显式要求订阅过滤 (如 Pro/Ultra 抢切)
-            if (
-                allowed_tier_keys
-                and normalize_benefit_tier(account.tier).lower()
-                not in allowed_tier_keys
-            ):
+            if allowed_tier_keys and capacity_tier(account.tier) not in allowed_tier_keys:
                 continue
             stats = self._stats.setdefault(
                 account.id, _rot.AccountStats(account_id=account.id)
@@ -283,86 +213,69 @@ class RotatorScoringMixin:
             - min(100.0, idle_minutes * 0.5)
         )
 
-    def _ultra_spill_pool_usage(
-        self, norm_m: str, accounts: list[AccountMeta]
-    ) -> tuple[Fraction, list[AccountMeta]]:
-        """按各账号日限额加权计算双木桶消耗率，空池视作已耗尽。"""
-        from . import account_rotator as _rot
+    def _carbon_dual_counts(self, eligible_ultras: int) -> tuple[int, int]:
+        # Physical lanes remain occupied even if their owner just entered cooldown.
+        return sum(n >= 2 for n in self._carbon_in_flight.values()), eligible_ultras // 2
 
-        capacity = remaining = 0
-        available = []
-        for account in accounts:
-            bucket = self.evaluate_account_model_bucket(account.id, norm_m, account.tier)
-            capacity += max(0, bucket["daily_limit"])
-            remaining += bucket["effective_remaining"]
-            if bucket["effective_remaining"] > 0:
-                available.append(account)
-        used = _rot.Fraction(capacity - remaining, capacity) if capacity else _rot.Fraction(1)
-        return used, available
+    def _lane_candidates(
+        self, candidates: list[tuple[AccountMeta, AccountStats]], norm_m: str,
+    ) -> list[tuple[AccountMeta, AccountStats]]:
+        if norm_m != CARBON:
+            return [
+                (a, st) for a, st in candidates
+                if self.get_in_flight(a.id) < LANE_LIMIT and (
+                    capacity_tier(a.tier) != "ultra"
+                    or self.get_in_flight(a.id) - self._carbon_in_flight.get(a.id, 0) < 2
+                )
+            ]
 
-    def _select_ultra_spill(
-        self, norm_m: str, non_ultra: list[AccountMeta], ultra: list[AccountMeta]
+        ultras = [(a, st) for a, st in candidates if capacity_tier(a.tier) == "ultra"]
+        x = self._carbon_in_flight
+        first = [(a, st) for a, st in ultras if not x.get(a.id)]
+        if first:
+            return [(a, st) for a, st in first if self.get_in_flight(a.id) < LANE_LIMIT]
+        dual_active, dual_max = self._carbon_dual_counts(len(ultras))
+        if dual_active >= dual_max:
+            return []
+        return [
+            (a, st) for a, st in ultras
+            if x.get(a.id) == 1 and self.get_in_flight(a.id) < LANE_LIMIT
+        ]
+
+    def _select_attempt(
+        self, norm_m: str, pt_date: str, w_plus: int, preferred_account_id: str | None,
+        required_tiers: tuple[str, ...] | None, excluded_ids: set[str] | None,
+        target_account_id: str | None = None,
     ) -> AccountMeta | None:
-        """在选号锁内更新迟滞状态、累计精确信用并签发一次性凭证。"""
-        from . import account_rotator as _rot
+        """Return None only if releasing an outstanding attempt could help."""
+        candidates = [
+            (a, st) for a, st in self._get_eligible_candidates(norm_m, required_tiers)
+            if (not excluded_ids or a.id not in excluded_ids)
+            and (not st.auth_unverified or a.id in (preferred_account_id, target_account_id))
+        ]
+        if not candidates or (target_account_id and not any(a.id == target_account_id for a, _ in candidates)):
+            raise NoEligibleAccount
+        balances = {}
+        can_fit = False
+        for a, _ in candidates:
+            settled, current, _ = self._balances(a.id, norm_m, a.tier, pt_date)
+            if not target_account_id or a.id == target_account_id:
+                can_fit |= settled.fits(w_plus)
+            if current.fits(w_plus):
+                balances[a.id] = current
+        if not can_fit:
+            raise QuotaExhausted
 
-        from aistudio_api.application.account_orchestrator import (
-            _queues,
-            account_concurrency_limit,
-        )
-        from aistudio_api.infrastructure.gateway.model_defaults import (
-            get_pool_capacity_settings,
-        )
-
-        self._ultra_spill_epoch.setdefault(norm_m, 1)
-        if self.has_ultra_carbon_pressure():
-            self.reset_ultra_spill_epoch(norm_m)
+        ready = self._lane_candidates([(a, st) for a, st in candidates if a.id in balances], norm_m)
+        if target_account_id:
+            ready = [(a, st) for a, st in ready if a.id == target_account_id]
+        if not ready:
             return None
-
-        pro_used, non_ultra_available = self._ultra_spill_pool_usage(norm_m, non_ultra)
-        ultra_used, ultra_available = self._ultra_spill_pool_usage(norm_m, ultra)
-        lead = pro_used - ultra_used
-        limits = get_pool_capacity_settings()
-        watermark = _rot.Fraction(str(limits["ultra_spill_pro_watermark"]))
-        enter = _rot.Fraction(str(limits["ultra_spill_lead_enter"]))
-        exit_lead = _rot.Fraction(str(limits["ultra_spill_lead_exit"]))
-        if lead <= exit_lead:
-            if self._ultra_spill_active.get(norm_m):
-                self.reset_ultra_spill_epoch(norm_m)
-        elif pro_used >= watermark and lead >= enter:
-            self._ultra_spill_active[norm_m] = True
-
-        def free_slots(account: AccountMeta) -> int:
-            queue = _queues.get(account.id)
-            active = max(self.get_in_flight(account.id), queue.active if queue else 0)
-            pending = sum(owner == account.id for owner in self._ultra_spill_owner.values())
-            return account_concurrency_limit(account_id=account.id, tier=account.tier) - active - pending
-
-        headroom = [acc for acc in non_ultra_available if free_slots(acc) > 0]
-        if not ultra_available:
-            return None
-        if not headroom:
-            # Busy overflow or exhausted Pro daily quota uses no watermark credit.
-            return next((acc for acc in ultra_available if free_slots(acc) > 0), None)
-        if not self._ultra_spill_active.get(norm_m):
-            return None
-
-        credit = self._ultra_spill_available_credit.get(norm_m, _rot.Fraction(0))
-        credit += _rot.Fraction(1, len(headroom) + 1)
-        self._ultra_spill_available_credit[norm_m] = credit
-        if credit < 1:
-            return None
-
-        for account in sorted(ultra_available, key=lambda acc: self.get_in_flight(acc.id)):
-            if free_slots(account) <= 0:
-                continue
-            self._ultra_spill_available_credit[norm_m] -= _rot.Fraction(1)
-            lease_id = self.issue_pending_ultra_spill_lease(norm_m, account.id)
-            # 凭证只随本次派号结果返回，不能写入共享账号或持久化注册表。
-            selected = _rot.replace(account)
-            vars(selected)["spill_lease_id"] = lease_id
-            return selected
-        return None
+        # A signer retry may prefer its original credentials only after admission.
+        for a, _ in ready:
+            if a.id == preferred_account_id:
+                return a
+        return self._choose(ready, norm_m, None, balances, w_plus)
 
     async def get_next_account(
         self,
@@ -373,184 +286,163 @@ class RotatorScoringMixin:
         active_groups: tuple[str, ...] | list[str] | None = None,
         *,
         is_session_expired: bool = False,
-        allow_ultra_spill: bool = False,
         excluded_ids: set[str] | None = None,
+        w_plus: int = 0,
     ) -> AccountMeta | None:
-        """通过硬性过滤与软配额打分挑选最佳就绪账号。"""
+        """Non-owning selection for session switching and non-generation RPCs."""
         from . import account_rotator as _rot
 
-        from aistudio_api.application.account_orchestrator import (
-            account_concurrency_limit,
-            is_ultra_account,
-        )
-        from aistudio_api.infrastructure.gateway.model_defaults import (
-            get_configured_rotator_settings,
-            resolve_tier_quota_limits,
-        )
-
         async with self._lock:
-            self._check_ultra_spill_day()
-            candidates = self._get_eligible_candidates(
-                model=model,
-                required_tiers=required_tiers,
-                active_groups=active_groups,
-            )
-            norm_m = _rot.normalize_model_key(model) or "general"
-            if excluded_ids:
-                candidates = [(a, s) for a, s in candidates if a.id not in excluded_ids]
-            is_carbon = "carbon" in norm_m.lower()
-            cfg = get_configured_rotator_settings()
-            protect_ultra = bool(cfg.get("protect_ultra_tier", True))
-            ultra: list[AccountMeta] = []
-            if not is_carbon and protect_ultra:
-                # 在任何单账号回退及常规调度前隔离 Ultra，只有凭证路径能选中它。
-                ordinary = []
-                for account, stats in candidates:
-                    if is_ultra_account(tier=account.tier):
-                        if account.id != failed_account_id:
-                            ultra.append(account)
-                    else:
-                        ordinary.append((account, stats))
-                candidates = ordinary
-
-            valid_candidates = [
-                (a, s) for a, s in candidates if a.id != failed_account_id
+            candidates = [
+                (a, st) for a, st in self._get_eligible_candidates(model, required_tiers, active_groups)
+                if not excluded_ids or a.id not in excluded_ids
             ]
-            if allow_ultra_spill and not is_carbon:
-                selected = self._select_ultra_spill(
-                    norm_m, [a for a, _ in valid_candidates], ultra
+            valid = [(a, st) for a, st in candidates if a.id != failed_account_id]
+            if not valid:
+                return candidates[0][0] if candidates and not is_session_expired else None
+            norm_m = _rot.normalize_model_key(model) or "general"
+            day = _rot.get_pacific_date_key()
+            balances = {a.id: self._balances(a.id, norm_m, a.tier, day)[1] for a, _ in valid}
+            fitting = [(a, st) for a, st in valid if balances[a.id].fits(w_plus)]
+            ready = self._lane_candidates(fitting, norm_m)
+            return self._choose(ready or fitting or valid, model, current_account_id, balances, w_plus)
+
+    def _choose(
+        self, valid_candidates: list[tuple[AccountMeta, AccountStats]], model: str | None,
+        current_account_id: str | None, balances: dict[str, WaterBalance], w_plus: int,
+    ) -> AccountMeta:
+        from . import account_rotator as _rot
+        from .account_orchestrator import account_concurrency_limit
+        from aistudio_api.infrastructure.gateway.model_defaults import (
+            get_configured_rotator_settings, resolve_tier_quota_limits,
+        )
+
+        cfg = get_configured_rotator_settings()
+        strategy = str(cfg.get("strategy") or "waterfilling_2d").strip().lower()
+        if strategy == "waterfilling_2d":
+            norm_m = _rot.normalize_model_key(model) or "general"
+            drip_penalty = float(str(cfg.get("drip_penalty", 500.0)))
+
+            def priority(item: tuple[AccountMeta, AccountStats]) -> tuple[float, int, float, str]:
+                acc, stats = item
+                row = stats.daily_models.get(norm_m)
+                # Every pending signer or stagger sleeper already owns a physical lane.
+                load = self.get_in_flight(acc.id)
+                score = waterfilling_utility(balances[acc.id], w_plus, load)
+                if row and row.drip_mode:
+                    score -= drip_penalty
+                if row and row.cooldown_until:
+                    score -= max(0.0, row.cooldown_until - _rot.time.time())
+                return -score, load, row.last_used if row else 0.0, acc.id
+
+            return min(valid_candidates, key=priority)[0]
+
+        if strategy in {"quota_balanced", "balanced"}:
+
+            def _balanced_key(item: tuple[AccountMeta, AccountStats]) -> tuple[float, int, float, int, str]:
+                acc, st = item
+                m_st = st.get_model_daily(model)
+                lim = resolve_tier_quota_limits(acc.tier, model)
+                req_ratio = m_st.billable_used / max(1, lim.daily_limit)
+                tok_ratio = (
+                    (m_st.total_tokens / lim.daily_token_limit)
+                    if lim.daily_token_limit and lim.daily_token_limit > 0
+                    else 0.0
                 )
-                if selected is not None:
-                    return selected
-            if not valid_candidates:
-                if is_session_expired or not candidates:
-                    return None
-                return candidates[0][0]
-
-            strategy = str(cfg.get("strategy") or "per_model_round_robin").strip().lower()
-            if not is_carbon and model and cfg.get("protect_ultra_tier", True):
-                headroom = [
-                    (acc, st)
-                    for acc, st in valid_candidates
-                    if self.get_in_flight(acc.id) < account_concurrency_limit(
-                        account_id=acc.id, tier=acc.tier
-                    )
-                    and self.evaluate_account_model_bucket(
-                        acc.id, norm_m, acc.tier
-                    )["effective_remaining"] > 0
-                ]
-                if headroom:
-                    valid_candidates = headroom
-
-            # 分模型严格轮换：每个模型维护一个独立指针，指向「本次该用哪个号」。
-            if strategy in {"quota_balanced", "balanced"}:
-
-                def _balanced_key(item: tuple[AccountMeta, AccountStats]) -> tuple[float, int, float, int, str]:
-                    acc, st = item
-                    m_st = st.get_model_daily(model)
-                    lim = resolve_tier_quota_limits(acc.tier, model)
-                    req_ratio = m_st.billable_used / max(1, lim.daily_limit)
-                    tok_ratio = (
-                        (m_st.total_tokens / lim.daily_token_limit)
-                        if lim.daily_token_limit and lim.daily_token_limit > 0
-                        else 0.0
-                    )
-                    used_ratio = max(req_ratio, tok_ratio)
-                    in_flight = self._in_flight.get(acc.id, 0)
-                    penalty = (
-                        (0.50 if m_st.drip_mode else 0.0)
-                        + (st.auth_errors * 0.20)
-                        + (m_st.errors * 0.05)
-                        + (in_flight * 0.12)
-                    )
-                    return (
-                        round(used_ratio + penalty, 6),
-                        in_flight,
-                        float(m_st.last_used),
-                        int(m_st.requests),
-                        acc.id,
-                    )
-
-                best_account, _ = min(valid_candidates, key=_balanced_key)
-                if current_account_id and best_account.id != current_account_id:
-                    _rot.logger.info(
-                        "按模型额度比例均衡调度: %s -> %s (tier=%s), model=%s",
-                        current_account_id,
-                        best_account.id,
-                        best_account.tier,
-                        model,
-                    )
-                return best_account
-
-            if strategy in {"least_used", "least_used_per_model"}:
-                def _least_used_key(item: tuple[AccountMeta, AccountStats]) -> tuple[int, int, float, str]:
-                    acc, st = item
-                    m_st = st.get_model_daily(model)
-                    return (
-                        1 if m_st.drip_mode else 0,
-                        int(m_st.requests),
-                        float(m_st.last_used),
-                        acc.id,
-                    )
-
-                best_account, _ = min(valid_candidates, key=_least_used_key)
-                return best_account
-
-            if strategy in {
-                "round_robin",
-                "round-robin",
-                "rr",
-                "per_model_round_robin",
-            }:
-                key = _rot.normalize_model_key(model) or "general"
-                by_id = {a.id: a for a, _ in valid_candidates}
-                # 池顺序按账号 id 稳定排序，避免每次顺序漂移
-                pool = sorted(by_id)
-                # 记录本次实际使用的池，advance 时按同一顺序推进，避免和全量池错位
-                self._model_pool[key] = pool
-                cursor = self._model_cursor.get(key)
-
-                # Resume at the next sorted ID if the cursor account became unavailable.
-                start = next((n for n, aid in enumerate(pool) if aid >= (cursor or "")), 0)
-                ordered = pool[start:] + pool[:start]
-                chosen_id = next((
-                    aid for aid in ordered if self.get_in_flight(aid) <
-                    account_concurrency_limit(account_id=aid, tier=by_id[aid].tier)
-                ), None)
-                if chosen_id is None:
-                    chosen_id = min(ordered, key=self.get_in_flight)
-                chosen = by_id[chosen_id]
-
-
-                # 派号即推进：不依赖 success 事件（历史上有 success 被世代检查丢弃，
-                # 导致指针永远不动、同一模型死磕同一个号）。每次派号只推进一次，
-                # 因为 ensure_active_account 只在 attempt==0 时调用本方法。
-                next_id = pool[(pool.index(chosen.id) + 1) % len(pool)]
-                self._model_cursor[key] = next_id
-                _rot.logger.info(
-                    "分模型轮换: model=%s 派给 %s → 下次 %s",
-                    key,
-                    chosen.id,
-                    next_id,
+                used_ratio = max(req_ratio, tok_ratio)
+                in_flight = self._in_flight.get(acc.id, 0)
+                penalty = (
+                    (0.50 if m_st.drip_mode else 0.0)
+                    + (st.auth_errors * 0.20)
+                    + (m_st.errors * 0.05)
+                    + (in_flight * 0.12)
                 )
-                return chosen
+                return (
+                    round(used_ratio + penalty, 6),
+                    in_flight,
+                    float(m_st.last_used),
+                    int(m_st.requests),
+                    acc.id,
+                )
 
-            # 多维软打分选优
-            best_account, _ = min(
-                valid_candidates,
-                key=lambda item: self._score_candidate(
-                    item[0], item[1], model, current_account_id
-                ),
-            )
+            best_account, _ = min(valid_candidates, key=_balanced_key)
             if current_account_id and best_account.id != current_account_id:
-                _rot.logger.debug(
-                    "调度选中候选账号: %s -> %s, model=%s, tier=%s",
+                _rot.logger.info(
+                    "按模型额度比例均衡调度: %s -> %s (tier=%s), model=%s",
                     current_account_id,
                     best_account.id,
-                    model,
                     best_account.tier,
+                    model,
                 )
             return best_account
+
+        if strategy in {"least_used", "least_used_per_model"}:
+            def _least_used_key(item: tuple[AccountMeta, AccountStats]) -> tuple[int, int, float, str]:
+                acc, st = item
+                m_st = st.get_model_daily(model)
+                return (
+                    1 if m_st.drip_mode else 0,
+                    int(m_st.requests),
+                    float(m_st.last_used),
+                    acc.id,
+                )
+
+            best_account, _ = min(valid_candidates, key=_least_used_key)
+            return best_account
+
+        if strategy in {
+            "round_robin",
+            "round-robin",
+            "rr",
+            "per_model_round_robin",
+        }:
+            key = _rot.normalize_model_key(model) or "general"
+            by_id = {a.id: a for a, _ in valid_candidates}
+            # 池顺序按账号 id 稳定排序，避免每次顺序漂移
+            pool = sorted(by_id)
+            # 记录本次实际使用的池，advance 时按同一顺序推进，避免和全量池错位
+            self._model_pool[key] = pool
+            cursor = self._model_cursor.get(key)
+
+            # Resume at the next sorted ID if the cursor account became unavailable.
+            start = next((n for n, aid in enumerate(pool) if aid >= (cursor or "")), 0)
+            ordered = pool[start:] + pool[:start]
+            chosen_id = next((
+                aid for aid in ordered if self.get_in_flight(aid) <
+                account_concurrency_limit(account_id=aid, tier=by_id[aid].tier)
+            ), None)
+            if chosen_id is None:
+                chosen_id = min(ordered, key=self.get_in_flight)
+            chosen = by_id[chosen_id]
+
+            # 派号即推进：不依赖 success 事件（历史上有 success 被世代检查丢弃，
+            # 导致指针永远不动、同一模型死磕同一个号）。每次派号只推进一次，
+            next_id = pool[(pool.index(chosen.id) + 1) % len(pool)]
+            self._model_cursor[key] = next_id
+            _rot.logger.info(
+                "分模型轮换: model=%s 派给 %s → 下次 %s",
+                key,
+                chosen.id,
+                next_id,
+            )
+            return chosen
+
+        # 多维软打分选优
+        best_account, _ = min(
+            valid_candidates,
+            key=lambda item: self._score_candidate(
+                item[0], item[1], model, current_account_id
+            ),
+        )
+        if current_account_id and best_account.id != current_account_id:
+            _rot.logger.debug(
+                "调度选中候选账号: %s -> %s, model=%s, tier=%s",
+                current_account_id,
+                best_account.id,
+                model,
+                best_account.tier,
+            )
+        return best_account
 
     def advance_model_cursor(self, model: str | None, account_id: str) -> None:
         """把「该模型」的号池指针移到下一个账号（只影响这一个模型）。

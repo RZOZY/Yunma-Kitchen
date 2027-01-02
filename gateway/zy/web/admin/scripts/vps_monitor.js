@@ -56,6 +56,8 @@ function renderDualNodes(d) {
   const ps = window._ADM_PS || {};
   const primaryNode = vmPrimaryNodeId(byId);
   const ordered = vmSortNodes(Object.keys(byId), byId).map(k => byId[k]);
+  /* 单主模式仅一台主机：只标注运行模式，不提供切主入口 */
+  const singlePrimary = !ps.enabled && ordered.length === 1;
   grid.innerHTML = ordered.map(n => {
     const id = String(n.node_id || '未知节点');
     const v = n.vps || {};
@@ -63,7 +65,9 @@ function renderDualNodes(d) {
     const title = id;
     const isPrimary = n.is_primary != null ? Boolean(n.is_primary) : Boolean(primaryNode && id === primaryNode);
     const tunnelState = n.tunnel_state || ps.tunnel_state || '';
-    const roleCtl = isPrimary
+    const roleCtl = singlePrimary
+      ? '<span class="badge b-ok">单主运行</span>'
+      : isPrimary
       ? '<span class="badge b-primary">当前主站</span>'
       : `${tunnelState === 'failover' ? '<span class="badge b-warn">应急接管中</span>' : ''}<button type="button" class="btn btn-tonal btn-sm nd-promote" data-node="${escAttr(id)}" data-mon-action="set-primary"${SWITCH_PRIMARY_BUSY ? ' disabled' : ''}>设为主站</button>`;
     const st = online
@@ -309,7 +313,7 @@ async function loadMonitorTab(silent = false, force = false) {
     const d = await api('/__zy/admin/overview');
     if (seq !== MON_POLL_SEQ) return;
     if (silent && !document.getElementById('tab-monitor')?.classList.contains('active')) return;
-    renderPeerCluster(d.peer_sync, d.peer_remote_status);
+    renderPeerCluster(d.peer_sync, d.peer_remote_status, d);
     try { renderDualNodes(d); } catch (e) { console.warn('dual nodes render failed', e); }
     /* 静默轮询不顶替仍有效的在途历史请求，但已有历史数据时须立即按最新节点在线态刷新汇总标签 */
     const histPending = VPS_HIST.pending > 0 && VPS_HIST.pending === VPS_HIST.seq;
@@ -325,18 +329,6 @@ async function loadMonitorTab(silent = false, force = false) {
     `;
   } catch (e) { if (!silent && seq === MON_POLL_SEQ) toast(e.message); }
   finally { if (MON_ACTIVE_SEQ === seq) MON_ACTIVE_SEQ = 0; }
-}
-async function saveStrategy() {
-  const sel = document.getElementById('rotatorStrategySel');
-  if (!sel) return;
-  const strategy = sel.value;
-  try {
-    await api('/__zy/admin/rotator/strategy', {
-      method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ strategy })
-    });
-    toast('已切换策略: ' + strategy);
-    loadAccountsTab();
-  } catch (e) { toast(e.message); }
 }
 
 /* ==================== 用户审计 · 申诉工单（复合筛选 + 多选 + 底部浮动批量坞） ==================== */
@@ -364,7 +356,7 @@ function renderAppealsList(items, pendingTotal) {
     const id = appealKey(a);
     const type = appealTypeOf(a);
     const pending = a.status === 'pending';
-    const [cls, txt] = APPEAL_ST_MAP[a.status] || ['b-dim', String(a.status || '--')];
+    const [cls, txt] = Object.hasOwn(APPEAL_ST_MAP, a.status) ? APPEAL_ST_MAP[a.status] : ['b-dim', String(a.status || '--')];
     const typeBadge = type === 'ban'
       ? '<span class="badge b-err">封禁申诉</span>'
       : '<span class="badge b-warn">DEBUFF 申诉</span>';

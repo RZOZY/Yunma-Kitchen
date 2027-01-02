@@ -2,34 +2,65 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import math
 import os
 import shutil
 import threading
 import time
-from dataclasses import asdict, dataclass, field
+from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime
 from os.path import basename, join, realpath
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import ClassVar
 
 from aistudio_api.infrastructure.utils.common import atomic_write_json
+from aistudio_api.infrastructure.utils.logger import get_logger
+
+from .account_records import (
+    AccountMeta,
+    AccountPreset,
+    Registry,
+    merge_meta_tier,
+    resolved_tier,
+    same_generation,
+)
+from .benefit import BENEFIT_TIER_TO_NAME
+from .cookie_parser import normalize_benefit_tier
+
+logger = get_logger("account_store")
 
 
 def is_primary_write_allowed() -> bool:
-    """Peer pulls write the replica directly, outside AccountStore."""
-    role = os.getenv("EGG_PEER_ROLE") or os.getenv("PEER_ROLE") or os.getenv("GATEWAY_PEER_ROLE", "")
-    return role.strip().lower() not in {"standby", "secondary"}
-
-
-def _require_primary() -> None:
-    if not is_primary_write_allowed():
-        raise PermissionError("Standby account data is read-only. Write to the active primary.")
+    """V3.1 is standalone. The local process always owns account and quota writes."""
+    return True
 
 
 def _atomic_write_json(path: Path, data: object) -> None:
-    _require_primary()
     atomic_write_json(path, data, compact=True, mode=0o600)
+
+
+def _snapshot_file(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def _restore_file(path: Path, original: bytes | None) -> None:
+    if original is None:
+        path.unlink(missing_ok=True)
+        return
+    temp = NamedTemporaryFile(dir=path.parent, delete=False)
+    try:
+        with temp:
+            temp.write(original)
+        Path(temp.name).replace(path)
+    finally:
+        Path(temp.name).unlink(missing_ok=True)
 
 
 # 默认搜索路径（与 config.py 保持一致）
@@ -81,99 +112,6 @@ def _generate_account_id() -> str:
     return f"acc_{secrets.token_hex(4)}"
 
 
-@dataclass
-class AccountMeta:
-    """账号元数据。"""
-
-    id: str
-    name: str
-    email: str | None
-    created_at: str
-    last_used: str | None = None
-    auth_user: str = "0"
-    cookie_id: str | None = None
-    tier: str = "Free"
-    tier_checked_at: float | None = None
-    last_rotated_at: float | None = None
-    enabled: bool = True
-    group: str = "default"
-    notes: str = ""
-
-    def to_dict(self) -> dict[str, object]:
-        return asdict(self)
-
-    @classmethod
-    def from_dict(cls, data: dict[str, object]) -> AccountMeta:
-        raw_enabled = data.get("enabled")
-        enabled = True if raw_enabled is None else bool(raw_enabled)
-        raw_group = str(data.get("group") or "default").strip()
-        return cls(
-            id=str(data.get("id") or ""),
-            name=str(data.get("name") or ""),
-            email=str(data["email"]) if data.get("email") is not None else None,
-            created_at=str(data.get("created_at") or ""),
-            last_used=str(data["last_used"])
-            if data.get("last_used") is not None
-            else None,
-            auth_user=str(data.get("auth_user") or "0"),
-            cookie_id=str(data["cookie_id"])
-            if data.get("cookie_id") is not None
-            else None,
-            tier=str(data.get("tier") or "Free"),
-            tier_checked_at=float(str(data["tier_checked_at"]))
-            if data.get("tier_checked_at") is not None
-            else None,
-            last_rotated_at=float(str(data["last_rotated_at"]))
-            if data.get("last_rotated_at") is not None
-            else None,
-            enabled=enabled,
-            group=raw_group or "default",
-            notes=str(data.get("notes") or ""),
-        )
-
-
-@dataclass
-class AccountPreset:
-    """账号调度预设方案。"""
-
-    id: str
-    name: str
-    description: str = ""
-    action: str = "snapshot"
-    account_ids: list[str] = field(default_factory=list)
-    target_tiers: list[str] = field(default_factory=list)
-    target_groups: list[str] = field(default_factory=list)
-    is_system: bool = False
-    created_at: str = ""
-    updated_at: str = ""
-
-    def to_dict(self) -> dict[str, object]:
-        return asdict(self)
-
-    @classmethod
-    def from_dict(cls, data: dict[str, object]) -> AccountPreset:
-        raw_ids = data.get("account_ids")
-        ids_list = [str(x) for x in raw_ids] if isinstance(raw_ids, list) else []
-        raw_tiers = data.get("target_tiers")
-        tiers_list = [str(x) for x in raw_tiers] if isinstance(raw_tiers, list) else []
-        raw_groups = data.get("target_groups")
-        groups_list = (
-            [str(x) for x in raw_groups] if isinstance(raw_groups, list) else []
-        )
-        return cls(
-            id=str(data.get("id") or ""),
-            name=str(data.get("name") or "未命名预设"),
-            description=str(data.get("description") or ""),
-            action=str(data.get("action") or "snapshot"),
-            account_ids=ids_list,
-            target_tiers=tiers_list,
-            target_groups=groups_list,
-            is_system=bool(data.get("is_system")),
-            created_at=str(data.get("created_at") or ""),
-            updated_at=str(data.get("updated_at") or ""),
-        )
-
-
 def _load_system_presets_from_config() -> list[AccountPreset]:
     """从 config.yaml 读取系统预设方案。"""
     from aistudio_api.infrastructure.gateway.model_defaults import (
@@ -192,37 +130,6 @@ def _load_system_presets_from_config() -> list[AccountPreset]:
         p.updated_at = now
         presets.append(p)
     return presets
-
-
-@dataclass
-class Registry:
-    """账号注册表。"""
-
-    accounts: dict[str, AccountMeta]
-    active_account_id: str | None = None
-
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "accounts": {k: v.to_dict() for k, v in self.accounts.items()},
-            "active_account_id": self.active_account_id,
-        }
-
-    @classmethod
-    def from_dict(cls, data: dict[str, object]) -> Registry:
-        raw_accounts = data.get("accounts")
-        accounts_dict: dict[str, object] = (
-            raw_accounts if isinstance(raw_accounts, dict) else {}
-        )
-        accounts = {
-            k: AccountMeta.from_dict(v)
-            for k, v in accounts_dict.items()
-            if isinstance(v, dict)
-        }
-        raw_active_id = data.get("active_account_id")
-        return cls(
-            accounts=accounts,
-            active_account_id=str(raw_active_id) if raw_active_id is not None else None,
-        )
 
 
 class AccountStore:
@@ -251,53 +158,56 @@ class AccountStore:
         self._lock = threading.Lock()
         self._cookie_locks: dict[Path, threading.Lock] = {}
         self._runtime_active_id: str | None = None
-        if is_primary_write_allowed():
-            self._ensure_dirs()
-            self._ensure_default_presets()
-        self._initialized = True
-
-    def _ensure_dirs(self) -> None:
-        """确保目录存在。"""
         self._accounts_dir.mkdir(parents=True, exist_ok=True)
+        self._ensure_default_presets()
+        self._initialized = True
 
     def _load_registry(self) -> Registry:
         """加载注册表（线程安全）。"""
         with self._lock:
-            if self._registry is not None:
-                return self._registry
-            if not self._registry_path.exists():
-                self._registry = Registry(accounts={})
-                return self._registry
-            try:
-                data = json.loads(self._registry_path.read_text(encoding="utf-8"))
-                self._registry = Registry.from_dict(data)
-                reconciled = False
-                for acc_id, acc in self._registry.accounts.items():
-                    account_dir = self._accounts_dir / acc_id
-                    meta_path = account_dir / "meta.json"
-                    if meta_path.is_file():
-                        try:
-                            mdata = json.loads(meta_path.read_text(encoding="utf-8"))
-                            if isinstance(mdata, dict):
-                                if not acc.email and mdata.get("email"):
-                                    acc.email = str(mdata["email"])
-                                    reconciled = True
-                                if (
-                                    (not acc.tier or acc.tier == "Free")
-                                    and mdata.get("tier")
-                                    and mdata.get("tier") != "Free"
-                                ):
-                                    acc.tier = str(mdata["tier"])
-                                    reconciled = True
-                        except Exception:
-                            pass
-                if is_primary_write_allowed() and self._sync_sibling_cookies_locked(self._registry):
-                    reconciled = True
-                if reconciled and is_primary_write_allowed():
-                    _atomic_write_json(self._registry_path, self._registry.to_dict())
-            except Exception:
-                self._registry = Registry(accounts={})
+            return self._load_registry_locked()
+
+    def _load_registry_locked(self) -> Registry:
+        if self._registry is not None:
             return self._registry
+        if not self._registry_path.exists():
+            self._registry = Registry(accounts={})
+            return self._registry
+        try:
+            data = json.loads(self._registry_path.read_text(encoding="utf-8"))
+            self._registry = Registry.from_dict(data)
+        except Exception:
+            self._registry = Registry(accounts={})
+            return self._registry
+        try:
+            reconciled = False
+            for acc_id, acc in self._registry.accounts.items():
+                try:
+                    meta_path = _safe_account_dir(self._accounts_dir, acc_id) / "meta.json"
+                    mdata = json.loads(meta_path.read_text(encoding="utf-8"))
+                    if not isinstance(mdata, dict):
+                        continue
+                    if not acc.email and mdata.get("email"):
+                        acc.email = str(mdata["email"])
+                        reconciled = True
+                    if merge_meta_tier(acc, mdata):
+                        reconciled = True
+                    elif (
+                        acc.tier_checked_at is not None and same_generation(acc, mdata)
+                        and (mdata.get("tier"), mdata.get("tier_checked_at")) != (acc.tier, acc.tier_checked_at)
+                    ):
+                        # Request headers read meta.json directly, even after a restart.
+                        mdata.update(tier=acc.tier, tier_checked_at=acc.tier_checked_at)
+                        _atomic_write_json(meta_path, mdata)
+                except FileNotFoundError:
+                    continue
+                except (OSError, TypeError, ValueError):
+                    logger.warning("Could not reconcile startup metadata for account=%s", acc_id, exc_info=True)
+            if self._sync_sibling_cookies_locked(self._registry) or reconciled:
+                _atomic_write_json(self._registry_path, self._registry.to_dict())
+        except Exception:
+            logger.warning("Account startup repair failed, keeping loaded registry", exc_info=True)
+        return self._registry
 
     def reload_from_disk(self) -> dict[str, object]:
         """刷新本地注册表与预设，文件未到齐时保留已有记录。"""
@@ -333,13 +243,7 @@ class AccountStore:
                                 acc.cookie_id = str(meta["cookie_id"])
                         elif not acc.cookie_id and meta.get("cookie_id"):
                             acc.cookie_id = str(meta["cookie_id"])
-                        checked = float(meta.get("tier_checked_at") or 0)
-                        if meta.get("tier") and (
-                            checked > (acc.tier_checked_at or 0)
-                            or (not acc.tier_checked_at and acc.tier == "Free")
-                        ):
-                            acc.tier = str(meta["tier"])
-                            acc.tier_checked_at = checked or None
+                        merge_meta_tier(acc, meta)
                     except (OSError, ValueError, TypeError):
                         continue
                 if candidate.active_account_id not in candidate.accounts:
@@ -350,27 +254,23 @@ class AccountStore:
             self._registry = current
 
             if self._presets_path.is_file():
-                try:
+                with contextlib.suppress(OSError, ValueError, TypeError, KeyError):
                     self._presets = self._read_presets(_load_system_presets_from_config())
-                except (OSError, ValueError, TypeError, KeyError):
-                    pass
             return {
                 "ok": True,
                 "account_count": len(current.accounts),
                 "active_account_id": current.active_account_id,
             }
 
-    def _save_registry(self, registry: Registry) -> None:
-        """保存注册表（线程安全+原子写入）。"""
-        _require_primary()
-        with self._lock:
-            self._registry = registry
-            _atomic_write_json(self._registry_path, registry.to_dict())
+    def _write_existing_meta(self, acc: AccountMeta) -> None:
+        meta_path = _safe_account_dir(self._accounts_dir, acc.id) / "meta.json"
+        if meta_path.exists():
+            _atomic_write_json(meta_path, acc.to_dict())
 
     def list_accounts(self) -> list[AccountMeta]:
         """列出所有账号。"""
-        registry = self._load_registry()
-        return list(registry.accounts.values())
+        with self._lock:
+            return list(self._load_registry_locked().accounts.values())
 
     def _find_registered_account(
         self, registry: Registry, account_id: str
@@ -423,22 +323,22 @@ class AccountStore:
 
     def set_active_account(self, account_id: str, *, persist: bool = True) -> AccountMeta | None:
         """设置活跃账号，返回账号元数据或 None（如果不存在）。"""
-        registry = self._load_registry()
-        acc = self._find_registered_account(registry, account_id)
-        if acc is None:
-            return None
-        if not persist:
-            self._runtime_active_id = acc.id
+        with self._lock:
+            registry = self._load_registry_locked()
+            acc = self._find_registered_account(registry, account_id)
+            if acc is None:
+                return None
+            if not persist:
+                self._runtime_active_id = acc.id
+                return acc
+            self._runtime_active_id = None
+            changed = registry.active_account_id != acc.id
+            registry.active_account_id = acc.id
+            now = datetime.now(UTC).isoformat()
+            acc.last_used = now
+            if changed:
+                _atomic_write_json(self._registry_path, registry.to_dict())
             return acc
-        _require_primary()
-        self._runtime_active_id = None
-        changed = registry.active_account_id != acc.id
-        registry.active_account_id = acc.id
-        now = datetime.now(UTC).isoformat()
-        acc.last_used = now
-        if changed:
-            self._save_registry(registry)
-        return acc
 
     def save_account(
         self,
@@ -452,176 +352,226 @@ class AccountStore:
         enabled: bool = True,
         group: str = "default",
         notes: str = "",
+        *,
+        tier_checked_at: float | None = None,
+        sync_checked_at: float | None = None,
+        on_tier_reconcile: Callable[..., None] | None = None,
     ) -> AccountMeta:
         """保存新账号。"""
-        _require_primary()
-        registry = self._load_registry()
-        now = datetime.now(UTC).isoformat()
-        created_at = now
-        resolved_tier = tier or "Free"
-        resolved_enabled = enabled
-        resolved_group = group or "default"
-        resolved_notes = notes
+        with self._lock:
+            registry = self._load_registry_locked()
+            now = datetime.now(UTC).isoformat()
+            created_at = now
+            saved_tier = normalize_benefit_tier(tier)
+            confirmed = (
+                tier in BENEFIT_TIER_TO_NAME.values()
+                and tier_checked_at is not None
+                and math.isfinite(tier_checked_at)
+                and tier_checked_at >= 0
+            )
+            if not confirmed:
+                tier_checked_at = None
+            resolved_enabled = enabled
+            resolved_group = group or "default"
+            resolved_notes = notes
 
-        if account_id is None and email:
-            target_email = email.strip().lower()
-            exact_match: AccountMeta | None = None
-            email_match: AccountMeta | None = None
-            for acc in registry.accounts.values():
-                if (acc.email or "").strip().lower() != target_email:
-                    continue
-                if acc.auth_user == auth_user:
-                    exact_match = acc
-                    break
-                if email_match is None:
-                    email_match = acc
-            matched_acc = exact_match or email_match
-            if matched_acc is not None:
-                account_id = matched_acc.id
-                created_at = matched_acc.created_at
-                if (
-                    resolved_tier == "Free"
-                    and matched_acc.tier
-                    and matched_acc.tier != "Free"
-                ):
-                    resolved_tier = matched_acc.tier
-                if resolved_group == "default" and matched_acc.group:
-                    resolved_group = matched_acc.group
-                if not resolved_notes and matched_acc.notes:
-                    resolved_notes = matched_acc.notes
-                if not matched_acc.enabled and enabled is True:
-                    resolved_enabled = matched_acc.enabled
+            existing = self._find_registered_account(registry, account_id) if account_id is not None else None
+            if account_id is None and email:
+                target_email = email.strip().lower()
+                for acc in registry.accounts.values():
+                    if (acc.email or "").strip().lower() != target_email:
+                        continue
+                    if acc.auth_user == auth_user:
+                        existing = acc
+                        break
+                    if existing is None:
+                        existing = acc
 
-        if account_id is not None:
-            existing = self._find_registered_account(registry, account_id)
+            incoming_sync = min(
+                (t for t in (tier_checked_at, sync_checked_at) if t is not None), default=None
+            )
             if existing is not None:
                 account_id = existing.id
                 created_at = existing.created_at
-                if (
-                    resolved_tier == "Free"
-                    and existing.tier
-                    and existing.tier != "Free"
-                ):
-                    resolved_tier = existing.tier
+                previous = existing.tier_checked_at
+                # Batch time can reject stale credentials but never confirm a tier.
+                checked = tier_checked_at if tier_checked_at is not None else sync_checked_at
+                if previous is not None and checked is not None and checked < previous:
+                    return existing
+                saved_tier = resolved_tier(existing.tier, saved_tier)
+                if tier_checked_at is None and (previous is not None or saved_tier == "Free"):
+                    saved_tier, tier_checked_at = existing.tier, previous
                 if resolved_group == "default" and existing.group:
                     resolved_group = existing.group
                 if not resolved_notes and existing.notes:
                     resolved_notes = existing.notes
                 if not existing.enabled and enabled is True:
                     resolved_enabled = existing.enabled
-        else:
-            account_id = _generate_account_id()
+            elif account_id is None:
+                account_id = _generate_account_id()
 
-        account_dir = _safe_account_dir(self._accounts_dir, account_id)
-        safe_id = account_dir.name
-        existing_meta = registry.accounts.get(safe_id)
-        meta = AccountMeta(
-            id=safe_id,
-            name=name,
-            email=email,
-            created_at=created_at,
-            last_used=now,
-            auth_user=auth_user,
-            cookie_id=cookie_id or (existing_meta.cookie_id if existing_meta else None),
-            tier=resolved_tier,
-            tier_checked_at=existing_meta.tier_checked_at if existing_meta else None,
-            last_rotated_at=time.time(),
-            enabled=resolved_enabled,
-            group=resolved_group,
-            notes=resolved_notes,
-        )
-        account_dir.mkdir(parents=True, exist_ok=True)
-        _atomic_write_json(account_dir / "auth.json", storage_state)
-        _atomic_write_json(account_dir / "meta.json", meta.to_dict())
-        registry.accounts[safe_id] = meta
-        if registry.active_account_id is None:
-            registry.active_account_id = safe_id
-        self._sync_sibling_cookies_locked(registry, preferred_account_id=safe_id)
-        self._save_registry(registry)
+            account_dir = _safe_account_dir(self._accounts_dir, account_id)
+            safe_id = account_dir.name
+            existing_meta = registry.accounts.get(safe_id)
+            meta = AccountMeta(
+                id=safe_id,
+                name=name,
+                email=email,
+                created_at=created_at,
+                last_used=now,
+                auth_user=auth_user,
+                cookie_id=cookie_id or (existing_meta.cookie_id if existing_meta else None),
+                tier=saved_tier,
+                tier_checked_at=tier_checked_at,
+                last_rotated_at=time.time(),
+                enabled=resolved_enabled,
+                group=resolved_group,
+                notes=resolved_notes,
+            )
+            account_dir.mkdir(parents=True, exist_ok=True)
+            snapshot = replace(registry, accounts={k: replace(v) for k, v in registry.accounts.items()})
+            snapshot.accounts[safe_id] = meta
+            if snapshot.active_account_id is None:
+                snapshot.active_account_id = safe_id
+            auth_path, meta_path = account_dir / "auth.json", account_dir / "meta.json"
+            originals = {p: _snapshot_file(p) for p in (auth_path, meta_path)}
+            written: set[Path] = set()
+            with contextlib.ExitStack() as rollback:
+                # Sibling synchronization can replace additional credential files.
+                def write(path: Path, data: object) -> None:
+                    if path not in originals:
+                        originals[path] = _snapshot_file(path)
+                    _atomic_write_json(path, data)
+                    if path not in written:
+                        rollback.callback(_restore_file, path, originals[path])
+                        written.add(path)
+
+                write(auth_path, storage_state)
+                write(meta_path, meta.to_dict())
+                self._sync_sibling_cookies_locked(
+                    snapshot, preferred_account_id=safe_id, sync_checked_at=incoming_sync, write=write
+                )
+                _atomic_write_json(self._registry_path, snapshot.to_dict())
+                rollback.pop_all()
+            registry.accounts[safe_id] = meta
+            registry.active_account_id = snapshot.active_account_id
+            for aid, staged in snapshot.accounts.items():
+                registry.accounts[aid].last_rotated_at = staged.last_rotated_at
+        if confirmed and on_tier_reconcile is not None:
+            prior = existing.tier if existing else saved_tier
+            on_tier_reconcile(safe_id, prior, saved_tier, checked_at=tier_checked_at)
         return meta
 
     def delete_account(self, account_id: str) -> bool:
         """删除账号，返回是否成功。"""
-        _require_primary()
-        registry = self._load_registry()
-        acc = self._find_registered_account(registry, account_id)
-        if acc is None:
-            return False
-        safe_id = acc.id
-        # 删除目录
-        account_dir = _safe_account_dir(self._accounts_dir, safe_id)
-        if account_dir.is_dir():
-            shutil.rmtree(account_dir, ignore_errors=True)
-        # 从注册表移除
-        del registry.accounts[safe_id]
-        if self._runtime_active_id == safe_id:
-            self._runtime_active_id = None
-        if registry.active_account_id == safe_id:
-            registry.active_account_id = next(
-                (a.id for a in registry.accounts.values() if a.enabled),
-                next(iter(registry.accounts), None),
-            )
-        self._save_registry(registry)
-        return True
+        with self._lock:
+            registry = self._load_registry_locked()
+            acc = self._find_registered_account(registry, account_id)
+            if acc is None:
+                return False
+            safe_id = acc.id
+            # 删除目录
+            account_dir = _safe_account_dir(self._accounts_dir, safe_id)
+            if account_dir.is_dir():
+                shutil.rmtree(account_dir, ignore_errors=True)
+            # 从注册表移除
+            del registry.accounts[safe_id]
+            if self._runtime_active_id == safe_id:
+                self._runtime_active_id = None
+            if registry.active_account_id == safe_id:
+                registry.active_account_id = next(
+                    (a.id for a in registry.accounts.values() if a.enabled),
+                    next(iter(registry.accounts), None),
+                )
+            _atomic_write_json(self._registry_path, registry.to_dict())
+            return True
 
     def update_account(self, account_id: str, name: str) -> AccountMeta | None:
         """更新账号名称。"""
-        _require_primary()
-        registry = self._load_registry()
-        acc = self._find_registered_account(registry, account_id)
-        if acc is None:
-            return None
-        acc.name = name
-        # 同步更新 meta.json
-        account_dir = _safe_account_dir(self._accounts_dir, acc.id)
-        meta_path = account_dir / "meta.json"
-        if meta_path.exists():
-            _atomic_write_json(meta_path, acc.to_dict())
-        self._save_registry(registry)
-        return acc
+        with self._lock:
+            registry = self._load_registry_locked()
+            acc = self._find_registered_account(registry, account_id)
+            if acc is None:
+                return None
+            acc.name = name
+            self._write_existing_meta(acc)
+            _atomic_write_json(self._registry_path, registry.to_dict())
+            return acc
 
     def update_account_email(self, account_id: str, email: str) -> bool:
         """更新账号的登录邮箱，并持久化 meta.json 与 registry.json。"""
-        _require_primary()
-        registry = self._load_registry()
-        acc = self._find_registered_account(registry, account_id)
-        if acc is None or acc.email == email:
-            return False
-        acc.email = email
-        account_dir = _safe_account_dir(self._accounts_dir, acc.id)
-        meta_path = account_dir / "meta.json"
-        if meta_path.exists():
+        with self._lock:
+            registry = self._load_registry_locked()
+            acc = self._find_registered_account(registry, account_id)
+            if acc is None or acc.email == email:
+                return False
+            acc.email = email
+            self._write_existing_meta(acc)
+            _atomic_write_json(self._registry_path, registry.to_dict())
+            return True
+
+    def reconcile_account_tier(
+        self, account_id: str, confirmed_tier: str | None, *,
+        expected_cookie_id: str | None = None, expected_auth_user: str | None = None,
+        checked_at: float | None = None,
+    ) -> tuple[str, str] | None:
+        """Return the committed (old, new) pair for notification outside the lock."""
+        if confirmed_tier not in BENEFIT_TIER_TO_NAME.values():
+            return None
+        stamp = time.time() if checked_at is None else checked_at
+        if not math.isfinite(stamp) or stamp < 0:
+            return None
+        with self._lock:
+            registry = self._load_registry_locked()
+            acc = registry.accounts.get(account_id)
+            if acc is None:
+                return None
+            if expected_cookie_id is not None and (acc.cookie_id or "") != expected_cookie_id:
+                return None
+            if expected_auth_user is not None and (acc.auth_user or "0") != expected_auth_user:
+                return None
+            if acc.tier_checked_at is not None and stamp < acc.tier_checked_at:
+                return None
+            old = acc.tier
+            new = resolved_tier(old, confirmed_tier)
+            self._commit_tier_locked(registry, acc, new, stamp)
+            return old, new
+
+    def _commit_tier_locked(
+        self, registry: Registry, acc: AccountMeta, tier: str, checked_at: float | None,
+    ) -> None:
+        # Write the recovery copy first. A restart can merge it by timestamp.
+        meta_path = _safe_account_dir(self._accounts_dir, acc.id) / "meta.json"
+        updated = replace(acc, tier=tier, tier_checked_at=checked_at)
+        snapshot = replace(registry, accounts={**registry.accounts, acc.id: updated})
+        _atomic_write_json(meta_path, updated.to_dict())
+        try:
+            _atomic_write_json(self._registry_path, snapshot.to_dict())
+        except Exception:
             _atomic_write_json(meta_path, acc.to_dict())
-        self._save_registry(registry)
-        return True
+            raise
+        acc.tier, acc.tier_checked_at = tier, checked_at
 
     def update_account_tier(
         self, account_id: str, tier: str, checked_at: float | None = None
     ) -> bool:
-        """更新账号的订阅权益等级 (Free / Pro / Ultra / Ultra_20X / Plus)，并持久化 meta.json 与 registry.json。"""
-        _require_primary()
-        from aistudio_api.infrastructure.account.cookie_parser import (
-            normalize_benefit_tier,
-        )
-
-        registry = self._load_registry()
-        acc = self._find_registered_account(registry, account_id)
-        if acc is None:
-            return False
-        clean_tier = normalize_benefit_tier(tier)
-        changed = acc.tier != clean_tier
-        acc.tier = clean_tier
-        if checked_at is not None:
-            acc.tier_checked_at = checked_at
-        account_dir = _safe_account_dir(self._accounts_dir, acc.id)
-        meta_path = account_dir / "meta.json"
-        if meta_path.exists():
-            _atomic_write_json(meta_path, acc.to_dict())
-        self._save_registry(registry)
-        return changed
+        """Legacy explicit tier edit. Return whether the label changed."""
+        with self._lock:
+            registry = self._load_registry_locked()
+            acc = registry.accounts.get(account_id)
+            if acc is None:
+                return False
+            if checked_at is not None and acc.tier_checked_at is not None and checked_at < acc.tier_checked_at:
+                return False
+            clean = normalize_benefit_tier(tier)
+            changed = acc.tier != clean
+            self._commit_tier_locked(registry, acc, clean, acc.tier_checked_at if checked_at is None else checked_at)
+            return changed
 
     def _sync_sibling_cookies_locked(
-        self, registry: Registry, preferred_account_id: str | None = None
+        self, registry: Registry, preferred_account_id: str | None = None,
+        *, sync_checked_at: float | None = None,
+        write: Callable[[Path, object], None] | None = None,
     ) -> bool:
         """同步共享同一浏览器会话 (SAPISID / SID) 的多登兄弟账号 (u/0..u/N) 的滚动 Cookie。"""
         from aistudio_api.infrastructure.account.cookie_parser import (
@@ -630,17 +580,14 @@ class AccountStore:
             load_cookies_from_auth_file,
         )
 
+        write = write or _atomic_write_json
         preferred_anchor = ""
+        sync_limit: float | None = sync_checked_at
         if preferred_account_id is not None:
-            preferred_path = (
-                _safe_account_dir(self._accounts_dir, preferred_account_id)
-                / "auth.json"
-            )
-            preferred_anchor = compute_session_anchor(
-                load_cookies_from_auth_file(preferred_path)
-            )
+            preferred_path = _safe_account_dir(self._accounts_dir, preferred_account_id) / "auth.json"
+            preferred_anchor = compute_session_anchor(load_cookies_from_auth_file(preferred_path))
         groups: dict[
-            tuple[str, str], list[tuple[AccountMeta, Path, dict[str, str]]]
+            tuple[str, str | None], list[tuple[AccountMeta, Path, dict[str, str]]]
         ] = {}
         for acc_id, acc in registry.accounts.items():
             try:
@@ -655,8 +602,13 @@ class AccountStore:
             anchor = compute_session_anchor(cdict)
             if not anchor:
                 continue
-            # 加载时按导入代际隔离；手动导入才允许新快照优先同步同会话。
-            generation = "" if anchor == preferred_anchor else (acc.cookie_id or "")
+            # None denotes cross-generation sync, distinct from a missing cookie ID.
+            newer = acc.tier_checked_at is not None and (
+                sync_limit is None or acc.tier_checked_at > sync_limit
+            )
+            generation: str | None = acc.cookie_id or ""
+            if anchor == preferred_anchor and (acc_id == preferred_account_id or not newer):
+                generation = None
             groups.setdefault((anchor, generation), []).append((acc, auth_path, cdict))
 
         meta_changed = False
@@ -697,15 +649,17 @@ class AccountStore:
                         merged[k] = v
                         updated = True
                 if updated:
-                    from aistudio_api.infrastructure.account.cookie_parser import merge_cookie_records
+                    from aistudio_api.infrastructure.account.cookie_parser import (
+                        merge_cookie_records,
+                    )
 
                     payload = merge_cookie_records(auth_path, merged)
-                    _atomic_write_json(auth_path, payload)
+                    write(auth_path, payload)
                 if max_rotated > 0 and acc.last_rotated_at != max_rotated:
                     acc.last_rotated_at = max_rotated
                     meta_path = auth_path.parent / "meta.json"
                     if meta_path.exists():
-                        _atomic_write_json(meta_path, acc.to_dict())
+                        write(meta_path, acc.to_dict())
                     meta_changed = True
         return meta_changed
 
@@ -719,7 +673,6 @@ class AccountStore:
         expected_cookie_id: str | None = None,
     ) -> list[str]:
         """将更新后的 Cookie 写回目标账号及其同源多登兄弟账号 (u/0..u/N) 的 auth.json。"""
-        _require_primary()
         from aistudio_api.infrastructure.account.cookie_parser import (
             compute_session_anchor,
             load_cookies_from_auth_file,
@@ -730,98 +683,99 @@ class AccountStore:
         if not new_cookies:
             return []
 
-        registry = self._load_registry()
-        target_id = account_id
-        if not target_id and auth_file:
-            try:
-                p = Path(auth_file).resolve()
-                cand_id = p.parent.name
-                if cand_id in registry.accounts:
-                    target_id = cand_id
-                elif p.is_file():
-                    with self._cookie_locks.setdefault(p, threading.Lock()):
-                        if expected_cookie_id is not None:
-                            from aistudio_api.infrastructure.account.cookie_parser import (
-                                get_cookie_id_from_meta,
-                            )
+        with self._lock:
+            registry = self._load_registry_locked()
+            target_id = account_id
+            if not target_id and auth_file:
+                try:
+                    p = Path(auth_file).resolve()
+                    cand_id = p.parent.name
+                    if cand_id in registry.accounts:
+                        target_id = cand_id
+                    elif p.is_file():
+                        with self._cookie_locks.setdefault(p, threading.Lock()):
+                            if expected_cookie_id is not None:
+                                from aistudio_api.infrastructure.account.cookie_parser import (
+                                    get_cookie_id_from_meta,
+                                )
 
-                            if get_cookie_id_from_meta(p) != expected_cookie_id:
-                                return []
-                        cur = load_cookies_from_auth_file(p)
-                        merged = {**cur, **{k: v for k, v in new_cookies.items() if v}}
-                        if merged != cur:
-                            from aistudio_api.infrastructure.account.cookie_parser import (
-                                merge_cookie_records,
-                            )
+                                if get_cookie_id_from_meta(p) != expected_cookie_id:
+                                    return []
+                            cur = load_cookies_from_auth_file(p)
+                            merged = {**cur, **{k: v for k, v in new_cookies.items() if v}}
+                            if merged != cur:
+                                from aistudio_api.infrastructure.account.cookie_parser import (
+                                    merge_cookie_records,
+                                )
 
-                            _atomic_write_json(p, merge_cookie_records(p, merged))
-                        return []
-            except Exception:
-                pass
+                                _atomic_write_json(p, merge_cookie_records(p, merged))
+                            return []
+                except Exception:
+                    pass
 
-        target_acc = registry.accounts.get(target_id) if target_id else None
-        target_cid = target_acc.cookie_id if target_acc else None
-        if expected_cookie_id is not None and (
-            target_acc is None or (target_cid or "") != expected_cookie_id
-        ):
-            return []
-        anchor = compute_session_anchor(new_cookies)
-        if not anchor and target_id:
-            t_path = self.get_auth_path_optional(target_id, require_exists=True)
-            if t_path:
-                anchor = compute_session_anchor(load_cookies_from_auth_file(t_path))
+            target_acc = registry.accounts.get(target_id) if target_id else None
+            target_cid = target_acc.cookie_id if target_acc else None
+            if expected_cookie_id is not None and (
+                target_acc is None or (target_cid or "") != expected_cookie_id
+            ):
+                return []
+            anchor = compute_session_anchor(new_cookies)
+            if not anchor and target_acc:
+                t_path = _safe_account_dir(self._accounts_dir, target_acc.id) / "auth.json"
+                if t_path.is_file():
+                    anchor = compute_session_anchor(load_cookies_from_auth_file(t_path))
 
-        updated_ids: list[str] = []
-        meta_changed = False
+            updated_ids: list[str] = []
+            meta_changed = False
 
-        for acc_id, acc in registry.accounts.items():
-            try:
-                apath = _safe_account_dir(self._accounts_dir, acc_id) / "auth.json"
-            except ValueError:
-                continue
-            if not apath.is_file():
-                continue
-            with self._cookie_locks.setdefault(apath, threading.Lock()):
-                cur_cookies = load_cookies_from_auth_file(apath)
-                cur_anchor = compute_session_anchor(cur_cookies)
-
-                is_target = bool(target_id and acc_id == target_id)
-                is_same_cid = bool(target_cid and acc.cookie_id == target_cid)
-                is_same_anchor = bool(anchor and cur_anchor == anchor)
-                if not (is_target or is_same_cid or is_same_anchor):
+            for acc_id, acc in registry.accounts.items():
+                try:
+                    apath = _safe_account_dir(self._accounts_dir, acc_id) / "auth.json"
+                except ValueError:
                     continue
-                # 带代际的异步回写仅同步同一导入批次，不能覆盖单独重导的兄弟账号。
-                if (
-                    expected_cookie_id is not None
-                    and (acc.cookie_id or "") != expected_cookie_id
-                ):
+                if not apath.is_file():
                     continue
+                with self._cookie_locks.setdefault(apath, threading.Lock()):
+                    cur_cookies = load_cookies_from_auth_file(apath)
+                    cur_anchor = compute_session_anchor(cur_cookies)
 
-                merged = dict(cur_cookies)
-                cookie_changed = False
-                for k, v in new_cookies.items():
-                    if v and merged.get(k) != v:
-                        merged[k] = v
-                        cookie_changed = True
+                    is_target = bool(target_id and acc_id == target_id)
+                    is_same_cid = bool(target_cid and acc.cookie_id == target_cid)
+                    is_same_anchor = bool(anchor and cur_anchor == anchor)
+                    if not (is_target or is_same_cid or is_same_anchor):
+                        continue
+                    # 带代际的异步回写仅同步同一导入批次，不能覆盖单独重导的兄弟账号。
+                    if (
+                        expected_cookie_id is not None
+                        and (acc.cookie_id or "") != expected_cookie_id
+                    ):
+                        continue
 
-                if cookie_changed:
-                    from aistudio_api.infrastructure.account.cookie_parser import (
-                        merge_cookie_records,
-                    )
+                    merged = dict(cur_cookies)
+                    cookie_changed = False
+                    for k, v in new_cookies.items():
+                        if v and merged.get(k) != v:
+                            merged[k] = v
+                            cookie_changed = True
 
-                    _atomic_write_json(apath, merge_cookie_records(apath, merged))
-                    updated_ids.append(acc_id)
+                    if cookie_changed:
+                        from aistudio_api.infrastructure.account.cookie_parser import (
+                            merge_cookie_records,
+                        )
 
-                if rotated_at is not None and acc.last_rotated_at != rotated_at:
-                    acc.last_rotated_at = rotated_at
-                    meta_path = apath.parent / "meta.json"
-                    if meta_path.exists():
-                        _atomic_write_json(meta_path, acc.to_dict())
-                    meta_changed = True
+                        _atomic_write_json(apath, merge_cookie_records(apath, merged))
+                        updated_ids.append(acc_id)
 
-        if meta_changed:
-            self._save_registry(registry)
-        return updated_ids
+                    if rotated_at is not None and acc.last_rotated_at != rotated_at:
+                        acc.last_rotated_at = rotated_at
+                        meta_path = apath.parent / "meta.json"
+                        if meta_path.exists():
+                            _atomic_write_json(meta_path, acc.to_dict())
+                        meta_changed = True
+
+            if meta_changed:
+                _atomic_write_json(self._registry_path, registry.to_dict())
+            return updated_ids
 
     def get_auth_path(self, account_id: str) -> Path | None:
         """获取指定账号的 auth.json 路径。"""
@@ -844,49 +798,40 @@ class AccountStore:
         self, account_id: str, enabled: bool | None = None
     ) -> AccountMeta | None:
         """切换账号的启用/禁用状态。若未指定 enabled 则取反。"""
-        _require_primary()
-        registry = self._load_registry()
-        acc = self._find_registered_account(registry, account_id)
-        if acc is None:
-            return None
-        acc.enabled = not acc.enabled if enabled is None else bool(enabled)
-        account_dir = _safe_account_dir(self._accounts_dir, acc.id)
-        meta_path = account_dir / "meta.json"
-        if meta_path.exists():
-            _atomic_write_json(meta_path, acc.to_dict())
-        self._save_registry(registry)
-        return acc
+        with self._lock:
+            registry = self._load_registry_locked()
+            acc = self._find_registered_account(registry, account_id)
+            if acc is None:
+                return None
+            acc.enabled = not acc.enabled if enabled is None else bool(enabled)
+            self._write_existing_meta(acc)
+            _atomic_write_json(self._registry_path, registry.to_dict())
+            return acc
 
     def update_account_group(self, account_id: str, group: str) -> AccountMeta | None:
         """更新账号所属业务分组。"""
-        _require_primary()
-        registry = self._load_registry()
-        acc = self._find_registered_account(registry, account_id)
-        if acc is None:
-            return None
-        clean_group = str(group or "default").strip() or "default"
-        acc.group = clean_group
-        account_dir = _safe_account_dir(self._accounts_dir, acc.id)
-        meta_path = account_dir / "meta.json"
-        if meta_path.exists():
-            _atomic_write_json(meta_path, acc.to_dict())
-        self._save_registry(registry)
-        return acc
+        with self._lock:
+            registry = self._load_registry_locked()
+            acc = self._find_registered_account(registry, account_id)
+            if acc is None:
+                return None
+            clean_group = str(group or "default").strip() or "default"
+            acc.group = clean_group
+            self._write_existing_meta(acc)
+            _atomic_write_json(self._registry_path, registry.to_dict())
+            return acc
 
     def update_account_notes(self, account_id: str, notes: str) -> AccountMeta | None:
         """更新账号运维备注信息。"""
-        _require_primary()
-        registry = self._load_registry()
-        acc = self._find_registered_account(registry, account_id)
-        if acc is None:
-            return None
-        acc.notes = str(notes or "")
-        account_dir = _safe_account_dir(self._accounts_dir, acc.id)
-        meta_path = account_dir / "meta.json"
-        if meta_path.exists():
-            _atomic_write_json(meta_path, acc.to_dict())
-        self._save_registry(registry)
-        return acc
+        with self._lock:
+            registry = self._load_registry_locked()
+            acc = self._find_registered_account(registry, account_id)
+            if acc is None:
+                return None
+            acc.notes = str(notes or "")
+            self._write_existing_meta(acc)
+            _atomic_write_json(self._registry_path, registry.to_dict())
+            return acc
 
     def list_groups(self) -> list[str]:
         """获取当前所有账号中存在的不重复分组列表。"""
@@ -898,20 +843,17 @@ class AccountStore:
 
     def batch_toggle_group(self, group: str, enabled: bool) -> list[AccountMeta]:
         """按分组批量启用或禁用账号。"""
-        _require_primary()
-        registry = self._load_registry()
-        modified: list[AccountMeta] = []
-        for acc in registry.accounts.values():
-            if acc.group == group:
-                acc.enabled = enabled
-                account_dir = _safe_account_dir(self._accounts_dir, acc.id)
-                meta_path = account_dir / "meta.json"
-                if meta_path.exists():
-                    _atomic_write_json(meta_path, acc.to_dict())
-                modified.append(acc)
-        if modified:
-            self._save_registry(registry)
-        return modified
+        with self._lock:
+            registry = self._load_registry_locked()
+            modified: list[AccountMeta] = []
+            for acc in registry.accounts.values():
+                if acc.group == group:
+                    acc.enabled = enabled
+                    self._write_existing_meta(acc)
+                    modified.append(acc)
+            if modified:
+                _atomic_write_json(self._registry_path, registry.to_dict())
+            return modified
 
     # ─── 预设方案 (Presets) 管理 ───
     def _ensure_default_presets(self) -> None:
@@ -944,7 +886,7 @@ class AccountStore:
             sys_presets = _load_system_presets_from_config()
             if not self._presets_path.exists():
                 defaults = {p.id: p for p in sys_presets}
-                if defaults and is_primary_write_allowed():
+                if defaults:
                     _atomic_write_json(self._presets_path, {k: v.to_dict() for k, v in defaults.items()})
                 self._presets = defaults
                 return self._presets
@@ -955,7 +897,6 @@ class AccountStore:
             return self._presets
 
     def _save_presets(self, presets: dict[str, AccountPreset]) -> None:
-        _require_primary()
         with self._lock:
             self._presets = presets
             payload = {pid: p.to_dict() for pid, p in presets.items()}
@@ -973,7 +914,6 @@ class AccountStore:
 
     def save_preset(self, preset: AccountPreset) -> AccountPreset:
         """创建或更新预设方案。"""
-        _require_primary()
         presets = self._load_presets()
         now = datetime.now(UTC).isoformat()
         if not preset.created_at:
@@ -985,7 +925,6 @@ class AccountStore:
 
     def delete_preset(self, preset_id: str) -> bool:
         """删除自定义预设方案（内置方案不可删除）。"""
-        _require_primary()
         presets = self._load_presets()
         if preset_id not in presets:
             return False
@@ -997,7 +936,6 @@ class AccountStore:
 
     def create_snapshot_preset(self, name: str, description: str = "") -> AccountPreset:
         """保存当前所有已启用账号的 ID 列表为预设方案。"""
-        _require_primary()
         import secrets
 
         registry = self._load_registry()
@@ -1020,44 +958,41 @@ class AccountStore:
         self, preset_id: str
     ) -> tuple[AccountPreset, list[str], list[str]]:
         """应用预设：根据规则或快照批量更新账号 enabled 状态。"""
-        _require_primary()
         preset = self.get_preset(preset_id)
         if preset is None:
             raise ValueError(f"预设方案不存在: {preset_id}")
 
-        registry = self._load_registry()
-        enabled_ids: list[str] = []
-        disabled_ids: list[str] = []
+        with self._lock:
+            registry = self._load_registry_locked()
+            enabled_ids: list[str] = []
+            disabled_ids: list[str] = []
 
-        for acc in registry.accounts.values():
-            should_enable = False
-            if preset.action == "enable_all":
-                should_enable = True
-            elif preset.action == "disable_all":
+            for acc in registry.accounts.values():
                 should_enable = False
-            elif preset.action == "snapshot":
-                should_enable = acc.id in preset.account_ids
-            elif preset.action == "filter_tier":
-                should_enable = acc.tier in preset.target_tiers
-            elif preset.action == "filter_group":
-                should_enable = acc.group in preset.target_groups
-            else:
-                should_enable = acc.id in preset.account_ids
+                if preset.action == "enable_all":
+                    should_enable = True
+                elif preset.action == "disable_all":
+                    should_enable = False
+                elif preset.action == "snapshot":
+                    should_enable = acc.id in preset.account_ids
+                elif preset.action == "filter_tier":
+                    should_enable = acc.tier in preset.target_tiers
+                elif preset.action == "filter_group":
+                    should_enable = acc.group in preset.target_groups
+                else:
+                    should_enable = acc.id in preset.account_ids
 
-            acc.enabled = should_enable
-            account_dir = _safe_account_dir(self._accounts_dir, acc.id)
-            meta_path = account_dir / "meta.json"
-            if meta_path.exists():
-                _atomic_write_json(meta_path, acc.to_dict())
+                acc.enabled = should_enable
+                self._write_existing_meta(acc)
 
-            if should_enable:
-                enabled_ids.append(acc.id)
-            else:
-                disabled_ids.append(acc.id)
+                if should_enable:
+                    enabled_ids.append(acc.id)
+                else:
+                    disabled_ids.append(acc.id)
 
-        # 如果当前活跃账号被禁用了，清除活跃标记以便重新择优激活
-        if registry.active_account_id in disabled_ids:
-            registry.active_account_id = None
+            # 如果当前活跃账号被禁用了，清除活跃标记以便重新择优激活
+            if registry.active_account_id in disabled_ids:
+                registry.active_account_id = None
 
-        self._save_registry(registry)
-        return preset, enabled_ids, disabled_ids
+            _atomic_write_json(self._registry_path, registry.to_dict())
+            return preset, enabled_ids, disabled_ids

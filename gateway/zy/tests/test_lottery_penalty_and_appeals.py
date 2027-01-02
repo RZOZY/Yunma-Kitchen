@@ -424,6 +424,7 @@ def test_stateless_anti_junk_detector_freeze_and_portal_appeal_flow(tmp_path: Pa
     monkeypatch.setenv("EGG_DATA_DIR", str(tmp_path / "data"))
     lottery_engine.REPEAT_TRACKER.reset()
     store = zy_db.reset_store_for_test(tmp_path / "data" / "gateway" / "egg_relay.db")
+    store.set_settings({"mihomo_proxy_enabled": "0"})
     _, k_spam = store.issue_or_get_discord_key(discord_id="u_spammer", username="spammer", guild_id="1134557553011998840")
     # Start user with 1 existing waste stack; triggering junk abuse (+2) will push them to 3 stacks -> FROZEN!
     store.update_discord_user("u_spammer", {"penalty_stacks": 1})

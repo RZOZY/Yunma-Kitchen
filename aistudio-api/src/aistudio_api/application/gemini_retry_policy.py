@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from aistudio_api.infrastructure.gateway.egress_gate import EgressBlocked, require_egress
+
 
 def clean_upstream_error_message(raw_msg: str) -> str:
     """Extract a clean, readable error message from Google/JSPB upstream error strings."""
@@ -146,14 +148,17 @@ async def handle_attempt_exception(
 
     Returns True if the operation should be retried, or raises _svc.HTTPException / _svc.re-raises.
     """
+    if isinstance(exc, EgressBlocked):
+        raise _svc.HTTPException(503, detail=str(exc)) from exc
     retry_limit = _svc._retry_limit()
-    if has_yielded_data:
+    if has_yielded_data or (generation is not None and generation.has_meaningful_generation):
         if isinstance(exc, _svc.HTTPException):
             raise exc
         code, msg, _ = _svc.classify_gemini_error_payload(exc)
         raise _svc.HTTPException(code, detail=msg) from exc
     _svc._check_region_error(exc)
     target_model = normalized_model or model_path
+    excluded_ids = auth_manager.excluded_ids if auth_manager is not None else None
     if isinstance(exc, _svc.HTTPException):
         raise exc
     if _svc.is_account_verification_required_payload(str(exc)):
@@ -162,9 +167,10 @@ async def handle_attempt_exception(
         not isinstance(exc, (_svc.AccountVerificationRequiredError, _svc.AccountRestrictedError))
         and _svc.is_model_unlocked_error_payload(str(exc))
     ):
-        return await _svc.Auth403RetryManager().handle_403(
+        manager = auth_manager if auth_manager is not None else _svc.Auth403RetryManager()
+        return await manager.handle_403(
             exc, model=target_model, client=_svc.runtime_state.client, request_ctx=request_ctx,
-            has_yielded_data=has_yielded_data,
+            has_yielded_data=has_yielded_data, generation=generation,
         )
     elif isinstance(exc, _svc.RequestError):
         if exc.status == 429:
@@ -175,7 +181,7 @@ async def handle_attempt_exception(
             exc = _svc.AuthError(str(exc))
     if isinstance(exc, _svc.StaleSessionError):
         if not has_yielded_data:
-            _svc.logger.info("请求凭据代际已更新，重新准备请求: model=%s", target_model)
+            _svc.logger.info("请求账号或凭据已失效，重新准备请求: model=%s", target_model)
             return True
         raise _svc.HTTPException(503, detail="Request credentials were replaced.") from exc
     account_svc = _svc.runtime_state.account_service
@@ -186,6 +192,12 @@ async def handle_attempt_exception(
         if generation is not None:
             generation.record_error()
         return True
+
+    if isinstance(exc, _svc.SessionExpiredError):
+        try:
+            require_egress()
+        except EgressBlocked as blocked:
+            raise _svc.HTTPException(503, detail=str(blocked)) from blocked
 
     if isinstance(exc, _svc.AuthError) and not _svc._is_request_generation_current(request_ctx):
         if not has_yielded_data:
@@ -222,12 +234,12 @@ async def handle_attempt_exception(
                         if _svc.runtime_state.client
                         else None
                     )
+                    require_egress()
                     rot_res = await account_svc.rotate_account_cookies(
                         active_acc.id, session
                     )
-                    if rot_res.get(
-                        "stale"
-                    ) is True or not _svc._is_request_generation_current(request_ctx):
+                    require_egress()
+                    if rot_res.get("stale") is True or not _svc._is_request_generation_current(request_ctx):
                         return retry_after_refresh()
                     new_cookies = rot_res.get("cookies")
                     after_ts = (
@@ -258,6 +270,8 @@ async def handle_attempt_exception(
                                 active_acc.id,
                             )
                             return retry_after_refresh()
+            except EgressBlocked as blocked:
+                raise _svc.HTTPException(503, detail=str(blocked)) from blocked
             except Exception as rot_err:
                 _svc.logger.debug("401 Cookie 轮换探测异常: %s", rot_err)
 
@@ -282,10 +296,14 @@ async def handle_attempt_exception(
                             except Exception:
                                 _svc.logger.debug("Could not reload verified session", exc_info=True)
                         return retry_after_refresh()
+            except EgressBlocked as blocked:
+                raise _svc.HTTPException(503, detail=str(blocked)) from blocked
             except Exception:
                 _svc.logger.debug("401 disk credential verification failed", exc_info=True)
 
-        return await _svc._expire_and_switch(exc, target_model, request_ctx, has_yielded_data, generation)
+        return await _svc._expire_and_switch(
+            exc, target_model, request_ctx, has_yielded_data, generation, excluded_ids=excluded_ids,
+        )
 
     if isinstance(exc, (_svc.AccountVerificationRequiredError, _svc.AccountRestrictedError)):
         rotator = _svc.runtime_state.rotator
@@ -298,6 +316,7 @@ async def handle_attempt_exception(
         if failed_id and not has_yielded_data and await _svc.try_switch_account(
             model=target_model, failed_account_id=failed_id, immediate=True,
             expected_cookie_id=request_ctx.cookie_id if request_ctx else None,
+            excluded_ids=excluded_ids,
         ):
             return True
         raise _svc.HTTPException(403, detail={
@@ -307,7 +326,9 @@ async def handle_attempt_exception(
 
     if isinstance(exc, _svc.RequestError) and exc.status == 503:
         if not has_yielded_data and attempt < retry_limit - 1:
-            if await _svc.try_switch_account(model=target_model, failed_account_id=failed_id, immediate=True):
+            if await _svc.try_switch_account(
+                model=target_model, failed_account_id=failed_id, immediate=True, excluded_ids=excluded_ids,
+            ):
                 return True
             rotator = _svc.runtime_state.rotator
             account_usable = True
@@ -345,7 +366,7 @@ async def handle_attempt_exception(
             and quota_switches < max_q_switches
             and not has_yielded_data
             and await _svc.try_switch_account(
-                model=target_model, failed_account_id=failed_id, immediate=True
+                model=target_model, failed_account_id=failed_id, immediate=True, excluded_ids=excluded_ids,
             )
         ):
             _svc.logger.warning(
@@ -427,7 +448,7 @@ async def handle_attempt_exception(
                 exc,
             )
             if await _svc.try_switch_account(
-                model=target_model, failed_account_id=failed_id
+                model=target_model, failed_account_id=failed_id, excluded_ids=excluded_ids,
             ):
                 _svc.logger.info("已切换账号重试 (%d/%d)", attempt + 1, retry_limit)
                 return True

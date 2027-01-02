@@ -16,14 +16,15 @@ from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 
 from gateway.zy.lease_rpc import await_settlement
+from gateway.zy.mihomo_mgr import sticky_state
+from gateway.zy._db.capacity import pool_version_advanced
 from gateway.zy.token_estimator import governed_model, request_budget
 
 from .facade import gw
-
-# Keep postponed annotations resolvable by typing.get_type_hints.
-zy_db = gw().zy_db
+from .upstream_meta import UpstreamMeta, _include_separate_reasoning
 
 __all__ = ('_QuotaStream', '_sse_with_ping', 'proxy')
+_EGRESS_ERROR = (503, "egress_blocked", "台湾出口暂不可用，请稍后重试。")
 
 
 async def proxy(request: Request, path: str) -> Response:
@@ -50,34 +51,24 @@ async def proxy(request: Request, path: str) -> Response:
     is_chat = method == "POST" and normalized == "v1/chat/completions"
     is_gemini_gen, is_gemini_stream, gemini_model = gw()._parse_gemini_route(normalized)
     is_gen_call = is_chat or (method == "POST" and is_gemini_gen)
+    is_api_route = normalized in ("v1", "v1beta") or normalized.startswith(("v1/", "v1beta/"))
 
-    # ---------- 朋友子域名：校验当天 slug + 放行 /v1, /v1beta 与公益门户 ----------
     host = gw()._host_of(request)
     slug = gw()._slug_of(host)
     if slug and slug != gw().ADMIN_SLUG:
         allowed = gw()._allowed_slug()
         if allowed and slug != allowed:
             return gw()._slug_reject("该地址已失效，请向管理员获取最新地址。")
-        _slug_ok = (
-            normalized in ("", "portal", "my", "v1/my-quota")
-            or normalized.startswith(("v1/", "v1beta/", "auth/discord/", "api/portal/"))
-            or normalized in ("v1", "v1beta")
-        )
+        _slug_ok = is_api_route or normalized in ("", "portal", "my") or normalized.startswith(
+            ("auth/discord/", "api/portal/"))
         if method != "OPTIONS" and not _slug_ok:
             return gw()._slug_reject("该地址只提供公益门户与 API 服务。")
 
-    # ---------- 临时域名（*.trycloudflare.com）：只认当前那一个 ----------
     reject = gw()._quick_guard(host, method, normalized, request)
     if reject is not None:
         return reject
 
-    # ---------- 严格屏蔽未授权 /api/*、/config、/api-keys 等内部路径 ----------
-    is_api_route = (
-        normalized in ("v1", "v1beta")
-        or normalized.startswith(("v1/", "v1beta/"))
-        or is_gen_call
-    )
-    if not is_api_route:
+    if not (is_api_route or is_gen_call):
         if gw()._is_admin_entry(request) and method in ("GET", "HEAD") and normalized == "":
             if gw()._admin_cookie_ok(request):
                 return gw().RedirectResponse(url="/admin", status_code=302, headers={"Cache-Control": "no-store"})
@@ -141,7 +132,6 @@ async def proxy(request: Request, path: str) -> Response:
     )
     protocol_name = "gemini" if is_gemini_gen else "openai"
 
-    # ---------- 非对话生成路径（如 GET /v1beta/models 等）：纯透传 ----------
     _req_client_ua = request.headers.get("user-agent", "")
     _req_client_ip = gw()._client_ip(request)
     if _zkey is not None and (not is_gen_call or (is_chat and model == "查询额度")):
@@ -150,6 +140,9 @@ async def proxy(request: Request, path: str) -> Response:
         )
         if not _ok_acc:
             return gw()._oa_error(_acc_code, _acc_msg, _acc_type)
+        if count_model and sticky_state(store).egress_blocked:
+            code, kind, message = _EGRESS_ERROR
+            return gw()._oa_error(code, message, kind)
         if count_model and not is_admin:
             allowed, _, retry_after = store.check_non_gen_rpm(_zp)
             if not allowed:
@@ -166,7 +159,7 @@ async def proxy(request: Request, path: str) -> Response:
             resp = await gw()._client.request(method, url, headers=headers, content=body)
         except Exception:  # noqa: BLE001 - translate upstream client failures
             return gw()._oa_error(502, "网关连接上游失败，请稍后重试", "api_error")
-        if resp.status_code == 429:
+        if pool_version_advanced(store, getattr(resp, "headers", None) or {}) or resp.status_code == 429:
             store.refresh_after_429()
         return gw().Response(content=resp.content, status_code=resp.status_code, headers=gw()._back_headers(resp))
 
@@ -174,7 +167,6 @@ async def proxy(request: Request, path: str) -> Response:
     assert _zkey is not None
     _kid, _kname = str(_zkey["key_id"]), str(_zkey["name"])
 
-    # ---------- 虚拟模型：查询额度（不消耗配额，不打上游） ----------
     if is_chat and model == "查询额度":
         q_resp = await gw()._serve_quota_query_model(api_key, _zkey, wants_stream)
         gw().log_store.record(
@@ -183,9 +175,11 @@ async def proxy(request: Request, path: str) -> Response:
         )
         return q_resp
 
-    # Authentication and body reads may have yielded to the shutdown signal.
     if gw()._shutting_down:
         return gw()._drain_response()
+    if sticky_state(store).egress_blocked:
+        code, kind, message = _EGRESS_ERROR
+        return gw()._oa_error(code, message, kind)
     # The primary may already have inserted the lease while replication is awaiting an ACK.
     op = object()
     lease_id = uuid.uuid4().hex
@@ -193,16 +187,14 @@ async def proxy(request: Request, path: str) -> Response:
     settlement = None
     try:
         dec = await store.peer.reserve_request(
-            api_key, model, lease_id=lease_id,
-            client_ua=_req_client_ua, client_ip=_req_client_ip,
+            api_key, model, lease_id=lease_id, client_ua=_req_client_ua, client_ip=_req_client_ip,
             request_body=body, protocol=protocol_name,
         )
         if dec.allowed:
             zy_res = dec.reservation
             gw()._inflight_ops[op] = zy_res.lease_id
-            settlement = _ProxySettlement(
-                store, zy_res, model, _kid, _kname, _t0, body, protocol_name, wants_stream, op=op,
-            )
+            settlement = _ProxySettlement(store, zy_res, model, _kid, _kname, _t0, body, protocol_name,
+                                          wants_stream, op=op)
     finally:
         if settlement is None:
             gw()._inflight_ops.pop(op, None)
@@ -222,10 +214,8 @@ async def proxy(request: Request, path: str) -> Response:
             client_ip=_req_client_ip, ua_flagged=dec.ua_flagged,
             est_input_tokens=request_budget(body, protocol_name)[0], ticket_cost=0,
         )
-        return gw()._oa_error(
-            dec.status_code, dec.message, dec.error_type or "rate_limit_error",
-            extra_headers=extra_hdrs or None,
-        )
+        return gw()._oa_error(dec.status_code, dec.message, dec.error_type or "rate_limit_error",
+                              extra_headers=extra_hdrs or None)
     handed_off = False
     task = spool = None
     try:
@@ -233,7 +223,6 @@ async def proxy(request: Request, path: str) -> Response:
             gw().zy_discord_auth.maybe_schedule_background_reverify(
                 client=gw()._client, store=store, discord_id=_zkey.get("discord_id"),
             )
-        # ---------- 虚拟缓存模型：<model>-缓存 直接回放，不打上游 ----------
         if is_chat and model:
             base = gw()._cache_base_model(model)
             if base is not None:
@@ -246,7 +235,6 @@ async def proxy(request: Request, path: str) -> Response:
                 )
                 return cached_resp
 
-        # ---------- 缓存重放（显式 arm，一次性；校验饭票后释放预占） ----------
         if is_chat and not wants_stream:
             replay = gw().cache_store.take(api_key, model)
             if replay:
@@ -286,17 +274,19 @@ async def proxy(request: Request, path: str) -> Response:
         spool = tempfile.SpooledTemporaryFile(max_size=65536)  # noqa: SIM115 - handed to _DeliveredResponse
 
         async def receive_reply():
+            if sticky_state(store).egress_blocked:
+                return None, _EGRESS_ERROR
             client = gw()._client
             settlement.mark_forwarded()
             if isinstance(client, httpx.AsyncClient):
                 async with client.stream(method, url, headers=headers, content=body) as reply:
-                    settlement.observe_status(reply.status_code)
+                    settlement.observe_response(reply)
                     async for chunk in reply.aiter_bytes(65536):
                         spool.write(chunk)
                     failure = settlement.observe_reply(reply, spool)
             else:
                 reply = await client.request(method, url, headers=headers, content=body)
-                settlement.observe_status(reply.status_code)
+                settlement.observe_response(reply)
                 spool.write(reply.content)
                 failure = settlement.observe_reply(reply, spool)
             return reply, failure
@@ -305,6 +295,9 @@ async def proxy(request: Request, path: str) -> Response:
         try:
             await _wait_first(request, task)
             resp, failure = task.result()
+            if resp is None:
+                await settlement.settle_once(*failure)
+                return gw()._oa_error(failure[0], failure[2], failure[1])
         except _Disconnected:
             raise
         except Exception as exc:  # noqa: BLE001 - settle even on a custom transport failure
@@ -359,23 +352,6 @@ def _part_bytes(part):
         if value := part.get(key):
             size += len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "replace"))
     return size
-
-
-def _include_separate_reasoning(raw, usage):
-    # Gemini thoughts are normalized by cache_store. OpenAI's nested
-    # completion_tokens_details normally breaks down an inclusive total.
-    if not usage or not isinstance(raw, dict):
-        return
-    details = raw.get("completion_tokens_details") or {}
-    nested = details.get("reasoning_tokens") if isinstance(details, dict) else None
-    reasoning = nested or raw.get("reasoning_tokens")
-    completion = raw.get("completion_tokens", raw.get("output_tokens"))
-    if type(reasoning) is not int or reasoning <= 0 or type(completion) is not int or completion < 0:
-        return
-    total = raw.get("total_tokens")
-    if ((not total and not nested) or reasoning > completion
-            or (type(total) is int and total >= usage["prompt_tokens"] + completion + reasoning)):
-        usage["completion_tokens"] = max(usage["completion_tokens"], completion + reasoning)
 
 
 _WS_RE = re.compile(r"[ \t\r\n]*")
@@ -538,6 +514,7 @@ class _ProxySettlement:
         self.model, self.kid, self.kname = model, kid, kname
         self.t0, self.body = t0, body
         self.protocol, self.stream = protocol, stream
+        self.upstream = UpstreamMeta()
         self.client_received_meaningful_output = False
         self.meaningful_output_bytes = 0
         self.saw_upstream_error = self.stream_interrupted = False
@@ -557,6 +534,22 @@ class _ProxySettlement:
     def mark_forwarded(self):
         if self.zy_res is not None:
             self.zy_res.forwarded_to_upstream = True
+
+    def observe_response(self, reply):
+        headers = getattr(reply, "headers", None) or {}
+        self.upstream.read_headers(headers)
+        # HTTP 429 already refreshes below. A later in-band SSE 429 is a separate signal.
+        if pool_version_advanced(self.store, headers) and reply.status_code != 429:
+            self.store.refresh_after_429()
+        self.observe_status(reply.status_code)
+
+    def strip_upstream_meta(self, block):
+        previous = self.upstream.pool_state_version
+        public = self.upstream.strip_event(block)
+        token = self.upstream.pool_state_version
+        if token != previous and pool_version_advanced(self.store, {"X-AiStudio-Pool-State-Version": token}):
+            self.store.refresh_after_429()
+        return public
 
     def observe_status(self, status):
         if status != 200:
@@ -647,7 +640,10 @@ class _ProxySettlement:
         res = self.zy_res
         # Replay either publishes the actual cost first or finds a linked row to repair.
         with self.store._lock:
-            log_id = self.store.record_log(**fields, ticket_cost=res.ticket_cost if res.committed else 0)
+            billed = res.ticket_cost if res.committed else 0
+            log_id = self.store.record_log(**fields, ticket_cost=billed, billed_tickets=billed,
+                                           upstream_total_tokens=self.upstream.tokens,
+                                           upstream_retries=self.upstream.retries)
             if not (res.committed or res.released):
                 self.store.peer.link_pending_log(res.lease_id, log_id)
 
@@ -856,6 +852,9 @@ class _Events:
             if not self._seen_block:
                 self._seen_block = True
                 block = block.removeprefix(b"\xef\xbb\xbf")
+            block = self.settlement.strip_upstream_meta(block)
+            if not block:
+                return
             frame = gw()._stream_outcome(block, strip_bom=False)
             frame["is_done"] = gw().cache_store.is_sse_done(block, strip_bom=False)
             frame["output_bytes"] = 0 if frame["is_done"] or frame["kind"] == "error" else _observe_generation(
@@ -894,14 +893,17 @@ class _Events:
 
     async def read(self, method, url, headers, body, unwrapper=None):
         try:
+            if sticky_state(self.settlement.store).egress_blocked:
+                return await self.put(error=_EGRESS_ERROR)
             self.settlement.mark_forwarded()
+            headers = {**headers, "X-Zy-Include-Upstream-Meta": "1"}
             async with gw()._client.stream(method, url, headers=headers, content=body) as resp:
+                self.settlement.observe_response(resp)
                 if resp.status_code != 200:
                     # A slow error body must not turn known error headers into HTTP 200.
                     self.http_status = resp.status_code
-                    self.settlement.observe_status(resp.status_code)
                     try:
-                        raw = await resp.aread()
+                        raw = self.settlement.strip_upstream_meta(await resp.aread())
                         _, _, usage = gw().cache_store.extract_reply(raw)
                         self.settlement.observe_payload(raw, usage)
                     except Exception:  # noqa: BLE001 - preserve the known HTTP error

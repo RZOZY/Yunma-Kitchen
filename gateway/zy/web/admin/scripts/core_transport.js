@@ -204,6 +204,7 @@ function handleAdminLocked({ manual = false, redirectUrl = '' } = {}) {
   [
     stopFlPoll,
     stopMonitorPoll,
+    stopAccountsPoll,
     () => { if (window.ZyLayoutPrefs) window.ZyLayoutPrefs.abortPending('admin'); },
     () => {
       admClearDrafts(ADM_SENSITIVE_DRAFT_IDS);
@@ -318,7 +319,6 @@ function runAdmAction(btn) {
     case 'pr-preview': previewPrimaryRoles(); break;
     case 'pr-save': savePrimaryRoles(false); break;
     case 'pr-save-evict': savePrimaryRoles(true); break;
-    case 'bucket-save': saveBucket(); break;
     case 'grant-submit': submitGrantDirect(); break;
     case 'reason-cancel': admReasonDone(false); break;
     case 'reason-confirm': admReasonDone(true); break;

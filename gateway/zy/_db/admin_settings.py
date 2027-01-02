@@ -12,6 +12,13 @@ from .. import db
 from .schema import DEFAULT_GATE_RULES, DEFAULT_MAINTENANCE_MESSAGE
 
 
+QUOTA_LOCK_MESSAGE = "并发与模型配额已由系统硬表托管，无需手工修改"
+
+
+class QuotaSettingsLocked(PermissionError):
+    status_code = 403
+
+
 _WEBP_PREFIX = "data:image/webp;base64,"
 _MAX_WEBP_BYTES = 65536
 ADMIN_SESSION_LEASE_SECONDS = 7 * 86400
@@ -635,6 +642,9 @@ class AdminSettingsMixin:
                 conn.close()
 
     def set_settings(self, updates: dict[str, Any]) -> dict[str, str]:
+        if any(k == "pool_capacity_json" or str(k).endswith(("_ticket_tokens", "_hard_max", "_tier1_max"))
+               for k in updates):
+            raise QuotaSettingsLocked(QUOTA_LOCK_MESSAGE)
         secret_keys = {
             "discord_client_secret",
             "discord_bot_token",
@@ -645,10 +655,6 @@ class AdminSettingsMixin:
         with self._lock:
             conn = self._connect()
             try:
-                if db.THRESHOLDS.keys() & updates.keys():
-                    conn.execute("BEGIN IMMEDIATE")
-                    db.thresholds({**dict(conn.execute("SELECT key,value FROM system_settings")), **updates},
-                                  self.pool_min_benchmarks(conn))
                 for k, v in updates.items():
                     if v is None:
                         continue

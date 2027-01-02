@@ -40,7 +40,13 @@ async def test_get_single_model_returns_model_object(monkeypatch):
         assert "displayName" in data
         assert "supportedGenerationMethods" in data
 
-        for model in ("gemini-3.6-flash", "gemini-3.8-flash", "gemini-4-hydrogen", "gemini-helium"):
+        helium = await client.get("/v1beta/models/gemini-helium")
+        assert helium.status_code == 200
+        assert helium.json()["name"] == "models/gemini-helium"
+        assert helium.json()["inputTokenLimit"] == 1_048_576
+        assert helium.json()["outputTokenLimit"] == 65_536
+
+        for model in ("gemini-3.6-flash", "gemini-3.8-flash", "gemini-4-hydrogen", "gemini-3.1-pro-preview"):
             retired = await client.get(f"/v1beta/models/{model}")
             assert retired.status_code == 404
 
@@ -55,7 +61,7 @@ async def test_v1_models_endpoint_returns_three_approved_pg_models(monkeypatch):
         assert ids == [
             "pg-gemini-4-carbon",
             "pg-gemini-4-neon",
-            "pg-gemini-3.1-pro-preview",
+            "pg-gemini-helium",
         ]
 
 

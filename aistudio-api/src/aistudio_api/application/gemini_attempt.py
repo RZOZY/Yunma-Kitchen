@@ -106,69 +106,67 @@ class _GenerationAttempt:
         *, normalized: _svc.NormalizedGeminiRequest | None = None,
         decision: _svc.GeminiCreateDecisionRequest | None = None,
     ):
-        """Bind, sign and reserve once. Yielding Ultra happens before an RPC is sent."""
-        rotator = _svc.runtime_state.rotator
-        ctx = auth_manager.retry_context(self.model)
-        if ctx is None:
-            ctx = await _svc.ensure_active_account(attempt, model=self.model, allow_ultra_spill=True)
-        self.ctx = ctx if isinstance(ctx, _svc.SessionContext) else _svc._request_context_snapshot(client)
-        async with _svc.AsyncExitStack() as stack:
-            for binding in range(2):
-                request_ctx = self.ctx
-                lease = request_ctx.spill_lease_id
-                force = auth_manager.force_recreate_signer
-                auth_manager.force_recreate_signer = False
-                try:
-                    if normalized is not None:
-                        prepared = await _svc._prepare_content_request(
-                            client, normalized, auth_manager.current_prepared,
-                            force_recreate_signer=force, ctx=request_ctx,
-                        )
-                    else:
-                        assert decision is not None
-                        prepared = await client.prepare_decision_request(
-                            model=self.model, raw_input=decision.input,
-                            questions={k: v.model_dump(mode="json", exclude_none=True)
-                                       for k, v in decision.questions.items()},
-                            temperature=decision.temperature, force_recreate_signer=force,
-                            **({"ctx": request_ctx} if request_ctx.auth_file or request_ctx.account_id else {}),
-                        )
-                    self.ctx = prepared.ctx or request_ctx
-                    self.prepared = prepared
-                    _svc._bind_request_account_log(self.ctx)
-                    _, slot_acc_id = _svc._request_account(self.ctx)
-                    auth_manager.current_prepared = prepared
-                    try:
-                        await stack.enter_async_context(_svc.acquire_account_generation_slot(
-                            slot_acc_id, model=self.model, spill_lease_id=self.ctx.spill_lease_id,
-                        ))
-                    except _svc.UltraBusyYieldToProError:
-                        if binding or not slot_acc_id:
-                            raise _svc.HTTPException(503, detail="No available Pro account.") from None
-                        auth_manager.current_prepared = None
-                        auth_manager.pinned_ctx = None
-                        self.ctx = None
-                    else:
-                        lease = None  # confirmed by the slot
-                        break
-                finally:
-                    if lease and rotator is not None:
-                        rotator.cancel_ultra_spill(lease)
-                self.ctx = await _svc.ensure_active_account(
-                    attempt, model=self.model, excluded_ids={slot_acc_id}, allow_ultra_spill=False,
+        """Own the selected lane and PT balance through binding, signing and settlement."""
+        async with contextlib.AsyncExitStack() as stack:
+            ctx = auth_manager.retry_context(self.model)
+            lease = None
+            if _svc.runtime_state.rotator is not None:
+                preferred = _svc._request_account(ctx)[1] if ctx else None
+                # Reserve the input estimate plus any explicit output budget. Settlement
+                # still uses observed usage and the original input-only fallback.
+                output_budget = normalized.max_tokens if normalized is not None else None
+                w_plus = max(0, self.est_input) + max(0, output_budget or 0)
+                lease = await stack.enter_async_context(_svc.reserve_generation(
+                    self.model, w_plus, preferred_account_id=preferred,
+                    required_tiers=auth_manager.required_tiers,
+                    excluded_ids=auth_manager.excluded_ids,
+                ))
+                self.pt_date = lease.pt_date
+                if preferred != lease.account_id or auth_manager.retry_context(self.model) is None:
+                    ctx = await _svc.bind_reserved_account(lease)
+            else:
+                self.pt_date = _svc.get_pacific_date_key()
+                if ctx is None:
+                    ctx = await _svc.ensure_active_account(attempt, model=self.model)
+            request_ctx = ctx if isinstance(ctx, _svc.SessionContext) else _svc._request_context_snapshot(client)
+            self.ctx = request_ctx
+            force = auth_manager.force_recreate_signer
+            auth_manager.force_recreate_signer = False
+            auth_manager.current_prepared = None
+            if normalized is not None:
+                prepared = await _svc._prepare_content_request(
+                    client, normalized, None, force_recreate_signer=force, ctx=request_ctx,
                 )
-                if self.ctx is None:
-                    raise _svc.HTTPException(503, detail="No available Pro account.")
-
-            self.pt_date = _svc.get_pacific_date_key()
-            if slot_acc_id and rotator is not None:
-                rotator.acquire_model_inflight(
-                    slot_acc_id, self.model, attempt_pt_date=self.pt_date, est_tokens=self.est_input,
+            else:
+                assert decision is not None
+                prepared = await client.prepare_decision_request(
+                    model=self.model, raw_input=decision.input,
+                    questions={k: v.model_dump(mode="json", exclude_none=True)
+                               for k, v in decision.questions.items()},
+                    temperature=decision.temperature, force_recreate_signer=force,
+                    **({"ctx": request_ctx} if request_ctx.auth_file or request_ctx.account_id else {}),
                 )
-                stack.callback(
-                    rotator.release_model_inflight, slot_acc_id, self.model,
-                    attempt_pt_date=self.pt_date, est_tokens=self.est_input,
-                )
+            self.ctx = prepared.ctx or request_ctx
+            self.prepared = prepared
+            _svc._bind_request_account_log(self.ctx)
+            if lease is not None:
+                if _svc._request_account(self.ctx)[1] != lease.account_id:
+                    raise _svc.StaleSessionError("Signed account differs from the reserved account.")
+                await lease.wait_for_launch()
+                _svc.check_region_emergency()
+                aid, norm_m = lease.account_id, lease.norm_m
+                account = lease.rotator._store.get_account(aid)
+                if (
+                    not account or not account.enabled
+                    or not _svc._is_request_generation_current(self.ctx)
+                    or (account.auth_user or "0") != (self.ctx.auth_user or "0")
+                    or not lease.rotator._tier_allowed(norm_m, account.tier)
+                    or not lease.rotator.is_account_available(aid, norm_m)
+                ):
+                    lease.release()
+                    auth_manager.excluded_ids.add(aid)
+                    raise _svc.StaleSessionError("Reserved account lost launch eligibility.")
+            auth_manager.current_prepared = prepared
             try:
                 yield prepared
             except BaseException as exc:

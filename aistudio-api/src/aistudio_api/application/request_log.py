@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from aistudio_api.config import resolve_data_dir
+from aistudio_api.infrastructure.gateway.wire_types import GenerationTrace, generation_trace
 from aistudio_api.infrastructure.utils.common import atomic_write_json
 from aistudio_api.infrastructure.utils.logger import get_logger
 
@@ -64,6 +65,9 @@ def end_request_account(token: contextvars.Token[list[str | None] | None]) -> No
 def set_request_account(
     account_id: str | None, email: str | None, tier: str | None
 ) -> None:
+    trace = generation_trace.get()
+    if trace is not None and trace.count_bindings:
+        trace.start_attempt()
     slot = _request_account_slot.get()
     if slot is not None:
         slot[0] = account_id
@@ -332,6 +336,8 @@ def record(
     user_agent: str | None = None,
     finish_reason: str | None = None,
     source: str | None = None,
+    upstream_total_tokens: int = 0,
+    upstream_retries: int = 0,
 ) -> int:
     """写入一条记录，返回 id。"""
     global _seq
@@ -364,6 +370,8 @@ def record(
             "error": error,
             "error_detail": error_detail,
             "state": state,
+            "upstream_total_tokens": upstream_total_tokens,
+            "upstream_retries": upstream_retries,
             "tokens_in": tokens_in,
             "tokens_out": tokens_out,
             "ttft_ms": ttft_ms,
@@ -606,3 +614,227 @@ def extract_usage(text: str) -> tuple[int | None, int | None]:
     if candidates is not None or thoughts is not None:
         out = (candidates or 0) + (thoughts or 0)
     return prompt, out
+
+
+def _inspect_non_stream_payload(
+    raw_text: str,
+) -> tuple[str | None, bool, dict[str, object] | None]:
+    """解析非流式 JSON 响应的 (finish_reason, has_output, gemini_usage)。"""
+
+    text = (raw_text or "").strip()
+    if not text:
+        return None, False, None
+    try:
+        obj = json.loads(text)
+    except ValueError:
+        return None, False, None
+    if not isinstance(obj, dict):
+        return None, False, None
+
+    usage_meta = obj.get("usageMetadata") if isinstance(obj.get("usageMetadata"), dict) else None
+
+    choices = obj.get("choices")
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        ch = choices[0]
+        fr = ch.get("finish_reason")
+        msg = ch.get("message") if isinstance(ch.get("message"), dict) else {}
+        has_out = bool(
+            msg.get("content")
+            or msg.get("reasoning_content")
+            or msg.get("tool_calls")
+            or str(fr or "").lower() == "content_filter"
+        )
+        return (str(fr) if fr else None), has_out, usage_meta
+
+    cands = obj.get("candidates")
+    if isinstance(cands, list) and cands and isinstance(cands[0], dict):
+        cand = cands[0]
+        fr = cand.get("finishReason")
+        content = cand.get("content") if isinstance(cand.get("content"), dict) else {}
+        parts = content.get("parts") if isinstance(content.get("parts"), list) else []
+        has_out = any(
+            isinstance(p, dict)
+            and (
+                bool(p.get("text"))
+                or p.get("functionCall") is not None
+                or p.get("inlineData") is not None
+                or p.get("executableCode") is not None
+                or p.get("codeExecutionResult") is not None
+            )
+            for p in parts
+        ) or str(fr or "").upper() in {
+            "SAFETY",
+            "RECITATION",
+            "BLOCKLIST",
+            "PROHIBITED_CONTENT",
+            "SPII",
+            "IMAGE_SAFETY",
+        }
+        return (str(fr) if fr else None), has_out, usage_meta
+
+    if isinstance(obj.get("answers"), dict):
+        return "STOP", True, usage_meta
+
+    return None, False, usage_meta
+
+
+def upstream_fields(trace: GenerationTrace) -> dict[str, int]:
+    return {
+        "upstream_total_tokens": trace.previous_tokens + trace.current_tokens,
+        "upstream_retries": max(0, trace.attempts - 1),
+    }
+
+
+def _observe_payload(trace: GenerationTrace, text: str) -> None:
+    # Only trust structured usage from the upstream, never generated text.
+    try:
+        obj = json.loads(text)
+        if not isinstance(obj, dict):
+            return
+        usage = obj.get("usageMetadata") or obj.get("usage")
+        if not isinstance(usage, dict):
+            return
+        total = int(usage.get("totalTokenCount") or usage.get("total_tokens") or 0)
+        prompt = int(usage.get("promptTokenCount") or usage.get("prompt_tokens") or 0)
+        output = int(usage.get("candidatesTokenCount") or usage.get("completion_tokens") or 0)
+        trace.observe(max(total, prompt + output + int(usage.get("thoughtsTokenCount") or 0)))
+    except (TypeError, ValueError, OverflowError):
+        return
+
+
+def upstream_trailer(trace: GenerationTrace) -> bytes:
+    from aistudio_api.api.state import runtime_state
+
+    fields = upstream_fields(trace)
+    data: dict[str, int | str] = {
+        "physical_tokens": fields["upstream_total_tokens"], "retries": fields["upstream_retries"],
+    }
+    # Healing can change the pool after the response headers have been sent.
+    rotator = runtime_state.rotator
+    if rotator is not None:
+        data["pool_state_version"] = rotator.state_version_token()
+    return (": zy-upstream-meta " + json.dumps(data, separators=(",", ":")) + "\n\n").encode()
+
+
+async def log_generation_response(
+    response, *, trace: GenerationTrace, elapsed_ms: float, account, credential: str,
+    session_key: str, include_upstream_meta: bool = False, **metadata: Any,
+) -> str | None:
+    """Attach final accounting at the HTTP boundary after all response transforms."""
+    from aistudio_api.application import response_cache
+
+    streaming = "text/event-stream" in response.headers.get("content-type", "")
+    cache_hit = response.headers.get("x-aistudio-cache", "").lower() == "hit"
+    local = metadata["source"] == "本地直连"
+    model = metadata["model"] or ""
+    _, email, tier = account()
+
+    def save_cache(text, finish, usage=None):
+        if local and not cache_hit and text and model:
+            response_cache.bind_scope(account()[0], credential, session_key)
+            response_cache.save(response_cache.normalize_model(model), text, finish_reason=finish,
+                                usage=usage, entry_id=entry_id)
+
+    if not streaming:
+        # Gemini may send leading JSON whitespace while waiting for generation.
+        # The final headers must be set before ASGI starts the downstream response.
+        raw = b"".join([part async for part in response.body_iterator])
+
+        async def replay():
+            yield raw
+
+        response.body_iterator = replay()
+        body = raw.decode("utf-8", "replace")
+        if not cache_hit and not trace.current_tokens:
+            _observe_payload(trace, body)
+        fields = upstream_fields(trace)
+        response.headers["X-Upstream-Physical-Tokens"] = str(fields["upstream_total_tokens"])
+        response.headers["X-Upstream-Retry-Count"] = str(fields["upstream_retries"])
+        prompt, output = extract_usage(body)
+        error, detail = extract_error_info(body)
+        if not error and response.status_code >= 400:
+            error, detail = body[:300] or f"HTTP {response.status_code}", body[:4000]
+        _, email, tier = account()
+        entry_id = record(**metadata, **fields, status=response.status_code, account=email, tier=tier,
+                          duration_ms=elapsed_ms, tokens_in=prompt, tokens_out=output,
+                          error=error, error_detail=detail)
+        if entry_id is not None and not error:
+            try:
+                text, finish = response_cache.extract_text(body)
+                reason, has_output, usage = _inspect_non_stream_payload(body)
+                update(entry_id, content_chars=len(text or ""), has_output=has_output or bool(text),
+                       finish_reason=reason or finish)
+                save_cache(text, finish or reason, usage)
+            except Exception as exc:
+                logger.debug("保存响应缓存失败: %s", exc)
+        return body
+
+    metadata["stream"] = True
+    entry_id = record(**metadata, status=response.status_code, account=email, tier=tier,
+                      duration_ms=elapsed_ms, state="streaming")
+    original = response.body_iterator
+    started = time.perf_counter()
+
+    async def tee():
+        tail, prefix = bytearray(), bytearray()
+        first_ms = failure = None
+        try:
+            async for chunk in original:
+                data = chunk if isinstance(chunk, bytes) else str(chunk).encode()
+                if first_ms is None and data.strip():
+                    first_ms = round((time.perf_counter() - started) * 1000 + elapsed_ms, 1)
+                tail.extend(data)
+                del tail[:-65536]
+                if len(prefix) < 512 * 1024:
+                    prefix.extend(data[:512 * 1024 - len(prefix)])
+                yield chunk
+        except Exception as exc:
+            failure = str(exc)
+            raise
+        finally:
+            end = tail.decode("utf-8", "replace")
+            if not cache_hit and not trace.current_tokens:
+                for line in end.splitlines():
+                    if line.startswith("data:") and "usage" in line:
+                        _observe_payload(trace, line[5:])
+            prompt, output = extract_usage(end)
+            error, detail = extract_error_info(end)
+            error, detail = failure or error, detail or failure
+            body = prefix.decode("utf-8", "replace")
+            text, finish = "", None
+            try:
+                text, finish = response_cache.extract_text(body)
+            except Exception as exc:
+                logger.debug("解析流式正文失败: %s", exc)
+            has_output = bool(text) or any(marker in body for marker in (
+                '"functionCall"', '"tool_calls"', '"inlineData"', '"reasoning_content"',
+            ))
+            if not error and not has_output and not finish:
+                error = "上游流式返回空回复（无正文且无结束原因）"
+                detail = end[:1000] if end.strip() else error
+            _, final_email, final_tier = account()
+            status = response.status_code
+            if error and 200 <= status < 400:
+                status = extract_error_status(detail or error or end) or status
+            seconds = time.perf_counter() - started
+            if entry_id is not None:
+                update(entry_id, **upstream_fields(trace), status=status,
+                       duration_ms=round(seconds * 1000 + elapsed_ms, 1), state="done",
+                       error=error, error_detail=detail, ttft_ms=first_ms, tokens_in=prompt,
+                       tokens_out=output, content_chars=len(text or ""), has_output=has_output,
+                       finish_reason=finish, account=final_email or email or "-", tier=final_tier or tier or "-")
+                if not error and not cache_hit:
+                    if model.startswith("抗截断-") and seconds > 100:
+                        logger.warning("工具包裹请求耗时 %.0f 秒，长正文建议改用「续写-%s」", seconds, model[4:])
+                    try:
+                        save_cache(text, finish)
+                    except Exception as exc:
+                        logger.debug("保存流式响应缓存失败: %s", exc)
+        # Some SDKs parse every nonempty SSE line as JSON, including comments.
+        if include_upstream_meta:
+            yield upstream_trailer(trace)
+
+    if "content-length" in response.headers:
+        del response.headers["content-length"]
+    response.body_iterator = tee()
+    return None

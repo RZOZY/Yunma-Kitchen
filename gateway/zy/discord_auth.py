@@ -129,7 +129,7 @@ def latest_oauth_sequence(ctx_hash: str) -> int:
 
 
 ADMIN_TABS = ("accounts", "keys", "quotas", "settings", "mihomo", "monitor", "logs", "audit", "admin-security")
-PORTAL_PAGES = ("lottery", "arena", "ticket", "records", "profile")
+PORTAL_PAGES = ("lottery", "arena", "ticket", "models", "records", "profile", "guide")
 BRIDGE_TARGETS = {
     "portal_to_admin": ("target_tab", ADMIN_TABS),
     "admin_to_portal": ("target_page", PORTAL_PAGES),
@@ -622,7 +622,7 @@ async def reverify_discord_user(
             return ReverifyOutcome(ok=True, active=True, skipped=True, user=user)
         enforcing = expected_gate_ver is not None
         gate_ver = store.role_gate()["version"]
-        if ((enforcing and (gate_ver != expected_gate_ver or now >= user["activated_until"]))
+        if ((enforcing and gate_ver != expected_gate_ver)
                 or (expected_session_ver is not None and expected_session_ver != user["session_ver"])
                 or (expected_activated_at is not None and expected_activated_at != user["activated_at"])):
             return ReverifyOutcome(False, True, reason_code="stale_snapshot", skipped=True)
@@ -635,8 +635,9 @@ async def reverify_discord_user(
                 return ReverifyOutcome(False, True, reason_code="stale_snapshot", skipped=True)
             return ReverifyOutcome(True, False, reason_code=reason, message=message)
 
+        if user["guild_status"] != "active":
+            return revoke("guild_revoked", "社区资格已失效。")
         if now >= user["activated_until"]:
-            store.kick_delete(did, reason="lease_expired", now=now, session_ver=user["session_ver"])
             return ReverifyOutcome(ok=True, active=False, reason_code="lease_expired", message="租约已过期。")
         try:
             reverify_hours = float(store.get_setting("discord_reverify_hours", "24") or "24")

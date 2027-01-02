@@ -363,6 +363,15 @@ async function loadArenaData(silent = false) {
       showGateView(STATE.lastGate, j.reason || 'unauthenticated', j.message || '登录态已失效，请重新登录。');
       return;
     }
+    if (r.status === 503) {
+      const j = await r.json().catch(() => ({}));
+      if (isStale()) return;
+      if (j?.error === 'site_maintenance') {
+        window.leaveArenaPage();
+        enterMaintenanceGate(j);
+        return;
+      }
+    }
     if (!r.ok) {
       ARENA_STATE.error = r.status === 404 ? '博弈接口尚未就绪，稍后再来看看' : `博弈数据暂时不可用 (${r.status})`;
       if (!ARENA_STATE.data) renderArena();
@@ -445,9 +454,10 @@ function arenaOnSimInput(val) {
     try {
       const r = await fetch(`/api/portal/lottery/arena?sim_bucket=${encodeURIComponent(bid)}&sim_quota=${encodeURIComponent(q)}`, { cache: 'no-store' });
       if (isStale()) return;
-      if (!r.ok) return;
-      const j = await r.json();
+      const j = await r.json().catch(() => null);
       if (isStale()) return;
+      if (r.status === 503 && j?.error === 'site_maintenance') { enterMaintenanceGate(j); return; }
+      if (!r.ok) return;
       const sp = j && (j.sim_win_prob_pct ?? (j.simulation && j.simulation.win_prob_pct));
       if (sp != null && ARENA_STATE.simQuota === q && ARENA_STATE.selectedBucket === bid) {
         ARENA_STATE.simServerProb = arenaNormProb(sp);
@@ -548,6 +558,7 @@ async function arenaSubmitApply(bid, quota) {
     });
     const j = await r.json().catch(() => ({}));
     if (isStale()) return;
+    if (r.status === 503 && j?.error === 'site_maintenance') { enterMaintenanceGate(j); return; }
     if (r.status === 401) { showGateView(STATE.lastGate, j.reason || 'unauthenticated', j.message || '登录态已失效'); return; }
     if (r.status === 409 && j.code === 'window_changed') { await arenaHandleWindowChanged(j); return; }
     if (!r.ok || j.ok === false) { showToast(j.message || j.detail || '操作失败'); return; }
@@ -582,6 +593,7 @@ async function arenaCancelApply() {
     });
     const j = await r.json().catch(() => ({}));
     if (isStale()) return;
+    if (r.status === 503 && j?.error === 'site_maintenance') { enterMaintenanceGate(j); return; }
     if (r.status === 401) { showGateView(STATE.lastGate, j.reason || 'unauthenticated', j.message || '登录态已失效'); return; }
     if (r.status === 409 && j.code === 'window_changed') { await arenaHandleWindowChanged(j); return; }
     if (!r.ok || j.ok === false) { showToast(j.message || j.detail || '撤回失败'); return; }

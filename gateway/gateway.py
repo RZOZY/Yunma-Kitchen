@@ -185,6 +185,7 @@ _HOP = {
     "upgrade", "proxy-authenticate", "proxy-authorization", "te", "trailers",
     # httpx 已经把响应体解压了，再声称是 gzip 会让浏览器解压失败
     "content-encoding",
+    "x-zy-include-upstream-meta", "x-upstream-physical-tokens", "x-upstream-retry-count",
 }
 
 class SecurityHeadersMiddleware:
@@ -310,7 +311,8 @@ _CN_ERROR_HINTS = [
     ("internal", "上游内部错误，请稍后重试"),
 ]
 CACHE_SUFFIXES = ("-缓存", "-cache")
-_MODELS_CACHE: dict[str, Any] = {"at": 0.0, "ids": []}
+_MODELS_CACHE: dict[str, Any] = {}
+_MODEL_REFRESH_TASKS: dict[str, asyncio.Task] = {}
 LOGIN_HTML = LOGIN_ZY_HTML
 _LOGIN_FAILS: dict[str, list[float]] = {}
 _LOGIN_MAX_FAILS = 5
@@ -358,7 +360,9 @@ _SEARCH_NATIVE_KEYS = (
 # Preserve registration order, including stacked decorators.
 app.on_event("startup")(_startup)
 app.on_event("shutdown")(_shutdown)
-app.get("/v1/models")(list_models)
+for _catalog_path in ("/v1/models", "/v1beta/models"):
+    app.api_route(_catalog_path, methods=["GET", "HEAD"])(list_models)
+    app.api_route(_catalog_path + "/", methods=["GET", "HEAD"])(list_models)
 app.get("/login")(custom_login_page)
 app.get("/portal-{portal_token}/login")(portal_login_page)
 app.get("/portal-{portal_token}")(portal_login_page)

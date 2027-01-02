@@ -90,6 +90,40 @@ async def test_genai_sdk_aio_non_streaming(mock_client: MagicMock) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("value", [None, "0", "true", "1"])
+async def test_upstream_accounting_headers_and_sse_opt_in(mock_client, monkeypatch, value):
+    usage = {"prompt_tokens": 5, "completion_tokens": 15, "total_tokens": 20}
+
+    async def stream(**kwargs):
+        yield "body", "Hello"
+        yield "usage", usage
+
+    mock_client.stream_generate_content = stream
+    mock_client.generate_content = AsyncMock(
+        return_value=ModelOutput(candidates=[Candidate(text="Hello")], usage=usage)
+    )
+    monkeypatch.setitem(app.dependency_overrides, get_client, lambda: mock_client)
+    headers = {} if value is None else {"x-Zy-Include-Upstream-META": value}
+    payload = {"contents": [{"parts": [{"text": "Hi"}]}]}
+    path = "/v1beta/models/gemini-4-neon"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://testserver", headers=headers,
+    ) as client:
+        response = await client.post(f"{path}:streamGenerateContent?alt=sse", json=payload)
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("text/event-stream")
+        assert "Hello" in response.text
+        assert response.text.count(": zy-upstream-meta") == int(value == "1")
+        if value == "1":
+            assert response.text.endswith(': zy-upstream-meta {"physical_tokens":20,"retries":0}\n\n')
+
+        response = await client.post(f"{path}:generateContent", json=payload)
+        assert response.status_code == 200
+        assert response.headers["X-Upstream-Physical-Tokens"] == "20"
+        assert response.headers["X-Upstream-Retry-Count"] == "0"
+
+
+@pytest.mark.asyncio
 async def test_genai_sdk_aio_streaming(mock_client: MagicMock) -> None:
     """Test async streaming generation with official Google GenAI SDK."""
 

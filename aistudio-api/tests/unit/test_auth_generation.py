@@ -251,7 +251,7 @@ def _mock_startup_refresh(monkeypatch, accounts, probe):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scenario", ["standby", "demoted", "timeout"])
-async def test_startup_ignores_readonly_or_inconclusive_results(monkeypatch, scenario):
+async def test_startup_ignores_retired_roles_and_discards_timeouts(monkeypatch, scenario):
     account = _account("acc_a", "current")
     monkeypatch.setenv("EGG_PEER_ROLE", "standby" if scenario == "standby" else "primary")
 
@@ -265,8 +265,11 @@ async def test_startup_ignores_readonly_or_inconclusive_results(monkeypatch, sce
     tasks, _, rotator = _mock_startup_refresh(monkeypatch, [account], probe)
     async with app_module.lifespan(app_module.app):
         await asyncio.wait_for(tasks[0], timeout=2)
-    assert probe.await_count == (0 if scenario == "standby" else 1)
-    rotator.record_session_expired.assert_not_called()
+    probe.assert_awaited_once()
+    if scenario == "timeout":
+        rotator.record_session_expired.assert_not_called()
+    else:
+        rotator.record_session_expired.assert_called_once_with(account.id, reason="启动检查发现登录态已失效")
     rotator.mark_auth_verified.assert_not_called()
 
 

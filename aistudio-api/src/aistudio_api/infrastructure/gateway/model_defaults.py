@@ -10,7 +10,11 @@ from threading import RLock
 
 import yaml
 
-from aistudio_api.config import resolve_config_file
+from aistudio_api.application.gggateway_catalog import (
+    DAILY_CAPS, RETIRED_MODEL, built_in_quota_cap, canonical_upstream_model,
+    default_tier_quotas, quota_rules_for_tier,
+)
+from aistudio_api.config import resolve_config_file, upgrade_rotator_settings
 from aistudio_api.infrastructure.utils.common import atomic_write_text
 
 from .wire_types import (
@@ -306,12 +310,12 @@ def _profile_from_mapping(raw: dict[str, object]) -> ModelProfile:
 
 
 POOL_DEFAULTS = {
-    "strategy": "per_model_round_robin",
+    "strategy": "waterfilling_2d",
     "resident_workers": 2,
     "max_workers": 4,
     "startup_concurrency": 2,
-    "per_account_concurrency": 4,
-    "ultra_per_account_concurrency": 1,
+    "per_account_concurrency": 3,
+    "ultra_per_account_concurrency": 3,
     "ultra_queue_timeout_sec": 35,
     "ultra_spill_pro_watermark": 0.50,
     "ultra_spill_lead_enter": 0.20,
@@ -397,134 +401,11 @@ def _default_config() -> dict[str, object]:
                 "required_tiers": ["Ultra", "Ultra_20X"],
             },
             "pro_required": {
-                "contains": ["neon", "nano-banana", "image", "imagen", "gemini-3.1-pro"],
+                "contains": ["neon", "nano-banana", "image", "imagen"],
                 "required_tiers": ["Pro", "Ultra", "Ultra_20X"],
             },
         },
-        "tier_quotas": {
-            "Free": {
-                "hydrogen_models": {
-                    "match": {"contains": ["hydrogen"]},
-                    "daily_limit": 50,
-                    "daily_token_limit": 10_000_000,
-                },
-                "flash_models": {
-                    "match": {"contains": ["flash"]},
-                    "daily_limit": 50,
-                    "daily_token_limit": 5_000_000,
-                },
-                "pro_models": {"match": {"contains": ["pro"]}, "daily_limit": 10},
-                "default_limit": 20,
-            },
-            "Plus": {
-                "hydrogen_models": {
-                    "match": {"contains": ["hydrogen"]},
-                    "daily_limit": 50,
-                    "daily_token_limit": 10_000_000,
-                },
-                "flash_models": {
-                    "match": {"contains": ["flash"]},
-                    "daily_limit": 100,
-                    "daily_token_limit": 10_000_000,
-                },
-                "pro_models": {"match": {"contains": ["pro"]}, "daily_limit": 30},
-                "default_limit": 50,
-            },
-            "Pro": {
-                "hydrogen_models": {
-                    "match": {"contains": ["hydrogen"]},
-                    "daily_limit": 100,
-                    "daily_token_limit": 25_000_000,
-                },
-                "neon_models": {
-                    "match": {"contains": ["neon"]},
-                    "daily_limit": 50,
-                    "daily_token_limit": 15_000_000,
-                },
-                "image_models": {
-                    "match": {"contains": ["image", "imagen", "nano-banana"]},
-                    "daily_limit": 50,
-                },
-                "flash_models": {
-                    "match": {"contains": ["flash"]},
-                    "daily_limit": 100,
-                    "daily_token_limit": 25_000_000,
-                },
-                "pro_models": {
-                    "match": {"contains": ["pro"]},
-                    "daily_limit": 50,
-                    "daily_token_limit": 13_000_000,
-                },
-                "default_limit": 50,
-            },
-            "Ultra": {
-                "hydrogen_models": {
-                    "match": {"contains": ["hydrogen"]},
-                    "daily_limit": 150,
-                    "daily_token_limit": 35_000_000,
-                },
-                "neon_models": {
-                    "match": {"contains": ["neon"]},
-                    "daily_limit": 100,
-                    "daily_token_limit": 15_000_000,
-                },
-                "carbon_models": {
-                    "match": {"contains": ["carbon"]},
-                    "daily_limit": 150,
-                    "daily_token_limit": 20_000_000,
-                },
-                "image_models": {
-                    "match": {"contains": ["image", "imagen", "nano-banana"]},
-                    "daily_limit": 200,
-                },
-                "video_models": {"match": {"contains": ["veo"]}, "daily_limit": 50},
-                "flash_models": {
-                    "match": {"contains": ["flash"]},
-                    "daily_limit": 150,
-                    "daily_token_limit": 30_000_000,
-                },
-                "pro_models": {
-                    "match": {"contains": ["pro"]},
-                    "daily_limit": 100,
-                    "daily_token_limit": 16_000_000,
-                },
-                "default_limit": 200,
-            },
-            "Ultra_20X": {
-                "hydrogen_models": {
-                    "match": {"contains": ["hydrogen"]},
-                    "daily_limit": 150,
-                    "daily_token_limit": 35_000_000,
-                },
-                "neon_models": {
-                    "match": {"contains": ["neon"]},
-                    "daily_limit": 100,
-                    "daily_token_limit": 15_000_000,
-                },
-                "carbon_models": {
-                    "match": {"contains": ["carbon"]},
-                    "daily_limit": 150,
-                    "daily_token_limit": 20_000_000,
-                },
-                "image_models": {
-                    "match": {"contains": ["image", "imagen", "nano-banana"]},
-                    "daily_limit": 200,
-                },
-                "video_models": {"match": {"contains": ["veo"]}, "daily_limit": 50},
-                "flash_models": {
-                    "match": {"contains": ["flash"]},
-                    "daily_limit": 150,
-                    "daily_token_limit": 30_000_000,
-                },
-                "pro_models": {
-                    "match": {"contains": ["pro"]},
-                    "daily_limit": 100,
-                    "daily_token_limit": 16_000_000,
-                },
-                "default_limit": 200,
-            },
-            "overrides": {},
-        },
+        "tier_quotas": default_tier_quotas(),
         "account_presets": [
             {
                 "id": "preset_all",
@@ -600,6 +481,8 @@ def _load_yaml_config(config_path: Path) -> dict[str, object]:
     if not isinstance(loaded, dict):
         loaded = {}
     merged: dict[str, object] = _default_config()
+    if isinstance(loaded.get("rotator"), dict):
+        loaded["rotator"] = upgrade_rotator_settings(loaded["rotator"], POOL_DEFAULTS)
     merged.update(loaded)
     raw_merged_defaults = merged.get("model_defaults")
     raw_loaded_defaults = loaded.get("model_defaults")
@@ -738,8 +621,7 @@ def get_configured_logging_settings(
     config_path: str | os.PathLike[str] | None = None,
 ) -> dict[str, object]:
     """获取 config.yaml 中配置的 logging 设置。"""
-    resolved_path = _resolve_config_path(config_path)
-    config = _load_yaml_config(resolved_path)
+    config = _load_yaml_config(_resolve_config_path(config_path))
     raw_logging = config.get("logging")
     if isinstance(raw_logging, dict):
         return {
@@ -799,115 +681,40 @@ def update_configured_logging_settings(
 def get_configured_tier_quotas(
     config_path: str | os.PathLike[str] | None = None,
 ) -> dict[str, object]:
-    """获取 config.yaml 中配置的订阅层级软额度规则，若缺失则安全回退至系统默认配置。"""
-    resolved_path = _resolve_config_path(config_path)
-    config = _load_yaml_config(resolved_path)
-    raw_quotas = config.get("tier_quotas")
-    if isinstance(raw_quotas, dict):
-        return raw_quotas
-    def_quotas = _default_config().get("tier_quotas")
-    if isinstance(def_quotas, dict):
-        return def_quotas
-    return {}
-
-
-_EDITABLE_TIERS = {
-    "carbon": ("Ultra",),
-    "neon": ("Pro", "Ultra"),
-    "pro": ("Pro", "Ultra"),
-}
-_QUOTA_RANGES = {
-    "daily_limit": (1, 100_000, "daily_limit 必须是正整数"),
-    "daily_token_limit": (100_000, 1_000_000_000, "daily_token_limit 必须是正整数或 null"),
-}
-
-
-def _editable_quotas(quotas: object) -> dict[str, dict]:
-    if not isinstance(quotas, dict):
-        raise ValueError("tier_quotas 必须是字典结构")
-    validate_config_sections({"tier_quotas": quotas})
-    defaults = _default_config()["tier_quotas"]
-    assert isinstance(defaults, dict)
-    editable: dict[str, dict] = {}
-    for pool, tiers in _EDITABLE_TIERS.items():
-        key = f"{pool}_models"
-        editable[pool] = {}
-        for tier in tiers:
-            rule = quotas.get(tier, {}).get(key, {})
-            editable[pool][tier.lower()] = {
-                limit: rule.get(limit, defaults[tier][key][limit]) for limit in _QUOTA_RANGES
-            }
-    return editable
+    """Overlay immutable catalog rules without modifying the cached YAML."""
+    raw = _load_yaml_config(_resolve_config_path(config_path)).get("tier_quotas")
+    quotas = dict(raw) if isinstance(raw, dict) else default_tier_quotas()
+    for tier in ("Free", "Plus", "Pro", "Ultra", "Ultra_20X"):
+        rules = quotas.get(tier)
+        quotas[tier] = {**(rules if isinstance(rules, dict) else {}), **quota_rules_for_tier(tier)}
+    overrides = quotas.get("overrides")
+    if isinstance(overrides, dict):
+        quotas["overrides"] = {k: v for k, v in overrides.items() if canonical_upstream_model(k) not in DAILY_CAPS}
+    return quotas
 
 
 def get_editable_tier_quotas(
     config_path: str | os.PathLike[str] | None = None,
 ) -> dict[str, dict]:
-    with YAML_WRITE_LOCK:
-        config = _load_yaml_config(_resolve_config_path(config_path))
-        return _editable_quotas(config["tier_quotas"])
+    """Compatibility view for existing quota readers."""
+    result: dict[str, dict] = {}
+    for tier in ("Free", "Pro", "Ultra"):
+        for key, rule in quota_rules_for_tier(tier).items():
+            result.setdefault(key.removesuffix("_models"), {})[tier.lower()] = {
+                field: rule[field] for field in ("daily_limit", "daily_token_limit")
+            }
+    return result
 
 
 def update_editable_tier_quotas(
     changes: dict[str, object],
     config_path: str | os.PathLike[str] | None = None,
 ) -> dict[str, dict]:
-    """Patch only the managed rules and remove exact overrides that would mask them."""
-    if not isinstance(changes, dict):
-        raise ValueError("tier_quotas 必须是字典结构")
-    if not changes or changes.keys() - _EDITABLE_TIERS.keys():
-        raise ValueError("无效的配额参数")
-    with YAML_WRITE_LOCK:
-        path = _resolve_config_path(config_path)
-        parsed = yaml.safe_load(path.read_text(encoding="utf-8")) if path.exists() else None
-        if parsed is None:
-            parsed = {}
-        if not isinstance(parsed, dict):
-            raise ValueError("tier_quotas 必须是字典结构")
-        defaults = _default_config()["tier_quotas"]
-        assert isinstance(defaults, dict)
-        quotas = parsed.setdefault("tier_quotas", defaults)
-        editable = _editable_quotas(quotas)
-        overrides = quotas.get("overrides") or {}
-        for pool, tiers in changes.items():
-            if not isinstance(tiers, dict) or not tiers:
-                raise ValueError("无效的配额参数")
-            key = f"{pool}_models"
-            for name, patch in tiers.items():
-                if not isinstance(name, str) or name.lower() not in editable[pool]:
-                    raise ValueError("无效的配额参数")
-                if not isinstance(patch, dict) or not patch or patch.keys() - _QUOTA_RANGES.keys():
-                    raise ValueError("无效的配额参数")
-                limits = editable[pool][name.lower()]
-                limits.update(patch)
-                for limit, (minimum, maximum, message) in _QUOTA_RANGES.items():
-                    value = limits[limit]
-                    if type(value) is not int or not minimum <= value <= maximum:
-                        raise ValueError(message)
-
-                targets = ("Ultra", "Ultra_20X") if name.lower() == "ultra" else ("Pro",)
-                for tier in targets:
-                    rules = dict(quotas.get(tier, defaults[tier]))
-                    rule = rules.get(key, {})
-                    rules[key] = {**defaults[tier][key], **rule, **limits}
-                    quotas[tier] = rules
-                    for model in list(overrides):
-                        if _matching_quota_rule(rules, normalize_model_name(str(model))) == key:
-                            del overrides[model]
-
-        atomic_write_text(path, yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False), mode=0o600)
-        invalidate_config_cache()
-        return editable
+    raise ValueError("并发与模型配额已由系统硬表托管，无需手工修改")
 
 
 def _parse_positive_int(raw: object, fallback: int) -> int:
-    if isinstance(raw, bool):
-        return fallback
-    try:
-        val = int(str(raw))
-        return val if val > 0 else fallback
-    except (ValueError, TypeError):
-        return fallback
+    return _parse_optional_positive_int(raw) or fallback
 
 
 def _parse_optional_positive_int(
@@ -942,76 +749,35 @@ def resolve_tier_quota_limits(
     model: str | None,
     config_path: str | os.PathLike[str] | None = None,
 ) -> TierQuotaLimits:
-    """计算指定账号层级在目标模型上的每日请求次数与 Token 软额度限制。"""
-    normalized_model = _normalize_model_name(model) if model else ""
+    """Resolve managed models before looking at legacy YAML defaults or overrides."""
+    canonical = canonical_upstream_model(model)
+    if canonical in DAILY_CAPS or canonical == RETIRED_MODEL:
+        return TierQuotaLimits(*built_in_quota_cap(canonical, tier))
+
+    normalized = normalize_model_name(model or "")
     quotas = get_configured_tier_quotas(config_path)
-
-    # 1. 解析层级基础规则
-    clean_tier = (tier or "Free").strip()
-    if clean_tier not in quotas or clean_tier == "overrides":
-        matched_key = None
-        for k in quotas:
-            if k != "overrides" and k.lower() == clean_tier.lower():
-                matched_key = k
+    name = (tier or "Free").strip().lower()
+    key = next((k for k in quotas if k != "overrides" and k.lower() == name), "Free")
+    rules = quotas.get(key)
+    if not isinstance(rules, dict):
+        rules = {}
+    default = _parse_positive_int(rules.get("default_limit"), 20)
+    tokens = _parse_optional_positive_int(rules.get("default_token_limit"))
+    match = _matching_quota_rule(rules, normalized) if normalized else None
+    if match:
+        rule = rules[match]
+        default = _parse_positive_int(rule.get("daily_limit"), default)
+        tokens = _parse_optional_positive_int(rule.get("daily_token_limit", tokens))
+    overrides = quotas.get("overrides")
+    if normalized and isinstance(overrides, dict):
+        for key, value in overrides.items():
+            if normalize_model_name(str(key)) == normalized:
+                if isinstance(value, dict):
+                    tokens = _parse_optional_positive_int(value.get("daily_token_limit", tokens))
+                    value = value.get("daily_limit")
+                default = _parse_positive_int(value, default)
                 break
-        if matched_key:
-            clean_tier = matched_key
-        elif "Free" in quotas:
-            clean_tier = "Free"
-        else:
-            clean_tier = next((k for k in quotas if k != "overrides"), "Free")
-
-    tier_rules = quotas.get(clean_tier)
-    base_limits = TierQuotaLimits(daily_limit=20, daily_token_limit=None)
-    if isinstance(tier_rules, dict):
-        default_limit = _parse_positive_int(tier_rules.get("default_limit"), 20)
-        default_token_limit = _parse_optional_positive_int(
-            tier_rules.get("default_token_limit")
-        )
-        base_limits = TierQuotaLimits(
-            daily_limit=default_limit,
-            daily_token_limit=default_token_limit,
-        )
-        rule_key = _matching_quota_rule(tier_rules, normalized_model) if normalized_model else None
-        if rule_key is not None:
-            rule_data = tier_rules[rule_key]
-            base_limits = TierQuotaLimits(
-                daily_limit=_parse_positive_int(rule_data.get("daily_limit"), default_limit),
-                daily_token_limit=_parse_optional_positive_int(
-                    rule_data.get("daily_token_limit", default_token_limit)
-                ),
-            )
-
-    # 2. 精确模型覆盖 overrides (优先级最高，支持单数字或 {daily_limit, daily_token_limit})
-    raw_overrides = quotas.get("overrides")
-    if normalized_model and isinstance(raw_overrides, dict):
-        for m_key, val in raw_overrides.items():
-            if _normalize_model_name(str(m_key)) == normalized_model:
-                if isinstance(val, dict):
-                    ov_daily = (
-                        _parse_positive_int(
-                            val.get("daily_limit"), base_limits.daily_limit
-                        )
-                        if "daily_limit" in val
-                        else base_limits.daily_limit
-                    )
-                    ov_token = (
-                        _parse_optional_positive_int(val.get("daily_token_limit"))
-                        if "daily_token_limit" in val
-                        else base_limits.daily_token_limit
-                    )
-                    return TierQuotaLimits(
-                        daily_limit=ov_daily,
-                        daily_token_limit=ov_token,
-                    )
-                ov_scalar = _parse_optional_positive_int(val)
-                if ov_scalar is not None:
-                    return TierQuotaLimits(
-                        daily_limit=ov_scalar,
-                        daily_token_limit=base_limits.daily_token_limit,
-                    )
-
-    return base_limits
+    return TierQuotaLimits(default, tokens)
 
 
 def resolve_tier_quota(
@@ -1047,72 +813,28 @@ def validate_config_sections(parsed: dict[str, object]) -> None:
         tq = parsed["tier_quotas"]
         if not isinstance(tq, dict):
             raise ValueError("tier_quotas 必须是字典结构")
-        for tier_key, tier_val in tq.items():
-            if tier_key == "overrides":
-                if tier_val is None:
-                    continue
-                if not isinstance(tier_val, dict):
-                    raise ValueError("tier_quotas.overrides 必须是字典结构")
-                for ov_k, ov_v in tier_val.items():
-                    if isinstance(ov_v, dict):
-                        if (
-                            "daily_limit" in ov_v
-                            and ov_v["daily_limit"] is not None
-                            and not _is_pos_int(ov_v["daily_limit"])
-                        ):
-                            raise ValueError(
-                                f"tier_quotas.overrides.{ov_k}.daily_limit 必须是正整数"
-                            )
-                        if (
-                            "daily_token_limit" in ov_v
-                            and ov_v["daily_token_limit"] is not None
-                            and not _is_pos_int(ov_v["daily_token_limit"])
-                        ):
-                            raise ValueError(
-                                f"tier_quotas.overrides.{ov_k}.daily_token_limit 必须是正整数或 null"
-                            )
-                    elif not _is_pos_int(ov_v):
-                        raise ValueError(
-                            f"tier_quotas.overrides.{ov_k} 必须是正整数或包含 daily_limit 的对象"
-                        )
+        for tier, rules in tq.items():
+            overrides = tier == "overrides"
+            if overrides and rules is None:
                 continue
-            if not isinstance(tier_val, dict):
-                raise ValueError(f"tier_quotas.{tier_key} 必须是字典结构")
-            if (
-                "default_limit" in tier_val
-                and tier_val["default_limit"] is not None
-                and not _is_pos_int(tier_val["default_limit"])
-            ):
-                raise ValueError(f"tier_quotas.{tier_key}.default_limit 必须是正整数")
-            if (
-                "default_token_limit" in tier_val
-                and tier_val["default_token_limit"] is not None
-                and not _is_pos_int(tier_val["default_token_limit"])
-            ):
-                raise ValueError(
-                    f"tier_quotas.{tier_key}.default_token_limit 必须是正整数或 null"
-                )
-            for rule_key, rule_val in tier_val.items():
-                if rule_key in ("default_limit", "default_token_limit"):
+            if not isinstance(rules, dict):
+                raise ValueError(f"tier_quotas.{tier} 必须是字典结构")
+            for key, rule in rules.items():
+                path = f"tier_quotas.{tier}.{key}"
+                if not overrides and key in ("default_limit", "default_token_limit"):
+                    if rule is not None and not _is_pos_int(rule):
+                        raise ValueError(f"{path} 必须是正整数")
                     continue
-                if not isinstance(rule_val, dict):
-                    raise ValueError(
-                        f"tier_quotas.{tier_key}.{rule_key} 必须是规则对象"
-                    )
-                if "daily_limit" in rule_val and not _is_pos_int(
-                    rule_val["daily_limit"]
-                ):
-                    raise ValueError(
-                        f"tier_quotas.{tier_key}.{rule_key}.daily_limit 必须是正整数"
-                    )
-                if (
-                    "daily_token_limit" in rule_val
-                    and rule_val["daily_token_limit"] is not None
-                    and not _is_pos_int(rule_val["daily_token_limit"])
-                ):
-                    raise ValueError(
-                        f"tier_quotas.{tier_key}.{rule_key}.daily_token_limit 必须是正整数或 null"
-                    )
+                if overrides and _is_pos_int(rule):
+                    continue
+                if not isinstance(rule, dict):
+                    raise ValueError(f"{path} 必须是规则对象")
+                if "daily_limit" in rule and not (overrides and rule["daily_limit"] is None):
+                    if not _is_pos_int(rule["daily_limit"]):
+                        raise ValueError(f"{path}.daily_limit 必须是正整数")
+                tokens = rule.get("daily_token_limit")
+                if tokens is not None and not _is_pos_int(tokens):
+                    raise ValueError(f"{path}.daily_token_limit 必须是正整数或 null")
 
     if "paid_model_rules" in parsed and parsed["paid_model_rules"] is not None:
         pmr = parsed["paid_model_rules"]
@@ -1164,8 +886,7 @@ def get_configured_presets(
     config_path: str | os.PathLike[str] | None = None,
 ) -> list[dict[str, object]]:
     """获取 config.yaml 中配置的预设方案列表。"""
-    resolved_path = _resolve_config_path(config_path)
-    config = _load_yaml_config(resolved_path)
+    config = _load_yaml_config(_resolve_config_path(config_path))
     raw_presets = config.get("account_presets")
     if isinstance(raw_presets, list):
         return [p for p in raw_presets if isinstance(p, dict)]
@@ -1179,8 +900,7 @@ def get_configured_rotator_settings(
     config_path: str | os.PathLike[str] | None = None,
 ) -> dict[str, object]:
     """获取 config.yaml 中配置的 rotator 调度策略、打分权重与冷却时间，若缺失安全回退至系统默认配置。"""
-    resolved_path = _resolve_config_path(config_path)
-    config = _load_yaml_config(resolved_path)
+    config = _load_yaml_config(_resolve_config_path(config_path))
     raw_rotator = config.get("rotator")
     if isinstance(raw_rotator, dict):
         return raw_rotator
@@ -1216,12 +936,12 @@ def _update_pool_capacity_settings(
     if not isinstance(parsed, dict) or not isinstance(parsed.get("rotator", {}), dict):
         raise ValueError("无效的 rotator 配置")
     rot = parsed.setdefault("rotator", {})
-    values = {key: rot.get(key, default) for key, default in POOL_DEFAULTS.items()}
-    values.update(changes)
+    upgraded = upgrade_rotator_settings({**rot, **changes}, POOL_DEFAULTS)
+    values = {key: upgraded[key] for key in POOL_DEFAULTS}
     for key, value in values.items():
         if key == "strategy":
             if not isinstance(value, str) or value not in {
-                "quota_balanced", "balanced", "per_model_round_robin", "round_robin",
+                "waterfilling_2d", "quota_balanced", "balanced", "per_model_round_robin", "round_robin",
                 "least_used", "sticky", "rr", "round-robin", "least_used_per_model",
             }:
                 raise ValueError("不支持的调度策略")
@@ -1259,16 +979,14 @@ def update_configured_rotator_strategy(
     config_path: str | os.PathLike[str] | None = None,
 ) -> str:
     clean = str(strategy or "").strip().lower()
-    update_pool_capacity_settings({"strategy": clean}, config_path)
-    return clean
+    return str(update_pool_capacity_settings({"strategy": clean}, config_path)["strategy"])
 
 
 def get_configured_paid_model_rules(
     config_path: str | os.PathLike[str] | None = None,
 ) -> dict[str, object]:
     """获取 config.yaml 中配置的 paid_model_rules 付费模型判定与准入规则，若缺失安全回退至系统默认配置。"""
-    resolved_path = _resolve_config_path(config_path)
-    config = _load_yaml_config(resolved_path)
+    config = _load_yaml_config(_resolve_config_path(config_path))
     raw_rules = config.get("paid_model_rules")
     if isinstance(raw_rules, dict):
         return raw_rules

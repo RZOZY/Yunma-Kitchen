@@ -663,18 +663,23 @@ async function initCsrf() {
   } catch {}
   readCsrfCookie();
 }
+let ADM_LOGGING_OUT = false;
 async function logoutAdmin() {
-  if (ADM_LOCKED) return;
+  if (ADM_LOCKED || ADM_LOGGING_OUT) return;
+  ADM_LOGGING_OUT = true;
   if (window.ZyLayoutPrefs) window.ZyLayoutPrefs.abortPending('admin');
   stopFlPoll();
   stopMonitorPoll();
+  stopAccountsPoll();
   try {
     await api('/__gateway/logout', { method: 'POST' });
   } catch (e) {
+    ADM_LOGGING_OUT = false;
     /* 会话已先行失权：跳转由锁屏流程负责；其余失败留在原页，不伪造已退出 */
     if (ADM_LOCKED) return;
     if (ADM_ACTIVE_TAB === 'mihomo') startFlPoll();
     if (ADM_ACTIVE_TAB === 'monitor') startMonitorPoll();
+    if (ADM_ACTIVE_TAB === 'accounts') startAccountsPoll();
     toast(e.message);
     return;
   }

@@ -27,6 +27,26 @@ class LotterySettlementMixin:
         if not urow:
             return 0
         old = urow["penalty_stacks"]
+        if reason_code == "auto_decay":
+            uuid = _lottery.db.uuid
+            uid = uuid.uuid5(uuid.NAMESPACE_URL, f"decay:{discord_id}:{pt_date}:{int(ts)}").hex
+            legacy = f"decay:{discord_id}:{ts:.6f}"
+            legacy_uid = uuid.uuid5(uuid.NAMESPACE_URL, legacy).hex
+            # A replay can restore either clock independently of the original event.
+            ledger = conn.execute("SELECT last_decay_at FROM user_standing_ledger WHERE discord_id=?",
+                                  (discord_id,)).fetchone()
+            last_decay = max(urow["last_decay_at"], ledger[0] if ledger else 0)
+            if last_decay >= ts or conn.execute(
+                "SELECT 1 FROM penalty_events WHERE uid IN (?,?,?)", (uid, legacy_uid, legacy)
+            ).fetchone():
+                advanced = max(ts, last_decay)
+                updated = max(advanced, urow["updated_at"])
+                conn.execute(f"""UPDATE {table} SET last_decay_at=?,updated_at=?
+                    WHERE discord_id=?""", (advanced, updated, discord_id))
+                self._sync_standing_locked(conn, discord_id, updated)
+                return old
+        else:
+            uid = _lottery.db.uuid.uuid4().hex
         new_stacks = min(4, max(0, old + int(delta_stacks)))
         manual = urow["freeze_source"] == "admin_manual"
         source = "admin_manual" if manual else ("auto_stacks" if new_stacks >= 3 else "")
@@ -36,9 +56,6 @@ class LotterySettlementMixin:
         conn.execute(f"""UPDATE {table} SET penalty_stacks=?, application_frozen=?, freeze_reason=?,
             freeze_source=?, last_violation_at=?, last_decay_at=?, updated_at=? WHERE discord_id=?""",
             (new_stacks, int(bool(source)), reason, source, violation, decay, ts, discord_id))
-        uid = _lottery.db.uuid.uuid4().hex
-        if reason_code == "auto_decay":
-            uid = _lottery.db.uuid.uuid5(_lottery.db.uuid.NAMESPACE_URL, f"decay:{discord_id}:{ts:.6f}").hex
         conn.execute(
             """
             INSERT INTO penalty_events (uid, discord_id, pt_date, reason_code, delta_stacks, stacks_after, snapshot, created_at)
@@ -66,7 +83,9 @@ class LotterySettlementMixin:
                     snapshot="连续 72 小时无新增违规，自动减免一层", ts=due)
                 if not remaining:
                     break
-                due += 86400
+                latest = conn.execute("SELECT last_decay_at FROM discord_users WHERE discord_id=?",
+                                      (row["discord_id"],)).fetchone()[0]
+                due = max(due, latest) + 86400
 
     def _reclaim_and_audit_due_grants_locked(self, conn, ts, *, terminal_grant=None):
         """Run under BEGIN IMMEDIATE. Only durable reservations still in 'reserved' count."""

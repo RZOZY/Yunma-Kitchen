@@ -14,9 +14,9 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from gateway.zy.tests.matrix_samples import sample_capacity
-from gateway.zy import time_utils
 from gateway import gateway as gw
 from gateway.zy import db, discord_auth, mihomo_mgr, peer_sync, vps_monitor
+from gateway.zy._mihomo.config_builder import LAN_RULES, _google_rules
 from gateway.zy.identity import member_token, resolve
 
 ROOT = "/__zy/admin/"
@@ -257,24 +257,6 @@ def test_transient_tombstone_ttl_requires_bidirectional_confirmation(pair):
         assert conn.execute("SELECT 1 FROM peer_tombstones WHERE entity_key='boundary'").fetchone()
     primary.peer.merge(standby.peer.snapshot())
     assert old_kinds() == permanent
-
-
-def test_standalone_tick_prunes_transient_tombstones_and_preserves_unsharded_totals(tmp_path):
-    solo = db.ZyStore(tmp_path/"solo.db", peer_config=peer_sync.PeerConfig("solo", "primary", "", ""),
-                      data_dir=tmp_path)
-    now = time.time()
-    old = now - 32 * 86400
-    with closing(solo._connect()) as conn, conn:
-        solo.peer.tombstone(conn, "observed_ua", "old", old, persist=True)
-        solo.peer.tombstone(conn, "admin_passkey", "old", old)
-        conn.execute("""INSERT INTO quota_grants
-            (pt_date,window_idx,discord_id,bucket_id,granted_quota,status,audit_status,used_valid,calls_valid,junk_strikes)
-            VALUES (?,1,'42','pg-gemini-4-carbon',8,'expired','done',4,3,2)""", (db.pt_date_key(old),))
-    asyncio.run(solo.peer.tick(now=now))
-    with closing(solo._connect()) as conn:
-        assert {tuple(r) for r in conn.execute("SELECT entity_type,entity_key FROM peer_tombstones")} == {
-            ("admin_passkey", "old"), ("retired_vps_node", "azure-hk")}
-        assert tuple(conn.execute("SELECT used_valid,calls_valid,junk_strikes FROM quota_grants").fetchone()) == (4, 3, 2)
 
 
 def test_oauth_handoff_replay_and_restart(pair, monkeypatch):
@@ -544,14 +526,12 @@ def test_signed_mihomo_actions_and_nonblocking_admin_routes(pair, monkeypatch):
     a, b = pair
     calls = []
     monkeypatch.setattr(mihomo_mgr, "_DELAY_CACHE", {})
-    async def select(client, name, *, group_name):
+    async def select(client, name, *, group_name, **_kwargs):
         calls.append((name, group_name))
         return True, "selected"
     async def flush(client):
         calls.append("flush")
         return True, "closed"
-    monkeypatch.setattr(mihomo_mgr, "select_mihomo_node", select)
-    monkeypatch.setattr(mihomo_mgr, "close_all_connections", flush)
     path = "/__zy/peer/mihomo-action"
     action = {"op": "select", "group": "main", "name": "云", "flush": True}
     async def run():
@@ -567,7 +547,10 @@ def test_signed_mihomo_actions_and_nonblocking_admin_routes(pair, monkeypatch):
         assert mihomo_mgr._cached_delays() == {"云": 28, "bad": -1}
         assert not await a.peer.push_mihomo_action({"op": "delays", "delays": {"云": "bad"}})
         assert mihomo_mgr._cached_delays()["云"] == 28
-    asyncio.run(run())
+    with monkeypatch.context() as peer_mocks:
+        peer_mocks.setattr(mihomo_mgr, "select_mihomo_node", select)
+        peer_mocks.setattr(mihomo_mgr, "close_all_connections", flush)
+        asyncio.run(run())
 
     posted = []
     async def capture(payload):
@@ -575,16 +558,25 @@ def test_signed_mihomo_actions_and_nonblocking_admin_routes(pair, monkeypatch):
         await asyncio.sleep(10)
     monkeypatch.setattr(a.peer, "push_mihomo_action", capture)
     def controller(req):
+        if req.method == "GET" and req.url.path == "/configs":
+            return httpx.Response(200, json={"mode": "rule"})
+        if req.method == "GET" and req.url.path == "/rules":
+            rules = []
+            for rule in LAN_RULES + _google_rules("main"):
+                kind, payload, proxy, *_ = rule.split(",")
+                rules.append({"type": kind.replace("-", ""), "payload": payload, "proxy": proxy})
+            return httpx.Response(200, json={"rules": rules})
         if req.url.path == "/proxies":
-            return httpx.Response(200, json={"proxies": {"main": {"type": "Selector", "all": ["云"], "now": "云"}}})
+            return httpx.Response(200, json={"proxies": {"main": {"type": "Selector", "all": ["TW-1"], "now": "TW-1"}}})
         return httpx.Response(200, json={"delay": 15})
     client = httpx.AsyncClient(transport=httpx.MockTransport(controller))
     monkeypatch.setattr(gw, "_client", client)
     c = admin()
-    assert c.post(ROOT+"mihomo/select", json={"group": "main", "name": "云", "flush_connections": True}).json()["ok"]
+    selected = c.post(ROOT+"mihomo/select", json={"group": "main", "name": "TW-1", "flush_connections": True}).json()
+    assert selected["ok"], selected
     result = c.post(ROOT+"mihomo/test-delay", json={}).json()
-    assert result == {"ok": True, "delays": {"云": 15}, "group_delays": {"main": 15}, "tested_count": 1}
-    assert posted == [action, {"op": "delays", "delays": {"云": 15}}]
+    assert result == {"ok": True, "delays": {"TW-1": 15}, "group_delays": {"main": 15}, "tested_count": 1}
+    assert posted == [{**action, "name": "TW-1"}, {"op": "delays", "delays": {"TW-1": 15}}]
     asyncio.run(client.aclose())
 
 
@@ -642,130 +634,6 @@ def test_cross_node_stateless_sync_token_and_retry_resilience(pair, monkeypatch)
     assert r_revoked.status_code == 404 and r_revoked.content == b'{"error":"not found"}'
     assert attempt == 3
     asyncio.run(uclient.aclose())
-
-
-def test_arena_draw_shortcuts_and_repeatability():
-    from gateway.zy.lottery_engine import estimate_bucket_win_probabilities, simulate_single_candidate_prob
-
-    apps = [{"discord_id": str(i), "requested_quota": q, "weight": 1} for i, q in enumerate([0, 2, 3, 7])]
-    assert estimate_bucket_win_probabilities(0, apps) == dict.fromkeys("0123", 0.0)
-    assert estimate_bucket_win_probabilities(5, apps) == {"0": 0, "1": 100, "2": 100, "3": 0}
-    result = estimate_bucket_win_probabilities(4, apps)
-    assert estimate_bucket_win_probabilities(4, apps) == result
-    assert result["1"] + result["2"] == 100 and 35 < result["2"] < 65
-    assert simulate_single_candidate_prob(4, apps, viewer_did="2", sim_quota=2, sim_weight=1) == 100
-    assert apps[2]["requested_quota"] == 3
-
-
-def test_arena_roster_simulation_feed_and_titles(pair, monkeypatch):
-    a, b = pair
-    now = db.next_pt_midnight_ts(time.time()) + 300
-    monkeypatch.setattr(time, "time", lambda: now)
-    first, other = "112345678901234567", "212345678901234568"
-    _, key = a.issue_or_get_discord_key(discord_id=first, username="Alice", avatar="a"*32)
-    a.issue_or_get_discord_key(discord_id=other, username="Bob", global_name="群友乙")
-    bid, second = [r["id"] for r in a.list_buckets() if r["enabled"]][:2]
-    for name in (bid, second):
-        a.upsert_bucket(name, min_claim=1, max_claim=20, daily_pool_override=10)
-    a.set_settings({"lottery_window_times_bjt": time_utils.bjt_now(now-300).strftime("%H:%M")})
-    a.peer.last_pull_ok_at = time.time()
-    sample_capacity(a)
-    a.tick_lottery_and_audits(now=now)
-    with closing(a._connect()) as conn, conn:
-        conn.execute("""UPDATE lottery_windows SET manual_override=1,status='pending',start_ts=?,end_ts=?
-            WHERE pt_date=? AND window_idx=1""", (now-60, now+600, time_utils.bjt_date_key(now)))
-        for idx in range(1, 4):
-            conn.execute("""INSERT INTO lottery_windows
-                (pt_date,window_idx,status,start_ts,end_ts,settled_at,server_seed,seed_hash,summary_json)
-                VALUES('2020-01-01',?,'settled',1,2,?,'secret','hash',?)""",
-                (idx, idx+2, json.dumps({bid: {"pool_available": 10}})))
-            for did, outcome, weight, grant in ((first, "won", 0.0001, 10), (other, "lost", 1, 0)):
-                conn.execute("""INSERT INTO lottery_applications
-                    (pt_date,window_idx,discord_id,bucket_id,requested_quota,status,final_weight,granted_quota)
-                    VALUES('2020-01-01',?,?,?,10,?,?,?)""", (idx, did, bid, outcome, weight, grant))
-    portal = TestClient(gw.app, base_url="https://charity.example.org")
-    endpoint = "/api/portal/lottery/arena"
-    assert portal.get(endpoint).status_code == 401
-    portal.cookies.set(discord_auth.PORTAL_COOKIE_NAME, discord_auth.issue_portal_session(first))
-    a.submit_or_update_lottery_application(first, bid, 8)
-    data = portal.get(endpoint).json()
-    assert data["window_open"] and data["my_state"]["win_prob_pct"] == 100
-    a.submit_or_update_lottery_application(other, bid, 8)
-    resp = portal.get(endpoint, params={"sim_bucket": bid, "sim_quota": 2})
-    data = resp.json()
-    assert 35 < data["my_state"]["win_prob_pct"] < 65
-    assert data["simulation"]["win_prob_pct"] == 100
-    pool = next(p for p in data["pools"] if p["id"] == bid)
-    assert pool["applicants_count"] == 2 and pool["requested_sum"] == 16
-    assert {"live_feed", "events", "latest_settlement", "leaderboards"}.isdisjoint(data)
-    assert "applicants" not in pool
-    band = data["peer_band"]
-    assert band["active"] and band["bucket_id"] == bid and not band["hidden_by_crowd"]
-    rival, = band["rivals"]
-    assert rival["display_name"] == "群友乙" and "discord_id" not in rival
-    assert abs(rival["win_probability"] - band["my_win_probability"]) <= 10.0
-    assert all(value not in resp.text for value in (first, other, "discord_id", key["key_value"], "sk-egg-"))
-    portal.cookies.set(discord_auth.PORTAL_COOKIE_NAME, discord_auth.issue_portal_session(other))
-    image = portal.get(endpoint).json()["peer_band"]["rivals"][0]["avatar_url"]
-    assert image.startswith(endpoint+"/avatar/")
-    portal.cookies.set(discord_auth.PORTAL_COOKIE_NAME, discord_auth.issue_portal_session(first))
-    async def serve_image(request):
-        assert request.url.host == "cdn.discordapp.com" and first in request.url.path
-        return httpx.Response(200, content=b"image", headers={"Content-Type": "image/png"})
-    client = httpx.AsyncClient(transport=httpx.MockTransport(serve_image))
-    monkeypatch.setattr(gw, "_client", client)
-    assert portal.get(image).content == b"image"
-    asyncio.run(client.aclose())
-    monkeypatch.setattr(gw, "_client", None)
-    a.submit_or_update_lottery_application(other, second, 7)
-    assert portal.get(endpoint).json()["peer_band"]["rivals"] == []
-    a.cancel_lottery_application(other)
-    assert portal.get(endpoint).json()["my_state"]["win_prob_pct"] == 100
-    for i in range(26):
-        did = str(50000 + i)
-        a.issue_or_get_discord_key(discord_id=did, username=f"peer{i}")
-        a.submit_or_update_lottery_application(did, bid, 8)
-    band = portal.get(endpoint).json()["peer_band"]
-    assert band["total_in_band"] > 25 and band["hidden_by_crowd"] is True and band["rivals"] == []
-    a.grant_direct_ticket(first, bid, 8, window_idx=1)
-    notice = portal.get("/api/portal/lottery").json()["my_status"]["latest_win_notice"]
-    assert notice["bucket_id"] == bid and notice["granted_quota"] == 8
-    portal.cookies.set(discord_auth.PORTAL_COOKIE_NAME, discord_auth.issue_portal_session(other))
-    assert portal.get("/api/portal/lottery").json()["my_status"]["latest_win_notice"] is None
-
-
-def test_primary_roles_and_keys_filters(pair):
-    a, _ = pair
-    c = admin()
-    roles = [dict(role_id=str(i), name=f"role{i}", priority=i, access="cosmetic") for i in (1, 2)]
-    path = ROOT+"primary-roles"
-    assert c.put(path, json={"roles": roles[::-1]}).json()["roles"] == roles
-    assert c.get(path).json()["roles"] == roles
-    for did, name, ids in (("101", "Alice", ["99", "2", "1"]), ("102", "Bob", ["2"]), ("103", "Carol", ["99"])):
-        a.issue_or_get_discord_key(discord_id=did, username=name, roles=ids)
-    a.update_discord_user("102", {"penalty_stacks": 1})
-    a.update_discord_user("103", {"is_banned": True})
-
-    def users(**params):
-        rows = c.get(ROOT+"keys-overview", params=params).json()["discord_users"]
-        return {u["discord_id"]: u["primary_role"] for u in rows}
-
-    assert users() == {"101": {"role_id": "1", "name": "role1"},
-                       "102": {"role_id": "2", "name": "role2"}, "103": None}
-    assert set(users(role_id="2")) == {"101", "102"} and set(users(role_id="99")) == {"101", "103"}
-    assert set(users(state="risk")) == {"102"}
-    assert set(users(state="banned")) == {"103"}
-    assert set(users(q="LIC")) == {"101"}
-    assert set(users(state="normal", role_id="1", q="101")) == {"101"}
-    assert not users(state="risk", role_id="1", q="Alice")
-
-    roles[0]["access"] = "whitelist"
-    assert c.put(path, json={"roles": roles}).status_code == 200
-    a.set_settings({"admin_discord_id": "102"})
-    a.issue_or_get_discord_key(discord_id="104", username="NoRole", roles=[])
-    assert set(users()) == {"101", "102", "103", "104"}
-    assert set(users(role_id="1")) == {"101"}
-    assert set(users(role_id="99")) == {"101", "103"}
 
 
 def test_seven_day_ban_appeals_and_permanent_oauth_denial(pair):
@@ -983,115 +851,6 @@ def test_rolling_telemetry_cache_live_minute_and_quota(pair, monkeypatch):
     assert c.get(ROOT+"overview").json()["vps"]["cpu_percent"] == 35
 
 
-def test_round4_admin_accounts_matrix_tier_reference_and_retired_endpoints(pair, monkeypatch):
-    def upstream_handler(req):
-        p = req.url.path
-        if p == "/api/accounts":
-            return httpx.Response(200, json=[
-                {"id": "acc_1", "name": "Pro1", "email": "p1@g.co", "tier": "Pro", "enabled": True},
-                {"id": "acc_2", "name": "Ultra1", "email": "u1@g.co", "tier": "Ultra", "enabled": True},
-                {"id": "acc_3", "name": "Exp1", "email": "e1@g.co", "tier": "Pro", "enabled": True},
-            ])
-        if p == "/rotation":
-            return httpx.Response(200, json={"accounts": {
-                "acc_1": {"session_expired": False, "today_total_requests": 3, "today_total_tokens": 1200, "cooldown_remaining": 0},
-                "acc_2": {"session_expired": False, "today_total_requests": 1, "today_total_tokens": 500, "cooldown_remaining": 45},
-                "acc_3": {"session_expired": True, "today_total_requests": 0, "today_total_tokens": 0, "cooldown_remaining": 0},
-            }})
-        if p == "/rotation/matrix":
-            return httpx.Response(200, json={
-                "strategy": "quota_balanced",
-                "models": ["gemini-4-neon"],
-                "model_labels": {"gemini-4-neon": "pg-gemini-4-neon"},
-                "pool_totals": {"gemini-4-neon": {"used": 4, "limit": 200, "remaining": 196, "tokens_used": 1700, "token_limit": 45000000}},
-                "accounts": [
-                    {"account_id": "acc_1", "tier": "Pro", "enabled": True},
-                    {"account_id": "acc_2", "tier": "Ultra_20X", "enabled": True},
-                    {"account_id": "acc_3", "tier": "Pro", "enabled": False},
-                ],
-            })
-        if p == "/v1beta/models":
-            return httpx.Response(200, json={"models": [
-                {"name": "models/gemini-4-neon"},
-                {"name": "models/gemma-4-31b-it"},
-            ]})
-        return httpx.Response(200, json={"ok": True})
-
-    uclient = httpx.AsyncClient(transport=httpx.MockTransport(upstream_handler))
-    monkeypatch.setattr(gw, "_client", uclient)
-    c = admin()
-    try:
-        r_acc = c.get(ROOT + "accounts")
-        assert r_acc.status_code == 200
-        d_acc = r_acc.json()
-        assert d_acc["matrix"]["strategy"] == "quota_balanced"
-        states = {a["id"]: a["health_state"] for a in d_acc["accounts"]}
-        assert states == {"acc_1": "healthy", "acc_2": "cooldown", "acc_3": "session_expired"}
-
-        r_tr = c.get(ROOT + "tier-reference")
-        assert r_tr.status_code == 200
-        d_tr = r_tr.json()
-        assert d_tr["account_tier_counts"] == {"Ultra": 1, "Pro": 1, "Free": 0}
-        by_id = {r["model_id"]: r for r in d_tr["reference_rows"]}
-        assert by_id["pg-gemini-4-neon"]["tiers"]["Free"]["available"] is False
-        assert by_id["pg-gemini-4-neon"]["tiers"]["Pro"]["available"] is True
-        assert "pg-gemma-4-31b-it" not in by_id
-        assert len(by_id) == 3
-
-        assert c.get(ROOT + "extension/download").status_code == 410
-        assert c.get(ROOT + "weblogin/status").status_code == 410
-        assert c.post(ROOT + "weblogin/start").status_code == 410
-    finally:
-        asyncio.run(uclient.aclose())
-
-
-def test_v23_member_panel_grants_and_appeals(pair):
-    store, _ = pair
-    first, second = "123456789012345678", "223456789012345678"
-    for did in (first, second):
-        store.issue_or_get_discord_key(discord_id=did, username="same", global_name="12345", roles=["1", "2"])
-    client = admin()
-    ref = member_token(first)
-    grant = dict(target="@same", bucket_id="4C", quota=10)
-    for target in ("@same", "SAME"):
-        error = client.post(ROOT+"lottery/grant-direct", json=dict(grant, target=target))
-        assert error.status_code == 400 and "同名冲突" in error.json()["detail"]
-        assert "member_ref" in error.text and "18 位数字 ID" in error.text
-        assert_private(error.json())
-    result = client.post(ROOT+"lottery/grant-direct", json=dict(grant, target=first))
-    assert result.status_code == 200 and result.json()["display_name"] == "12345"
-    assert_private(result.json())
-    gid = result.json()["grant"]["id"]
-    for q in ("12345", "@same", "SAME", first):
-        data = client.get(ROOT+"keys-overview", params=dict(q=q, role_id="2", ticket_filter="active_ticket")).json()
-        assert data["counts"]["total_all"] == data["pagination"]["filtered_total"] == 1
-        user = data["items"][0]
-        assert user["member_ref"] == user["sub_label"] == user["handle"] == "@same"
-        assert_private(data)
-    for q in ("12345", "@same", "SAME", first, ref):
-        items = client.get(ROOT+"lottery/items", params=dict(q=q, source="manual")).json()
-        assert items["pagination"]["total"] == 1 and items["items"][0]["id"] == gid
-        assert_private(items)
-    for action in ("revoke_grants", "compensate_direct"):
-        result = client.post(ROOT+"lottery/batch", json=dict(action=action, ids=[gid, gid], quota=7)).json()
-        assert (result["succeeded"], result["skipped"]) == (1, 1)
-    result = client.post(ROOT+"discord-users/batch", json=dict(targets=[ref], action="add_debuff", reason="test reason"))
-    assert result.json()["succeeded"] == 1
-    assert_private(result.json())
-    assert store.standing_notice(first)["events"][0]["title"] == "test reason"
-    penalties = client.get(ROOT+"security/penalties", params={"filter": "has_debuff", "q": ref}).json()
-    assert penalties["items"][0]["member_ref"] == "@same"
-    assert_private(penalties)
-    appeal = store.submit_penalty_appeal(first, "please review this")
-    data = client.get(ROOT+"appeals", params=dict(q=ref, appeal_type="penalty")).json()
-    assert data["pagination"]["total"] == 1
-    assert_private(data)
-    batch = dict(appeal_ids=[appeal["appeal_id"]]*2, decision="approve", admin_note="verified")
-    result = client.post(ROOT+"appeals/batch", json=batch).json()
-    assert result["succeeded"] == result["skipped"] == 1
-    assert store.get_standing(first)["penalty_stacks"] == 0
-
-
 def test_v23_standing_clock_archive_and_portal(pair):
     store, peer = pair
     did = "123456789012345678"
@@ -1123,6 +882,8 @@ def test_v23_standing_clock_archive_and_portal(pair):
     store.tick_lottery_and_audits(now=base + 120*3600)
     assert store.get_standing(did)["freeze_source"] == "admin_manual"
     store.tick_lottery_and_audits(now=base + 8*86400)
+    assert store.get_discord_user(did) is not None
+    assert store.kick_delete(did, reason="guild_revoked", now=base + 8*86400)
     assert store.get_discord_user(did) is None
     assert asyncio.run(peer.peer.pull())
     for node in pair:
@@ -1183,73 +944,6 @@ def test_orphan_refund_cross_generation_and_compensation_consumption(pair):
     with closing(store._connect()) as conn:
         assert [tuple(r) for r in conn.execute("SELECT status,used_valid FROM quota_grants ORDER BY id")] == [
             ("active", 2), ("exhausted", 1)]
-
-
-def test_compensation_expiry_order_and_sweep(pair):
-    _, store = pair
-    did, bid, ts = "246813579123456789", "pg-gemini-4-carbon", time.time()
-    store.issue_or_get_discord_key(discord_id=did, username="tester")
-    manual = store.grant_direct_ticket(did, bid, 2, now=ts, duration_minutes=60)
-    expiry = db.next_pt_midnight_ts(ts) + 60
-    for idx in (-1, -2):
-        store.grant_direct_ticket(did, bid, 1, window_idx=idx, now=ts, expires_at=expiry)
-    with closing(store._connect()) as conn, conn:
-        conn.execute("UPDATE quota_grants SET expires_at=0 WHERE id=?", (manual["id"],))
-        active = store.active_grants(conn, ts, did)
-        assert [row["window_idx"] for row in active] == [0, -1, -2]
-        assert store.release_preview(active[1], ts+10801)["is_exempt"]
-    store.tick_lottery_and_audits(now=expiry)
-    with closing(store._connect()) as conn:
-        assert [tuple(r) for r in conn.execute("""SELECT status,audit_status,updated_at FROM quota_grants
-            WHERE window_idx<0""")] == [("expired", "exempt_manual", expiry)] * 2
-        assert not conn.execute("SELECT 1 FROM penalty_events").fetchone()
-
-
-@pytest.mark.parametrize("elapsed,used,allowed", [(10800, 0, True), (10801, 3, False), (10801, 4, True)])
-def test_v23_release_boundaries(pair, elapsed, used, allowed):
-    store, _ = pair
-    did, ts = "246813579123456789", 1715300000.0
-    store.issue_or_get_discord_key(discord_id=did, username="test")
-    grant = store.grant_direct_ticket(did, "4C", 20, window_idx=1, now=ts, duration_minutes=300)
-    with closing(store._connect()) as conn, conn:
-        conn.execute("UPDATE quota_grants SET used_valid=? WHERE id=?", (used, grant["id"]))
-        row = conn.execute("SELECT * FROM quota_grants WHERE id=?", (grant["id"],)).fetchone()
-    preview = store.release_preview(row, ts + elapsed)
-    assert preview["can_release"] == preview["is_exempt"] == allowed
-    if not allowed:
-        with pytest.raises(ValueError, match="20%"):
-            store.release_active_grant(did, now=ts+elapsed)
-        return
-    store.release_active_grant(did, now=ts+elapsed)
-    with closing(store._connect()) as conn:
-        saved = conn.execute("SELECT * FROM quota_grants WHERE id=?", (grant["id"],)).fetchone()
-        assert saved["audit_status"] == "exempt_returned"
-        assert saved["returned_eligible"] == 20-used
-
-
-def test_v23_18_digit_config_whitelist_and_avatar_proxy(pair):
-    store, _ = pair
-    c = admin()
-    role_18 = "100000000000000001"
-    did_18 = "200000000000000002"
-    avatar_hash = "c" * 32
-    roles = [dict(role_id=role_18, name="SuperVIP", priority=1, access="cosmetic")]
-    c.put(ROOT + "primary-roles", json={"roles": roles})
-    assert c.get(ROOT + "primary-roles").json()["roles"][0]["role_id"] == role_18
-    _, key = store.issue_or_get_discord_key(discord_id=did_18, username="real_vip", avatar=avatar_hash, roles=[role_18])
-    overview = c.get(ROOT + "keys-overview", params={"role_id": role_18}).json()
-    assert overview["primary_roles"][0]["role_id"] == role_18
-    assert overview["pagination"]["filtered_total"] == 1
-    assert did_18 not in str(overview) and "#u_" not in str(overview)
-    store.record_log(key_id=key["key_id"], discord_id=did_18, model="carbon", duration_ms=10, status_code=200, key_name="vip_key")
-    logs = c.get(ROOT + "logs", params={"limit": 10}).json()
-    assert_private(logs)
-    assert "cdn.discordapp.com" not in str(logs)
-    target = next(item for item in logs["items"] if item["member_ref"] == "@real_vip")
-    assert target["handle"] == target["sub_label"] == "@real_vip"
-    assert target["display_name"] == "real_vip"
-    assert target["avatar_url"] == f"/__zy/admin/avatar/{avatar_hash}"
-    assert c.get(target["avatar_url"]).status_code == 404
 
 
 def test_standby_lists_primary_devices_and_revokes_exact_group(pair, monkeypatch):

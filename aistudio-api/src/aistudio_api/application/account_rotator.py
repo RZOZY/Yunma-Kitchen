@@ -1,17 +1,17 @@
-"""Account rotation and sticky dispatch for multi-account management."""
+"""Account rotation, admission and per-attempt quota reservations."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import math
+import os
 import random as random
 import re
+import secrets
 import time
-import uuid as uuid
-from dataclasses import asdict as asdict, dataclass as dataclass, field as field, replace as replace
+from dataclasses import asdict as asdict
 from datetime import UTC, datetime, timedelta
-from fractions import Fraction
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
@@ -27,10 +27,15 @@ if TYPE_CHECKING:
 from aistudio_api.infrastructure.gateway.model_defaults import normalize_model_name
 from aistudio_api.infrastructure.utils.logger import get_logger
 
-from .rotator_matrix import RotatorMatrixMixin as _RotatorMatrixMixin
+from .gggateway_catalog import capacity_tier
+from .model_lock_healing import ModelLockHealing
+from .rotator_matrix import BenchmarkBucket, RotatorMatrixMixin as _RotatorMatrixMixin
 from .rotator_models import (
     AccountModelDailyStats as AccountModelDailyStats,
     AccountStats as AccountStats,
+    AttemptReservation as AttemptReservation,
+    CARBON,
+    _GenerationQueue,
 )
 from .rotator_scoring import RotatorScoringMixin as _RotatorScoringMixin
 
@@ -145,7 +150,7 @@ class AccountRotator(_RotatorScoringMixin, _RotatorMatrixMixin):
 
     核心流程：
     1. 候选过滤（使能开关、登录态、分组、订阅要求、429 冷却）；
-    2. 基于配额消耗比与订阅保护的打分择优；
+    2. 基于双轴余量、车道与请求大小的原子预占；
     3. 业务分组与方案预设。
     """
 
@@ -165,12 +170,17 @@ class AccountRotator(_RotatorScoringMixin, _RotatorMatrixMixin):
         # 只在内存中保留尝试开始时的美西日期、账号和模型对应的预占额度。
         self._model_inflight_reqs: dict[tuple[str, str, str], int] = {}
         self._model_inflight_toks: dict[tuple[str, str, str], int] = {}
-        self._ultra_spill_epoch: dict[str, int] = {}
-        self._ultra_spill_available_credit: dict[str, Fraction] = {}
-        self._ultra_spill_leased: dict[str, dict[str, int]] = {}
-        self._ultra_spill_active: dict[str, bool] = {}
-        self._ultra_spill_owner: dict[str, str] = {}
-        self._ultra_spill_pt_date = get_pacific_date_key()
+        self._carbon_in_flight: dict[str, int] = {}
+        self._generation_queue = _GenerationQueue()
+        self._benchmarks: dict[str, BenchmarkBucket] = {}
+        self._benchmark_cache: dict[str, tuple[str, float, int]] = {}
+        self.state_epoch = secrets.token_hex(6)
+        self.state_version = 0
+        self.model_lock_healing = ModelLockHealing()
+        self._reconciled_count = 0
+        self._auto_downgrades = 0
+        self._auto_upgrades = 0
+        self._last_reconcile_at = 0.0
         self._lock = asyncio.Lock()
         self._last_saved_time: float = 0.0
         self._save_task: asyncio.Task[None] | None = None
@@ -191,8 +201,19 @@ class AccountRotator(_RotatorScoringMixin, _RotatorMatrixMixin):
             raw = state_file.read_text(encoding="utf-8")
             data = json.loads(raw)
             if isinstance(data, dict):
+                benchmarks = data.get("__benchmarks__")
+                if isinstance(benchmarks, dict):
+                    today = get_pacific_date_key()
+                    self._benchmarks.clear()
+                    self._benchmark_cache.clear()
+                    for model, raw_bucket in benchmarks.items():
+                        if isinstance(raw_bucket, dict):
+                            bucket = BenchmarkBucket.from_dict(raw_bucket, today)
+                            if bucket is not None:
+                                self._benchmarks[model] = bucket
+                                self._benchmark_bucket(model, today)
                 for acc_id, item in data.items():
-                    if acc_id == "__model_cursor__":
+                    if acc_id in ("__model_cursor__", "__benchmarks__"):
                         continue
                     if acc_id == "__region__" and isinstance(item, dict):
                         self.region_emergency_stop = bool(item.get("region_emergency_stop"))
@@ -217,6 +238,10 @@ class AccountRotator(_RotatorScoringMixin, _RotatorMatrixMixin):
         try:
             payload: dict[str, object] = {
                 acc_id: stats.to_dict() for acc_id, stats in self._stats.items()
+            }
+            today = get_pacific_date_key()
+            payload["__benchmarks__"] = {
+                model: self._benchmark_bucket(model, today).to_dict() for model in self._benchmarks
             }
             if self.region_emergency_stop:
                 payload["__region__"] = self.region_status()
@@ -247,6 +272,62 @@ class AccountRotator(_RotatorScoringMixin, _RotatorMatrixMixin):
             self.save_state()
 
         self._save_task = loop.create_task(_delayed())
+
+    @staticmethod
+    def _launch_stagger_sec() -> float:
+        raw = os.getenv("AISTUDIO_MIN_LAUNCH_INTERVAL_SEC")
+        return max(0.0, float(raw) if raw not in (None, "") else settings.min_launch_interval_sec)
+
+    async def reserve_attempt(
+        self, model: str, w_plus: int = 0, *,
+        preferred_account_id: str | None = None,
+        target_account_id: str | None = None,
+        required_tiers: tuple[str, ...] | None = None,
+        excluded_ids: set[str] | None = None,
+        timeout_sec: float | None = None,
+    ) -> AttemptReservation:
+        """Recompute the full eligible pool and commit all counters under one lock."""
+        from aistudio_api.infrastructure.gateway.model_defaults import get_pool_capacity_settings
+
+        norm_m = normalize_model_key(model) or "general"
+        w_plus = max(0, int(w_plus))
+        if timeout_sec is None:
+            key = "ultra_queue_timeout_sec" if norm_m == CARBON else "queue_timeout_sec"
+            timeout_sec = float(get_pool_capacity_settings()[key])
+
+        def try_reserve() -> AttemptReservation | None:
+            pt_date = get_pacific_date_key()
+            account = self._select_attempt(
+                norm_m, pt_date, w_plus, preferred_account_id,
+                required_tiers, excluded_ids, target_account_id,
+            )
+            if account is None:
+                return None
+            aid = account.id
+            stats = self._stats[aid]
+            interval = self._launch_stagger_sec()
+            launch_at = max(time.monotonic(), stats.next_launch_ts)
+            stats.next_launch_ts = launch_at + interval
+            self.increment_in_flight(aid)
+            if norm_m == CARBON:
+                self._carbon_in_flight[aid] = self._carbon_in_flight.get(aid, 0) + 1
+            self.acquire_model_inflight(aid, norm_m, attempt_pt_date=pt_date, est_tokens=w_plus)
+            return AttemptReservation(self, aid, norm_m, pt_date, w_plus, launch_at, interval)
+
+        async with asyncio.timeout(timeout_sec):
+            return await self._generation_queue.acquire(self._lock, norm_m == CARBON, try_reserve)
+
+    def _release_attempt(self, lease: AttemptReservation) -> None:
+        aid = lease.account_id
+        self.decrement_in_flight(aid)
+        if lease.norm_m == CARBON:
+            self._carbon_in_flight[aid] -= 1
+            if not self._carbon_in_flight[aid]:
+                del self._carbon_in_flight[aid]
+        self.release_model_inflight(
+            aid, lease.norm_m, attempt_pt_date=lease.pt_date, est_tokens=lease.w_plus,
+        )
+        self._generation_queue.notify()
 
     def increment_in_flight(self, account_id: str) -> None:
         if not account_id:
@@ -312,6 +393,81 @@ class AccountRotator(_RotatorScoringMixin, _RotatorMatrixMixin):
             self._stats[account_id] = stats
         return stats
 
+    def state_version_token(self) -> str:
+        return f"{self.state_epoch}:{self.state_version}"
+
+    def bump_state_version(self) -> int:
+        self.state_version += 1
+        self._generation_queue.notify()
+        return self.state_version
+
+    def mark_model_locked(
+        self, account_id: str, model: str, reason: str = "model_locked",
+    ) -> int:
+        """Isolate one normalized model and return the backoff in seconds."""
+        stats = self._stats.setdefault(account_id, AccountStats(account_id))
+        row = stats.get_model_daily(model)
+        row.model_locked_strikes += 1
+        delay = (900, 1800, 7200)[min(row.model_locked_strikes, 3) - 1]
+        row.model_locked_until = time.time() + delay
+        row.model_locked_reason = (reason or "model_locked")[:200]
+        self.bump_state_version()
+        self.save_state()
+        return delay
+
+    def clear_model_lock(self, account_id: str, model: str) -> bool:
+        stats = self._stats.get(account_id)
+        if stats is None:
+            return False
+        row = stats.daily_models.get(normalize_model_key(model) or "general")
+        if not row or not (row.model_locked_until or row.model_locked_strikes):
+            return False
+        row.clear_model_lock()
+        self.bump_state_version()
+        self.save_state()
+        return True
+
+    def record_tier_reconcile(
+        self, account_id: str, old_tier: str, new_tier: str | None, *, checked_at: float | None = None,
+    ) -> None:
+        """Record a confirmed store reconciliation. Unknown probes confer no benefits."""
+        if not new_tier:
+            return
+        self._reconciled_count += 1
+        self._last_reconcile_at = time.time() if checked_at is None else checked_at
+        if old_tier == new_tier:
+            return
+        ranks = {"free": 0, "pro": 1, "ultra": 2}
+        delta = ranks[capacity_tier(new_tier)] - ranks[capacity_tier(old_tier)]
+        if delta < 0:
+            self._auto_downgrades += 1
+        elif delta > 0:
+            self._auto_upgrades += 1
+            stats = self._stats.get(account_id)
+            if stats:
+                stats._check_date_reset(get_pacific_date_key())
+                for model, row in stats.daily_models.items():
+                    if (row.model_locked_until or row.model_locked_strikes) and self._tier_allowed(model, new_tier):
+                        row.clear_model_lock()
+        self.bump_state_version()
+        self.save_state()
+
+    def healing_summary(self) -> dict[str, int | float]:
+        now = time.time()
+        day = get_pacific_date_key(now)
+        active = sum(
+            row.model_locked_until > now
+            for stats in self._stats.values() if stats.daily_date_la == day
+            for row in stats.daily_models.values()
+        )
+        return {
+            "reconciled_count": self._reconciled_count,
+            "auto_downgrades": self._auto_downgrades,
+            "auto_upgrades": self._auto_upgrades,
+            "active_model_locks": active,
+            "last_reconcile_at": self._last_reconcile_at,
+        }
+
     def region_status(self) -> dict[str, object]:
         return {
             "region_emergency_stop": self.region_emergency_stop,
@@ -324,6 +480,7 @@ class AccountRotator(_RotatorScoringMixin, _RotatorMatrixMixin):
             self.region_emergency_stop = True
             self.region_emergency_reason = reason[:300]
             self.region_emergency_at = time.time()
+            self.bump_state_version()
             logger.error("Region emergency stop: %s", self.region_emergency_reason)
             self.save_state()
 
@@ -337,6 +494,7 @@ class AccountRotator(_RotatorScoringMixin, _RotatorMatrixMixin):
         stats.verification_required = True
         stats.verification_reason = reason[:300]
         stats.verification_required_at = time.time()
+        self.bump_state_version()
         self.save_state()
 
     def mark_auth_verified(self, account_id: str, ts: float | None = None) -> None:
@@ -360,12 +518,22 @@ class AccountRotator(_RotatorScoringMixin, _RotatorMatrixMixin):
     ) -> None:
         if not _account_store_mod.is_primary_write_allowed():
             return
+        current_la = get_pacific_date_key()
+        if attempt_pt_date is not None and attempt_pt_date != current_la:
+            return
         if account_id not in self._stats:
             self._stats[account_id] = AccountStats(account_id=account_id)
         self._stats[account_id].record_success(
             model, usage=usage, attempt_pt_date=attempt_pt_date, update_health=update_health
         )
-        # 指针已在 get_next_account 派号时推进，这里不再推进（否则一次请求走两格）。
+        if model and usage:
+            total = max(
+                int(str(usage.get("total_tokens") or 0)),
+                int(str(usage.get("prompt_tokens") or 0)) + int(str(usage.get("completion_tokens") or 0)),
+            )
+            if total > 0:
+                key = normalize_model_key(model) or "general"
+                self._benchmark_bucket(key, current_la).append(total)
         self._schedule_debounced_save()
 
     def record_partial_usage(
@@ -421,6 +589,7 @@ class AccountRotator(_RotatorScoringMixin, _RotatorMatrixMixin):
         if account_id not in self._stats:
             self._stats[account_id] = AccountStats(account_id=account_id)
         self._stats[account_id].record_auth_error(model)
+        self.bump_state_version()
         logger.warning(
             "账号 %s 触发 HTTP 403",
             account_id,
@@ -439,6 +608,7 @@ class AccountRotator(_RotatorScoringMixin, _RotatorMatrixMixin):
         if account_id not in self._stats:
             self._stats[account_id] = AccountStats(account_id=account_id)
         self._stats[account_id].record_session_expired(model, reason=reason)
+        self.bump_state_version()
         logger.error("账号 %s 登录态失效，已隔离", account_id)
         self.save_state()
 
@@ -464,6 +634,7 @@ class AccountRotator(_RotatorScoringMixin, _RotatorMatrixMixin):
         if account_id not in self._stats:
             self._stats[account_id] = AccountStats(account_id=account_id)
         self._stats[account_id].record_restricted(reason=reason, hours=hours)
+        self.bump_state_version()
         self.save_state()
 
     def clear_restricted(self, account_id: str) -> bool:
@@ -473,6 +644,7 @@ class AccountRotator(_RotatorScoringMixin, _RotatorMatrixMixin):
             return False
         st.restricted_until = 0.0
         st.restricted_reason = ""
+        self.bump_state_version()
         self.save_state()
         return True
 
@@ -485,6 +657,7 @@ class AccountRotator(_RotatorScoringMixin, _RotatorMatrixMixin):
         stats.clear_cooldown(model, clear_auth_flags=clear_auth_flags)
         if clear_emergency_stop:
             self._reset_region()
+        self.bump_state_version()
         self.save_state()
 
     def clear_all_cooldowns(
@@ -494,6 +667,7 @@ class AccountRotator(_RotatorScoringMixin, _RotatorMatrixMixin):
             stats.clear_cooldown(clear_auth_flags=clear_auth_flags)
         if clear_emergency_stop:
             self._reset_region()
+        self.bump_state_version()
         self.save_state()
 
     def add_account(self, account_id: str) -> None:

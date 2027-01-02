@@ -102,10 +102,11 @@ class QuotaMixin:
         if policy["is_banned"]:
             return False, 403, "account_banned", "账号已封禁，请前往门户查看申诉信息。", policy
         if not policy["is_admin"]:
-            if policy["guild_status"] != "active" or not policy["lease_active"]:
-                reason = "guild_revoked" if policy["guild_status"] != "active" else "lease_expired"
-                self.kick_delete(key_row["discord_id"], reason=reason, now=ts)
-                return False, 401, reason, "社区资格或七天租约已失效，请重新登录 Discord。", policy
+            if policy["guild_status"] != "active":
+                self.kick_delete(key_row["discord_id"], reason="guild_revoked", now=ts)
+                return False, 401, "guild_revoked", "社区资格已失效，请重新登录 Discord。", policy
+            if not policy["lease_active"]:
+                return False, 401, "lease_expired", "七天租约已到期，请重新登录 Discord 续期。", policy
             if self.is_maintenance_closed():
                 return False, 503, "site_maintenance", self.get_maintenance_message(), policy
         if not key_row.get("enabled", True):
@@ -211,15 +212,15 @@ class QuotaMixin:
                                       key_row=key_row, policy=policy)
             if bucket_id in GOVERNED and not policy["is_admin"]:
                 prefix = pool_prefix(bucket_id)
-                limits = db.thresholds(dict(conn.execute("SELECT key,value FROM system_settings")),
-                                       self.pool_min_benchmarks(conn))
+                limits = db.THRESHOLDS
                 hard_max = limits[prefix + "_hard_max"]
                 if est_tokens > hard_max:
                     return AccessDecision(False, 400, "context_too_large",
                         f"预计输入 {est_tokens} 个 Token，超过单次上限 {hard_max}，请缩短上下文（不扣饭票）。",
                         bucket_id=bucket_id, key_row=key_row, policy=policy)
                 unit = limits[prefix + "_ticket_tokens"]
-                reserve_cost = ticket_count(worst_total_tokens(est_tokens, output_limit), unit)
+                tokens = worst_total_tokens(est_tokens, output_limit)
+                reserve_cost = ticket_count(tokens, unit)
             if carbon and conn.execute("""SELECT 1 FROM quota_grant_leases
                     WHERE subject_id=? AND bucket_id=? AND state='reserved'""", (subject_id, bucket_id)).fetchone():
                 return AccessDecision(
@@ -253,7 +254,12 @@ class QuotaMixin:
             reserved_grant_id = None
             g_row = None
             used_bucket, bucket_limit = 0, db.UNLIMITED
-            if not policy["is_admin"]:
+            benchmark, est_slots_bound = 0, 1
+            if policy["is_admin"]:
+                row = conn.execute("SELECT payload FROM matrix_snapshots WHERE bucket_id=?", (bucket_id,)).fetchone()
+                tokens = (5 * est_tokens + 3) // 4 + max(output_limit, 131072)
+                benchmark, est_slots_bound = self._lease_bound(bucket_id, db._json_loads(row[0], {}) if row else {}, tokens)
+            else:
                 did = str(key_row["discord_id"])
                 junk_res = _junk or (
                     db.inspect_request_for_junk(
@@ -301,7 +307,7 @@ class QuotaMixin:
                 if 0 < rem_g < reserve_cost:
                     return AccessDecision(False, 429, "insufficient_grant_for_large_context",
                         f"本次请求预计最多需要 {reserve_cost} 张饭票，当前剩余 {rem_g} 张，每票 {unit} Token。"
-                        "请缩短上下文或在客户端显式调低 max_tokens。",
+                        "请缩短上下文或等待更多饭票。",
                         bucket_id=bucket_id, used=used_v, limit=eff_limit, key_row=key_row, policy=policy)
                 if used_v + inflight_g >= eff_limit:
                     if inflight_g == 0 and used_v >= eff_limit:
@@ -325,11 +331,15 @@ class QuotaMixin:
                     )
                 if bucket_id in GOVERNED:
                     # Existing grants can spend their own idle slots even when no new grants fit.
-                    reason = self._physical_supply(conn, bucket_id, ts).block_reason
+                    supply = self._physical_supply(conn, bucket_id, ts)
+                    benchmark, est_slots_bound = self._lease_bound(bucket_id, supply.snapshot, tokens)
+                    reason = supply.block_reason
+                    if not reason and max(reserve_cost, est_slots_bound) > supply.remaining_slots:
+                        reason = "insufficient_headroom"
                     if reason:
                         unavailable = reason == "snapshot_unavailable"
                         return AccessDecision(False, 503 if unavailable else 429, reason,
-                            "上游容量快照暂不可用，请稍后重试。" if unavailable else "上游暂无可用物理额度，请稍后重试。",
+                            "上游容量快照暂不可用，请稍后重试。" if unavailable else "上游剩余物理额度不足，请稍后重试（不扣饭票）。",
                             retry_after=5, bucket_id=bucket_id, key_row=key_row, policy=policy)
                 if junk_res is not None and junk_res.is_junk_strike:
                     strikes = int(g_row["junk_strikes"] or 0) + 1
@@ -387,7 +397,7 @@ class QuotaMixin:
                 client_ip=(client_ip or "")[:64],
                 ua_flagged=ua_flagged,
             )
-            self._reserve_locked(conn, reservation, ts, output_limit, g_row, _origin)
+            self._reserve_locked(conn, reservation, ts, g_row, _origin, benchmark, est_slots_bound)
         return db.AccessDecision(
             allowed=True,
             status_code=200,

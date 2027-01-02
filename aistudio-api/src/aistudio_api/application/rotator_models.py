@@ -2,7 +2,109 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .account_rotator import AccountRotator
+
+
+LANE_LIMIT = 3
+CARBON = "gemini-4-carbon"
+
+
+class NoEligibleAccount(Exception):
+    """No healthy account supports the model."""
+
+
+class QuotaExhausted(Exception):
+    """The request would exceed even the settled daily balance."""
+
+
+@dataclass(slots=True)
+class AttemptReservation:
+    """One event-loop-owned lease. The original PT key never changes at midnight."""
+
+    rotator: AccountRotator
+    account_id: str
+    norm_m: str
+    pt_date: str
+    w_plus: int
+    launch_at: float
+    interval: float
+    released: bool = False
+
+    @property
+    def attempt_pt_date(self) -> str:
+        return self.pt_date
+
+    async def wait_for_launch(self) -> None:
+        # A slow signer can miss its planned time. Space actual RPCs as well.
+        stats = self.rotator._stats[self.account_id]
+        while True:
+            now = time.monotonic()
+            delay = max(self.launch_at, stats.last_launch_ts + self.interval) - now
+            if delay <= 0:
+                stats.last_launch_ts = now
+                return
+            await asyncio.sleep(delay)
+
+    def release(self) -> None:
+        # Synchronous, like the lock body. No cancellation point between counters.
+        if not self.released:
+            self.released = True
+            self.rotator._release_attempt(self)
+
+
+@dataclass(eq=False, slots=True)
+class _SlotWaiter:
+    carbon: bool
+    ready: bool = True
+    event: asyncio.Event = field(default_factory=asyncio.Event)
+
+
+class _GenerationQueue:
+    """Pool-wide priority FIFO. Wakeups confer a recheck, never a lane."""
+
+    def __init__(self) -> None:
+        self.waiters: list[_SlotWaiter] = []
+
+    def _first_ready(self) -> _SlotWaiter | None:
+        return next((w for w in self.waiters if w.ready), None)
+
+    def _wake_next(self) -> None:
+        if waiter := self._first_ready():
+            waiter.event.set()
+
+    def notify(self) -> None:
+        for waiter in self.waiters:
+            waiter.ready = True
+        self._wake_next()
+
+    async def acquire(
+        self, lock: asyncio.Lock, carbon: bool,
+        try_reserve: Callable[[], AttemptReservation | None],
+    ) -> AttemptReservation:
+        waiter = _SlotWaiter(carbon)
+        self.waiters.append(waiter)
+        if carbon:
+            self.waiters.sort(key=lambda w: not w.carbon)
+        try:
+            while True:
+                async with lock:
+                    waiter.event.clear()
+                    if self._first_ready() is waiter:
+                        if lease := try_reserve():
+                            return lease
+                        waiter.ready = False
+                        self._wake_next()
+                await waiter.event.wait()
+        finally:
+            self.waiters.remove(waiter)
+            self._wake_next()
 
 
 @dataclass(slots=True)
@@ -24,6 +126,9 @@ class AccountModelDailyStats:
     partial_cancelled: int = 0
     cooldown_reason: str = ""
     cooldown_pt_date: str = ""
+    model_locked_until: float = 0.0
+    model_locked_strikes: int = 0
+    model_locked_reason: str = ""
 
     @property
     def billable_used(self) -> int:
@@ -45,6 +150,11 @@ class AccountModelDailyStats:
         self.reasoning_tokens += rt
         self.cached_tokens += cached
         self.total_tokens += max(tt, pt + ct)
+
+    def clear_model_lock(self) -> None:
+        self.model_locked_until = 0.0
+        self.model_locked_strikes = 0
+        self.model_locked_reason = ""
 
     def clear_cooldown(self) -> None:
         self.cooldown_until = 0.0
@@ -88,6 +198,9 @@ class AccountModelDailyStats:
             partial_cancelled=_as_int(data.get("partial_cancelled")),
             cooldown_reason=str(data.get("cooldown_reason") or ""),
             cooldown_pt_date=str(data.get("cooldown_pt_date") or ""),
+            model_locked_until=_as_float(data.get("model_locked_until")),
+            model_locked_strikes=max(0, _as_int(data.get("model_locked_strikes"))),
+            model_locked_reason=str(data.get("model_locked_reason") or "")[:200],
         )
 
 
@@ -96,6 +209,9 @@ class AccountStats:
     """账号多维透视与运行调度统计（按 Account x Model x Date 原生划分）。"""
 
     account_id: str
+    # Process-local monotonic timestamps, excluded from to_dict().
+    next_launch_ts: float = field(default=0.0, init=False)
+    last_launch_ts: float = field(default=float("-inf"), init=False)
     total_requests: int = 0
     total_success: int = 0
     total_rate_limited: int = 0
@@ -117,6 +233,10 @@ class AccountStats:
     restricted_reason: str = ""
     daily_date_la: str = ""
     daily_models: dict[str, AccountModelDailyStats] = field(default_factory=dict)
+
+    @property
+    def auth_unverified(self) -> bool:
+        return self.auth_errors > 0 and self.last_auth_error >= self.last_auth_verified_at
 
     # 快捷属性，保持调用方代码简洁
     @property
@@ -210,7 +330,7 @@ class AccountStats:
 
         norm_m = _rot.normalize_model_key(model) or "general"
         row = self.daily_models.get(norm_m)
-        until = row.cooldown_until if row else 0.0
+        until = max(row.cooldown_until, row.model_locked_until) if row else 0.0
         for key in self._quota_siblings(model):
             sibling = self.daily_models.get(key)
             if sibling and (
@@ -429,6 +549,8 @@ class AccountStats:
         m_stats.errors += 1
 
     def clear_cooldown(self, model: str | None = None, *, clear_auth_flags: bool = False) -> None:
+        from . import account_rotator as _rot
+
         if clear_auth_flags:
             self.auth_errors = 0
             self.session_expired = False
@@ -438,7 +560,10 @@ class AccountStats:
             self.verification_reason = ""
             self.verification_required_at = 0.0
         if model:
-            for key in self._quota_siblings(model):
+            norm_m = _rot.normalize_model_key(model) or "general"
+            if norm_m in self.daily_models:
+                self.daily_models[norm_m].clear_model_lock()
+            for key in {norm_m, *self._quota_siblings(model)}:
                 if key in self.daily_models:
                     self.daily_models[key].clear_cooldown()
         else:
@@ -446,6 +571,7 @@ class AccountStats:
             self.restricted_reason = ""
             for st in self.daily_models.values():
                 st.clear_cooldown()
+                st.clear_model_lock()
 
     def to_dict(self) -> dict[str, object]:
         return {

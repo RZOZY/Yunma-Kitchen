@@ -2,15 +2,13 @@
 
 import asyncio
 import hmac
-import json
-from fractions import Fraction
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi import HTTPException, Request
 
-from aistudio_api.api import dependencies, routes_system
+from aistudio_api.api import dependencies
 from aistudio_api.api.responses import to_gemini_usage_metadata
 from aistudio_api.api.schemas import (
     GeminiCountTokensRequest,
@@ -18,27 +16,33 @@ from aistudio_api.api.schemas import (
     GeminiGenerateContentRequest,
 )
 from aistudio_api.application import (
-    account_orchestrator as pool,
     api_service_gemini as api,
-    model_filter,
     thinking_settings,
 )
-from aistudio_api.application.account_rotator import AccountRotator, AccountStats, get_pacific_date_key
+from aistudio_api.application.account_rotator import AccountRotator
 from aistudio_api.application.chat_service import normalize_gemini_request
-from aistudio_api.application.openai_compat import _usage_openai, openai_to_gemini_request
+from aistudio_api.application.openai_compat import (
+    _usage_openai,
+    openai_to_gemini_request,
+)
+from aistudio_api.application.rotator_models import AttemptReservation
 from aistudio_api.application.token_estimator import merge_or_estimate_usage
-from aistudio_api.domain.errors import RequestError, UltraBusyYieldToProError
+from aistudio_api.config import settings as app_settings
+from aistudio_api.domain.errors import RequestError
 from aistudio_api.domain.models import Candidate, ModelOutput
 from aistudio_api.infrastructure.account.account_store import AccountMeta
 from aistudio_api.infrastructure.gateway import model_defaults
 from aistudio_api.infrastructure.gateway.client import PreparedRequest
 from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
 from aistudio_api.infrastructure.gateway.session import SessionContext
-from aistudio_api.infrastructure.gateway.wire_parser import merge_usage_snapshots, parse_usage_metadata
+from aistudio_api.infrastructure.gateway.wire_parser import (
+    merge_usage_snapshots,
+    parse_usage_metadata,
+)
 
 NEON = "gemini-4-neon"
 CARBON = "gemini-4-carbon"
-PRO = "gemini-3.1-pro-preview"
+HELIUM = "gemini-helium"
 CONTENTS = [{"parts": [{"text": "synthetic input"}]}]
 
 
@@ -127,12 +131,11 @@ def test_direct_and_signed_identity(monkeypatch, auth_settings):
     assert not admin(request(signed("")))
 
 
-@pytest.mark.parametrize("model", [CARBON, NEON, PRO])
+@pytest.mark.parametrize("model", [CARBON, NEON, HELIUM])
 @pytest.mark.parametrize("config,expected", [
     (None, [1, None, None, 1]),
     ({"thinkingLevel": "OFF"}, [1, 0]),
     ({"thinking_budget": 0, "level": "HIGH"}, [1, 0]),
-    ({"thinkingLevel": "minimal"}, [1, None, None, 1]),
     ({"level": "EXTRA_HIGH"}, [1, None, None, 2]),
     ({"level": 999}, [1, None, None, 2]),
     ({"thinkingBudget": -1}, [1, 8192, None, 2]),
@@ -148,6 +151,16 @@ def test_public_thinking_policy(monkeypatch, model, config, expected):
     result = normalize_gemini_request(req, f"models/pg-{model}")
     assert result.generation_config_overrides["thinking_config"] == expected
     assert result.generation_config_overrides["max_tokens"] == result.max_tokens == 65536
+
+
+@pytest.mark.parametrize("model,level", [(CARBON, 1), (NEON, 1), (HELIUM, 4)])
+def test_minimal_thinking_falls_back_to_low_only_when_unsupported(model, level):
+    req = GeminiGenerateContentRequest.model_validate({
+        "contents": CONTENTS,
+        "generationConfig": {"thinkingConfig": {"thinkingLevel": "minimal"}},
+    })
+    result = normalize_gemini_request(req, f"models/pg-{model}")
+    assert result.generation_config_overrides["thinking_config"] == [1, None, None, level]
 
 
 def test_capability_suffixes_and_admin(monkeypatch):
@@ -202,25 +215,32 @@ def test_usage_never_regresses_and_estimates_only_missing_components():
 
 @pytest.fixture
 def accounts(monkeypatch):
+    monkeypatch.setattr(app_settings, "min_launch_interval_sec", 0)
+    monkeypatch.setattr(app_settings, "persist_rotator", False)
     items = {key: AccountMeta(key, key, None, "", tier=tier, cookie_id="new")
              for key, tier in (("p", "Pro"), ("u", "Ultra"))}
+    items["u"].enabled = False
     svc = SimpleNamespace(
         list_accounts=lambda: list(items.values()), get_account=items.get,
-        get_active_account=lambda: items["p"], is_cookie_generation_current=lambda _, c: c == "new",
+        get_active_account=lambda: items["p"],
+        is_cookie_generation_current=lambda key, c: c == items[key].cookie_id,
     )
     rot = AccountRotator(svc)
     monkeypatch.setattr(rot, "_schedule_debounced_save", Mock())
     monkeypatch.setattr(api.runtime_state, "rotator", rot)
     monkeypatch.setattr(api.runtime_state, "account_service", svc)
     monkeypatch.setattr(api.runtime_state, "record", Mock())
-    monkeypatch.setattr(pool, "_queues", {})
-    monkeypatch.setattr(model_defaults, "resolve_tier_quota_limits", lambda tier, m:
-                        model_defaults.TierQuotaLimits(100 if tier == "Ultra" else 50, 15_000_000))
     return rot
 
 
 @pytest.fixture
 def upstream(accounts, monkeypatch):
+    async def bind(lease: AttemptReservation):
+        assert not lease.released and accounts.get_in_flight(lease.account_id) == 1
+        account = api.runtime_state.account_service.get_account(lease.account_id)
+        return SessionContext(account_id=account.id, tier=account.tier, cookie_id=account.cookie_id)
+
+    monkeypatch.setattr(api, "bind_reserved_account", AsyncMock(side_effect=bind))
     ctx = SessionContext(account_id="p", tier="Pro", cookie_id="new")
     monkeypatch.setattr(api, "ensure_active_account", AsyncMock(return_value=ctx))
     monkeypatch.setattr(api, "try_switch_account", AsyncMock(return_value=True))
@@ -293,12 +313,17 @@ async def test_cancel_before_generation_only_releases_reservation(accounts, upst
 
 async def test_stale_success_is_billable_but_does_not_clear_auth(accounts, upstream):
     stats = accounts.get_account_stats("p")
-    stats.auth_errors = 2
-    api.ensure_active_account.return_value.cookie_id = "old"
-    upstream.generate_content.return_value = ModelOutput(
-        candidates=[Candidate(text="abcd", thinking="abcdefgh")],
-        usage=parse_usage_metadata([20, 6, 26]),
-    )
+
+    async def complete(**kwargs):
+        # Invalidate credentials after dispatch, while the upstream RPC is in flight.
+        api.runtime_state.account_service.get_account("p").cookie_id = "rotated"
+        stats.auth_errors = 2
+        return ModelOutput(
+            candidates=[Candidate(text="abcd", thinking="abcdefgh")],
+            usage=parse_usage_metadata([20, 6, 26]),
+        )
+
+    upstream.generate_content.side_effect = complete
     result = await generate(upstream, stream=False)
     assert result.usageMetadata.totalTokenCount == 28
     assert stats.auth_errors == 2
@@ -307,13 +332,24 @@ async def test_stale_success_is_billable_but_does_not_clear_auth(accounts, upstr
 
 
 @pytest.mark.parametrize("kind", ["stream", "nonstream", "decisions"])
-async def test_invalid_lease_rebinds_and_resigns_pro(accounts, upstream, kind):
-    ultra = SessionContext(account_id="u", tier="Ultra", cookie_id="new", spill_lease_id="expired")
-    pro = api.ensure_active_account.return_value
-    api.ensure_active_account.side_effect = [ultra, pro]
+async def test_stale_reservation_rebinds_and_resigns_pro(accounts, upstream, kind):
+    service = api.runtime_state.account_service
+    pro, ultra = service.get_account("p"), service.get_account("u")
+    pro.enabled, ultra.enabled = False, True
+    prepare = upstream.prepare_decision_request if kind == "decisions" else upstream.prepare_request
+
+    async def sign(**kwargs):
+        ctx = kwargs["ctx"]
+        if ctx.account_id == "u":
+            # Credentials changed during signing. Never dispatch this prepared RPC.
+            ultra.cookie_id = "rotated"
+            ultra.enabled, pro.enabled = False, True
+        return PreparedRequest(url="https://example.test", headers={}, body="[]", ctx=ctx)
+
+    prepare.side_effect = sign
 
     async def events(**kwargs):
-        assert kwargs["prepared"].ctx is pro
+        assert kwargs["prepared"].ctx.account_id == "p"
         yield "body", "ok"
 
     upstream.stream_generate_content = events
@@ -322,29 +358,32 @@ async def test_invalid_lease_rebinds_and_resigns_pro(accounts, upstream, kind):
             "model": NEON, "input": "q", "questions": {"q": {"type": "yes_no", "instructions": "yes?"}},
         })
         await api.handle_gemini_decisions(req, upstream)
-        prepare = upstream.prepare_decision_request
-        assert upstream.create_decision.await_args.kwargs["prepared"].ctx is pro
+        upstream.create_decision.assert_awaited_once()
+        assert upstream.create_decision.await_args.kwargs["prepared"].ctx.account_id == "p"
     else:
         response = await generate(upstream, stream=kind == "stream")
         if kind == "stream":
             chunks = [chunk async for chunk in response.body_iterator]
             assert "ok" in chunks[0]
         else:
-            assert upstream.generate_content.await_args.kwargs["prepared"].ctx is pro
-        prepare = upstream.prepare_request
-    assert [call.kwargs["ctx"] for call in prepare.await_args_list] == [ultra, pro]
-    assert api.ensure_active_account.await_args_list[0].kwargs["allow_ultra_spill"]
-    api.ensure_active_account.assert_awaited_with(
-        0, model="models/" + NEON, excluded_ids={"u"}, allow_ultra_spill=False,
-    )
+            upstream.generate_content.assert_awaited_once()
+            assert upstream.generate_content.await_args.kwargs["prepared"].ctx.account_id == "p"
+    assert [call.kwargs["ctx"].account_id for call in prepare.await_args_list] == ["u", "p"]
+    leases = [call.args[0] for call in api.bind_reserved_account.await_args_list]
+    assert [lease.account_id for lease in leases] == ["u", "p"]
+    assert all(lease.released for lease in leases)
+    assert accounts.get_in_flight("p") == accounts.get_in_flight("u") == 0
     assert accounts.get_account_stats("p").total_success == 1
     assert accounts.get_account_stats("u").total_requests == 0
 
 
-async def test_count_tokens_does_not_borrow_or_bill(accounts, upstream):
+async def test_count_tokens_does_not_reserve_or_bill(accounts, upstream, monkeypatch):
+    reserve = AsyncMock(wraps=accounts.reserve_attempt)
+    monkeypatch.setattr(accounts, "reserve_attempt", reserve)
     upstream.count_tokens = AsyncMock(return_value={"totalTokens": 4})
     req = GeminiCountTokensRequest.model_validate({"contents": CONTENTS})
     await api.handle_gemini_count_tokens(NEON, req, upstream)
-    api.ensure_active_account.assert_awaited_once_with(0, model="models/" + NEON, allow_ultra_spill=False)
+    api.ensure_active_account.assert_awaited_once_with(0, model="models/" + NEON)
     assert accounts.get_account_stats("p").total_requests == 0
-    assert not pool._queues
+    reserve.assert_not_awaited()
+    api.bind_reserved_account.assert_not_awaited()

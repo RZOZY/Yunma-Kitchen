@@ -10,7 +10,9 @@ logging:
 
 rotator:
   max_retries: 5
-  strategy: sticky
+  strategy: waterfilling_2d
+  per_account_concurrency: 3
+  ultra_per_account_concurrency: 3
   stickiness_bonus: 400.0
   stickiness_threshold: 0.8
   drip_penalty: 500.0
@@ -30,7 +32,7 @@ paid_model_rules:
     contains: ["veo", "ultra", "omni", "carbon"]
     required_tiers: ["Ultra", "Ultra_20X"]
   pro_required:
-    contains: ["neon", "argon", "image", "imagen", "gemini-3.1-pro"]
+    contains: ["neon", "argon", "image", "imagen"]
     required_tiers: ["Pro", "Ultra", "Ultra_20X"]
 model_defaults:
   drop_unsupported_params: false
@@ -74,9 +76,14 @@ model_defaults:
 
 tier_quotas:
   Free:
+    helium_models:
+      match:
+        contains: ["helium"]
+      daily_limit: 50
+      daily_token_limit: 10000000
     hydrogen_models:
       match:
-        contains: ["hydrogen", "helium"]
+        contains: ["hydrogen"]
       daily_limit: 50
       daily_token_limit: 10000000
     flash_models:
@@ -90,9 +97,14 @@ tier_quotas:
       daily_limit: 10
     default_limit: 20
   Plus:
+    helium_models:
+      match:
+        contains: ["helium"]
+      daily_limit: 50
+      daily_token_limit: 10000000
     hydrogen_models:
       match:
-        contains: ["hydrogen", "helium"]
+        contains: ["hydrogen"]
       daily_limit: 50
       daily_token_limit: 10000000
     flash_models:
@@ -106,9 +118,14 @@ tier_quotas:
       daily_limit: 30
     default_limit: 50
   Pro:
+    helium_models:
+      match:
+        contains: ["helium"]
+      daily_limit: 100
+      daily_token_limit: 25000000
     hydrogen_models:
       match:
-        contains: ["hydrogen", "helium"]
+        contains: ["hydrogen"]
       daily_limit: 100
       daily_token_limit: 25000000
     neon_models:
@@ -137,16 +154,21 @@ tier_quotas:
       daily_token_limit: 13000000
     default_limit: 50
   Ultra:
+    helium_models:
+      match:
+        contains: ["helium"]
+      daily_limit: 150
+      daily_token_limit: 35000000
     hydrogen_models:
       match:
-        contains: ["hydrogen", "helium"]
+        contains: ["hydrogen"]
       daily_limit: 150
       daily_token_limit: 35000000
     neon_models:
       match:
         contains: ["neon"]
       daily_limit: 100
-      daily_token_limit: 15000000
+      daily_token_limit: 13333333
     carbon_models:
       match:
         contains: ["carbon"]
@@ -174,15 +196,20 @@ tier_quotas:
       daily_token_limit: 16000000
     default_limit: 150
   Ultra_20X:
+    helium_models:
+      match:
+        contains: ["helium"]
+      daily_limit: 150
+      daily_token_limit: 35000000
     hydrogen_models:
       match:
-        contains: ["hydrogen", "helium"]
+        contains: ["hydrogen"]
       daily_limit: 200
     neon_models:
       match:
         contains: ["neon"]
       daily_limit: 100
-      daily_token_limit: 15000000
+      daily_token_limit: 13333333
     argon_models:
       match:
         contains: ["argon"]
@@ -190,7 +217,8 @@ tier_quotas:
     carbon_models:
       match:
         contains: ["carbon"]
-      daily_limit: 200
+      daily_limit: 150
+      daily_token_limit: 20000000
     image_models:
       match:
         contains: ["image", "imagen"]
