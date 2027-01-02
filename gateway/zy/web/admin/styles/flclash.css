@@ -14,25 +14,48 @@
   .fc-kv > .fc-kv-ellip { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .fc-kv-btn { align-self: stretch; justify-content: center; }
 
-  /* 02 粘性出口与自动低延迟容灾 */
-  .fc-sticky-stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
-  .fc-sticky-stat {
-    background: var(--surface-low); border: 1px solid var(--border); border-radius: 13px;
-    padding: 9px 11px; display: flex; flex-direction: column; gap: 4px; min-width: 0; font-size: 0.78rem;
+  /* 02 台湾出口跨进程硬门禁总闸 */
+  [data-panel-id="flc-sticky-failover"] .zy-panel-flow { gap: 9px; }
+  .fc-gate {
+    --gate: var(--muted); display: flex; align-items: center; gap: 11px; min-width: 0; padding: 9px 12px; border-radius: 14px;
+    background: color-mix(in srgb, var(--gate) 9%, transparent); border: 1px solid color-mix(in srgb, var(--gate) 34%, transparent);
   }
-  /* 窄态：节点名与切换原因文字较长，各占整行 */
-  .fc-sticky-stat:first-child, .fc-sticky-stat:last-child { grid-column: 1 / -1; }
-  .fc-sticky-stat b { font-size: 0.88rem; color: var(--text); }
-  .fc-sticky-node-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
-  .fc-sticky-node { flex: 1; min-width: 0; color: var(--primary-ink) !important; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .fc-sticky-reason { font-size: 0.82rem; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .fc-sticky-form {
-    display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; align-items: end;
-    padding-top: 12px; border-top: 1px solid var(--border);
+  .fc-gate[data-gate="ok"], .fc-lamp[data-lamp="ok"] { --gate: var(--ok); }
+  .fc-gate[data-gate="warn"] { --gate: var(--warn); }
+  .fc-gate[data-gate="err"], .fc-lamp[data-lamp="err"] { --gate: var(--err); }
+  .fc-gate-ico { width: 28px; height: 28px; margin: 0; color: var(--gate); }
+  .fc-gate-main { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 3px; }
+  .fc-gate-cap { font-size: 0.72rem; font-weight: 600; color: var(--muted); }
+  .fc-gate-state { font-size: 0.86rem; font-weight: 700; max-width: 100%; white-space: normal; }
+  .fc-gate-meta { display: flex; flex-wrap: wrap; gap: 1px 10px; max-width: 100%; font-size: 0.71rem; line-height: 1.4; color: var(--muted); }
+  .fc-gate-reason { min-width: 0; color: var(--err); font-weight: 600; overflow-wrap: anywhere; }
+  .fc-lamps { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+  .fc-lamp {
+    --gate: var(--muted); display: flex; flex-direction: column; gap: 2px; min-width: 0; padding: 6px 7px; border-radius: 11px;
+    background: var(--surface-low); border: 1px solid color-mix(in srgb, var(--gate) 30%, transparent);
   }
+  .fc-lamp-name { font-size: 0.69rem; font-weight: 600; line-height: 1.35; color: var(--text); }
+  .fc-lamp-sub { font-size: 0.69rem; line-height: 1.35; color: var(--gate); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .fc-lamp-sub::before {
+    content: ""; display: inline-block; width: 7px; height: 7px; margin: 0 5px 1px 2px; border-radius: 50%; vertical-align: middle;
+    background: var(--gate); box-shadow: 0 0 0 2px color-mix(in srgb, var(--gate) 24%, transparent);
+  }
+  /* 窄态：节点锁定四项收为一组键值行，宽态再展开为四格 */
+  .fc-sticky-stats {
+    display: flex; flex-direction: column; gap: 4px; padding: 8px 11px; border-radius: 13px;
+    background: var(--surface-low); border: 1px solid var(--border);
+  }
+  .fc-sticky-stat { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-width: 0; font-size: 0.76rem; }
+  .fc-sticky-stat > .muted { flex: none; font-size: 0.74rem; }
+  .fc-sticky-stat b { font-size: 0.8rem; color: var(--text); }
+  .fc-sticky-node-row { display: flex; align-items: center; justify-content: flex-end; gap: 8px; min-width: 0; }
+  .fc-sticky-node { min-width: 0; color: var(--primary-ink) !important; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .fc-sticky-reason { min-width: 0; font-size: 0.76rem; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .fc-sticky-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 10px; align-items: end; }
   .fc-sticky-field { display: flex; flex-direction: column; min-width: 0; }
   .fc-sticky-field input, .fc-sticky-field select { width: 100%; min-width: 0; }
-  .fc-sticky-switch { flex-direction: row; align-items: center; justify-content: space-between; gap: 8px; }
+  .fc-sticky-field > label.fld { margin-bottom: 3px; font-size: 0.74rem; }
+  .fc-sticky-switch { flex-direction: row; align-items: center; align-self: center; justify-content: space-between; gap: 8px; }
   .fc-sticky-switch > label.fld { margin-bottom: 0; }
   .fc-sticky-btns { display: flex; gap: 8px; flex-wrap: wrap; }
   .fc-sticky-btns .btn { flex: 1; justify-content: center; }
@@ -63,16 +86,21 @@
   .fc-svc-host { min-width: 0; }
 
   @container zy-panel (max-width: 719px) {
-    .fc-sticky-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .fc-sticky-form, .fc-prof-grid { grid-template-columns: minmax(0, 1fr); }
+    .fc-prof-grid { grid-template-columns: minmax(0, 1fr); }
   }
   @container zy-panel (min-width: 720px) {
-    .fc-sticky-stats { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
-    .fc-sticky-stat { padding: 10px 12px; }
-    .fc-sticky-stat:first-child, .fc-sticky-stat:last-child { grid-column: auto; }
-    .fc-sticky-stat b { font-size: 0.98rem; }
+    .fc-lamps { gap: 10px; }
+    .fc-lamp { padding: 8px 12px; }
+    .fc-lamp-name, .fc-lamp-sub { font-size: 0.76rem; }
+    .fc-sticky-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; padding: 0; background: none; border: 0; }
+    .fc-sticky-stat {
+      flex-direction: column; align-items: stretch; justify-content: flex-start; gap: 4px; padding: 10px 12px; border-radius: 13px;
+      background: var(--surface-low); border: 1px solid var(--border);
+    }
+    .fc-sticky-stat b { font-size: 0.92rem; }
+    .fc-sticky-node-row { justify-content: space-between; }
     .fc-sticky-form { grid-template-columns: minmax(0, 1.1fr) minmax(0, 1.4fr) auto auto; gap: 12px; }
-    .fc-sticky-switch { flex-direction: column; align-items: flex-start; justify-content: flex-start; gap: 0; }
+    .fc-sticky-switch { flex-direction: column; align-items: flex-start; align-self: end; justify-content: flex-start; gap: 0; }
     .fc-sticky-switch > label.fld { margin-bottom: 5px; }
     .fc-sticky-switch .g-switch { margin: 6px 0; }
     .fc-sticky-btns { justify-content: flex-end; }

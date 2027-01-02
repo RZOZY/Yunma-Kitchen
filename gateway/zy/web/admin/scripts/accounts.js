@@ -1,70 +1,14 @@
 let ACC_LOAD_SEQ = 0;
 let ACC_POOL_SEQ = 0;
-let ACC_LOADED = false;
-let ACC_SAVING = false;
-window._TIER_QUOTAS_AUTHORITATIVE = null;
-const accStrategy = document.getElementById('rotatorStrategySel');
-const capStrategy = document.getElementById('cap_strategy');
-/* 三个保存阶段各自的干净快照（控件 id → 原始值）；分开记录，部分保存失败时未落库的阶段仍算未保存 */
-const _ACC_CLEAN = { cap: null, quotas: null, limits: null };
-const ACC_STAGE_IDS = {
-  cap: ['cap_resident_workers', 'cap_max_workers', 'cap_startup_concurrency', 'cap_per_account_concurrency', 'cap_strategy',
-    'cap_switch_max_retries', 'cap_quota_exhausted_switch_limit', 'cap_min_switch_interval_sec', 'cap_protect_ultra_tier'],
-  quotas: TQ_MODELS.flatMap(({key, tiers}) => tiers.flatMap(tier =>
-    ['daily_limit', 'daily_token_limit'].map(field => `tq_${key}_${tier}_${field}`))),
-  limits: TICKET_UNIT_RULES.flatMap(({prefix}) => ['_ticket_tokens', '_hard_max'].map(suffix => 'set_' + prefix + suffix)),
-};
-function accRawValue(id) {
-  const el = document.getElementById(id);
-  if (!el) return '';
-  return id === 'cap_protect_ultra_tier' ? el.getAttribute('aria-checked') : el.value;
-}
-function accStageSnapshot(stage) {
-  return Object.fromEntries(ACC_STAGE_IDS[stage].map(id => [id, accRawValue(id)]));
-}
-function accAllSnapshots() {
-  return { cap: accStageSnapshot('cap'), quotas: accStageSnapshot('quotas'), limits: accStageSnapshot('limits') };
-}
-/* 不看 ACC_LOADED：刷新在途或失败时控件仍保留草稿，须继续与上次成功加载的基线比较；首次加载前基线为 null，恒为未修改 */
-window.accountsHasUnsavedChanges = function accountsHasUnsavedChanges() {
-  return Object.values(_ACC_CLEAN).some(clean => clean && Object.keys(clean).some(id => accRawValue(id) !== clean[id]));
-};
-function setAccountsReady(ready) {
-  ACC_LOADED = ready;
-  ADM_GLOBAL_ACTIONS.accounts.save = ready ? saveAccountsTab : null;
-  accStrategy.disabled = capStrategy.disabled = !ready;
-  admSyncGlobalActions();
-}
-setAccountsReady(false);
+/* 在途号池请求的序号，0 表示空闲；仅当它仍等于 ACC_POOL_SEQ 时才算有效单飞 */
+let ACC_POOL_ACTIVE = 0;
+/* 最近一次静默请求的序号，用于离开页面时只作废静默刷新，不影响手动刷新 */
+let ACC_POOL_SILENT = 0;
+let ACC_RUNTIME_SEQ = 0;
 
-function accountRequest(url, method, body) {
-  return api(url, { method, headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
-}
-// 快捷切换仍即时生效，替换原内联处理以免重载本页覆盖其他草稿。
-capStrategy.onchange = () => { accStrategy.value = capStrategy.value; };
-accStrategy.onchange = async () => {
-  if (!ACC_LOADED || ACC_SAVING) return;
-  const previous = capStrategy.value;
-  const strategy = accStrategy.value;
-  capStrategy.value = strategy;
-  ACC_SAVING = true;
-  setAccountsReady(false);
-  try {
-    await accountRequest('/__zy/admin/rotator/strategy', 'POST', { strategy });
-    // 此接口只保存策略，其余容量草稿仍须保持未保存状态
-    if (_ACC_CLEAN.cap) _ACC_CLEAN.cap.cap_strategy = strategy;
-    toast('调度策略已切换');
-  } catch (e) {
-    accStrategy.value = capStrategy.value = previous;
-    toast('切换策略失败：' + e.message);
-  } finally {
-    ACC_SAVING = false;
-    setAccountsReady(true);
-  }
-};
-
-async function fetchAccountsPool() {
+async function fetchAccountsPool(isStale) {
   const d = await api('/__zy/admin/accounts');
+  if (accountsSessionInactive() || (typeof isStale === 'function' && isStale())) return null;
   if (!d.matrix) {
     try { d.matrix = (await api('/__zy/admin/overview')).matrix; } catch {}
   }
@@ -73,122 +17,116 @@ async function fetchAccountsPool() {
 
 function renderAccountsData(d) {
   window._ACC_MATRIX = d.matrix || null;
+  window._ACC_MATRIX_AT = Date.now() / 1000;
   renderPoolQuotaView(window._ACC_MATRIX);
   renderAccountsPool(d);
+  /* 硬表汇流折算行随在库账号档位实时变化 */
+  if (window._TIER_REF_DATA) renderTierQuotaPanel(window._TIER_REF_DATA);
   if (!d.matrix) throw new Error('未能获取上游额度矩阵');
 }
 
-// 账号操作只刷新列表和矩阵，独立排序，不能取消整页加载或回填编辑框。
+// 账号操作只刷新列表和矩阵，独立排序，不取消整页加载。
 async function refreshAccountsOnly() {
+  if (accountsSessionInactive()) return;
   const seq = ++ACC_POOL_SEQ;
-  const pool = await fetchAccountsPool();
-  if (seq !== ACC_POOL_SEQ) return;
-  renderAccountsData(pool);
+  ACC_POOL_ACTIVE = seq;
+  try {
+    const pool = await fetchAccountsPool(() => seq !== ACC_POOL_SEQ || accountsSessionInactive());
+    if (seq !== ACC_POOL_SEQ || accountsSessionInactive() || !pool) return;
+    renderAccountsData(pool);
+  } finally {
+    if (ACC_POOL_ACTIVE === seq) ACC_POOL_ACTIVE = 0;
+  }
+}
+
+function accountsTabActive() {
+  return Boolean(document.getElementById('tab-accounts')?.classList.contains('active'));
+}
+function accountsSessionInactive() {
+  return Boolean(ADM_LOCKED || (typeof ADM_LOGGING_OUT !== 'undefined' && ADM_LOGGING_OUT));
+}
+/* 运行态摘要独立排序，慢回包不得覆盖更新的结果；静默刷新取不到时保留上次内容 */
+async function refreshAccountsRuntime(silent = false) {
+  if (accountsSessionInactive()) return;
+  const seq = ++ACC_RUNTIME_SEQ;
+  const cap = await api('/__zy/admin/pool-capacity').catch(() => null);
+  if (seq !== ACC_RUNTIME_SEQ || accountsSessionInactive() || (silent && (!cap || !accountsTabActive()))) return;
+  renderAccountsRuntimeSummary(cap);
+}
+/* 静默重绘会替换节点，键盘焦点按业务标识还原，避免每次轮询都丢失 */
+function accKeepFocus(render) {
+  const el = document.activeElement;
+  const attr = el && el.closest && el.closest('#tab-accounts')
+    ? ['data-pq-model', 'data-tq-id', 'data-acc-card', 'data-acc-filter', 'data-acc-copy'].find(a => el.hasAttribute(a)) : '';
+  const val = attr ? el.getAttribute(attr) : '';
+  render();
+  if (!attr || el.isConnected) return;
+  const next = [...document.querySelectorAll(`#tab-accounts [${attr}]`)].find(x => x.getAttribute(attr) === val);
+  if (next) next.focus({ preventScroll: true });
+}
+/* 离开号池页时作废静默与运行态请求；锁屏或登出时作废全部在途号池与硬表加载 */
+function bumpAccountsPollSeq() {
+  if (accountsSessionInactive()) {
+    ACC_POOL_SEQ++;
+    ACC_LOAD_SEQ++;
+  } else if (ACC_POOL_SILENT && ACC_POOL_SILENT === ACC_POOL_SEQ) {
+    ACC_POOL_SEQ++;
+  }
+  ACC_RUNTIME_SEQ++;
+}
+/* 轮询专用：已有静默或手动请求在途时跳过；后台偶发失败不弹提示，保留上次画面等待下一轮 */
+async function refreshAccountsSilent() {
+  if (accountsSessionInactive() || !accountsTabActive()) return;
+  if (ACC_POOL_ACTIVE > 0 && ACC_POOL_ACTIVE === ACC_POOL_SEQ) return;
+  const seq = ++ACC_POOL_SEQ;
+  ACC_POOL_ACTIVE = ACC_POOL_SILENT = seq;
+  const runtime = refreshAccountsRuntime(true);
+  try {
+    const pool = await fetchAccountsPool(() => seq !== ACC_POOL_SEQ || accountsSessionInactive() || !accountsTabActive());
+    if (seq === ACC_POOL_SEQ && !accountsSessionInactive() && accountsTabActive() && pool && Array.isArray(pool.accounts)) {
+      accKeepFocus(() => {
+        /* 矩阵偶发缺失时只更新账号列表，不清空已有水位 */
+        if (pool.matrix) renderAccountsData(pool);
+        else renderAccountsPool(pool);
+      });
+    }
+  } catch (e) {
+    /* 静默刷新：等待下一轮 */
+  } finally {
+    await runtime;
+    if (ACC_POOL_ACTIVE === seq) ACC_POOL_ACTIVE = 0;
+  }
 }
 
 function reportAccountsRefreshError(e) {
   toast('刷新账号蓄池失败：' + e.message);
 }
 
+/* 只发 GET：号池与矩阵、系统硬表、运行态摘要；运行态为可选项，取不到时不影响其余内容 */
 async function loadAccountsTab() {
-  if (ACC_SAVING) return;
+  if (accountsSessionInactive()) return;
   // 默认页也可能绕过 showTab 直接加载。
   ADM_TAB_LOADED.set('accounts', true);
+  // 首屏直达号池页时由此启动轮询；不在号池页时为空操作。
+  startAccountsPoll();
   const seq = ++ACC_LOAD_SEQ;
-  window._TIER_QUOTAS_AUTHORITATIVE = null;
-  setAccountsReady(false);
-  try {
-    const [pool, capacity, reference, settings, tierQuotas] = await Promise.allSettled([
-      refreshAccountsOnly(),
-      api('/__zy/admin/pool-capacity'),
-      api('/__zy/admin/tier-reference?refresh=1'),
-      api('/__zy/admin/settings'),
-      api('/__zy/admin/tier-quotas'),
-    ]);
-    if (seq !== ACC_LOAD_SEQ) return;
-    if (tierQuotas.status === 'rejected') {
-      throw new Error('理论上限读取失败，已禁用保存，请刷新重试：' + (tierQuotas.reason?.message || tierQuotas.reason));
-    }
-    for (const result of [pool, capacity, reference, settings]) {
-      if (result.status === 'rejected') throw result.reason;
-    }
-    if (!capacity.value?.capacity || !Array.isArray(reference.value?.reference_rows)) {
-      throw new Error('容量或理论上限数据不完整');
-    }
-    fillAccountLimits(reference.value, settings.value, tierQuotas.value?.editable_quotas);
-    renderPoolCapacity(capacity.value);
-    Object.assign(_ACC_CLEAN, accAllSnapshots());
-    setAccountsReady(true);
-  } catch (e) {
-    if (seq !== ACC_LOAD_SEQ) return;
-    window._TIER_QUOTAS_AUTHORITATIVE = null;
-    setAccountsReady(false);
-    toast('读取账号蓄池失败：' + e.message);
+  const [pool, reference] = await Promise.allSettled([
+    refreshAccountsOnly(),
+    api('/__zy/admin/tier-reference?refresh=1'),
+    refreshAccountsRuntime(),
+  ]);
+  if (seq !== ACC_LOAD_SEQ || accountsSessionInactive()) return;
+  const errors = [];
+  if (pool.status === 'rejected') errors.push(pool.reason);
+  if (reference.status === 'rejected') errors.push(reference.reason);
+  else {
+    const ref = reference.value;
+    if (ref && Array.isArray(ref.reference_rows)) {
+      window._TIER_REF_DATA = ref;
+      renderTierQuotaPanel(ref);
+    } else errors.push(new Error('硬表数据不完整'));
   }
-}
-
-async function saveAccountsTab() {
-  if (ACC_SAVING) return;
-  if (!ACC_LOADED || !window._TIER_QUOTAS_AUTHORITATIVE) {
-    return toast('账号蓄池或理论上限尚未加载成功，请先刷新后再保存');
-  }
-  const { quotas, settings, pending_ticket_tokens, error } = syncTicketUnitUi();
-  let capacity;
-  try {
-    capacity = readPoolCapacity();
-  } catch (e) {
-    togglePoolCapacityCard(true);
-    return toast('容量与调度：' + e.message);
-  }
-  if (quotas.error) {
-    document.getElementById('tierQuotaEditor').open = true;
-    return toast('理论上限：' + quotas.error);
-  }
-  if (error) return toast('输入限制：' + error);
-
-  // 与提交内容同一时刻取样，保存在途期间的新修改仍算未保存
-  const submitted = accAllSnapshots();
-  ACC_SAVING = true;
-  accStrategy.disabled = capStrategy.disabled = true;
-  const saved = [];
-  let stage = '容量与调度';
-  let cap, result, refresh, message;
-  try {
-    cap = await accountRequest('/__zy/admin/pool-capacity', 'PUT', capacity);
-    _ACC_CLEAN.cap = submitted.cap;
-    saved.push(stage);
-    stage = '理论上限';
-    result = await accountRequest('/__zy/admin/tier-quotas', 'PUT', {
-      editable_quotas: quotas.editable_quotas, pending_ticket_tokens,
-    });
-    _ACC_CLEAN.quotas = submitted.quotas;
-    saved.push(stage);
-    // 上限已生效，立即刷新矩阵，不让刷新失败阻断输入限制的提交。
-    refresh = refreshAccountsOnly().catch(e => `，刷新账号蓄池失败：${e.message}`);
-    stage = '输入限制';
-    await accountRequest('/__zy/admin/settings', 'POST', settings);
-    _ACC_CLEAN.limits = submitted.limits;
-    saved.push(stage);
-    message = saved.join('、') + '已保存';
-  } catch (e) {
-    const done = saved.length ? saved.join('、') + '已保存，' : '';
-    message = `${done}${stage}保存失败：${e.message}。草稿已保留`;
-  } finally {
-    const refreshError = await refresh;
-    ACC_SAVING = false;
-    accStrategy.disabled = capStrategy.disabled = false;
-    toast(message + (refreshError || ''));
-  }
-  // 只更新已生效的对照表和运行摘要，保留编辑框中的草稿。
-  if (cap?.runtime) renderCapacitySummary(cap.runtime);
-  if (refresh) {
-    for (const model of TQ_MODELS) {
-      const row = tierReferenceRow(window._TIER_REF_DATA, model);
-      const savedQuotas = result?.editable_quotas?.[model.key];
-      if (row && savedQuotas) row.editable = savedQuotas;
-    }
-    renderTierQuotaPanel(window._TIER_REF_DATA);
-  }
+  if (errors.length) toast('读取账号蓄池失败：' + errors.map(e => (e && e.message) || e).join('；'));
 }
 
 async function pasteImpCookies() {
@@ -254,6 +192,34 @@ const ACC_ACTION_TOAST = {
 let ACC_FILTER = 'all';
 let ACC_LAST = { accounts: [], region_emergency_stop: false, fetchedAt: 0 };
 let ACC_SEL = '';
+/* 账号 id 可能就是邮箱，DOM 只写不透明键；同一账号的键跨轮询不变，选中与焦点才能对上 */
+let ACC_ID_TO_KEY = new Map();
+let ACC_KEY_TO_ID = new Map();
+let ACC_KEY_SEQ = 0;
+function accKeyFor(id) {
+  const sid = String(id ?? '');
+  if (!sid) return '';
+  let key = ACC_ID_TO_KEY.get(sid);
+  if (!key) {
+    key = 'k_' + (++ACC_KEY_SEQ);
+    ACC_ID_TO_KEY.set(sid, key);
+    ACC_KEY_TO_ID.set(key, sid);
+  }
+  return key;
+}
+function accIdFromKey(key) { return ACC_KEY_TO_ID.get(String(key || '')) || ''; }
+/* 按当前列表重建映射：沿用已有键，移除已消失的账号；键不复用 */
+function accRebuildKeys(accs) {
+  const prev = ACC_ID_TO_KEY;
+  ACC_ID_TO_KEY = new Map();
+  ACC_KEY_TO_ID = new Map();
+  accs.forEach(a => {
+    const sid = String(a.id ?? '');
+    const key = prev.get(sid);
+    if (key) { ACC_ID_TO_KEY.set(sid, key); ACC_KEY_TO_ID.set(key, sid); }
+    else accKeyFor(sid);
+  });
+}
 let ACC_BUSY = false;
 const ACC_PONG_RESULTS = {};
 function escHtml(s) {
@@ -304,9 +270,12 @@ function accBjtHm(epoch) {
 function accPongNorm(x) {
   const o = (x && typeof x === 'object') ? x : { ok: x === true };
   const text = String(o.result ?? o.reply ?? o.text ?? o.output ?? '');
-  const errRaw = o.error ?? o.error_message ?? o.reason ?? (o.ok === false ? o.message : '');
+  const denied = o.ok === false || o.success === false || o.pong === false;
+  /* 否定表述（如 no PONG、无 PONG 响应）一律不算测活成功 */
+  const negated = /\b(?:no|not|non|without|missing|fail(?:ed)?|invalid)(?:\s+\w+){0,2}[\s-]+pong\b/i.test(text) || /(?:无|未|没)[^，。；,;]{0,6}pong/i.test(text);
+  const errRaw = o.error ?? o.error_message ?? o.reason ?? (denied ? o.message : '');
   const err = errRaw ? String(errRaw) : '';
-  const ok = !err && (o.ok === true || o.success === true || o.pong === true || /pong/i.test(text));
+  const ok = !err && !denied && !negated && (o.ok === true || o.success === true || o.pong === true || /\bpong\b/i.test(text));
   const lat = Number(o.latency_ms ?? o.elapsed_ms ?? o.duration_ms ?? o.ms ?? o.latency);
   return { ok, latency: Number.isFinite(lat) && lat >= 0 ? Math.round(lat) : null, error: ok ? '' : (err || text || '无 PONG 响应'), at: Date.now() };
 }
@@ -332,8 +301,9 @@ function accPongBadgeHtml(id) {
   const r = ACC_PONG_RESULTS[String(id)];
   if (!r) return '';
   if (r.ok) return `<span class="acc-pong ok tnum">PONG${r.latency != null ? ' ' + escHtml(r.latency) + 'ms' : ''}</span>`;
-  const msg = String(r.error || '').slice(0, 40);
-  return `<span class="acc-pong fail" title="${escHtml(r.error)}">测活失败: ${escHtml(msg)}</span>`;
+  const err = accMaskEmail(r.error);
+  const msg = err.slice(0, 40);
+  return `<span class="acc-pong fail" title="${escHtml(err)}">测活失败: ${escHtml(msg)}</span>`;
 }
 async function probeAllAccountsPong() {
   const btn = document.getElementById('accProbeAllBtn');
@@ -356,7 +326,7 @@ async function probeAccountPong(id) {
     method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ action: 'probe_pong' })
   });
   const res = accPongRecord(id, (r && (r.result && typeof r.result === 'object' ? r.result : r)) || {});
-  toast(res && res.ok ? `PONG ${res.latency != null ? res.latency + 'ms' : ''}`.trim() : `测活失败: ${res ? res.error : '未知错误'}`);
+  toast(res && res.ok ? `PONG ${res.latency != null ? res.latency + 'ms' : ''}`.trim() : `测活失败: ${accMaskEmail(res ? res.error : '未知错误')}`);
   await refreshAccountsOnly().catch(reportAccountsRefreshError);
 }
 function accFindById(id) {
@@ -366,7 +336,7 @@ function syncAccActionBar() {
   const a = ACC_SEL ? accFindById(ACC_SEL) : null;
   if (!a) ACC_SEL = '';
   document.querySelectorAll('#accountsContainer .acc-card[data-acc-card]').forEach(el => {
-    const on = !!ACC_SEL && el.getAttribute('data-acc-card') === ACC_SEL;
+    const on = !!ACC_SEL && accIdFromKey(el.getAttribute('data-acc-card')) === ACC_SEL;
     el.classList.toggle('selected', on);
     el.setAttribute('aria-selected', on ? 'true' : 'false');
   });
@@ -376,7 +346,7 @@ function syncAccActionBar() {
   if (txt) {
     txt.classList.toggle('hidden', !a);
     const email = a ? String(a.email || '') : '';
-    const name = a ? ((a.name && a.name !== 'Google') ? String(a.name) : (email || String(a.id))) : '';
+    const name = a ? accMaskEmail((a.name && a.name !== 'Google') ? String(a.name) : (email || String(a.id))) : '';
     txt.innerHTML = a ? `已选 <b>${escHtml(name)}</b>` : '';
   }
   const hs = a ? accNormState(a) : '';
@@ -410,7 +380,7 @@ async function onAccBarClick(e) {
 }
 function accPtReset(nowMs) {
   // seconds until the real next 00:00:00 in America/Los_Angeles (PT), DST-aware (23h / 25h switch days)
-  const out = { sec: 0, zone: 'PT', bjt: '16:00' };
+  const out = { sec: 0, label: 'PT', bjt: '--:--' };
   try {
     const now = Number.isFinite(nowMs) ? nowMs : Date.now();
     const fmt = new Intl.DateTimeFormat('en-US', {
@@ -437,10 +407,12 @@ function accPtReset(nowMs) {
       target += diff;
       nParts = read(target);
     }
+    /* 标签与北京时间都取自下一个零点所在时区，切换日当天也不会互相矛盾 */
     const nZone = String(nParts.timeZoneName || '');
+    const dst = nZone === 'PDT' || nZone.includes('-7');
     out.sec = Math.max(0, Math.round((target - now) / 1000));
-    out.zone = parts.timeZoneName || 'PT';
-    out.bjt = (nZone === 'PDT' || nZone.includes('-7')) ? '15:00' : '16:00';
+    out.label = dst ? 'PDT 夏令时' : 'PST 冬令时';
+    out.bjt = dst ? '15:00' : '16:00';
   } catch {}
   return out;
 }
@@ -449,7 +421,7 @@ function accTickCountdowns() {
   const cdEl = document.getElementById('accPtCountdown');
   if (cdEl) { const p2 = n => String(n).padStart(2, '0'); cdEl.textContent = `${p2(Math.floor(pt.sec / 3600))}:${p2(Math.floor((pt.sec % 3600) / 60))}:${p2(pt.sec % 60)}`; }
   const hint = document.getElementById('accPtHint');
-  if (hint) hint.textContent = `${pt.zone} · 北京时间 ${pt.bjt}`;
+  if (hint) hint.textContent = `${pt.label} · 北京时间 ${pt.bjt}`;
   const now = Date.now() / 1000;
   document.querySelectorAll('#tab-accounts [data-cd-until]').forEach(el => {
     const left = accNum(el.getAttribute('data-cd-until')) - now;
@@ -465,7 +437,7 @@ function renderEmergencyBanner(d, accs) {
   ban.classList.toggle('hidden', !on);
   if (!on) return;
   const reason = document.getElementById('regionEmergencyReason');
-  if (reason) reason.innerHTML = d.region_emergency_reason ? `原因：${escHtml(d.region_emergency_reason)}` : '原因：未提供';
+  if (reason) reason.innerHTML = d.region_emergency_reason ? `原因：${escHtml(accMaskEmail(d.region_emergency_reason))}` : '原因：未提供';
   const at = document.getElementById('regionEmergencyAt');
   if (at) at.textContent = d.region_emergency_at ? `触发于北京时间 ${accBjtTime(d.region_emergency_at, true)}` : '';
   const btn = document.getElementById('regionEmergencyClearBtn');
@@ -482,7 +454,17 @@ function renderHealthFilter(counts, total) {
   });
   bar.innerHTML = pills.join('');
 }
-function accModelCooldownsHtml(a, baseNow) {
+/* 模型级隔离：锁模型只影响该号的这一个模型，与普通单模型冷却分开展示 */
+function accModelLocksHtml(locks) {
+  if (!locks.length) return '';
+  const now = Date.now() / 1000;
+  const rows = locks.map(x => `<div class="acc-mcd-row">
+      <span class="acc-mcd-model mono" title="${escHtml(x.model)}">${escHtml(x.model)}</span>
+      <span class="acc-mcd-meta tnum"><b data-cd-until="${x.until.toFixed(0)}">${accFmtCd(x.until - now)}</b><span>解除 ${escHtml(accBjtTime(x.until))}</span></span>
+    </div>`);
+  return `<div class="acc-mcd is-lock"><div class="acc-mcd-head"><span>模型隔离</span><span class="tnum">${locks.length} 个</span></div>${rows.join('')}</div>`;
+}
+function accModelCooldownsHtml(a, baseNow, locks = []) {
   const mc = a && a.model_cooldowns;
   if (!mc || typeof mc !== 'object') return '';
   const now = Date.now() / 1000;
@@ -494,6 +476,8 @@ function accModelCooldownsHtml(a, baseNow) {
     let until = accEpoch(info.cooldown_until);
     if (!(until > 0)) until = rem > 0 ? base + rem : 0;
     if (!(until > now)) return '';
+    /* 上游把隔离时长并入 cooldown_remaining，冷却不长于隔离时只保留隔离行 */
+    if (locks.some(x => accModelKey(x.model) === accModelKey(model) && until <= x.until + 2)) return '';
     const resets = info.resets_at ? accBjtTime(info.resets_at) : accBjtTime(until);
     const drip = info.drip_mode === true
       ? '<span class="acc-drip" title="涓流放行中"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3c3 4 6 7.2 6 10.5a6 6 0 0 1-12 0C6 10.2 9 7 12 3z"/></svg>涓流</span>'
@@ -509,7 +493,7 @@ function accModelCooldownsHtml(a, baseNow) {
 function accCardHtml(a, idx, regionStop, baseNow) {
   const id = String(a.id ?? '');
   const t = String(a.tier || 'Free');
-  const tCls = t.toLowerCase().includes('ultra') ? 'b-ultra' : (t.toLowerCase() === 'pro' ? 'b-info' : 'b-dim');
+  const mx = accMatrixAccount(id) || {};
   const now = Date.now() / 1000;
   const base = Number.isFinite(baseNow) && baseNow > 0 ? baseNow : now;
   const cdText = until => (until - now > 0 ? accFmtCd(until - now) : '已恢复');
@@ -526,46 +510,54 @@ function accCardHtml(a, idx, regionStop, baseNow) {
     if (cd > 0) badgeTail = ` · <b data-cd-until="${(base + cd).toFixed(0)}">${cdText(base + cd)}</b>`;
   } else if (hs === 'restricted') {
     if (rr > 0) badgeTail = ` · <b data-cd-until="${(base + rr).toFixed(0)}">${cdText(base + rr)}</b>`;
-    if (a.restricted_reason) note = `<div class="acc-hs-note hs-restricted">受限原因：${escHtml(a.restricted_reason)}</div>`;
+    if (a.restricted_reason) note = `<div class="acc-hs-note hs-restricted">受限原因：${escHtml(accMaskEmail(a.restricted_reason))}</div>`;
   } else if (hs === 'session_expired') {
     note = '<div class="acc-hs-note hs-session_expired"><b>登录已过期</b>：请重新抓号或刷新 Cookie，普通清冷却无法恢复。</div>';
   } else if (hs === 'verification_required') {
     const why = a.verification_reason || a.restricted_reason || '';
-    note = `<div class="acc-hs-note hs-verification_required"><b>需网页验证</b>：去 AI Studio 完成验证后选中此号点「解锁验证」${why ? `<br>${escHtml(why)}` : ''}</div>`;
+    note = `<div class="acc-hs-note hs-verification_required"><b>需网页验证</b>：去 AI Studio 完成验证后选中此号点「解锁验证」${why ? `<br>${escHtml(accMaskEmail(why))}` : ''}</div>`;
   } else if (hs === 'region_blocked') {
     note = `<div class="acc-hs-note hs-region_blocked"><b>受全局地区急停阻断</b>${regionStop ? '：解除顶部地区急停后自动恢复' : ''}</div>`;
   }
   const email = String(a.email || '');
-  const title = (a.name && a.name !== 'Google') ? String(a.name) : (email || id);
+  const title = accMaskEmail((a.name && a.name !== 'Google') ? String(a.name) : (email || id));
   const sel = id && id === ACC_SEL;
   const authAt = accEpoch(a.last_auth_verified_at);
   const authHtml = authAt
     ? `<span class="acc-auth ok tnum" title="北京时间 ${escHtml(accBjtTime(authAt, true))}">真验权 ${escHtml(accBjtHm(authAt))}</span>`
     : '<span class="acc-auth">未验权</span>';
+  const laneHtml = `<div class="acc-meta-row"><span class="muted">物理车道</span>${accLaneCapsuleHtml(a.lanes || mx.lanes, a.in_flight)}</div>`;
+  const tierHtml = accTierReconcileHtml({
+    tier_checked_at: a.tier_checked_at || mx.tier_checked_at,
+    tier_reconcile_status: a.tier_reconcile_status || mx.tier_reconcile_status,
+  });
+  const locks = accModelLocks(a, mx, base);
   const expireWhy = a.session_expired && a.session_expired_reason
-    ? `<div class="acc-expire-why">失权原因：${escHtml(a.session_expired_reason)}</div>` : '';
+    ? `<div class="acc-expire-why">失权原因：${escHtml(accMaskEmail(a.session_expired_reason))}</div>` : '';
   return `
-    <div class="acc-card hs-${hs}${sel ? ' selected' : ''}" data-acc-card="${escHtml(id)}" tabindex="0" role="option" aria-selected="${sel ? 'true' : 'false'}">
+    <div class="acc-card hs-${hs}${sel ? ' selected' : ''}" data-acc-card="${escHtml(accKeyFor(id))}" tabindex="0" role="option" aria-selected="${sel ? 'true' : 'false'}">
       <div class="acc-top">
         <div class="acc-id-row">
           <span class="acc-idx tnum">${idx + 1}</span>
           <span class="acc-title" title="${escHtml(title)}">${escHtml(title)}</span>
-          <span class="badge ${tCls}">${escHtml(t)}</span>
+          <span class="badge ${accTierCls(t)}">${escHtml(t)}</span>
         </div>
         <span class="badge ${a.enabled ? 'b-ok' : 'b-dim'}">${a.enabled ? '已启用' : '已停用'}</span>
       </div>
       <div class="row-flex" style="justify-content:space-between; min-width:0;">
         <span class="acc-hs-badge hs-${hs} tnum">${label}${badgeTail}</span>
-        <span class="muted mono" style="font-size:0.74rem; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escHtml(id)}</span>
+        <span class="muted mono" style="font-size:0.74rem; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escHtml(accMaskEmail(id))}</span>
       </div>
+      ${laneHtml}
       ${note}
       ${expireWhy}
-      <div class="acc-meta-row">${authHtml}${accPongBadgeHtml(id)}</div>
-      ${accModelCooldownsHtml(a, base)}
+      <div class="acc-meta-row">${tierHtml}${authHtml}${accPongBadgeHtml(id)}</div>
+      ${accModelLocksHtml(locks)}
+      ${accModelCooldownsHtml(a, base, locks)}
       <div class="email-pill">
         <svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg>
-        <span class="em-txt mono">${escHtml(email || '邮箱待探测')}</span>
-        ${email ? `<button class="icon-btn" type="button" title="复制邮箱" data-acc-action="copy_email" data-acc-email="${escHtml(email)}">
+        <span class="em-txt mono">${escHtml(email ? accMaskEmail(email) : '邮箱待探测')}</span>
+        ${email ? `<button class="icon-btn" type="button" title="复制邮箱" data-acc-action="copy_email" data-acc-copy="${escHtml(accKeyFor(id))}">
           <svg viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
         </button>` : ''}
       </div>
@@ -581,13 +573,14 @@ function renderAccountCards() {
   const box = document.getElementById('accountsContainer');
   if (!box) return;
   const accs = ACC_LAST.accounts || [];
+  accRebuildKeys(accs);
   if (!accs.length) {
     box.innerHTML = `
       <div class="card">
         <div class="empty-state">
           <div class="empty-cat-pad">__SLEEPY_CAT_SVG__</div>
           <div class="empty-title">黑猫打盹中 · 暂无 Google 账号</div>
-          <div class="empty-sub">添加 Pro 或 Ultra 账号后自动按比例均衡调度，可使用上方「本地抓号」或「导入 Cookie」。</div>
+          <div class="empty-sub">添加 Pro 或 Ultra 账号后按 C=3 物理车道与二维反注水自动调度，可使用上方「本地抓号」或「导入 Cookie」。</div>
         </div>
       </div>`;
     ACC_SEL = '';
@@ -632,6 +625,7 @@ function renderAccountsPool(d) {
       : '<div class="pool-seg" style="width:100%; background:var(--track);"></div>';
   }
   renderHealthFilter(counts, total);
+  renderAccPulse();
   renderAccountCards();
 }
 function setAccHealthFilter(st) {
@@ -647,7 +641,7 @@ function onAccDelegatedClick(e) {
   if (!t) {
     const card = e.target && e.target.closest ? e.target.closest('.acc-card[data-acc-card]') : null;
     if (card) {
-      const cid = card.getAttribute('data-acc-card') || '';
+      const cid = accIdFromKey(card.getAttribute('data-acc-card'));
       ACC_SEL = ACC_SEL === cid ? '' : cid;
       syncAccActionBar();
     }
@@ -656,8 +650,9 @@ function onAccDelegatedClick(e) {
   if (t.hasAttribute('data-acc-filter')) { setAccHealthFilter(t.getAttribute('data-acc-filter')); return; }
   const action = t.getAttribute('data-acc-action');
   if (action === 'copy_email') {
-    const em = t.getAttribute('data-acc-email') || '';
-    if (em && navigator.clipboard) navigator.clipboard.writeText(em).then(() => toast('已复制邮箱')).catch(() => toast('复制失败'));
+    const hit = accFindById(accIdFromKey(t.getAttribute('data-acc-copy')));
+    const em = hit ? accMaskEmail(hit.email) : '';
+    if (em && navigator.clipboard) navigator.clipboard.writeText(em).then(() => toast('已复制脱敏邮箱')).catch(() => toast('复制失败'));
     return;
   }
   const id = t.getAttribute('data-acc-id') || '';
@@ -677,7 +672,7 @@ function onAccDelegatedClick(e) {
     const card = e.target && e.target.closest ? e.target.closest('.acc-card[data-acc-card]') : null;
     if (!card || e.target !== card) return;
     e.preventDefault();
-    const cid = card.getAttribute('data-acc-card') || '';
+    const cid = accIdFromKey(card.getAttribute('data-acc-card'));
     ACC_SEL = ACC_SEL === cid ? '' : cid;
     syncAccActionBar();
   });

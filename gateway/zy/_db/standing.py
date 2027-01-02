@@ -236,11 +236,13 @@ class StandingMixin:
         }
 
     def _delete_member_locked(self, conn, did, ts, *, count_ban=False, reason=""):
+        if reason == "lease_expired":
+            return False
         user = conn.execute("SELECT * FROM discord_users WHERE discord_id=?", (did,)).fetchone()
         if not user or (count_ban and not user["is_banned"]):
             return False
         self._sync_standing_locked(conn, did, ts)
-        if reason == "lease_expired":
+        if reason == "guild_revoked":
             conn.execute("UPDATE user_standing_ledger SET expired_at=? WHERE discord_id=?", (ts, did))
         if count_ban:
             conn.execute("""UPDATE user_standing_ledger SET ban_count=ban_count+1,
@@ -334,6 +336,8 @@ class StandingMixin:
 
     def kick_delete(self, did, *, reason="", now=None, session_ver=None,
                     expected_gate_ver=None, expected_session_ver=None, expected_activated_at=None):
+        if reason == "lease_expired":
+            return False
         ts = db.time.time() if now is None else now
         with self._lock, closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -348,8 +352,6 @@ class StandingMixin:
                     return False
                 if session_ver is not None and user["session_ver"] != session_ver:
                     return False
-                if reason == "lease_expired" and user["activated_until"] > ts:
-                    return False
             changed = self._delete_member_locked(conn, did, ts, reason=reason)
         if changed:
             self.peer.schedule_notify()
@@ -358,16 +360,15 @@ class StandingMixin:
     def _sweep_members_locked(self, conn, ts):
         conn.execute("""DELETE FROM peer_tombstones WHERE entity_type IN ('lease_expired','guild_revoked')
                         AND deleted_at<?""", (ts - WEEK,))
-        expired = conn.execute("""SELECT discord_id,guild_status FROM discord_users
-            WHERE is_banned=0 AND discord_id<>? AND (activated_until<=? OR guild_status='revoked')""",
-            (self.get_setting("admin_discord_id", "").strip(), ts)).fetchall()
-        for did, status in expired:
-            reason = "guild_revoked" if status == "revoked" else "lease_expired"
-            self._delete_member_locked(conn, did, ts, reason=reason)
+        revoked = conn.execute("""SELECT discord_id FROM discord_users
+            WHERE is_banned=0 AND discord_id<>? AND guild_status='revoked'""",
+            (self.get_setting("admin_discord_id", "").strip(),)).fetchall()
+        for (did,) in revoked:
+            self._delete_member_locked(conn, did, ts, reason="guild_revoked")
         banned = conn.execute("""SELECT discord_id FROM discord_users u
             WHERE is_banned=1 AND ban_expires_at>0 AND ban_expires_at<=?
             AND NOT EXISTS (SELECT 1 FROM penalty_appeals a WHERE a.discord_id=u.discord_id
                             AND a.appeal_type='ban' AND a.status='pending')""", (ts,)).fetchall()
         for (did,) in banned:
             self._delete_member_locked(conn, did, ts, count_ban=True)
-        return len(expired) + len(banned)
+        return len(revoked) + len(banned)

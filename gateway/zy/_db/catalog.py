@@ -4,6 +4,7 @@ import sqlite3
 from typing import Any
 
 from .. import db
+from ..token_estimator import GOVERNED
 
 
 class CatalogMixin:
@@ -76,11 +77,7 @@ class CatalogMixin:
                     if default_daily_limit is not None
                     else (int(existing["default_daily_limit"]) if existing else 25)
                 )
-                is_high_tier_model = bid in (
-                    "pg-gemini-4-carbon",
-                    "pg-gemini-4-neon",
-                    "pg-gemini-3.1-pro-preview",
-                )
+                is_high_tier_model = bid in GOVERNED
                 default_min = 10 if is_high_tier_model else 30
                 default_max = 30 if is_high_tier_model else 50
                 min_c = (

@@ -116,7 +116,7 @@ def snapshot(response, *, conflict=False, reset=False):
 
 def test_schema_and_registry(store):
     assert VALID_LAYOUT_PAGES == {
-        "portal": {"lottery", "arena", "ticket", "records", "profile"},
+        "portal": {"lottery", "arena", "ticket", "models", "records", "profile", "guide"},
         "admin": {"accounts", "keys", "quotas", "settings", "logs", "audit", "mihomo", "monitor", "admin-security"},
     }
     with closing(store._connect()) as conn:
@@ -184,6 +184,18 @@ def test_wire_barriers_seed_and_reset(client, store, monkeypatch, url):
     assert snapshot(client.post(url + "/reset", json=auth), reset=True)["reset_epoch"] == 2
 
 
+def test_portal_models_and_guide_layout_sync(client, store):
+    sign_in(client, store)
+    public = snapshot(client.get(PORTAL_URL))["prefs_subject"]
+    panels = [item(page="models", mode=1), item(page="guide", mode=0)]
+    body = {**BASE, "expected_subject": public, "items": panels}
+    saved = snapshot(client.put(PORTAL_URL, json=body))
+    assert {(p["page_id"], p["panel_id"], p["pin_mode"]) for p in saved["items"]} == {
+        ("models", "a1", 1), ("guide", "a1", 0),
+    }
+    assert snapshot(client.get(PORTAL_URL)) == saved
+
+
 def test_portal_me_cross_tab_and_ban(client, store):
     sign_in(client, store)
     me = client.get("/api/portal/me")
@@ -227,8 +239,9 @@ def test_auth_race_is_rechecked_under_write_lock(store, client, monkeypatch, mut
 def test_http_validation_and_atomic_capacity(client, store):
     sign_in(client, store)
     body = {**BASE, "expected_subject": snapshot(client.get(PORTAL_URL))["prefs_subject"]}
-    for bad in (item(True), item(-2), item(1.0), item(page="keys"), item(panel="a"), item(panel="A2"),
-                item(panel="_a"), item(panel="a" * 49), item(panel="abc\n"), item(page=[]), {}, None):
+    for bad in (item(True), item(-2), item(1.0), item(page="keys"), item(page="unknown"), item(page=""),
+                item(page=[]), item(panel="a"), item(panel="A2"), item(panel="_a"), item(panel="a" * 49),
+                item(panel="abc\n"), {}, None):
         assert client.put(PORTAL_URL, json=dict(body, items=[item(), bad])).status_code == 400
     assert client.put(PORTAL_URL, json=dict(body, seed_only=True, items=[item(-1)])).status_code == 400
     assert client.put(PORTAL_URL, json=dict(body, subject_key=KEY, items=[item()])).status_code == 400
@@ -511,7 +524,8 @@ def test_tombstone_only_reopen_once(store):
 
 def test_archived_purge_preserves_pre_blacklist(store, client):
     member_data(store)
-    assert store.kick_delete(DID, reason="lease_expired", now=time.time()+8*86400)
+    assert not store.kick_delete(DID, reason="lease_expired", now=time.time()+8*86400)
+    assert store.kick_delete(DID, reason="guild_revoked", now=time.time()+8*86400)
     archived, = store.keys_overview()["items"]
     assert archived["is_expired_archived"] and archived["purge_ref"] == member_token(DID)
     store.add_pre_blacklist_entries([DID])
@@ -530,7 +544,8 @@ def test_archived_purge_preserves_pre_blacklist(store, client):
 def test_ordinary_removal_and_permanent_ban_preserve_layout(store):
     login(store)
     snap, _ = write(store, item())
-    for reason in ("", "guild_revoked", "lease_expired"):
+    assert not store.kick_delete(DID, reason="lease_expired", now=time.time()+8*86400)
+    for reason in ("", "guild_revoked"):
         assert store.kick_delete(DID, reason=reason, now=time.time()+8*86400)
         login(store)
         assert store.get_layout_prefs(KEY, "portal") == snap

@@ -58,6 +58,33 @@ function startFlPoll() {
     loadMihomoTab(true);
   }, 2500);
 }
+/* 号池水位看板：页面可见且停留在号池页时每 5 秒静默刷新；锁屏后自行停表 */
+let ACC_POLL = null;
+function accountsPollable() {
+  const p = document.getElementById('tab-accounts');
+  return !ADM_LOCKED && !(typeof ADM_LOGGING_OUT !== 'undefined' && ADM_LOGGING_OUT) && Boolean(p && p.classList.contains('active'));
+}
+function clearAccountsPollTimer() {
+  if (ACC_POLL) { clearInterval(ACC_POLL); ACC_POLL = null; }
+}
+function stopAccountsPoll() {
+  clearAccountsPollTimer();
+  if (typeof bumpAccountsPollSeq === 'function') bumpAccountsPollSeq();
+}
+function startAccountsPoll() {
+  clearAccountsPollTimer();
+  if (!accountsPollable()) return;
+  ACC_POLL = setInterval(() => {
+    if (!accountsPollable()) { stopAccountsPoll(); return; }
+    if (document.hidden) return;
+    refreshAccountsSilent();
+  }, 5000);
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden || !accountsPollable()) return;
+  refreshAccountsSilent();
+  if (!ACC_POLL) startAccountsPoll();
+});
 
 /* ---------- Global refresh / save router ---------- */
 /* 用户审计当前子视图：'appeals' | 'penalty' | 'pre_blacklist' */
@@ -68,7 +95,7 @@ function loadAuditActiveView() {
   return loadAppealsList();
 }
 const ADM_GLOBAL_ACTIONS = {
-  accounts: { refresh: () => loadAccountsTab(), save: () => (typeof saveAccountsTab === 'function' ? saveAccountsTab() : undefined) },
+  accounts: { refresh: () => loadAccountsTab(), save: null },
   keys: { refresh: () => loadKeysTab(), save: null },
   quotas: { refresh: () => loadModelsTab(true), save: () => saveLotteryConfig() },
   settings: { refresh: () => loadSettingsTab(), save: () => saveSettings() },
@@ -249,6 +276,7 @@ function showTab(name, opts = { pushHistory: true }) {
   }
   stopFlPoll();
   stopMonitorPoll();
+  stopAccountsPoll();
   admActivatePanel(name);
   admRememberTab(name);
   if (opts.pushHistory !== false && location.hash !== '#' + name) {
@@ -263,10 +291,13 @@ function showTab(name, opts = { pushHistory: true }) {
     else ADM_GLOBAL_ACTIONS[name].refresh();
   } else if (name === 'quotas' && ADM_LOT_ITEMS_STALE) {
     loadLotteryItems(1);
+  } else if (name === 'accounts') {
+    refreshAccountsSilent();
   }
   if (name === 'quotas') ADM_LOT_ITEMS_STALE = false;
   if (name === 'mihomo') startFlPoll();
   if (name === 'monitor') startMonitorPoll();
+  if (name === 'accounts') startAccountsPoll();
   admSyncGlobalActions(name);
   // 须在当前页标识更新之后同步，否则菜单仍会高亮上一页
   if (ADM_TREE_CTRL && typeof ADM_TREE_CTRL.syncActive === 'function') ADM_TREE_CTRL.syncActive();
@@ -309,8 +340,8 @@ function openPreBlacklistView() {
 
 /* ---------- Tree menu ---------- */
 const ADM_TAB_TITLES = {
-  accounts: '账号蓄池', keys: '用户管理', quotas: '模型配额', settings: '站点设置', mihomo: 'FLClash',
-  monitor: 'VPS监控', logs: '调用日志', audit: '用户审计', 'admin-security': '管理员后台',
+  accounts: '号池', keys: '密钥', quotas: '票务', settings: '设置', mihomo: '代理',
+  monitor: '节点', logs: '日志', audit: '审计', 'admin-security': '安全',
 };
 /* 页面图标的唯一来源：24×24 单色线性 SVG 的内部路径 */
 const ADM_TAB_ICONS = {
@@ -338,8 +369,9 @@ function buildAdminTreeNodes() {
         {
           id: 'grp-hall', label: '大厅', icon: '<path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M10 21v-6h4v6"/>',
           children: [
-            { id: 'leaf-lottery', label: '休栖', action: 'portal-page', targetPage: 'lottery', icon: '<path d="M4 11h16v3a6 6 0 0 1-6 6h-4a6 6 0 0 1-6-6z"/><path d="M2 11h20M9 7c0-1 1-1 1-2M14 7c0-1 1-1 1-2"/>' },
-            { id: 'leaf-arena', label: '博弈', action: 'portal-page', targetPage: 'arena', icon: '<path d="M3 12h4l3-7 4 14 3-7h4"/>' },
+            { id: 'leaf-lottery', label: '摇号', action: 'portal-page', targetPage: 'lottery', icon: '<path d="M4 11h16v3a6 6 0 0 1-6 6h-4a6 6 0 0 1-6-6z"/><path d="M2 11h20M9 7c0-1 1-1 1-2M14 7c0-1 1-1 1-2"/>' },
+            { id: 'leaf-models', label: '模型', action: 'portal-page', targetPage: 'models', icon: '<path d="m12 3 8 4.5v9L12 21l-8-4.5v-9z"/><path d="m4 7.5 8 4.5 8-4.5M12 12v9"/>' },
+            { id: 'leaf-guide', label: '指南', action: 'portal-page', targetPage: 'guide', icon: '<path d="M12 7v14"/><path d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z"/>' },
           ],
         },
       ],
@@ -356,16 +388,16 @@ function buildAdminTreeNodes() {
           id: 'grp-core', label: '核心', icon: '<path d="m12 3 9 5-9 5-9-5z"/><path d="m3 13 9 5 9-5"/>',
           children: [
             { id: 'leaf-accounts', label: '号池', tab: 'accounts' },
-            { id: 'leaf-keys', label: '用户', tab: 'keys' },
-            { id: 'leaf-quotas', label: '配额', tab: 'quotas' },
+            { id: 'leaf-keys', label: '密钥', tab: 'keys' },
+            { id: 'leaf-quotas', label: '票务', tab: 'quotas' },
           ],
         },
         {
           id: 'grp-net', label: '网络',
           icon: '<circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="19" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="M12 7.5V13M12 13l-5.4 3.9M12 13l5.4 3.9"/>',
           children: [
-            { id: 'leaf-mihomo', label: 'FLC', tab: 'mihomo' },
-            { id: 'leaf-monitor', label: 'VPS', tab: 'monitor' },
+            { id: 'leaf-mihomo', label: '代理', tab: 'mihomo' },
+            { id: 'leaf-monitor', label: '节点', tab: 'monitor' },
           ],
         },
         {
@@ -377,7 +409,7 @@ function buildAdminTreeNodes() {
         },
         {
           id: 'grp-site', label: '站点', icon: '<path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M10 21v-6h4v6"/>',
-          children: [{ id: 'leaf-settings', label: '站点', tab: 'settings' }],
+          children: [{ id: 'leaf-settings', label: '设置', tab: 'settings' }],
         },
         {
           id: 'grp-center', label: '中心', icon: '<rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="11" r="2"/><path d="M6 16a3 3 0 0 1 6 0M15 10h3M15 14h3"/>',
@@ -386,9 +418,8 @@ function buildAdminTreeNodes() {
             ? window.resolveZyCenterOwner(['user', 'admin']) === 'admin'
             : window.resolveZyCenterOwner(['admin']) === 'admin',
           children: [
-            { id: 'leaf-ticket', label: '凭证', action: 'portal-page', targetPage: 'ticket', enabled: ADM_DISCORD_BOUND, icon: '<path d="M3 8a2 2 0 0 0 2-2h14a2 2 0 0 0 2 2v2a2 2 0 0 0 0 4v2a2 2 0 0 0-2 2H5a2 2 0 0 0-2-2v-2a2 2 0 0 0 0-4z"/><path d="M13 6v12"/>' },
-            { id: 'leaf-records', label: '调用', action: 'portal-page', targetPage: 'records', enabled: ADM_DISCORD_BOUND, icon: '<path d="M9 6h12M9 12h12M9 18h12M4 6h.01M4 12h.01M4 18h.01"/>' },
-            { id: 'leaf-profile', label: '个人', action: 'portal-page', targetPage: 'profile', enabled: ADM_DISCORD_BOUND, icon: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="10" r="3"/><path d="M6.5 19a6 6 0 0 1 11 0"/>' },
+            { id: 'leaf-ticket', label: '票仓', action: 'portal-page', targetPage: 'ticket', enabled: ADM_DISCORD_BOUND, icon: '<path d="M3 8a2 2 0 0 0 2-2h14a2 2 0 0 0 2 2v2a2 2 0 0 0 0 4v2a2 2 0 0 0-2 2H5a2 2 0 0 0-2-2v-2a2 2 0 0 0 0-4z"/><path d="M13 6v12"/>' },
+            { id: 'leaf-profile', label: '我的', action: 'portal-page', targetPage: 'profile', enabled: ADM_DISCORD_BOUND, icon: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="10" r="3"/><path d="M6.5 19a6 6 0 0 1 11 0"/>' },
             { id: 'leaf-admin-security', label: '安全', tab: 'admin-security' },
           ],
         },
@@ -408,7 +439,6 @@ function admMobGo(name) {
 }
 /* 任一配置页存在未保存的修改；各页脚本自行提供检测，FLClash 粘性策略直接读取其脏标记 */
 function admHasUnsavedChanges() {
-  if (typeof window.accountsHasUnsavedChanges === 'function' && window.accountsHasUnsavedChanges()) return true;
   if (typeof window.quotasHasUnsavedChanges === 'function' && window.quotasHasUnsavedChanges()) return true;
   if (typeof window.settingsHasUnsavedChanges === 'function' && window.settingsHasUnsavedChanges()) return true;
   return Boolean((window._FC_STICKY && window._FC_STICKY.autoDirty)
@@ -548,8 +578,6 @@ document.addEventListener('click', e => {
     case 'window-open': lotWindowAction(Number(d.modIdx), 'open_now'); break;
     case 'seed-toggle': toggleLotSeed(Number(d.modIdx)); break;
     case 'seed-copy': lotCopy(d.v, d.modLabel); break;
-    case 'bucket-edit': editSelectedBucket(); break;
-    case 'bucket-add': openModal('modalBucket'); break;
     case 'items-clear': lotItemsClearSel(); break;
     case 'items-batch': lotItemsBatch(d.modKey); break;
   }
@@ -582,7 +610,7 @@ document.addEventListener('keydown', e => {
   }
 });
 
-/* ---------- Dual-active peer cluster ---------- */
+/* ---------- 节点状态：单主运行 / 双活集群 ---------- */
 function peerAgo(ts) {
   let t = Number(ts || 0);
   if (!t) return '从未同步';
@@ -614,13 +642,91 @@ function peerRemoteLine(remote) {
   }
   return parts.join(' · ');
 }
-function renderPeerCluster(ps, remote) {
+/* 五核心单元拓扑：名称与图标固定，状态只取后端实报值 */
+const TOPO_UNITS = [
+  { key: 'cloudflared', label: 'Cloudflare Tunnel', icon: '<path d="M7 18a4 4 0 0 1-.6-7.95A6 6 0 0 1 18 9.5a4.25 4.25 0 0 1-.5 8.5z"/>' },
+  { key: 'gateway', label: 'Gateway', icon: '<path d="M4 21V9a8 8 0 0 1 16 0v12"/><path d="M9 21V10a3 3 0 0 1 6 0v11M2 21h20"/>' },
+  { key: 'aistudio_api', label: 'AIStudio-API', icon: '<rect x="6" y="6" width="12" height="12" rx="2"/><path d="M10 2v4M14 2v4M10 18v4M14 18v4M2 10h4M2 14h4M18 10h4M18 14h4"/>' },
+  { key: 'signer', label: 'Signer', icon: '<path d="m4 20 1-4L16 5l3 3L8 19z"/><path d="M13 21h7"/>' },
+  { key: 'mihomo', label: 'Mihomo', icon: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18 14 14 0 0 1 0-18z"/>' },
+];
+const TOPO_STATE_TXT = { ok: '在线', err: '离线', standby: '热备待命', unknown: '未上报', inline: '随引擎内联' };
+/* 归一为 ok / err / standby / unknown；无法识别的取值一律视为未上报，不猜测在线 */
+function peerSvcState(info) {
+  if (info == null) return 'unknown';
+  if (info === true || info === 1) return 'ok';
+  if (info === false || info === 0) return 'err';
+  if (typeof info === 'string') {
+    const t = info.trim().toLowerCase();
+    if (/^(ok|online|up|running|healthy|active|ready|在线|正常)$/.test(t)) return 'ok';
+    if (/^(false|offline|down|stopped|dead|inactive|unhealthy|error|failed|离线|异常)$/.test(t)) return 'err';
+    return /^(standby|热备待命)$/.test(t) ? 'standby' : 'unknown';
+  }
+  if (typeof info !== 'object') return 'unknown';
+  if (info.standby === true || info.detail === '热备待命') return 'standby';
+  return peerSvcState([info.online, info.ok, info.healthy, info.running, info.status, info.state].find(x => x != null && typeof x !== 'object'));
+}
+function peerLocalServices(overview) {
+  const filled = s => Boolean(s && typeof s === 'object' && Object.keys(s).length);
+  if (!overview) return null;
+  if (filled(overview.services)) return overview.services;
+  const nodes = Array.isArray(overview.nodes) ? overview.nodes.filter(n => n && typeof n === 'object') : [];
+  const cur = nodes.find(n => n.is_current) || (nodes.length === 1 ? nodes[0] : null);
+  return cur && filled(cur.services) ? cur.services : null;
+}
+function peerTopoStates(services, overview) {
+  const s = services || {};
+  const engine = s.aistudio_api ?? s.aistudio;
+  /* 签名器仅认独立上报的明确在线或离线，否则如实标注随引擎内联 */
+  const inlineFlag = engine && typeof engine.signer_online === 'boolean' ? engine.signer_online : null;
+  const signer = [s.signer, s.waa_signer, overview && overview.signer, inlineFlag]
+    .map(peerSvcState).find(st => st === 'ok' || st === 'err') || 'inline';
+  const states = {
+    cloudflared: peerSvcState(s.cloudflared), gateway: peerSvcState(s.gateway),
+    aistudio_api: peerSvcState(engine), signer, mihomo: peerSvcState(s.mihomo),
+  };
+  return TOPO_UNITS.map(u => ({ ...u, st: states[u.key], txt: TOPO_STATE_TXT[states[u.key]] }));
+}
+const TOPO_ARROW = '<span class="topo-link" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M3 12h17M14 6l6 6-6 6"/></svg></span>';
+function peerTopoChainHtml(units) {
+  return `<div class="topo-chain" role="list" aria-label="核心单元拓扑链路">${units.map(u => `<div class="topo-unit ${u.st}" role="listitem">
+      <span class="topo-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor">${u.icon}</svg></span>
+      <span class="topo-name">${escHtml(u.label)}</span>
+      <span class="topo-cap ${u.st}">${escHtml(u.txt)}</span>
+    </div>`).join(TOPO_ARROW)}</div>`;
+}
+function peerTopoStripHtml(units) {
+  return `<div class="topo-strip" role="list" aria-label="本机核心单元状态">${units.map(u =>
+    `<span class="topo-cap ${u.st}" role="listitem"><b>${escHtml(u.label)}</b>${escHtml(u.txt)}</span>`).join('')}</div>`;
+}
+/* 节点名若是地址或链接则不外显 */
+function peerSafeNodeName(name) {
+  const t = String(name || '').trim();
+  return !t || /\d{1,3}(?:[.-]\d{1,3}){3}|:|\/|@/.test(t) ? '本机' : t;
+}
+/* 热备账本只输出固定文案、相对时间或纯中文短句，其余原文一律不外显 */
+function peerLedgerText(raw) {
+  const masked = '已上报 · 详情已脱敏';
+  const byState = { ok: '账本正常', err: '账本异常', standby: '热备待命' };
+  if (raw == null || raw === '' || (typeof raw === 'object' && !Object.keys(raw).length)) return '未上报 · 未启用异地同步';
+  const st = byState[peerSvcState(raw)];
+  if (typeof raw !== 'object') {
+    const t = String(raw).trim();
+    const plain = /^[\u4e00-\u9fff\d\s·，、：:（）()%-]{1,40}$/.test(t) && /[\u4e00-\u9fff]/.test(t) && !/\d{7,}|\d+(?:[-:]\d+){3,}/.test(t);
+    return st || (plain ? t : masked);
+  }
+  if (raw.enabled === false) return '未启用异地同步';
+  const label = st || [raw.label, raw.status, raw.state].filter(x => typeof x === 'string' && x).map(peerLedgerText)[0];
+  const ts = [raw.last_ok_at, raw.last_backup_at, raw.last_sync_at, raw.updated_at].map(Number).find(n => n > 0);
+  return [label || (ts ? '' : masked), ts ? '最近更新 ' + peerAgo(ts) : ''].filter(Boolean).join(' · ');
+}
+function renderPeerCluster(ps, remote, overview) {
   ps = ps || {};
   window._ADM_PS = ps;
   const body = document.getElementById('peerClusterBody');
   const badge = document.getElementById('peerHealthBadge');
   const dot = document.getElementById('admMobPeerDot');
-  let health = '单机未启用', cls = 'b-dim', dotCls = '';
+  let health = '单主运行', cls = 'b-ok', dotCls = '';
   if (ps.enabled) {
     if (ps.last_pull_error) { health = '同步异常'; cls = 'b-err'; dotCls = 'err'; }
     else if (ps.last_pull_ok_at) {
@@ -635,12 +741,26 @@ function renderPeerCluster(ps, remote) {
   if (dot) {
     const alerting = dotCls === 'warn' || dotCls === 'err';
     dot.className = 'peer-dot adm-peer-dot ' + (alerting ? dotCls : 'hidden');
-    dot.title = '主备集群：' + health;
+    dot.title = ps.enabled ? '主备集群：' + health : health;
   }
   if (!body) return;
-  const roleTxt = /^(primary|main|master)$/i.test(String(ps.role || '')) ? '主节点' : (ps.role ? '姊妹节点' : '单机');
-  const peerId = ps.last_peer_node_id || ps.peer_url || '--';
   const primaryNode = ps.primary_node || ps.node_id || '本机';
+  const services = peerLocalServices(overview);
+  const units = peerTopoStates(services, overview);
+  if (!ps.enabled) {
+    const safeNode = peerSafeNodeName(primaryNode);
+    const ledger = peerLedgerText([ps.ledger_status, ps.backup_status, overview && overview.backup_status].find(x => x != null && x !== ''));
+    body.innerHTML = `
+    ${peerTopoChainHtml(units)}
+    <div class="peer-grid peer-ledger">
+      <div class="peer-metric"><span class="k">当前主站</span><span class="v" title="${escAttr(safeNode)}">${escHtml(safeNode)}</span></div>
+      <div class="peer-metric"><span class="k">运行模式</span><span class="v">单主全栈</span></div>
+      <div class="peer-metric"><span class="k">热备账本</span><span class="v">${escHtml(ledger)}</span></div>
+    </div>
+  `;
+    return;
+  }
+  const peerId = ps.last_peer_node_id || ps.peer_url || '--';
   const standbyNode = [ps.node_id, ps.last_peer_node_id].find(x => x && x !== primaryNode) || peerId;
   const remoteTxt = peerRemoteLine(remote || ps.peer_remote_status);
   body.innerHTML = `
@@ -648,11 +768,11 @@ function renderPeerCluster(ps, remote) {
       <div class="peer-metric"><span class="k">当前主站</span><span class="v" title="${escAttr(primaryNode)}">${escAttr(primaryNode)}</span></div>
       <div class="peer-metric"><span class="k">热备副机</span><span class="v mono" title="${escAttr(standbyNode)}">${escAttr(standbyNode)}</span></div>
       <div class="peer-metric"><span class="k">同步次数</span><span class="v">${Number(ps.pull_count || 0).toLocaleString()} <span class="muted" style="font-size:0.74rem;font-weight:600;">次</span></span></div>
-      <div class="peer-metric"><span class="k">最近同步</span><span class="v">${escAttr(ps.enabled ? peerAgo(ps.last_pull_ok_at) : '--')}</span></div>
+      <div class="peer-metric"><span class="k">最近同步</span><span class="v">${escAttr(peerAgo(ps.last_pull_ok_at))}</span></div>
     </div>
-    ${ps.enabled && ps.last_pull_error ? `<div class="peer-line err">最近一次拉取失败：${escAttr(ps.last_pull_error)}</div>` : ''}
+    ${services ? peerTopoStripHtml(units) : ''}
+    ${ps.last_pull_error ? `<div class="peer-line err">最近一次拉取失败：${escAttr(ps.last_pull_error)}</div>` : ''}
     ${remoteTxt ? `<div class="peer-line">远端状态：${escAttr(remoteTxt)}</div>` : ''}
-    ${!ps.enabled ? '<div class="peer-line">当前为单机模式，配置姊妹节点地址后即可开启双活冗余与双向互拉。</div>' : ''}
   `;
 }
 /* 启动预取仅用于点亮集群角标：监控页已发起过请求则让位，回包期间序号变化也丢弃 */
@@ -662,7 +782,7 @@ setTimeout(() => {
   api('/__zy/admin/overview')
     .then(d => {
       if ((typeof getMonitorPollSeq === 'function' ? getMonitorPollSeq() : 0) !== seq) return;
-      renderPeerCluster(d && d.peer_sync, d && d.peer_remote_status);
+      if (d) renderPeerCluster(d.peer_sync, d.peer_remote_status, d);
     })
     .catch(() => {});
 }, 1500);

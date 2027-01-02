@@ -158,6 +158,77 @@
   #tab-accounts .zy-panel-head .acc-view-seg { max-width: 100%; margin: 0; }
   #accountsViewList > .sec-head { margin-top: 0; }
 
+  /* ---------- V3.1 调度脉冲仪：C=3 车道条 + 订阅自愈状态条 ---------- */
+  .acc-lane-strip {
+    display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); overflow: hidden; border-radius: 12px;
+    border: 1px solid var(--glass-border, var(--border)); background: color-mix(in srgb, var(--surface-low) 55%, transparent);
+  }
+  .acc-lane-cell { grid-column: span 2; display: flex; flex-direction: column; gap: 2px; min-width: 0; padding: 7px 10px; }
+  .acc-lane-cell:nth-child(n + 4) { grid-column: span 3; border-top: 1px solid var(--border); }
+  .acc-lane-cell:not(:nth-child(1), :nth-child(4)) { border-left: 1px solid var(--border); }
+  .acc-lane-cell > span { font-size: 0.7rem; color: var(--muted); white-space: nowrap; }
+  .acc-lane-cell > b { font-size: 0.92rem; font-weight: 700; line-height: 1.25; white-space: nowrap; }
+  .acc-heal-strip { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; font-size: 0.76rem; }
+  .acc-heal-lbl { display: inline-flex; align-items: center; gap: 5px; font-weight: 600; white-space: nowrap; }
+  .acc-heal-lbl svg { width: 14px; height: 14px; stroke: var(--muted); fill: none; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+  .acc-heal-badges { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+  .acc-heal-at { margin-left: auto; font-size: 0.72rem; white-space: nowrap; }
+
+  /* ---------- 3 格物理车道胶囊 ---------- */
+  .lane-caps { display: inline-grid; grid-template-columns: repeat(3, 36px); gap: 3px; flex-shrink: 0; }
+  .lane-slot {
+    display: inline-flex; align-items: center; justify-content: center; height: 19px; box-sizing: border-box; border-radius: 5px;
+    font-size: 0.68rem; font-style: normal; font-weight: 650; line-height: 1; white-space: nowrap;
+    color: var(--muted); border: 1px solid var(--border-strong, var(--border));
+  }
+  .lane-slot:first-child { border-radius: 9px 5px 5px 9px; }
+  .lane-slot:last-child { border-radius: 5px 9px 9px 5px; }
+  .lane-slot.is-4c { color: var(--ultra); background: var(--ultra-soft); border-color: color-mix(in srgb, var(--ultra) 40%, transparent); }
+  .lane-slot.is-reg { color: var(--info); background: var(--info-soft); border-color: color-mix(in srgb, var(--info) 40%, transparent); }
+  .lane-slot.is-off { border-style: dashed; opacity: 0.6; }
+
+  /* ---------- 主力模型二维反注水状态舱 ---------- */
+  .pq-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; min-width: 0; }
+  .pq-tags .pq-neck { font-size: 0.78rem; font-weight: 700; padding: 3px 9px; }
+  .pq-gauge.is-neck .pq-g-lbl > span { color: var(--primary-ink); font-weight: 700; }
+  #tab-accounts .pq-acc-row .pq-acc-stat { flex: 1 1 100%; align-items: center; }
+  #tab-accounts .pq-acc-stat .badge { font-size: 0.7rem; }
+  .acc-mcd.is-lock { border-color: color-mix(in srgb, var(--warn) 40%, transparent); }
+  .acc-mcd.is-lock .acc-mcd-head { color: var(--warn); }
+
+  /* ---------- 硬表矩阵：3 主力模型 × 3 档位 ---------- */
+  #tab-accounts .tq-mx { display: table; table-layout: fixed; width: 100%; font-size: 0.78rem; }
+  #tab-accounts .tq-mx :is(th, td) { padding: 8px 4px; text-align: center; white-space: normal; }
+  #tab-accounts .tq-mx th:first-child { width: 37%; padding-left: 10px; text-align: left; }
+  #tab-accounts .tq-mx tbody tr:last-child > * { border-bottom: 0; }
+  #tab-accounts .tq-mx tfoot tr:first-child > * { border-top: 1px solid var(--border-strong, var(--border)); }
+  #tab-accounts .tq-mx tfoot tr:last-child > * { border-bottom: 0; }
+  #tab-accounts .tq-mx tfoot th { color: var(--text); line-height: 1.4; }
+  #tab-accounts .tq-mx .is-hl { background: var(--primary-soft); }
+  #tab-accounts .tq-mx thead .is-hl { color: var(--primary-ink); font-weight: 700; }
+  .tq-mx-btn {
+    appearance: none; border: 0; padding: 0; width: 100%; min-width: 0; background: transparent; color: var(--text); font: inherit;
+    text-align: left; cursor: pointer; display: flex; flex-direction: column; gap: 3px;
+  }
+  .tq-mx-btn:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; border-radius: 6px; }
+  .tq-mx-name { font-size: 0.74rem; font-weight: 700; overflow-wrap: anywhere; }
+  .tq-mx-sub { display: inline-flex; align-items: center; gap: 4px; font-size: 0.7rem; font-weight: 500; color: var(--muted); }
+  .tq-mx-sub .tq-arrow { width: 12px; height: 12px; }
+  .tq-mx-btn[aria-expanded="true"] .tq-arrow { transform: rotate(90deg); stroke: var(--primary-ink); }
+  .tq-mx-val { display: inline-flex; flex-direction: column; align-items: center; gap: 1px; white-space: nowrap; }
+  .tq-mx-val b { font-weight: 700; }
+  .tq-mx-val em { font-size: 0.7rem; font-style: normal; font-weight: 600; color: var(--muted); }
+  .tq-mx-val small { font-size: 0.7rem; color: var(--muted); }
+  .tq-mx-na { font-size: 0.72rem; color: var(--muted); }
+  #tab-accounts .tq-mx .tq-mx-detail td { padding: 8px 10px; text-align: left; }
+  #tab-accounts .tq-mx td[colspan] { padding: 10px; }
+  .tq-roll-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; text-align: left; }
+  .tq-roll { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+  .tq-roll-k { font-size: 0.7rem; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tq-roll b { font-size: 0.84rem; font-weight: 700; }
+  .tq-roll small { font-size: 0.72rem; color: var(--muted); }
+  .tq-roll.is-total b { color: var(--primary-ink); }
+
   @container zy-panel (max-width: 719px) {
     #tab-accounts :is(.hero-actions, .cap-grid, .tq-edit-grid, .grid-2) { grid-template-columns: minmax(0, 1fr); }
     #tab-accounts .tq-tier-grid { gap: 4px; }
@@ -167,4 +238,9 @@
     #tab-accounts :is(.hero-actions, .tq-edit-grid, .grid-2) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     #tab-accounts .cap-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
     #tab-accounts .zy-panel-head .acc-view-seg { width: 220px; }
+    .acc-lane-strip { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+    .acc-lane-cell, .acc-lane-cell:nth-child(n + 4) { grid-column: auto; border-top: 0; }
+    .acc-lane-cell:nth-child(4) { border-left: 1px solid var(--border); }
+    #tab-accounts .pq-acc-row .pq-acc-stat { flex: 0 1 auto; }
+    .tq-roll-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
   }

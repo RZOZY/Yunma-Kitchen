@@ -9,7 +9,7 @@ from contextlib import closing
 from ..token_crypto import get_portal_secret
 
 VALID_LAYOUT_PAGES = {
-    "portal": {"lottery", "arena", "ticket", "records", "profile"},
+    "portal": {"lottery", "arena", "ticket", "models", "records", "profile", "guide"},
     "admin": {"accounts", "keys", "quotas", "settings", "logs", "audit", "mihomo", "monitor", "admin-security"},
 }
 _PANEL = re.compile(r"[a-z0-9][a-z0-9_-]{1,47}")

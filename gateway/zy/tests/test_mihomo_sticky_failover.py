@@ -53,7 +53,17 @@ class Controller:
         if request.method == "DELETE" and path == "/connections":
             self.changes.append(("flush", self.now))
             return httpx.Response(204)
-        if request.method == "GET" and path in {"/version", "/connections", "/configs"}:
+        if request.method == "GET" and path == "/configs":
+            return httpx.Response(200, json={"mode": "rule"})
+        if request.method == "GET" and path == "/rules":
+            from gateway.zy._mihomo.config_builder import LAN_RULES, _google_rules
+
+            raw = [*LAN_RULES, *_google_rules("main")]
+            return httpx.Response(200, json={"rules": [
+                {"type": p[0], "payload": p[1], "proxy": p[2]}
+                for r in raw for p in [r.split(",")]
+            ]})
+        if request.method == "GET" and path in {"/version", "/connections"}:
             return httpx.Response(200, json={})
         raise AssertionError(f"Unexpected controller request: {request.method} {path}")
 
@@ -78,6 +88,54 @@ def mihomo(tmp_path, monkeypatch):
     asyncio.run(client.aclose())
 
 
+@pytest.fixture
+def verified_mihomo(mihomo):
+    # Steady-state checks begin after the initial verification and connection flush.
+    core, client, store = mihomo
+    store.set_settings({"mihomo_auto_failover": "0"})
+    asyncio.run(mgr.maybe_run_sticky_failover(client, store))
+    assert not mgr.sticky_state(store).egress_blocked
+    assert core.changes == [("flush", "TW-1")] and not core.probes
+    core.changes.clear()
+    mgr.close_all_connections.reset_mock()
+    store.set_settings({"mihomo_auto_failover": "1"})
+    return mihomo
+
+
+def test_proxy_disabled_skips_controller_until_reenabled(mihomo):
+    core, client, store = mihomo
+    store.set_settings({"mihomo_proxy_enabled": "0", "mihomo_sticky_enabled": "1"})
+    asyncio.run(mgr.maybe_run_sticky_failover(client, store))
+    assert not mgr.sticky_state(store).egress_blocked
+    assert not core.changes and not core.probes
+    store.set_settings({"mihomo_proxy_enabled": "1", "mihomo_auto_failover": "0"})
+    assert mgr.sticky_state(store).egress_blocked
+    asyncio.run(mgr.maybe_run_sticky_failover(client, store))
+    assert core.changes == [("flush", "TW-1")] and not core.probes
+    assert not mgr.sticky_state(store).egress_blocked
+
+
+def test_admin_select_does_not_reenter_sticky_lock(mihomo, monkeypatch):
+    core, _, store = mihomo
+    monkeypatch.setattr(gw, "_admin_cookie_ok", lambda request: True)
+
+    async def select():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=gw.app),
+                                     base_url="http://127.0.0.1:3001") as admin:
+            return await asyncio.wait_for(
+                admin.post(ROOT + "/select", json={"name": "tw-3", "group": "main"}), timeout=2,
+            )
+
+    response = asyncio.run(select())
+    assert response.status_code == 200 and response.json()["ok"]
+    assert not mgr.sticky_state(store).lock.locked()
+    assert core.changes == [("select", "tw-3"), ("flush", "tw-3")]
+    assert store.get_setting("mihomo_selected_node") == "tw-3"
+    store.peer.schedule_mihomo_action.assert_called_once_with(
+        {"op": "select", "name": "tw-3", "group": "main", "flush": True}
+    )
+
+
 def test_region_keywords_filter_notices_and_support_regex_fallback():
     for name in TAIWAN:
         assert mgr.match_region_keywords(name, "TW|台湾")
@@ -91,8 +149,8 @@ def test_region_keywords_filter_notices_and_support_regex_fallback():
 
 
 @pytest.mark.parametrize("delay", [1, 120, 1800])
-def test_healthy_sticky_node_never_flushes_even_with_faster_alternatives(mihomo, delay):
-    core, client, store = mihomo
+def test_healthy_sticky_node_never_flushes_even_with_faster_alternatives(verified_mihomo, delay):
+    core, client, store = verified_mihomo
     store.set_settings({"mihomo_selected_node": "TW-1"})
     # A success between two timeouts must break the failure streak.
     for value in (-1, delay, 0):
@@ -111,8 +169,8 @@ def test_healthy_sticky_node_never_flushes_even_with_faster_alternatives(mihomo,
     ("TW-1", 1801, 1, "高延迟劣化 (1801ms > 1800ms)"),
     ("HK-1", 1, 0, "白名单"),
 ])
-def test_failover_probes_only_eligible_leaves_and_persists_winner(mihomo, current, delay, single_probes, reason):
-    core, client, store = mihomo
+def test_failover_probes_only_eligible_leaves_and_persists_winner(verified_mihomo, current, delay, single_probes, reason):
+    core, client, store = verified_mihomo
     core.now = current
     core.delays[current] = delay
     store.set_settings({"mihomo_selected_node": current})
@@ -137,8 +195,8 @@ def test_failover_probes_only_eligible_leaves_and_persists_winner(mihomo, curren
     )
 
 
-def test_all_candidates_unreachable_keeps_existing_selection(mihomo):
-    core, client, store = mihomo
+def test_all_candidates_unreachable_keeps_existing_selection(verified_mihomo):
+    core, client, store = verified_mihomo
     store.set_settings({"mihomo_selected_node": core.now})
     core.delays.update(dict.fromkeys(TAIWAN, -1))
     result = asyncio.run(mgr.evaluate_sticky_failover(client, store, force_failover=True))

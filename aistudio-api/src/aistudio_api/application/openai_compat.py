@@ -618,35 +618,15 @@ def openai_to_gemini_request(
                 builtin_tools.append(_BUILTIN_TOOL_TYPES[_t.lower()])
                 continue
             # 也容忍直接把 Gemini 原生结构塞进 OpenAI 请求（有些客户端这么干）
-            if any(
-                k in tool
-                for k in (
-                    "googleSearch",
-                    "google_search",
-                    "googleSearchRetrieval",
-                    "urlContext",
-                    "codeExecution",
-                    "googleMaps",
-                )
-            ):
-                _native = {
-                    k: tool[k]
-                    for k in (
-                        "googleSearch",
-                        "googleSearchRetrieval",
-                        "urlContext",
-                        "codeExecution",
-                        "googleMaps",
-                    )
-                    if k in tool
-                }
-                if "google_search" in tool:
-                    _native["googleSearch"] = tool["google_search"]
-                if "googleSearchRetrieval" in _native:
-                    _native["googleSearch"] = _native.pop("googleSearchRetrieval")
-                if _native:
-                    builtin_tools.append(_native)
-                    continue
+            native_keys = ("googleSearch", "googleSearchRetrieval", "urlContext", "codeExecution", "googleMaps")
+            native = {key: tool[key] for key in native_keys if key in tool}
+            if "google_search" in tool:
+                native["googleSearch"] = tool["google_search"]
+            if "googleSearchRetrieval" in native:
+                native["googleSearch"] = native.pop("googleSearchRetrieval")
+            if native:
+                builtin_tools.append(native)
+                continue
             fn = tool.get("function") if tool.get("type") == "function" else tool
             if not isinstance(fn, dict) or not isinstance(fn.get("name"), str):
                 continue
@@ -740,13 +720,10 @@ def _split_parts_with_signatures(
                 if isinstance(args, (dict, list))
                 else str(args or "{}")
             )
-            calls.append(
-                {
-                    "id": call_id,
-                    "type": "function",
-                    "function": {"name": name, "arguments": arguments},
-                }
-            )
+            calls.append({
+                "id": call_id, "type": "function",
+                "function": {"name": name, "arguments": arguments},
+            })
             effective_sig = part_sig or pending_standalone_sig
             if not part_sig and pending_standalone_sig:
                 pending_standalone_sig = None
@@ -775,21 +752,19 @@ def _split_parts(
     return text, reasoning, calls
 
 
-def _usage_openai(payload: dict[str, Any]) -> dict[str, int]:
-    usage = payload.get("usageMetadata")
-    if not isinstance(usage, dict):
-        return {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
-    raw_total = int(usage.get("totalTokenCount") or 0)
+def _usage_openai(payload: dict[str, Any]) -> dict[str, Any]:
+    from aistudio_api.infrastructure.gateway.wire_types import generation_trace
+
+    raw = payload.get("usageMetadata")
+    usage = raw if isinstance(raw, dict) else {}
     prompt = int(usage.get("promptTokenCount") or 0)
-    candidates = int(usage.get("candidatesTokenCount") or 0)
-    thoughts = int(usage.get("thoughtsTokenCount") or 0)
-    completion = candidates + thoughts
-    total = max(raw_total, prompt + completion)
-    return {
-        "prompt_tokens": prompt,
-        "completion_tokens": completion,
-        "total_tokens": total,
-    }
+    completion = int(usage.get("candidatesTokenCount") or 0) + int(usage.get("thoughtsTokenCount") or 0)
+    total = max(int(usage.get("totalTokenCount") or 0), prompt + completion)
+    result: dict[str, Any] = {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": total}
+    trace = generation_trace.get()
+    if trace is not None and trace.tool_tokens:
+        result["completion_tokens_details"] = {"tool_tokens": trace.tool_tokens}
+    return result
 
 
 def _thinking_as_content() -> bool:
@@ -820,11 +795,7 @@ def gemini_to_openai(payload: dict[str, Any], model: str) -> dict[str, Any]:
     # 兜底：上游只产出了思考、没有可见正文时，把思考当正文返回。
     # 否则客户端会收到 content="" 的空回复（SillyTavern 表现为「收不到回复」）。
     if not text and reasoning and _thinking_as_content():
-        logger.info(
-            "上游只返回思考内容，已作为正文兜底: model=%s, %d 字",
-            model,
-            len(reasoning),
-        )
+        logger.info("上游只返回思考内容，已作为正文兜底: model=%s, %d 字", model, len(reasoning))
         text = reasoning
         reasoning = ""
 
@@ -839,14 +810,7 @@ def gemini_to_openai(payload: dict[str, Any], model: str) -> dict[str, Any]:
         "object": "chat.completion",
         "created": int(time.time()),
         "model": f"models/{model}" if not model.startswith("models/") else model,
-        "choices": [
-            {
-                "index": 0,
-                "message": message,
-                "finish_reason": finish,
-                "logprobs": None,
-            }
-        ],
+        "choices": [{"index": 0, "message": message, "finish_reason": finish, "logprobs": None}],
         "usage": _usage_openai(payload),
     }
 
@@ -899,13 +863,11 @@ async def openai_stream(
     unsigned_tools: list[tuple[str, str]] = []
     pending_stream_sig: str | None = None
     reasoning_buf: list[str] = []
-    emitted_finish = False
     usage_sent = False
     saw_error = False
     produced = False
 
     async def iterate() -> AsyncGenerator[dict[str, Any], None]:
-        nonlocal finish_reason, saw_error
         if hasattr(gemini_sse, "__aiter__"):
             async for item in gemini_sse:  # type: ignore[union-attr]
                 payload = _parse_gemini_sse(_as_text(item))
@@ -927,15 +889,7 @@ async def openai_stream(
             )
             code = error.get("code") if isinstance(error, dict) else None
             logger.warning("OpenAI 流式收到上游错误: %s", message)
-            yield sse(
-                {
-                    "error": {
-                        "message": message,
-                        "type": "upstream_error",
-                        "code": code,
-                    }
-                }
-            )
+            yield sse({"error": {"message": message, "type": "upstream_error", "code": code}})
             saw_error = True
             break
 
@@ -961,21 +915,8 @@ async def openai_stream(
                     else:
                         unsigned_tools.append((cid, cname))
                 tool_buffer.append(call)
-                yield sse(
-                    _chunk(
-                        model,
-                        {
-                            "tool_calls": [
-                                {
-                                    "index": base_idx + offset,
-                                    "id": call["id"],
-                                    "type": "function",
-                                    "function": call["function"],
-                                }
-                            ]
-                        },
-                    )
-                )
+                delta = {"tool_calls": [{"index": base_idx + offset, **call}]}
+                yield sse(_chunk(model, delta))
         if trailing_sig:
             if unsigned_tools:
                 cid, cname = unsigned_tools.pop(0)
@@ -984,16 +925,7 @@ async def openai_stream(
                 pending_stream_sig = trailing_sig
         if payload.get("usageMetadata") and not usage_sent:
             usage_sent = True
-            yield sse(
-                {
-                    "id": "chatcmpl-stream",
-                    "object": "chat.completion.chunk",
-                    "created": int(time.time()),
-                    "model": model,
-                    "choices": [],
-                    "usage": _usage_openai(payload),
-                }
-            )
+            yield sse({**_chunk(model, {}), "choices": [], "usage": _usage_openai(payload)})
         candidates = payload.get("candidates") or []
         if candidates and candidates[0].get("finishReason"):
             finish_reason = candidates[0].get("finishReason")
@@ -1034,12 +966,8 @@ async def openai_stream(
             yield "data: [DONE]\n\n"
             return
 
-    if tool_buffer:
-        yield sse(_chunk(model, {}, "tool_calls"))
-        emitted_finish = True
-    if not emitted_finish:
-        mapped = _FINISH_MAP.get(str(finish_reason or "STOP"), "stop")
-        yield sse(_chunk(model, {}, mapped))
+    mapped = "tool_calls" if tool_buffer else _FINISH_MAP.get(str(finish_reason or "STOP"), "stop")
+    yield sse(_chunk(model, {}, mapped))
     yield "data: [DONE]\n\n"
 
 

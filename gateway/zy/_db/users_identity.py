@@ -142,11 +142,8 @@ class UsersIdentityMixin:
                 ).fetchone()
                 if existing_user and existing_user["is_banned"]:
                     raise ValueError("account_banned")
-                if existing_user and not self.is_admin_discord(did) and (
-                    existing_user["activated_until"] <= now or existing_user["guild_status"] != "active"
-                ):
-                    reason = "guild_revoked" if existing_user["guild_status"] != "active" else "lease_expired"
-                    self._delete_member_locked(conn, did, now, reason=reason)
+                if existing_user and not self.is_admin_discord(did) and existing_user["guild_status"] != "active":
+                    self._delete_member_locked(conn, did, now, reason="guild_revoked")
                     standing = dict(conn.execute(
                         "SELECT * FROM user_standing_ledger WHERE discord_id=?", (did,)
                     ).fetchone())
@@ -251,7 +248,7 @@ class UsersIdentityMixin:
                         ),
                     )
 
-                if standing:
+                if standing and existing_user is None:
                     conn.execute("""UPDATE discord_users SET penalty_stacks=?,application_frozen=?,freeze_reason=?,
                         last_violation_at=?,last_decay_at=?,freeze_source=? WHERE discord_id=?""",
                         (standing["penalty_stacks"], standing["application_frozen"], standing["freeze_reason"],

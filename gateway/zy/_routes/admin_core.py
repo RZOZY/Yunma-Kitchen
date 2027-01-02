@@ -13,7 +13,7 @@ from .context import RouteContext
 from .portal import layout_response
 from ..identity import avatar_response, resolve
 from .._db.users_keys import RoleGateConflict
-from .._db.admin_settings import normalize_gate_rules
+from .._db.admin_settings import QuotaSettingsLocked, normalize_gate_rules
 
 ROLE_SETTINGS = {"discord_role_gate_json", "discord_primary_roles_json",
                  "discord_required_role_ids", "discord_blocked_role_ids"}
@@ -639,6 +639,8 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             store.set_settings(body)
             if "lottery_window_times_bjt" in body or "lottery_window_minutes" in body:
                 store.tick_lottery_and_audits()
+        except QuotaSettingsLocked as exc:
+            return routes.JSONResponse({"detail": str(exc)}, status_code=exc.status_code)
         except ValueError as exc:
             return routes.JSONResponse({"detail": str(exc)}, status_code=400)
         store.peer.schedule_notify()

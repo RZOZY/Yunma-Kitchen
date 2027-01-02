@@ -4,33 +4,50 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from fastapi import HTTPException
 
-from aistudio_api.application import account_orchestrator as pool
-from aistudio_api.application import api_service_gemini as api
-from aistudio_api.application import chat_service as chat
 from aistudio_api.api.schemas import GeminiGenerateContentRequest
+from aistudio_api.application import (
+    account_orchestrator as pool,
+    api_service_gemini as api,
+    chat_service as chat,
+)
+from aistudio_api.application.account_rotator import AccountRotator
+from aistudio_api.application.rotator_models import AttemptReservation
+from aistudio_api.config import settings
+from aistudio_api.infrastructure.account.account_store import AccountMeta
+from aistudio_api.infrastructure.gateway import model_defaults
 from aistudio_api.infrastructure.gateway.wire_types import ThinkingLevel as Level
 
 
 @pytest.mark.asyncio
-async def test_ultra_queue(monkeypatch):
-    monkeypatch.delenv("AISTUDIO_ULTRA_PER_ACCOUNT_CONCURRENCY", raising=False)
-    monkeypatch.delenv("AISTUDIO_PER_ACCOUNT_CONCURRENCY", raising=False)
-    monkeypatch.setattr(pool, "PER_ACCOUNT_CONCURRENCY", 4)
-    monkeypatch.setattr(pool, "check_region_emergency", lambda: None)
-    monkeypatch.setattr(pool, "get_pool_capacity_settings", lambda: {
-        "ultra_queue_timeout_sec": 0, "per_account_concurrency": 4, "queue_timeout_sec": 45,
+async def test_ultra_reserves_one_of_three_lanes_for_carbon(monkeypatch):
+    monkeypatch.setattr(settings, "persist_rotator", False)
+    account = AccountMeta("u", "u", None, "", tier="Ultra")
+    store = SimpleNamespace(list_accounts=lambda: [account], get_account=lambda _: account)
+    rotator = AccountRotator(store)
+    monkeypatch.setattr(pool.runtime_state, "rotator", rotator)
+    monkeypatch.setattr(model_defaults, "get_pool_capacity_settings", lambda: {
+        "ultra_queue_timeout_sec": 0, "queue_timeout_sec": 0,
     })
-    service = SimpleNamespace(get_account=lambda aid: SimpleNamespace(tier=aid))
-    monkeypatch.setattr(pool, "runtime_state", SimpleNamespace(account_service=service, rotator=None))
-    assert pool.account_concurrency_limit("ultra") == 1
-    assert pool.account_concurrency_limit("pro") == 4
-    async with pool.acquire_account_generation_slot("ultra", model="gemini-4-carbon"):
+    assert pool.account_concurrency_limit(tier="Ultra") == 3
+    assert pool.account_concurrency_limit(tier="Pro") == 3
+
+    async def assert_busy(model):
         with pytest.raises(HTTPException) as caught:
-            async with pool.acquire_account_generation_slot("ultra", model="gemini-4-carbon"):
-                pytest.fail("second lease")
+            async with pool.reserve_generation(model, 100):
+                pytest.fail("unexpected reservation")
         assert caught.value.status_code == 429
-        assert "当前唯一 4C Ultra 灶台" in caught.value.detail["message"]
         assert caught.value.detail["type"] == "rate_limit_exceeded"
+
+    async with pool.reserve_generation("gemini-4-neon", 100), pool.reserve_generation("gemini-helium", 100):
+        await assert_busy("gemini-4-neon")
+        async with pool.reserve_generation("gemini-4-carbon", 100) as lease:
+            assert isinstance(lease, AttemptReservation)
+            assert lease.account_id == "u" and lease.w_plus == 100
+            assert rotator.get_in_flight("u") == 3
+        assert lease.released
+    async with pool.reserve_generation("gemini-4-carbon", 100):
+        await assert_busy("gemini-4-carbon")
+    assert rotator.get_in_flight("u") == 0
 
 
 @pytest.mark.asyncio

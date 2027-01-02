@@ -8,6 +8,16 @@ import httpx
 from .. import mihomo_mgr as _mgr
 
 
+_TAIWAN = r"台湾|臺灣|台灣|🇹🇼|(?<![a-z])(?:TW|Taiwan)(?![a-z])"
+
+
+def taiwan_node(name: str, keywords: str = _mgr.DEFAULT_REGION_KEYWORDS) -> bool:
+    # A custom expression may narrow the Taiwan list, never extend it to other regions.
+    return _mgr.match_region_keywords(name, _TAIWAN) and (
+        keywords == _mgr.DEFAULT_REGION_KEYWORDS or _mgr.match_region_keywords(name, keywords)
+    )
+
+
 def match_region_keywords(node_name: str, keywords_expr: str) -> bool:
     name, expr = node_name.strip(), keywords_expr.strip()
     if not name or not expr or name.upper() in _mgr._BUILTIN_NON_LEAF or _mgr._INFO_NODE.search(name):
@@ -22,7 +32,7 @@ def _candidate_names(nodes: list[dict[str, Any]], keywords: str) -> list[str]:
     return list(dict.fromkeys(
         node["name"] for node in nodes
         if not node.get("is_group") and node.get("type") not in _mgr._GROUP_TYPES
-        and _mgr.match_region_keywords(node["name"], keywords)
+        and taiwan_node(node["name"], keywords)
     ))
 
 
@@ -151,42 +161,72 @@ async def evaluate_sticky_failover(
     reason: str = "",
     fail_threshold: int = _mgr.STICKY_FAIL_STREAK_THRESHOLD,
 ) -> dict[str, Any]:
+    from .config_builder import ensure_policy_locked
+    from .runtime import (
+        apply_routes, fail_closed, read_routes, routes_verified, select_locked, selector_routes, taiwan_candidates,
+    )
+
     state = _mgr.sticky_state(store)
     async with state.lock:
-        unchanged = {"ok": True, "switched": False}
-        if (store.get_setting("mihomo_proxy_enabled", "1") != "1"
-                or (not force_failover and store.get_setting("mihomo_auto_failover", "1") != "1")):
+        result = {"ok": True, "switched": False}
+        if not _mgr.sticky_enabled(store):
+            state.enabled = False
             state.streak = 0
-            return unchanged
+            return result
+        automatic = store.get_setting("mihomo_auto_failover", "1") == "1"
 
         region_keywords = _mgr._region_keywords(store)
         sticky_node = store.get_setting("mihomo_selected_node", "").strip()
         generation = _mgr._DELAY_GENERATION
         try:
-            response = await client.get(f"{_mgr.mihomo_controller_url()}/proxies", headers=_mgr._mihomo_headers(), timeout=2.5)
-            if response.status_code != 200:
-                return {"ok": False, "switched": False, "message": f"FlClash HTTP {response.status_code}"}
-            proxies = {k: v for k, v in response.json()["proxies"].items() if isinstance(v, dict)}
-        except (_mgr.httpx.HTTPError, TimeoutError, ValueError, KeyError, TypeError, AttributeError) as exc:
-            return {"ok": False, "switched": False, "message": str(exc)[:120]}
+            proxies, primary_group = await read_routes(client)
+            upgrade = await ensure_policy_locked(client, state, proxies, primary_group)
+            if upgrade:
+                if not upgrade["ok"]:
+                    return {"ok": False, "switched": False, "message": upgrade["reload_message"]}
+                result["switched"] = True
+                generation = _mgr._DELAY_GENERATION
+                proxies, primary_group = await read_routes(client)
+            group_now, _ = _mgr._resolve_leaf(proxies, primary_group, {}, history=False)
+            candidate_nodes = taiwan_candidates(proxies, primary_group, region_keywords)
+        except Exception as exc:
+            _, message = await fail_closed(client, state, str(exc)[:120])
+            return {"ok": False, "switched": False, "message": message}
 
-        primary_group = await _mgr._live_primary_group(client, proxies)
-        group = proxies.get(primary_group, {})
-        group_all = [name for name in group.get("all") or [] if isinstance(name, str)]
-        group_now = group.get("now") or ""
-        # Provider leaves may exist only in 'all'. Nested groups cannot be selected as leaves.
-        nodes = [{"name": name, "type": proxies.get(name, {}).get("type")} for name in group_all]
-        candidate_nodes = _mgr._candidate_names(nodes, region_keywords)
+        async def block_foreign_exit(message):
+            blocked = selector_routes(proxies, "REJECT")
+            if primary_group not in blocked:
+                _, message = await fail_closed(client, state, message)
+            elif state.route_block_reason or not routes_verified(proxies, primary_group, blocked, region_keywords):
+                ok, detail = await apply_routes(client, proxies, blocked, state=state)
+                if not ok:
+                    message += "，" + detail
+            return {"ok": False, "switched": False, "message": message}
+
         if not candidate_nodes:
             state.streak = 0
-            return unchanged
+            return await block_foreign_exit("没有可用的台湾白名单节点，拒绝切换")
 
-        current_node = sticky_node if sticky_node in group_all else group_now
-        in_whitelist = bool(current_node and current_node in candidate_nodes)
+        # A saved preference is not evidence that a foreign live exit is safe.
+        in_whitelist = group_now in candidate_nodes
+        current_node = sticky_node if in_whitelist and sticky_node in candidate_nodes else group_now
         target = (generation, primary_group, current_node)
         if state.target != target:
             state.target, state.streak = target, 0
 
+        if in_whitelist:
+            routes = selector_routes(proxies, current_node, region_keywords)
+            if state.route_block_reason or not routes_verified(proxies, primary_group, routes, region_keywords):
+                state.set_egress_block("正在恢复台湾出口锁定")
+                ok, message = await select_locked(client, state, current_node, primary_group, region_keywords)
+                if not ok:
+                    return {"ok": False, "switched": False, "message": message}
+                result.update(switched=True, best_node=current_node, reason="恢复台湾出口锁定")
+                group_now = current_node
+            if not automatic and not force_failover:
+                return result
+        elif group_now != "REJECT":
+            state.set_egress_block("当前出口未锁定至台湾")
         if force_failover:
             failover_reason = reason or "手动触发容灾择优"
         elif not in_whitelist:
@@ -196,40 +236,47 @@ async def evaluate_sticky_failover(
                 client, node_names=[current_node], test_url=_mgr.DEFAULT_TEST_URL, timeout_ms=2000,
             )
             if generation != _mgr._DELAY_GENERATION:
-                return unchanged
+                return result
             delay_ms = probe.get(current_node, -1)
             if delay_ms > 0:
                 state.streak = 0
                 if delay_ms <= _mgr.STICKY_DELAY_MAX_MS:
-                    return unchanged
+                    return result
                 failover_reason = f"高延迟劣化 ({delay_ms}ms > {_mgr.STICKY_DELAY_MAX_MS}ms)"
             else:
                 state.streak += 1
                 if state.streak < fail_threshold:
-                    return unchanged
+                    return result
                 failover_reason = f"节点连续 {state.streak} 次探测超时"
 
         delays = await _mgr.test_nodes_delay(
             client, node_names=candidate_nodes, test_url=_mgr.DEFAULT_TEST_URL, timeout_ms=2000,
         )
         reachable = [name for name in candidate_nodes if delays.get(name, -1) > 0]
-        if not reachable or generation != _mgr._DELAY_GENERATION:
-            return unchanged
         # An existing /select request or peer update can supersede in-flight probes.
-        if (store.get_setting("mihomo_selected_node", "").strip() != sticky_node
+        if (generation != _mgr._DELAY_GENERATION
+                or store.get_setting("mihomo_selected_node", "").strip() != sticky_node
                 or _mgr._region_keywords(store) != region_keywords
-                or store.get_setting("mihomo_proxy_enabled", "1") != "1"
-                or (not force_failover and store.get_setting("mihomo_auto_failover", "1") != "1")):
+                or not _mgr.sticky_enabled(store)
+                or (store.get_setting("mihomo_auto_failover", "1") == "1") != automatic):
             state.streak = 0
-            return unchanged
-        # A faster healthy node always precedes every node over the threshold.
-        best_node = min(reachable, key=delays.__getitem__)
+            if state.egress_blocked:
+                _, message = await fail_closed(client, state, "策略已变更，需重新验证台湾出口")
+                return {"ok": False, "switched": False, "message": message}
+            return result
+        if not reachable:
+            if not in_whitelist:
+                return await block_foreign_exit("台湾白名单节点均不可用")
+            return {**result, "ok": False, "message": "台湾白名单节点均不可用"}
+        if not in_whitelist and not force_failover and sticky_node in reachable:
+            best_node = sticky_node
+        else:
+            best_node = min(reachable, key=delays.__getitem__)
         switched = best_node != current_node or best_node != group_now
         if switched:
-            ok, message = await _mgr.select_mihomo_node(client, best_node, group_name=primary_group)
+            ok, message = await select_locked(client, state, best_node, primary_group, region_keywords)
             if not ok:
                 return {"ok": False, "switched": False, "message": message}
-            await _mgr.close_all_connections(client)
         store.set_settings({
             "mihomo_selected_node": best_node,
             "mihomo_last_failover_at": str(int(_mgr.time.time())),
@@ -239,7 +286,8 @@ async def evaluate_sticky_failover(
         store.peer.schedule_mihomo_action({
             "op": "select", "name": best_node, "group": primary_group, "flush": switched,
         })
-        return {"ok": True, "switched": switched, "best_node": best_node, "reason": failover_reason}
+        return {"ok": True, "switched": switched or result["switched"],
+                "best_node": best_node, "reason": failover_reason}
 
 
 async def maybe_run_sticky_failover(client: httpx.AsyncClient, store: Any) -> None:
@@ -249,7 +297,13 @@ async def maybe_run_sticky_failover(client: httpx.AsyncClient, store: Any) -> No
         return
     state.last_check = now
     try:
-        await _mgr.evaluate_sticky_failover(client, store)
-    except Exception:
-        # A controller outage must not interrupt the gateway ticker.
-        return
+        if _mgr.sticky_enabled(store):
+            await _mgr.evaluate_sticky_failover(client, store)
+        else:
+            state.enabled = False
+        # Renew the API's time-limited decision even when no selector changed.
+        state.publish_gate()
+    except Exception as exc:
+        from .runtime import fail_closed
+
+        await fail_closed(client, state, f"台湾出口验证失败：{str(exc)[:120]}")

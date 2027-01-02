@@ -712,9 +712,10 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         client = deps.get_http_client()
         if client is None:
             return failed("discord_api_error", "网关尚未初始化完成，请稍后重试。")
-        await store.peer.sync_admin(notify=True)
-        if superseded():
-            return discard_callback()
+        if store.peer.enabled:
+            await store.peer.sync_admin(notify=True)
+            if superseded():
+                return discard_callback()
         outcome = await routes.discord_auth.complete_discord_oauth_detailed(
             client=client,
             store=store,

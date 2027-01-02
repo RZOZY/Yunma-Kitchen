@@ -129,6 +129,15 @@ def _load_dump_to_file_env() -> bool:
     return val.strip().lower() in ("1", "true", "yes", "on", "dump", "y", "t")
 
 
+def upgrade_rotator_settings(raw: dict, defaults: dict) -> dict:
+    """Upgrade the old default pool in memory, preserving unrelated user settings."""
+    merged = {**defaults, **raw}
+    if str(raw.get("strategy")).strip().lower() == "per_model_round_robin":
+        for key in ("strategy", "per_account_concurrency", "ultra_per_account_concurrency"):
+            merged[key] = defaults[key]
+    return merged
+
+
 def resolve_config_file(config_path: str | os.PathLike[str] | None = None) -> Path:
     """解析配置文件路径（优先使用 AISTUDIO_CONFIG_FILE 环境变量）。
 
@@ -277,6 +286,7 @@ class Settings:
     stats_file: str = str(resolve_stats_file())
     rotator_state_file: str = str(resolve_rotator_state_file())
     config_file: str = str(resolve_config_file())
+    min_launch_interval_sec: float = float(os.getenv("AISTUDIO_MIN_LAUNCH_INTERVAL_SEC", "4.0"))
     persist_stats: bool = _load_bool_env("AISTUDIO_PERSIST_STATS", default=True)
     persist_rotator: bool = _load_bool_env("AISTUDIO_PERSIST_ROTATOR", default=True)
     dump_requests: bool = _load_dump_requests_env()

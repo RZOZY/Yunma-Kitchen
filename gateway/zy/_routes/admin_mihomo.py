@@ -46,9 +46,14 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             return routes.JSONResponse({
                 "detail": "client not ready",
                 "sticky_policy": routes.mihomo_mgr.build_sticky_policy_snapshot({}, store),
+                "egress_gate": routes.mihomo_mgr.egress_gate_snapshot(store),
             }, status_code=503)
         saved_url = store.get_setting("mihomo_subscription_url", "").strip()
         st = await routes.mihomo_mgr.get_mihomo_status(client, legacy_url_hint=saved_url, store=store)
+        if "egress_gate" not in st:
+            st["egress_gate"] = routes.mihomo_mgr.egress_gate_snapshot(
+                store, primary_group=st.get("primary_group") or "",
+            )
         st["has_saved_url"] = bool(saved_url or (st.get("profiles", {}).get("count", 0) > 0))
         return st
 
@@ -87,7 +92,10 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
             state = mgr.sticky_state(store)
             async with state.lock:
                 if sticky_node:
-                    ok, message = await mgr.select_mihomo_node(client, sticky_node)
+                    keywords = updates.get("mihomo_region_allow_keywords") or mgr._region_keywords(store)
+                    ok, message = await mgr.select_locked(
+                        client, state, sticky_node, None, keywords, strict=False, check_policy=True,
+                    )
                     if not ok:
                         return routes.JSONResponse({"ok": False, "detail": message}, status_code=400)
                     updates["mihomo_selected_node"] = sticky_node
@@ -95,7 +103,6 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
                 store.set_settings(updates)
                 state.streak = 0
                 if sticky_node:
-                    await mgr.close_all_connections(client)
                     store.peer.schedule_mihomo_action({
                         "op": "select", "name": sticky_node, "group": None, "flush": True,
                     })
@@ -352,14 +359,16 @@ def register_routes(router: APIRouter, deps: RouteContext) -> None:
         body = await request.json()
         name = str((body or {}).get("name") or "").strip()
         group = str((body or {}).get("group") or "").strip() or None
-        flush = bool((body or {}).get("flush_connections", False))
-        ok, msg = await routes.mihomo_mgr.select_mihomo_node(client, name, group_name=group)
-        if ok:
-            store = routes.get_store()
-            store.set_settings({"mihomo_selected_node": name})
-            store.peer.schedule_mihomo_action({"op": "select", "name": name, "group": group, "flush": flush})
-            if flush:
-                await routes.mihomo_mgr.close_all_connections(client)
+        store = routes.get_store()
+        mgr = routes.mihomo_mgr
+        state = mgr.sticky_state(store)
+        async with state.lock:
+            ok, msg = await mgr.select_locked(
+                client, state, name, group, mgr._region_keywords(store), check_policy=True,
+            )
+            if ok:
+                store.set_settings({"mihomo_selected_node": name})
+                store.peer.schedule_mihomo_action({"op": "select", "name": name, "group": group, "flush": True})
         return routes.JSONResponse({"ok": ok, "message": msg}, status_code=200 if ok else 400)
 
     @router.get("/__zy/admin/mihomo/connections")

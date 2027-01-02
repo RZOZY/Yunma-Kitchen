@@ -15,6 +15,9 @@ const STATE = {
   activation: null,
   baseOrigin: window.location.origin,
   lastGate: null,
+  /* 最近一次 /api/portal/status 快照及其落地时刻（毫秒） */
+  lastStatus: null,
+  lastStatusAt: 0,
   lottery: null,
   selectedBucketId: '',
   selectedQuota: 10,
@@ -335,6 +338,8 @@ function renderGateRules(rules) {
 function clearPortalSessionData() {
   STATE.adminTerminal = null;
   STATE.adminTerminalCheckedAt = 0;
+  STATE.lastStatus = null;
+  STATE.lastStatusAt = 0;
   STATE.lotStateEpoch++;
   STATE.lottery = null;
   STATE.selectedBucketId = '';
@@ -346,6 +351,7 @@ function clearPortalSessionData() {
   STATE.lotApplyBusy = false;
   STATE.profileTitle = '';
   if (typeof window.resetArenaState === 'function') window.resetArenaState();
+  if (typeof window.resetV1ModelsProbe === 'function') window.resetV1ModelsProbe();
   if (typeof REC !== 'undefined') {
     REC.seq++;
     /* 被作废的请求不会再复位加载标记，此处一并清除，保证重新进入时能再次加载 */
@@ -481,7 +487,16 @@ async function portalRefreshFetch(path, isLive) {
     await loadPortal();
     return null;
   }
+  /* 闭站维护：立即退回全屏门禁，不在门户内停留 */
+  if (response.status === 503 && data?.error === 'site_maintenance') {
+    showGateView(Object.assign({}, STATE.lastGate, { maintenance_closed: true, maintenance_message: data?.message || STATE.maintenanceMessage }), 'site_maintenance', '');
+    return null;
+  }
   if (!response.ok || !data || data.ok === false) throw new Error(data?.message || '');
+  if (path === '/api/portal/status') {
+    STATE.lastStatus = data;
+    STATE.lastStatusAt = Date.now();
+  }
   return data;
 }
 
@@ -510,7 +525,7 @@ function portalSameAccount(prevUser, prevSubj, nextUser, nextSubj) {
 window.portalUserIdentity = portalUserIdentity;
 window.portalSameAccount = portalSameAccount;
 
-async function refreshTicketPage(isLive) {
+async function refreshTicketPage(isLive, onSessionAdvance) {
   /* 先核验身份：封禁或失效时不再请求其余接口 */
   const keyBefore = STATE.rawKey;
   const adminReqSeq = ++STATE.adminTerminalSeq;
@@ -524,6 +539,25 @@ async function refreshTicketPage(isLive) {
   STATE.lastUser = me.user;
   const nextSubj = window.ZyLayoutPrefs ? window.ZyLayoutPrefs.subjectKey('portal') : '';
   const identityChanged = !portalSameAccount(prevUser, prevSubj, me.user, nextSubj);
+  if (identityChanged) {
+    /* 账号已原地切换：递增会话代际并复位旧账号提交忙碌态，彻底作废旧账号所有在途状态/摇号/退票/博弈请求 */
+    const nextSession = ++STATE.sessionSeq;
+    if (typeof onSessionAdvance === 'function') onSessionAdvance(nextSession);
+    isLive = () => STATE.sessionSeq === nextSession && STATE.view === 'portal';
+    STATE.lotApplyBusy = false;
+    if (typeof window.resetArenaState === 'function') window.resetArenaState();
+    if (typeof window.bumpLotStateEpoch === 'function') window.bumpLotStateEpoch();
+    /* 渲染新身份前清空旧账号的申诉草稿、调用检索与筛选、摇号状态及连接实测结果 */
+    const wasUnlocked = portalAdminUnlocked();
+    clearPortalSessionData();
+    clearPortalAppealDrafts();
+    if (typeof window.resetV1ModelsProbe === 'function') window.resetV1ModelsProbe();
+    /* 旧账号的管理解锁态已清除，菜单须先退回当前页所在层级 */
+    if (wasUnlocked && window.PORTAL_TREE_CTRL) window.PORTAL_TREE_CTRL.syncActive();
+    /* 饭票、信誉与横幅节点同步换成新账号快照，后续接口失败时也不残留旧账号内容 */
+    renderLotterySnapshot(me.lottery || null);
+    renderStandingNotice(me.standing_notice || me.lottery?.my_status?.standing_notice || null);
+  }
   /* 同一账号刷新期间 Key 被重新生成或销毁时，不用旧快照覆盖新 Key；管理终端解锁态统一受单调序号保护 */
   if (identityChanged || (!KEY_OP_BUSY && STATE.rawKey === keyBefore)) {
     renderConnectInfo(me, { adminReqSeq });
@@ -552,7 +586,7 @@ async function refreshTicketPage(isLive) {
 async function portalGlobalRefresh() {
   if (STATE.refreshBusy || STATE.view !== 'portal') return;
   const page = STATE.activePage;
-  const session = STATE.sessionSeq;
+  let session = STATE.sessionSeq;
   const isLive = () => STATE.sessionSeq === session && STATE.view === 'portal';
   const syncBusy = busy => {
     STATE.refreshBusy = busy;
@@ -563,9 +597,25 @@ async function portalGlobalRefresh() {
     if (page === 'arena') {
       await loadArenaData(false);
     } else if (page === 'ticket') {
-      await refreshTicketPage(isLive);
+      await refreshTicketPage(isLive, nextSeq => { session = nextSeq; });
     } else if (page === 'records') {
       await loadRecords();
+    } else if (page === 'models') {
+      const st = await portalRefreshFetch('/api/portal/status', isLive);
+      if (st && isLive()) renderStatus(st);
+    } else if (page === 'guide') {
+      /* 指南正文为静态内容，仅静默对齐当量、审计阈值与收回时刻；单个接口失败不影响另一个，也不提示 */
+      const lotTok = window.beginLotGet();
+      await Promise.allSettled([
+        portalRefreshFetch('/api/portal/lottery', isLive).then(lot => {
+          if (!lot || !isLive() || !window.commitLotGet(lotTok)) return;
+          renderLotteryHall(lot);
+          syncNavBadges();
+        }),
+        portalRefreshFetch('/api/portal/status', isLive).then(st => {
+          if (st && isLive()) renderStatus(st);
+        }),
+      ]);
     } else if (page === 'lottery' || page === 'profile') {
       const lotTok = window.beginLotGet();
       const data = await portalRefreshFetch('/api/portal/lottery', isLive);
@@ -633,6 +683,14 @@ document.addEventListener('click', (e) => {
       case 'lotApplyModal': closeApplyModal(); break;
       default: break;
     }
+    return;
+  }
+  /* 页顶 2 字切换条：点击后原按钮随旧页隐藏，键盘操作时把焦点交给新页的当前项 */
+  const navEl = target.closest('[data-portal-nav]');
+  if (navEl) {
+    const byKeyboard = navEl.matches(':focus-visible');
+    switchPortalPage(navEl.dataset.portalNav);
+    if (byKeyboard) document.querySelector('.p-page.active [data-portal-nav].active')?.focus({ preventScroll: true });
     return;
   }
   const actionEl = target.closest('[data-portal-action]');

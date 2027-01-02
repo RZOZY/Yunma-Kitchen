@@ -1,10 +1,10 @@
-      <!-- ==================== 页面 3：凭证 (#ticket) ==================== -->
-      <section id="p-page-ticket" class="p-page" data-deck-page="1" aria-label="凭证">
+      <!-- ==================== 页面 3：票仓 (#ticket) ==================== -->
+      <section id="p-page-ticket" class="p-page" data-deck-page="1" aria-label="票仓">
         <div class="zy-deck-host">
           <div class="zy-deck" data-surface="portal" data-page-id="ticket">
             <!-- ① 接入：Base URL、API Key 与号池概况 -->
             <div class="card zy-panel" data-panel-id="tkt-endpoint-key" data-panel-code="portal.ticket.01" data-default-pin="0">
-              <div class="zy-panel-head"><h3 class="sec-title">接口地址与个人密钥</h3></div>
+              <div class="zy-panel-head"><h3 class="sec-title">密钥</h3></div>
               <div class="zy-panel-body">
                 <div class="zy-panel-flow">
                   <div class="endpoint-hero">
@@ -13,12 +13,19 @@
                         <svg viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
                         <span>Base URL</span>
                       </div>
+                      <button class="btn btn-primary btn-sm" type="button" data-portal-action="copy-base-url"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></svg>一键复制酒馆地址</button>
                     </div>
                     <div class="endpoint-click" data-portal-action="copy-base-url" title="点击复制接口地址">
                       <div class="ep-url mono tnum" id="heroEndpointDisplay">--</div>
                     </div>
                     <span id="oaiBaseUrl" class="hidden"></span>
                     <span id="gemBaseUrl" class="hidden"></span>
+                    <!-- 连接状态条：默认只说明快照机制，延迟仅在点击实测后显示真实耗时 -->
+                    <div class="tkt-probe">
+                      <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>
+                      <span class="badge b-primary tnum" id="modelsProbeStatus" role="status">热快照秒连就绪</span>
+                      <button class="btn btn-tonal btn-sm" type="button" id="modelsProbeBtn" data-boot-action="probe-v1-models">实测 /v1/models</button>
+                    </div>
                   </div>
                   <hr class="g-div" />
                   <div id="userCard">
@@ -41,22 +48,24 @@
                       <span class="code-txt" id="myKeyDisplay">sk-••••••••</span>
                       <span class="badge b-primary" id="keyStatusBadge">隐私隔离</span>
                     </div>
+                    <div class="tkt-lease"><span class="badge b-ok"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>7 天租约保 Key 保票</span></div>
                   </div>
                   <hr class="g-div" />
                   <div class="metric-split">
                     <div class="metric-col">
-                      <div class="metric-lbl">可用模型数</div>
+                      <div class="metric-lbl">可用模型</div>
                       <div class="metric-val" id="heroBucketMetric">-- / --</div>
                     </div>
                     <div class="v-div"></div>
-                    <div class="metric-col">
-                      <div class="metric-lbl">号池平均余量</div>
-                      <div class="metric-val" style="color:var(--primary-ink);" id="heroPoolPct">--%</div>
-                    </div>
+                    <button type="button" class="metric-col clickable" data-portal-nav="models" title="查看模型余量">
+                      <span class="metric-lbl">状态</span>
+                      <span class="metric-val" style="color:var(--primary-ink);" id="heroPoolHealth">--</span>
+                    </button>
                     <div class="v-div"></div>
                     <div class="metric-col">
-                      <div class="metric-lbl">本周期重置倒计时</div>
+                      <div class="metric-lbl">重置</div>
                       <div class="metric-val" id="heroCountdown">--:--:--</div>
+                      <div class="metric-hint tnum" id="ticketResetHint">北京时间 --:-- 刷新</div>
                     </div>
                   </div>
                 </div>
@@ -65,7 +74,7 @@
 
             <!-- ② 中签提示与当前饭碗：两张动态卡会被整体重写，面板外壳须独立于它们 -->
             <div class="card zy-panel" data-panel-id="tkt-active-bowl" data-panel-code="portal.ticket.02" data-default-pin="0">
-              <div class="zy-panel-head"><h3 class="sec-title">当前饭碗与中签动态</h3></div>
+              <div class="zy-panel-head"><h3 class="sec-title">饭碗</h3></div>
               <div class="zy-panel-body">
                 <div class="zy-panel-flow">
                   <div id="lotWinNoticeCard" class="win-notice-card hidden" aria-live="polite"></div>
@@ -76,10 +85,33 @@
 
             <!-- ③ 摇号流水 -->
             <div class="card zy-panel" data-panel-id="tkt-lottery-history" data-panel-code="portal.ticket.03" data-default-pin="0">
-              <div class="zy-panel-head"><h3 class="sec-title">摇号流水</h3></div>
+              <div class="zy-panel-head"><h3 class="sec-title">流水</h3></div>
               <div class="zy-panel-body">
                 <div id="recLotteryPane">
                   <div id="recLotList"><div class="rec-loading">正在加载摇号流水...</div></div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== 页面 4：模型 (#models) ==================== -->
+      <section id="p-page-models" class="p-page" data-deck-page="1" aria-label="模型">
+        <div class="zy-deck-host">
+          <div class="zy-deck" data-surface="portal" data-page-id="models">
+            <!-- 各模型实时遥测舱：上游等效余量、本锅可抽票数与双轴余量，卡片由 renderModelsPage 写入 -->
+            <div class="card zy-panel" data-panel-id="models-dual-axis" data-panel-code="portal.models.01" data-default-pin="1">
+              <div class="zy-panel-head">
+                <h3 class="sec-title">模型</h3>
+                <div class="models-reset">
+                  <span class="badge b-primary tnum" id="modelsResetBadge">北京时间 --:-- 重置</span>
+                  <span class="models-countdown tnum" id="modelsCountdown">--:--:--</span>
+                </div>
+              </div>
+              <div class="zy-panel-body">
+                <div class="zy-panel-flow">
+                  <div id="modelsDualGrid" class="models-dual-grid"><div class="rec-loading">正在同步模型余量...</div></div>
                 </div>
               </div>
             </div>

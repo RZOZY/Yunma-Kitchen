@@ -163,6 +163,8 @@ class Auth403RetryManager:
         self.max_retries: int = _svc.AUTH_403_MAX_RETRIES if max_retries is None else max_retries
         self.current_prepared: _svc.PreparedRequest | None = None
         self.pinned_ctx: _svc.SessionContext | None = None
+        self.required_tiers: tuple[str, ...] | None = None
+        self.excluded_ids: set[str] = set()
         self.force_recreate_signer: bool = False
 
     def retry_context(self, model: str) -> _svc.SessionContext | None:
@@ -171,7 +173,8 @@ class Auth403RetryManager:
         if ctx is None or _svc.runtime_state.account_service is None:
             return ctx
         account, account_id = _svc._request_account(ctx)
-        if (not account or not account.enabled or not _svc._is_request_generation_current(ctx)
+        if (not account_id or account_id in self.excluded_ids or not account or not account.enabled
+                or not _svc._is_request_generation_current(ctx)
                 or account.auth_user != ctx.auth_user or account.tier != ctx.tier):
             return None
         rotator = _svc.runtime_state.rotator
@@ -191,6 +194,8 @@ class Auth403RetryManager:
     ) -> bool:
         if request_ctx is None and self.current_prepared is not None:
             request_ctx = self.current_prepared.ctx
+        if generation is not None and generation.has_meaningful_generation:
+            has_yielded_data = True
         self.current_prepared = None
         self.pinned_ctx = None
         self.force_recreate_signer = False
@@ -200,45 +205,29 @@ class Auth403RetryManager:
             return await _svc.handle_attempt_exception(
                 exc, attempt=0, model_path=model, normalized_model=model,
                 request_ctx=request_ctx, has_yielded_data=has_yielded_data,
+                auth_manager=self, generation=generation,
             )
         if isinstance(exc, _svc.ModelLockedError) or _svc.is_model_unlocked_error_payload(str(exc)):
-            if not has_yielded_data and _svc._is_request_generation_current(request_ctx):
-                from aistudio_api.application.account_orchestrator import (
-                    _try_switch_account_with_context,
-                )
-                from aistudio_api.infrastructure.account.cookie_parser import (
-                    normalize_benefit_tier,
-                )
-                from aistudio_api.infrastructure.gateway.model_discovery import (
-                    model_discovery,
-                )
+            rotator = _svc.runtime_state.rotator
+            if not has_yielded_data and request_ctx is not None and rotator is not None:
+                _, failed_id = _svc._request_account(request_ctx)
+                if failed_id and failed_id not in self.excluded_ids:
+                    # The attempt context has already released its lane and PT reservation.
+                    await rotator.model_lock_healing.heal(rotator, failed_id, model, request_ctx)
+                    self.excluded_ids.add(failed_id)
+                    if generation is not None:
+                        # The next ordinary attempt reserves and binds the best remaining
+                        # account for the same model, including peers on the same tier.
+                        return True
+                    # Auxiliary RPCs (countTokens) use the active session without a lease.
+                    from .account_orchestrator import _try_switch_account_with_context
 
-                account, failed_id = _svc._request_account(request_ctx)
-                failed_id = failed_id or getattr(request_ctx, "account_id", "")
-                tier = normalize_benefit_tier(
-                    getattr(request_ctx, "tier", None) or getattr(account, "tier", "Free")
-                )
-                levels = ("Free", "Plus", "Pro", "Ultra", "Ultra_20X")
-                allowed = model_discovery.get_required_tiers(model)
-                higher = tuple(
-                    level for level in levels[levels.index(tier) + 1:]
-                    if not allowed or level in allowed
-                )
-                if higher and failed_id:
-                    switched, target = await _try_switch_account_with_context(
-                        model=model,
-                        failed_account_id=failed_id,
-                        required_tiers=higher,
-                        immediate=True,
-                        expected_cookie_id=request_ctx.cookie_id if request_ctx else None,
+                    switched, self.pinned_ctx = await _try_switch_account_with_context(
+                        model=model, failed_account_id=failed_id, immediate=True,
+                        excluded_ids=self.excluded_ids,
                     )
-                    if switched and target and normalize_benefit_tier(target.tier) in higher:
-                        target_id = target.account_id or (
-                            _svc.Path(target.auth_file).parent.name if target.auth_file else ""
-                        )
-                        if target_id and target_id != failed_id:
-                            self.pinned_ctx = target
-                            return True
+                    if switched:
+                        return True
             raise _svc.HTTPException(
                 403, detail={"message": str(exc), "type": "model_locked"}
             ) from exc
@@ -249,7 +238,9 @@ class Auth403RetryManager:
                 503, detail="Request credentials were replaced."
             ) from exc
         if has_yielded_data:
-            return await _svc._expire_and_switch(exc, model, request_ctx, True)
+            return await _svc._expire_and_switch(
+                exc, model, request_ctx, True, excluded_ids=self.excluded_ids,
+            )
 
         if self.count == 0 and self.max_retries > 0:
             if generation is None or not generation.usage_accounted:
@@ -258,12 +249,15 @@ class Auth403RetryManager:
             self.pinned_ctx = request_ctx
             self.force_recreate_signer = True
             return True
-        return await _svc._expire_and_switch(exc, model, request_ctx, has_yielded_data, generation)
+        return await _svc._expire_and_switch(
+            exc, model, request_ctx, has_yielded_data, generation, excluded_ids=self.excluded_ids,
+        )
 
 
 async def _expire_and_switch(
     exc: Exception, model: str, ctx: _svc.SessionContext | None, has_yielded_data: bool,
     generation: _svc._GenerationAttempt | None = None,
+    *, excluded_ids: set[str] | None = None,
 ) -> bool:
     _, failed_id = _svc._request_account(ctx)
     if not _svc._is_request_generation_current(ctx):
@@ -274,6 +268,7 @@ async def _expire_and_switch(
         switched = await _svc.try_switch_account(
             model=model, failed_account_id=failed_id, is_session_expired=True,
             expected_cookie_id=ctx.cookie_id if ctx else None,
+            excluded_ids=excluded_ids,
         )
         if generation is not None and generation.rpc_dispatched:
             generation.mark_accounted()  # record_session_expired counted this RPC.

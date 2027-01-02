@@ -251,6 +251,9 @@ class LogsVpsMixin:
         ua_flagged: bool = False,
         est_input_tokens: int = 0,
         ticket_cost: int = 0,
+        upstream_total_tokens: int = 0,
+        upstream_retries: int = 0,
+        billed_tickets: int | None = None,
         now: float | None = None,
     ) -> int:
         ts = db.time.time() if now is None else float(now)
@@ -272,8 +275,9 @@ class LogsVpsMixin:
                     (ts, pt_date, key_id, key_name, discord_id, protocol, model, bucket_id,
                      upstream_account, status_code, duration_ms, is_stream, is_cache,
                      prompt_tokens, completion_tokens, total_tokens, error_type, error_message,
-                     request_payload, response_payload, client_ua, client_ip, ua_flagged, est_input_tokens, ticket_cost)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     request_payload, response_payload, client_ua, client_ip, ua_flagged, est_input_tokens, ticket_cost,
+                     upstream_total_tokens, upstream_retries, billed_tickets)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         ts,
@@ -300,6 +304,8 @@ class LogsVpsMixin:
                         (client_ip or "")[:64],
                         1 if ua_flagged else 0,
                         int(est_input_tokens), int(ticket_cost),
+                        int(upstream_total_tokens), int(upstream_retries),
+                        int(ticket_cost if billed_tickets is None else billed_tickets),
                     ),
                 )
                 # Keep log table bounded (retain latest 50,000 rows)
@@ -379,7 +385,8 @@ class LogsVpsMixin:
                     f"""SELECT id, ts, pt_date, protocol, model, bucket_id, status_code, {success} AS ok,
                         duration_ms, CASE WHEN {valid} THEN ROUND(1000.0*completion_tokens/duration_ms,2)
                         ELSE 0 END AS tps, is_stream, is_cache, prompt_tokens, completion_tokens,
-                        total_tokens, est_input_tokens, ticket_cost, error_type, error_message FROM request_logs WHERE {filtered}
+                        total_tokens, est_input_tokens, ticket_cost, upstream_total_tokens, upstream_retries,
+                        billed_tickets, error_type, error_message FROM request_logs WHERE {filtered}
                         ORDER BY ts DESC, id DESC LIMIT ?""", [*args, limit],
                 )]
                 for row in records:
@@ -480,6 +487,9 @@ class LogsVpsMixin:
                         "total_tokens": int(r["total_tokens"]),
                         "est_input_tokens": int(r["est_input_tokens"] or 0),
                         "ticket_cost": int(r["ticket_cost"] or 0),
+                        "upstream_total_tokens": int(r["upstream_total_tokens"]),
+                        "upstream_retries": int(r["upstream_retries"]),
+                        "billed_tickets": int(r["billed_tickets"]),
                         "error_type": r["error_type"],
                         "error_message": r["error_message"],
                         "client_ua": str(r["client_ua"] or ""),

@@ -80,9 +80,10 @@ class _CaptureHeadersUpstream:
 
 
 @pytest.fixture
-def chat_key(tmp_path: Path) -> str:
+def chat_key(tmp_path: Path, monkeypatch) -> str:
+    monkeypatch.setenv("EGG_DATA_DIR", str(tmp_path))
     store = zy_db.reset_store_for_test(tmp_path / "sec_headers.db")
-    store.set_settings({"lottery_mode_enabled": "0"})
+    store.set_settings({"lottery_mode_enabled": "0", "mihomo_proxy_enabled": "0"})
     _, user_key = store.issue_or_get_discord_key(
         discord_id="700111",
         username="member1",
@@ -318,10 +319,10 @@ def test_moon_upstream_private_opt_in_allows_cli_proxy_but_blocks_metadata_and_s
             moon_upstream._validate_upstream_url(blocked)
 
 
-_PORTAL_PAGES = [
-    ("休栖", "lottery"), ("博弈", "arena"), ("凭证", "ticket"),
-    ("调用", "records"), ("个人", "profile"),
-]
+_PORTAL_PAGES = {
+    "大厅": [("摇号", "lottery"), ("模型", "models"), ("指南", "guide")],
+    "中心": [("票仓", "ticket"), ("我的", "profile")],
+}
 
 
 def _assert_sidebar_free(html: str) -> None:
@@ -412,7 +413,7 @@ def test_prism_ui_design_tokens_zero_emoji_and_admin_no_header_overlap() -> None
     assert "/api/portal/lottery/arena" in portal_ui.PORTAL_HTML
     assert "p-page-arena" in portal_ui.PORTAL_HTML and "p-page-profile" in portal_ui.PORTAL_HTML
     for tip in re.findall(r'data-tip="([^"]*)"', portal_ui.PORTAL_HTML + admin_zy_ui.ADMIN_ZY_HTML):
-        if "预先" in tip or "禁入" in tip or "预设" in tip:
+        if tip == "用 {guild_name} 显示服务器名称，用 {cycle_days} 显示周期天数":
             continue
         assert len(tip) <= 28, f"Tooltip too verbose ({len(tip)} chars): {tip}"
 
@@ -606,8 +607,7 @@ class _PilotPageParser(HTMLParser):
             portal_ui.PORTAL_HTML, "p-page-lottery", "portal", "lottery",
             {
                 "lot-window-status": ("portal.lottery.01", "0", "lotWindowBanner"),
-                "lot-rules": ("portal.lottery.02", "0", "ruleReclaimAt"),
-                "lot-pools": ("portal.lottery.03", "1", "lotPoolsGrid"),
+                "lot-pools": ("portal.lottery.02", "1", "lotPoolsGrid"),
             },
             id="portal-lottery",
         ),
@@ -627,6 +627,23 @@ class _PilotPageParser(HTMLParser):
                 "tkt-lottery-history": ("portal.ticket.03", "0", "recLotteryPane"),
             },
             id="portal-ticket",
+        ),
+        pytest.param(
+            portal_ui.PORTAL_HTML, "p-page-models", "portal", "models",
+            {
+                "models-dual-axis": ("portal.models.01", "1", "modelsDualGrid"),
+            },
+            id="portal-models",
+        ),
+        pytest.param(
+            portal_ui.PORTAL_HTML, "p-page-guide", "portal", "guide",
+            {
+                "guide-connect": ("portal.guide.01", "0", None),
+                "guide-units": ("portal.guide.02", "0", "ruleHUnit"),
+                "guide-audit": ("portal.guide.03", "0", "ruleReclaimAt"),
+                "guide-renew": ("portal.guide.04", "0", None),
+            },
+            id="portal-guide",
         ),
         pytest.param(
             portal_ui.PORTAL_HTML, "p-page-records", "portal", "records",
@@ -659,11 +676,9 @@ class _PilotPageParser(HTMLParser):
             admin_zy_ui.ADMIN_ZY_HTML, "tab-accounts", "admin", "accounts",
             {
                 "acc-pool-health": ("admin.accounts.01", "0", "accPoolBar"),
-                "acc-capacity": ("admin.accounts.02", "0", "poolCapBody"),
-                "acc-onboard": ("admin.accounts.03", "0", "addAccountSection"),
-                "acc-ticket-unit": ("admin.accounts.04", "0", "ticketUnitCard"),
-                "acc-tier-ref": ("admin.accounts.05", "0", "tierRefTable"),
-                "acc-matrix-roster": ("admin.accounts.06", "1", "matrixTable"),
+                "acc-onboard": ("admin.accounts.02", "0", "addAccountSection"),
+                "acc-tier-ref": ("admin.accounts.03", "0", "tierRefTable"),
+                "acc-matrix-roster": ("admin.accounts.04", "1", "matrixTable"),
             },
             id="admin-accounts",
         ),
@@ -775,12 +790,12 @@ def _mobile_tree_schema(html: str, prefix: str, builder: str) -> str:
 
 
 _ADMIN_GROUPS = [
-    ("核心", [("号池", "accounts"), ("用户", "keys"), ("配额", "quotas")]),
-    ("网络", [("FLC", "mihomo"), ("VPS", "monitor")]),
+    ("核心", [("号池", "accounts"), ("密钥", "keys"), ("票务", "quotas")]),
+    ("网络", [("代理", "mihomo"), ("节点", "monitor")]),
     ("记录", [("日志", "logs"), ("审计", "audit")]),
-    ("站点", [("站点", "settings")]),
+    ("站点", [("设置", "settings")]),
 ]
-_MERGED_CENTER = _PORTAL_PAGES[2:] + [("安全", "admin-security")]
+_MERGED_CENTER = _PORTAL_PAGES["中心"] + [("安全", "admin-security")]
 
 
 def _tree_leaves(children: str) -> list[tuple[str, str]]:
@@ -836,7 +851,7 @@ def test_portal_mobile_tree_menu() -> None:
     assert ("PORTAL_ADMIN_GROUPS.concat(portalCenterGroup(centerInAdmin, "
             "PORTAL_CENTER_LEAVES.concat(PORTAL_SECURITY_LEAF)))") in schema
     assert "return bridgePortalToAdmin(node.targetTab)" in html
-    # The portal reuses the same three leaves in both ownership states.
+    # The portal reuses the same personal leaves in both ownership states.
     declarations = html[html.index("const PORTAL_HALL_GROUP"):html.index(schema)]
     hall, rest = declarations.split("const PORTAL_CENTER_LEAVES")
     personal, rest = rest.split("const PORTAL_ADMIN_GROUPS")
@@ -845,10 +860,11 @@ def test_portal_mobile_tree_menu() -> None:
     assert "enabled, children" in center
     group = re.search(r"id:\s*'grp-center',\s*label:\s*'([^']+)'", center)
     assert group
-    assert _tree_groups(hall) + [(group[1], _tree_leaves(personal))] == [
-        ("大厅", _PORTAL_PAGES[:2]),
-        ("中心", _PORTAL_PAGES[2:]),
-    ]
+    assert _tree_groups(hall) + [(group[1], _tree_leaves(personal))] == list(_PORTAL_PAGES.items())
+    # Arena and records remain reachable through in-page tabs.
+    for page, target, label in (("lottery", "arena", "博弈"), ("profile", "records", "记录")):
+        section = html.split(f'id="p-page-{page}"', 1)[1].split("</section>", 1)[0]
+        assert re.search(rf'data-portal-nav="{target}"[^>]*>{label}</button>', section)
     assert _tree_groups(management) == _ADMIN_GROUPS
     assert _tree_leaves(personal + security) == _MERGED_CENTER
     assert (management + security).count("action: 'admin-bridge'") == 9
@@ -874,7 +890,7 @@ def test_admin_mobile_tree_menu() -> None:
     assert terminals == ["用户", "贡献", "管理"]
     assert "resolveZyCenterOwner(['user', 'admin']) === 'admin'" in schema
     assert _tree_groups(schema) == [
-        ("大厅", _PORTAL_PAGES[:2]),
+        ("大厅", _PORTAL_PAGES["大厅"]),
         *_ADMIN_GROUPS,
         ("中心", _MERGED_CENTER),
     ]
@@ -886,7 +902,7 @@ def test_admin_mobile_tree_menu() -> None:
     # In emergency mode the management terminal must retain only Security in Center.
     center = schema.split("id: 'grp-center'", 1)[1]
     assert "enabled: ADM_DISCORD_BOUND" in center
-    for _, page in _PORTAL_PAGES[2:]:
+    for _, page in _PORTAL_PAGES["中心"]:
         assert re.search(rf"action: 'portal-page', targetPage: '{page}', enabled: ADM_DISCORD_BOUND", center)
     security = re.search(r"\{[^{}]*tab: 'admin-security'[^{}]*\}", center)
     assert security and "enabled:" not in security[0]

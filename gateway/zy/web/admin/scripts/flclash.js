@@ -85,7 +85,57 @@ function renderFcDashboard(d) {
       <path d="${wUp.line}" fill="none" stroke="var(--info)" stroke-width="1.8"/>
     </svg>`;
 
+  renderFcEgressGate(d.egress_gate);
   renderFcSticky(d.sticky_policy || null);
+}
+
+/* --- 台湾出口跨进程硬门禁总闸 --- */
+/* ok: true 亮绿 / false 亮红 / null 未知中性 */
+function fcSetLamp(id, ok, okText, errText, name) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  const text = ok === true ? okText : (ok === false ? errText : '待校验');
+  el.dataset.lamp = ok === true ? 'ok' : (ok === false ? 'err' : 'idle');
+  el.title = name ? `${text} · ${name}` : text;
+  const sub = el.querySelector('.fc-lamp-sub');
+  if (sub) sub.textContent = el.title;
+}
+function renderFcEgressGate(eg) {
+  const g = eg && typeof eg === 'object' ? eg : {};
+  /* 硬门禁按失败关闭呈现：任一阻断、失效或过期信号都不显示放行 */
+  const blocked = g.blocked === true || g.effective_ok === false || g.stale === true;
+  const passed = !blocked && (g.effective_ok === true || g.blocked === false);
+
+  const locked = (Array.isArray(g.locked_groups) ? g.locked_groups : []).map(x => String(x ?? '')).filter(Boolean);
+  const primary = String(g.primary_group || '');
+  const primaryOk = g.primary_group_ok === false ? false
+    : ((g.primary_group_ok === true || (primary && locked.includes(primary))) ? true : null);
+  fcSetLamp('fcLampPrimary', primaryOk, '已锁定', '未锁定', primary);
+  const google = locked.find(n => /google|谷歌/i.test(n)) || '';
+  const googleOk = g.google_group_ok === false ? false : ((g.google_group_ok === true || google) ? true : null);
+  fcSetLamp('fcLampGoogle', googleOk, '已锁定', '未锁定', google);
+  const ruleOk = typeof g.top_google_rule_ok === 'boolean' ? g.top_google_rule_ok : null;
+  fcSetLamp('fcLampRule', ruleOk, '已置顶', '未置顶', '');
+
+  /* 放行横幅以三项锁定校验为依据：全部确认才亮绿，明确失败告警，缺失保持中性 */
+  const locks = [primaryOk, googleOk, ruleOk];
+  const [gate, cls, text] = blocked ? ['err', 'b-err', '503 熔断阻断']
+    : !passed ? ['idle', 'b-dim', '门禁待同步']
+    : locks.every(x => x === true) ? ['ok', 'b-ok', '门禁放行 · 已锁台湾白名单']
+    : locks.includes(false) ? ['warn', 'b-warn', '门禁放行 · 锁定校验异常']
+    : ['idle', 'b-info', '门禁放行 · 锁定待核验'];
+  const box = document.getElementById('fcEgressGate');
+  if (box) box.dataset.gate = gate;
+  const state = document.getElementById('fcGateState');
+  if (state) {
+    state.className = `badge ${cls} fc-gate-state`;
+    state.textContent = text;
+  }
+  const reason = blocked ? (String(g.reason || '') || (g.stale === true ? '门禁校验已过期' : '未返回阻断原因')) : '';
+  fcSetText('fcGateReason', reason);
+  document.getElementById('fcGateReason')?.classList.toggle('hidden', !reason);
+  const at = fmtBjtTs(g.verified_at);
+  fcSetText('fcGateAt', at === '--' ? '核验时间 --' : `核验于 ${at}（北京时间）`);
 }
 
 /* --- 粘性出口与自动低延迟容灾 --- */

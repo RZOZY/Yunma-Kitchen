@@ -1,5 +1,6 @@
 """Offline tests for announcement writes and manual ticket accounting."""
 import json
+import math
 import time
 from contextlib import closing
 from unittest.mock import patch
@@ -124,18 +125,24 @@ def test_pool(store, key, release):
     with closing(store._connect()) as conn:
         conn.execute("UPDATE model_buckets SET daily_pool_override=150 WHERE id=?", (BUCKET,))
         conn.commit()
-    ts = db.next_pt_midnight_ts(time.time()) - 3600
+    boundary = db.next_pt_midnight_ts(time.time())
+    ts = boundary - 3600
 
     def check(now, remaining, reserved):
         sample_capacity(store, now, carbon=remaining)
         pool = next(p for p in store.get_portal_lottery_state(now=now)["pools"] if p["id"] == BUCKET)
         assert pool["raw_daily_pool"] == pool["raw_upstream_cap"] == remaining
         assert pool["manual_reserved"] == pool["manual_reserved_quota"] == reserved
-        assert pool["daily_pool_total"] == remaining
-        assert pool["daily_pool_remaining"] == remaining - reserved
+        # The sample guarantees one Carbon lane per available Ultra, at 90 s per call.
+        assert pool["available_lanes"] == 1
+        time_cap = max(1, math.ceil((db.next_pt_midnight_ts(now) - now) / 90))
+        assert pool["time_cap"] == time_cap
+        total = min(remaining, time_cap)
+        assert pool["daily_pool_total"] == total
+        assert pool["daily_pool_remaining"] == total - reserved
 
     check(ts, 150, 0)
-    grant = store.grant_direct_ticket(DID, BUCKET, 20, now=ts, duration_minutes=120)
+    grant = store.grant_direct_ticket(DID, BUCKET, 20, now=ts, duration_minutes=240)
     check(ts, 150, 20)
     for _ in range(5):
         spend(store, key, ts)
@@ -143,7 +150,7 @@ def test_pool(store, key, release):
     if release:
         store.release_active_grant(DID, now=ts)
         check(ts + 2, 145, 0)
-    check(grant["expires_at"], 145, 0)
+    check(grant["expires_at"], 145, 0)  # After reset, the upstream budget binds again.
     assert row(store, grant["id"])["audit_status"] == "exempt_manual"
 
 

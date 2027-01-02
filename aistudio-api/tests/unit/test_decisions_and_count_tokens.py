@@ -349,7 +349,7 @@ def test_list_models_includes_decision_and_quota_family_cooldowns(
 
     assert rotator.is_account_available(acc.id, model="gemini-4-neon") is False
     assert rotator.is_account_available(acc.id, model="gemini-neon-latest") is False
-    assert rotator.is_account_available(acc.id, model="gemini-3.1-pro-preview") is True
+    assert rotator.is_account_available(acc.id, model="gemini-helium") is True
 
     rotator.clear_cooldown(acc.id, model="gemini-neon-latest")
     assert rotator.is_account_available(acc.id, model="gemini-4-neon") is True

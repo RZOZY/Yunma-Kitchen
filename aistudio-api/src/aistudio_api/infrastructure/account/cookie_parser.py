@@ -13,10 +13,19 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from .benefit import (
+    BENEFIT_TIER_TO_NAME as BENEFIT_TIER_TO_NAME,
+    BenefitProbeResult,
+    parse_benefit_tier_response as parse_benefit_tier_response,
+    parse_confirmed_tier,
+)
+
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import httpx
 
-from aistudio_api.infrastructure.utils.common import mask_email
+from aistudio_api.infrastructure.gateway.egress_gate import EgressBlocked, google_client
 from aistudio_api.infrastructure.utils.logger import get_logger
 
 logger = get_logger("cookie_parser")
@@ -28,13 +37,6 @@ DEFAULT_USER_AGENT = "grpc-web-javascript/0.1"
 DEFAULT_BROWSER_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:152.0) Gecko/20100101 Firefox/152.0"
 )
-
-BENEFIT_TIER_TO_NAME: dict[int, str] = {
-    0: "Free",
-    1: "Pro",
-    2: "Ultra",
-    3: "Plus",
-}
 
 BENEFIT_TIER_TO_HEADER: dict[str, str] = {
     "Plus": "TIER0",
@@ -57,26 +59,6 @@ def normalize_benefit_tier(tier: str | None) -> str:
     if not tier:
         return "Free"
     return _CANONICAL_TIERS.get(tier.strip().lower(), "Free")
-
-
-def parse_benefit_tier_response(raw_data: object) -> str:
-    """解析 GetAiStudioBenefitTier 响应数组为标准权益名称 (Free / Pro / Ultra / Plus)。"""
-    if isinstance(raw_data, str):
-        text = raw_data.strip().removeprefix(")]}'").strip()
-        if text.startswith("[,"):
-            text = "[null," + text[2:]
-        try:
-            raw_data = json.loads(text)
-        except Exception:
-            return "Free"
-    if not isinstance(raw_data, list) or not raw_data or raw_data[0] is None:
-        return "Free"
-    val = raw_data[0]
-    if isinstance(val, bool):
-        return "Free"
-    if isinstance(val, (int, float)):
-        return BENEFIT_TIER_TO_NAME.get(int(val), "Free")
-    return "Free"
 
 
 def get_tier_header_value(tier: str | None) -> str | None:
@@ -278,39 +260,22 @@ def parse_raw_cookies(raw: object) -> dict[str, str]:
     if text.startswith(("{", "[")):
         try:
             obj = json.loads(text)
-            if isinstance(obj, list):
-                for item in obj:
-                    if (
-                        isinstance(item, dict)
-                        and item.get("name")
-                        and item.get("value") is not None
-                    ):
-                        k = str(item["name"]).strip()
-                        v = str(item["value"]).strip()
-                        if k and v:
-                            parsed[k] = v
+            records = obj.get("cookies") if isinstance(obj, dict) else obj
+            if isinstance(obj, dict) and isinstance(obj.get("cookie"), str):
+                records = obj["cookie"]
+            if isinstance(records, list):
+                for item in records:
+                    if isinstance(item, dict) and item.get("name") and item.get("value") is not None:
+                        key, value = str(item["name"]).strip(), str(item["value"]).strip()
+                        if key and value:
+                            parsed[key] = value
                 if parsed:
                     return parsed
             elif isinstance(obj, dict):
-                if isinstance(obj.get("cookie"), str):
-                    text = obj["cookie"]
-                elif isinstance(obj.get("cookies"), str):
-                    text = obj["cookies"]
-                elif isinstance(obj.get("cookies"), list):
-                    for item in obj["cookies"]:
-                        if (
-                            isinstance(item, dict)
-                            and item.get("name")
-                            and item.get("value") is not None
-                        ):
-                            k = str(item["name"]).strip()
-                            v = str(item["value"]).strip()
-                            if k and v:
-                                parsed[k] = v
-                    if parsed:
-                        return parsed
-                elif isinstance(obj.get("cookies"), dict):
-                    for k, v in obj["cookies"].items():
+                if isinstance(records, str):
+                    text = records
+                elif isinstance(records, dict):
+                    for k, v in records.items():
                         if k and v is not None:
                             parsed[str(k).strip()] = str(v).strip()
                     return parsed
@@ -505,12 +470,7 @@ def _is_discarded_cookie_name(name: str, *, discard_transient: bool = True) -> b
         return True
     if name.startswith("__Host-") and name not in _ALLOWED_HOST_COOKIES:
         return True
-    if discard_transient and (
-        name in DISCARDABLE_IMPORT_COOKIE_NAMES
-        or name.startswith(("_ga_", "_gcl_"))
-    ):
-        return True
-    return False
+    return bool(discard_transient and (name in DISCARDABLE_IMPORT_COOKIE_NAMES or name.startswith(("_ga_", "_gcl_"))))
 
 
 def parse_cookie_string(
@@ -683,43 +643,28 @@ def build_signer_cookie_payload(
     return "; ".join(f"{k}={v}" for k, v in min_c.items())
 
 
-def get_auth_user_from_meta(auth_file: str | Path | None) -> str:
-    """Read auth_user index from meta.json adjacent to auth_file."""
+def _meta_value(auth_file: str | Path | None, key: str, default: str) -> str:
     if auth_file:
         try:
-            meta_path = Path(auth_file).parent / "meta.json"
-            if meta_path.is_file():
-                meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                return str(meta.get("auth_user") or "0")
-        except Exception:
+            path = Path(auth_file).parent / "meta.json"
+            meta = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(meta, dict):
+                return str(meta.get(key) or default)
+        except (OSError, ValueError, RecursionError):
             pass
-    return "0"
+    return default
+
+
+def get_auth_user_from_meta(auth_file: str | Path | None) -> str:
+    return _meta_value(auth_file, "auth_user", "0")
 
 
 def get_cookie_id_from_meta(auth_file: str | Path | None) -> str:
-    """读取导入代际；旧版元数据缺少 cookie_id 时使用空串。"""
-    if auth_file:
-        try:
-            meta_path = Path(auth_file).parent / "meta.json"
-            if meta_path.is_file():
-                meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                return str(meta.get("cookie_id") or "")
-        except Exception:
-            pass
-    return ""
+    return _meta_value(auth_file, "cookie_id", "")
 
 
 def get_tier_from_meta(auth_file: str | Path | None) -> str:
-    """Read benefit tier from meta.json adjacent to auth_file."""
-    if auth_file:
-        try:
-            meta_path = Path(auth_file).parent / "meta.json"
-            if meta_path.is_file():
-                meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                return normalize_benefit_tier(str(meta.get("tier") or "Free"))
-        except Exception:
-            pass
-    return "Free"
+    return normalize_benefit_tier(_meta_value(auth_file, "tier", "Free"))
 
 
 def load_cookies_from_auth_file(auth_file: str | Path | None) -> dict[str, str]:
@@ -766,263 +711,134 @@ def parse_emails_from_ogs_html(
     return mapping
 
 
+def _cookie_map(raw: object) -> dict[str, str]:
+    if isinstance(raw, dict) and all(isinstance(v, str) for v in raw.values()):
+        return raw
+    return parse_raw_cookies(raw)
+
+
 async def probe_account_emails_map(
-    raw_or_dict: object,
-    auth_user: str = "0",
-    *,
-    client: httpx.AsyncClient | None = None,
+    raw_or_dict: object, auth_user: str = "0", *, client: httpx.AsyncClient | None = None,
 ) -> dict[str, str]:
-    """通过 Google OneGoogleWidget / AI Studio 页面探测全部已登录子账号的邮箱映射。"""
-    cookie_dict = (
-        raw_or_dict
-        if isinstance(raw_or_dict, dict)
-        and all(isinstance(v, str) for v in raw_or_dict.values())
-        else parse_raw_cookies(raw_or_dict)
-    )
-    if not cookie_dict:
+    cookies = _cookie_map(raw_or_dict)
+    if not cookies:
         return {}
-
-    import httpx
-
-    from aistudio_api.config import settings
-
-    u_index = str(auth_user or "0")
-    cookie_header = "; ".join(f"{k}={v}" for k, v in cookie_dict.items())
-    headers = {
-        "User-Agent": DEFAULT_BROWSER_USER_AGENT,
-        "Cookie": cookie_header,
-    }
-
-    async def _do_fetch(http_client: httpx.AsyncClient) -> dict[str, str]:
-        resp = await http_client.get(
-            f"https://ogs.google.com/u/{u_index}/widget/account",
-            headers=headers,
-        )
-        if resp.status_code == 200:
-            emails = parse_emails_from_ogs_html(resp.text, u_index)
-            if emails:
-                return emails
-        resp_ai = await http_client.get(
-            f"https://aistudio.google.com/u/{u_index}/prompts/new_chat",
-            headers=headers,
-        )
-        if resp_ai.status_code == 200:
-            return parse_emails_from_ogs_html(resp_ai.text, u_index)
-        return {}
-
+    index = str(auth_user or "0")
+    headers = {"User-Agent": DEFAULT_BROWSER_USER_AGENT,
+               "Cookie": "; ".join(f"{k}={v}" for k, v in cookies.items())}
     try:
-        if client is not None:
-            return await _do_fetch(client)
-        async with httpx.AsyncClient(
-            timeout=8.0,
-            proxy=settings.proxy_url,
-            trust_env=not bool(settings.proxy_url),
-            follow_redirects=True,
-        ) as new_client:
-            return await _do_fetch(new_client)
-    except Exception as e:
-        logger.debug("探测子账号 u/%s 邮箱失败: %s", u_index, e)
+        async with google_client(client, timeout=8.0, follow_redirects=True) as http:
+            for url in (f"https://ogs.google.com/u/{index}/widget/account",
+                        f"https://aistudio.google.com/u/{index}/prompts/new_chat"):
+                response = await http.get(url, headers=headers)
+                if response.status_code == 200:
+                    emails = parse_emails_from_ogs_html(response.text, index)
+                    if emails:
+                        return emails
+    except EgressBlocked:
+        raise
+    except Exception as exc:
+        logger.debug("探测子账号 u/%s 邮箱失败: %s", index, exc)
     return {}
 
 
 async def probe_account_email(
-    raw_or_dict: object,
-    auth_user: str = "0",
-    *,
-    client: httpx.AsyncClient | None = None,
+    raw_or_dict: object, auth_user: str = "0", *, client: httpx.AsyncClient | None = None,
 ) -> str | None:
-    """探测单个指定 auth_user 的登录邮箱。"""
-    u_index = str(auth_user or "0")
-    emails_map = await probe_account_emails_map(
-        raw_or_dict, auth_user=u_index, client=client
-    )
-    if u_index in emails_map:
-        return emails_map[u_index]
-    if u_index != "0":
-        root_map = await probe_account_emails_map(
-            raw_or_dict, auth_user="0", client=client
-        )
-        if u_index in root_map:
-            return root_map[u_index]
+    index = str(auth_user or "0")
+    for source in dict.fromkeys((index, "0")):
+        emails = await probe_account_emails_map(raw_or_dict, auth_user=source, client=client)
+        if index in emails:
+            return emails[index]
     return None
 
 
-async def probe_account_benefit_tier(
-    raw_or_dict: object,
-    auth_user: str = "0",
-    *,
-    client: httpx.AsyncClient | None = None,
-    default: str | None = "Free",
-) -> str | None:
-    """通过 GetAiStudioBenefitTier RPC 探测指定子账号的订阅权益等级。"""
-    cookie_dict = (
-        raw_or_dict
-        if isinstance(raw_or_dict, dict)
-        and all(isinstance(v, str) for v in raw_or_dict.values())
-        else parse_raw_cookies(raw_or_dict)
-    )
-    if not cookie_dict:
-        return default
-
-    import httpx
-
-    from aistudio_api.config import settings
-
-    u_index = str(auth_user or "0")
-    headers = build_makersuite_headers(
-        filter_minimal_cookies(cookie_dict),
-        auth_user=u_index,
-        include_visit_id=True,
-    )
+async def _account_rpc(http, method, cookies, auth_user):
     from aistudio_api.infrastructure.gateway.session import get_makersuite_rpc_url
 
-    tier_url = get_makersuite_rpc_url("GetAiStudioBenefitTier")
-    try:
-        if client is not None:
-            resp = await client.post(tier_url, headers=headers, content="[]")
-            if resp.status_code == 200:
-                return parse_benefit_tier_response(resp.text)
-            logger.debug(
-                "探测子账号 u/%s 权益等级返回 HTTP %d", u_index, resp.status_code
-            )
-            return default
-        async with httpx.AsyncClient(
-            timeout=8.0,
-            proxy=settings.proxy_url,
-            trust_env=not bool(settings.proxy_url),
-        ) as new_cli:
-            resp = await new_cli.post(tier_url, headers=headers, content="[]")
-            if resp.status_code == 200:
-                return parse_benefit_tier_response(resp.text)
-            logger.debug(
-                "探测子账号 u/%s 权益等级返回 HTTP %d", u_index, resp.status_code
-            )
-    except Exception as e:
-        logger.debug("探测子账号 u/%s 权益等级失败: %s", u_index, e)
-    return default
+    headers = build_makersuite_headers(cookies, auth_user=str(auth_user or "0"), include_visit_id=True)
+    return await http.post(get_makersuite_rpc_url(method), headers=headers, content="[]")
+
+
+async def probe_account_benefit_tier(
+    raw_or_dict: object, auth_user: str = "0", *, client: httpx.AsyncClient | None = None,
+    default: str | None = "Free",
+) -> str | None:
+    """Retain the legacy fallback and propagate the egress gate to import callers."""
+    result = await probe_account_benefit_strict(raw_or_dict, auth_user, client=client)
+    if result.reason == "egress_blocked":
+        raise EgressBlocked(503, result.reason)
+    return result.confirmed_tier or default
 
 
 async def probe_aistudio_session(
-    raw_or_dict: object,
-    *,
-    client: httpx.AsyncClient | None = None,
-    user_agent: str | None = None,
+    raw_or_dict: object, *, client: httpx.AsyncClient | None = None, user_agent: str | None = None,
 ) -> tuple[bool, str]:
-    """探测 AI Studio 登录会话是否仍然存活。
-
-    访问 https://aistudio.google.com/（不跟随重定向）：
-    - 200 OK：会话存活 -> (True, "ok")
-    - 302 跳转至 /welcome 或 ServiceLogin：会话已登出/失效 -> (False, "signed_out")
-    - 其他状态或网络抖动：默认视为存活，避免误杀有效凭据。
-    """
-    cookie_dict = (
-        raw_or_dict
-        if isinstance(raw_or_dict, dict)
-        and all(isinstance(v, str) for v in raw_or_dict.values())
-        else parse_raw_cookies(raw_or_dict)
-    )
-    min_cookies = filter_minimal_cookies(cookie_dict)
-    if not min_cookies:
+    cookies = filter_minimal_cookies(_cookie_map(raw_or_dict))
+    if not cookies:
         return False, "no_cookies"
-
-    import httpx
-
-    from aistudio_api.config import settings
-
-    cookie_header = "; ".join(f"{k}={v}" for k, v in min_cookies.items())
-    headers = {
-        "Cookie": cookie_header,
-        "User-Agent": user_agent or DEFAULT_BROWSER_USER_AGENT,
-    }
-
-    async def _do_probe(http_client: httpx.AsyncClient) -> tuple[bool, str]:
-        resp = await http_client.get(
-            "https://aistudio.google.com/",
-            headers=headers,
-            follow_redirects=False,
-        )
+    headers = {"Cookie": "; ".join(f"{k}={v}" for k, v in cookies.items()),
+               "User-Agent": user_agent or DEFAULT_BROWSER_USER_AGENT}
+    try:
+        async with google_client(client) as http:
+            resp = await http.get("https://aistudio.google.com/", headers=headers, follow_redirects=False)
         if 300 <= resp.status_code < 400:
-            loc = resp.headers.get("location") or ""
-            if re.search(
-                r"/welcome\b|ServiceLogin|accounts\.google\.com", loc, re.IGNORECASE
-            ):
+            if re.search(r"/welcome\b|ServiceLogin|accounts\.google\.com", resp.headers.get("location", ""), re.I):
                 return False, "signed_out"
             return True, "redirect"
-        if resp.status_code == 200:
-            return True, "ok"
-        return True, f"http_{resp.status_code}"
-
-    try:
-        if client is not None:
-            return await _do_probe(client)
-        async with httpx.AsyncClient(
-            timeout=10.0,
-            proxy=settings.proxy_url,
-            trust_env=not bool(settings.proxy_url),
-            follow_redirects=False,
-        ) as new_client:
-            return await _do_probe(new_client)
-    except Exception as e:
-        return True, f"probe_error:{e}"
+        return True, "ok" if resp.status_code == 200 else f"http_{resp.status_code}"
+    except EgressBlocked:
+        raise
+    except Exception as exc:
+        return True, f"probe_error:{exc}"
 
 
 async def verify_makersuite_auth(
-    raw_or_dict: object,
-    auth_user: str = "0",
-    *,
-    client: httpx.AsyncClient | None = None,
+    raw_or_dict: object, auth_user: str = "0", *, client: httpx.AsyncClient | None = None,
+    on_confirmed_tier: Callable[[str], None] | None = None,
 ) -> tuple[bool, int, str]:
-    """通过带 SAPISIDHASH 的 MakerSuiteService RPC 权威验证账号鉴权是否仍然有效。
-
-    仅当 Google 明确返回 HTTP 401（或 403 且包含 UNAUTHENTICATED / LOGIN_REQUIRED）时才判定失效；
-    被动网页 302、429 限流、5xx 或网络抖动均视为存活/不确定，绝不误判账号失效。
-    """
-    cookie_dict = (
-        raw_or_dict
-        if isinstance(raw_or_dict, dict)
-        and all(isinstance(v, str) for v in raw_or_dict.values())
-        else parse_raw_cookies(raw_or_dict)
-    )
-    min_cookies = filter_minimal_cookies(cookie_dict)
-    if not min_cookies or not calculate_sapisid_hash(min_cookies):
+    """Only Google's explicit authentication failures invalidate a session."""
+    cookies = filter_minimal_cookies(_cookie_map(raw_or_dict))
+    if not cookies or not calculate_sapisid_hash(cookies):
         return False, 0, "missing_sapisid"
-
-    import httpx
-
-    from aistudio_api.config import settings
-
-    u_index = str(auth_user or "0")
-    headers = build_makersuite_headers(
-        min_cookies,
-        auth_user=u_index,
-        include_visit_id=True,
-    )
-    from aistudio_api.infrastructure.gateway.session import get_makersuite_rpc_url
-
-    tier_url = get_makersuite_rpc_url("GetAiStudioBenefitTier")
-
-    async def _check(http_client: httpx.AsyncClient) -> tuple[bool, int, str]:
-        resp = await http_client.post(tier_url, headers=headers, content="[]")
+    try:
+        async with google_client(client) as http:
+            resp = await _account_rpc(http, "GetAiStudioBenefitTier", cookies, auth_user)
         code = resp.status_code
-        if code == 401:
-            return False, 401, "unauthenticated"
-        if code == 403:
-            body_up = (resp.text or "").upper()
-            if "UNAUTHENTICATED" in body_up or "LOGIN_REQUIRED" in body_up:
-                return False, 403, "unauthenticated"
+        if code == 401 or (code == 403 and any(
+            marker in resp.text.upper() for marker in ("UNAUTHENTICATED", "LOGIN_REQUIRED")
+        )):
+            return False, code, "unauthenticated"
+        if code == 200 and on_confirmed_tier is not None:
+            tier = parse_confirmed_tier(resp.text)
+            if tier is not None:
+                on_confirmed_tier(tier)
+        if code == 503 and "egress_blocked" in resp.text:
+            return True, code, "egress_blocked"
         return True, code, "ok"
+    except EgressBlocked:
+        raise
+    except Exception as exc:
+        return True, 0, f"network_inconclusive:{exc}"
+
+
+async def probe_account_benefit_strict(
+    raw_or_dict: object, auth_user: str = "0", *, client: httpx.AsyncClient | None = None,
+) -> BenefitProbeResult:
+    """Read authentication and explicit benefit evidence from the same RPC."""
+    confirmed = None
+
+    def capture(tier: str) -> None:
+        nonlocal confirmed
+        confirmed = tier
 
     try:
-        if client is not None:
-            return await _check(client)
-        async with httpx.AsyncClient(
-            timeout=10.0,
-            proxy=settings.proxy_url,
-            trust_env=not bool(settings.proxy_url),
-        ) as new_cli:
-            return await _check(new_cli)
-    except Exception as e:
-        return True, 0, f"network_inconclusive:{e}"
+        auth = await verify_makersuite_auth(
+            raw_or_dict, auth_user=auth_user, client=client, on_confirmed_tier=capture,
+        )
+    except EgressBlocked:
+        return BenefitProbeResult(True, 503, "egress_blocked")
+    return BenefitProbeResult(*auth, confirmed)
 
 
 async def rotate_google_cookies(
@@ -1039,22 +855,10 @@ async def rotate_google_cookies(
     if not cookies:
         return {"ok": False, "status": 0, "updated": []}
 
-    has_rotation_seed = any(
-        cookies.get(k)
-        for k in (
-            "LSID",
-            "__Host-1PLSID",
-            "__Host-3PLSID",
-            "__Secure-1PSIDTS",
-            "__Secure-3PSIDTS",
-        )
-    )
+    seeds = ("LSID", "__Host-1PLSID", "__Host-3PLSID", "__Secure-1PSIDTS", "__Secure-3PSIDTS")
+    has_rotation_seed = any(cookies.get(key) for key in seeds)
     if not has_rotation_seed:
         return {"ok": False, "status": 0, "updated": [], "skipped": "missing_seed"}
-
-    import httpx
-
-    from aistudio_api.config import settings
 
     rotate_cookies_map = filter_minimal_cookies(cookies, include_account_host=True)
     cookie_header = "; ".join(f"{k}={v}" for k, v in rotate_cookies_map.items())
@@ -1097,6 +901,8 @@ async def rotate_google_cookies(
                 m_tok = re.search(r"init\(\s*['\"]([^'\"]+)['\"]", page_resp.text)
                 if m_tok:
                     tok19 = m_tok.group(1).strip()
+        except EgressBlocked:
+            raise
         except Exception:
             tok19 = ""
 
@@ -1134,116 +940,47 @@ async def rotate_google_cookies(
         }
 
     try:
-        if client is not None:
-            return await _do_rotate(client)
-        async with httpx.AsyncClient(
-            timeout=timeout,
-            proxy=settings.proxy_url,
-            trust_env=not bool(settings.proxy_url),
-        ) as new_client:
-            return await _do_rotate(new_client)
+        async with google_client(client, timeout=timeout) as http:
+            return await _do_rotate(http)
+    except EgressBlocked:
+        raise
     except Exception as e:
         logger.debug("请求 RotateCookies 失败: %s", e)
         return {"ok": False, "status": 0, "updated": [], "error": str(e)}
 
 
 async def probe_google_accounts_infinite(
-    raw_or_dict: object,
-    *,
-    max_fails_in_a_row: int = 1,
+    raw_or_dict: object, *, max_fails_in_a_row: int = 1,
 ) -> list[dict[str, object]]:
-    """一路向下探测多账号登录索引（u/0, u/1, u/2...），直到探测失败为止。
-
-    Returns:
-        有效账号列表，例如 [{"auth_user": "0", "status_code": 200, "name": "Google Account (u/0)"}, ...]
-    """
-    cookie_dict = parse_raw_cookies(raw_or_dict)
-    if not cookie_dict:
+    """Enumerate signed-in Google user indices until consecutive probes fail."""
+    cookies = parse_raw_cookies(raw_or_dict)
+    if not cookies:
         return []
-
-    import httpx
-
-    from aistudio_api.config import settings
-
-    valid_accounts: list[dict[str, object]] = []
-
-    auth_user_idx = 0
-    consecutive_failures = 0
-    async with httpx.AsyncClient(
-        timeout=10.0,
-        proxy=settings.proxy_url,
-        trust_env=not bool(settings.proxy_url),
-    ) as client:
-        emails_map = await probe_account_emails_map(
-            cookie_dict, auth_user="0", client=client
-        )
-        while True:
-            u_index = str(auth_user_idx)
-            headers = build_makersuite_headers(
-                cookie_dict,
-                auth_user=u_index,
-                include_visit_id=True,
-            )
-            from aistudio_api.infrastructure.gateway.session import get_makersuite_rpc_url
-
-            url = get_makersuite_rpc_url("ListModels")
+    accounts: list[dict[str, object]] = []
+    failures = index = 0
+    async with google_client() as http:
+        emails = await probe_account_emails_map(cookies, client=http)
+        while failures < max_fails_in_a_row:
+            user = str(index)
+            index += 1
             try:
-                resp = await client.post(url, headers=headers, content="[]")
-                # 200 (OK), 400 (Bad Request on param but authed), 403 (Forbidden/Permission/Quota) 均表示此账号 Session 存在
-                # 401 表示该 auth_user 未登录或 Session 无效
-                if resp.status_code in (200, 400, 403):
-                    consecutive_failures = 0
-                    detected_tier = "Free"
-                    tier_url = get_makersuite_rpc_url("GetAiStudioBenefitTier")
-                    try:
-                        tier_resp = await client.post(
-                            tier_url, headers=headers, content="[]"
-                        )
-                        if tier_resp.status_code == 200:
-                            detected_tier = parse_benefit_tier_response(tier_resp.text)
-                    except Exception:
-                        pass
-                    detected_email = emails_map.get(u_index)
-                    if not detected_email:
-                        try:
-                            extra_map = await probe_account_emails_map(
-                                cookie_dict, auth_user=u_index, client=client
-                            )
-                            emails_map.update(extra_map)
-                            detected_email = emails_map.get(u_index)
-                        except Exception:
-                            pass
-                    valid_accounts.append(
-                        {
-                            "auth_user": u_index,
-                            "status_code": resp.status_code,
-                            "name": f"Google Account (u/{u_index})",
-                            "email": detected_email,
-                            "tier": detected_tier,
-                        }
-                    )
-                    logger.info(
-                        "探活子账号 u/%s 成功: 状态码=%d, 邮箱=%s, 等级=%s",
-                        u_index,
-                        resp.status_code,
-                        mask_email(detected_email) if detected_email else "无",
-                        detected_tier,
-                    )
-                elif resp.status_code == 401:
-                    consecutive_failures += 1
-                    logger.debug("子账号 u/%s 未授权 (HTTP 401)", u_index)
-                else:
-                    consecutive_failures += 1
-                    logger.debug(
-                        "子账号 u/%s 探活返回 HTTP %d", u_index, resp.status_code
-                    )
-            except Exception as e:
-                consecutive_failures += 1
-                logger.debug("子账号 u/%s 探活请求异常: %s", u_index, e)
-
-            if consecutive_failures >= max_fails_in_a_row:
-                break
-
-            auth_user_idx += 1
-
-    return valid_accounts
+                resp = await _account_rpc(http, "ListModels", cookies, user)
+                if resp.status_code not in (200, 400, 403):
+                    failures += 1
+                    continue
+                checked_at = time.time()
+                tier = await probe_account_benefit_tier(cookies, user, client=http, default=None)
+                if user not in emails:
+                    emails.update(await probe_account_emails_map(cookies, user, client=http))
+                accounts.append({
+                    "auth_user": user, "status_code": resp.status_code,
+                    "name": f"Google Account (u/{user})", "email": emails.get(user), "tier": tier or "Free",
+                    "tier_checked_at": checked_at if tier else None,
+                })
+                failures = 0
+            except EgressBlocked:
+                raise
+            except Exception as exc:
+                failures += 1
+                logger.debug("子账号 u/%s 探活请求异常: %s", user, exc)
+    return accounts

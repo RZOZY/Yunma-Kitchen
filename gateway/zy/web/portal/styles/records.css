@@ -93,6 +93,29 @@
   .rec-time { flex-shrink: 0; font-size: 0.75rem; color: var(--muted); font-variant-numeric: tabular-nums; }
   .rec-meta { display: flex; flex-wrap: wrap; justify-content: center; gap: 5px; min-width: 0; text-align: center; }
   .rec-meta .badge { font-size: 0.69rem; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+  /* 核销票数与 Token 胶囊条：内层半透明液态玻璃，不叠加模糊；窄面板自动换行 */
+  .rec-capsules { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 6px; min-width: 0; }
+  .rec-cap {
+    display: inline-flex; align-items: center; justify-content: center; gap: 5px; box-sizing: border-box;
+    min-width: 0; max-width: 100%; min-height: 26px; padding: 3px 10px; border-radius: 999px;
+    border: 1px solid var(--border); color: var(--text); line-height: 1.3; white-space: nowrap;
+    background: var(--liquid-sheen), color-mix(in srgb, var(--surface-high) 55%, transparent);
+    box-shadow: inset 0 1px 0.5px var(--glass-rim);
+  }
+  .rec-cap-lbl { flex-shrink: 0; font-size: 0.69rem; font-weight: 600; color: var(--muted); }
+  .rec-cap-val {
+    min-width: 0; overflow: hidden; text-overflow: ellipsis;
+    font-size: 0.8rem; font-weight: 700; font-variant-numeric: tabular-nums;
+  }
+  .rec-cap-ticket { padding: 3px 12px; }
+  .rec-cap-ticket.b-ok { color: var(--ok); background: var(--liquid-sheen), var(--ok-soft); border-color: color-mix(in srgb, var(--ok) 30%, transparent); }
+  .rec-cap-ticket.b-warn { color: var(--warn); background: var(--liquid-sheen), var(--warn-soft); border-color: color-mix(in srgb, var(--warn) 30%, transparent); }
+  .rec-cap-ticket.b-dim { color: var(--muted); }
+  @container zy-panel (max-width: 360px) {
+    .rec-capsules { gap: 5px; }
+    .rec-cap { padding: 3px 8px; gap: 4px; }
+    .rec-cap-val { font-size: 0.76rem; }
+  }
   .rec-split { display: flex; align-items: stretch; background: var(--surface-low); border-radius: 10px; padding: 7px 0; }
   .rec-split > div { flex: 1; min-width: 0; text-align: center; display: flex; flex-direction: column; gap: 2px; }
   .rec-split > div + div { border-left: 1px solid var(--border); }

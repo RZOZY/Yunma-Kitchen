@@ -557,6 +557,7 @@ async def test_completed_account_a_never_clears_account_b_penalties(
     )
     ready_client.prepare_decision_request.return_value = prepared
     ready_client.prepare_request = AsyncMock(return_value=prepared)
+    monkeypatch.setattr(gemini, "bind_reserved_account", AsyncMock(return_value=prepared.ctx))
 
     async def create(**_kwargs: object) -> dict[str, object]:
         active[0] = second
@@ -657,7 +658,18 @@ async def test_preparation_failure_keeps_original_account_snapshot(
 ) -> None:
     """签名过程中切到 B 后，A 的签名失败仍归到 A；B 只承接后续成功请求。"""
     service, first, second, active = _account_service()
-    rotator = MagicMock()
+    monkeypatch.setattr(settings, "persist_rotator", False)
+    second.enabled = False
+    service.list_accounts.return_value = [first, second]
+    rotator = AccountRotator(service)
+    for event in ("record_auth_error", "record_success", "record_error", "record_rate_limited"):
+        monkeypatch.setattr(rotator, event, MagicMock(wraps=getattr(rotator, event)))
+
+    async def bind(lease):
+        assert lease.account_id == active[0].id
+        return _context(tmp_path, active[0])
+
+    monkeypatch.setattr(gemini, "bind_reserved_account", bind)
     switch = AsyncMock(return_value=False)
     monkeypatch.setattr(gemini.runtime_state, "account_service", service)
     monkeypatch.setattr(gemini.runtime_state, "rotator", rotator)
@@ -671,6 +683,8 @@ async def test_preparation_failure_keeps_original_account_snapshot(
         prepares += 1
         if prepares == 1:
             await asyncio.sleep(0)
+            # A pinned signer retry must reselect if A became unavailable.
+            first.enabled, second.enabled = False, True
             active[0] = second
             ready_client.session.active_context = _context(tmp_path, second)
             raise failure
@@ -742,3 +756,4 @@ async def test_preparation_failure_keeps_original_account_snapshot(
         else:
             rotator.record_error.assert_called_once_with(first.id, model=model)
         rotator.record_success.assert_not_called()
+    assert rotator.get_in_flight(first.id) == rotator.get_in_flight(second.id) == 0

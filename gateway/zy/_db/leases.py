@@ -5,7 +5,7 @@ import hashlib
 import json
 
 from .. import db
-from ..token_estimator import GOVERNED, pool_prefix, slots_bound, snapshot_benchmark, ticket_count, worst_total_tokens
+from ..token_estimator import GOVERNED, POOL_MIN_BM, pool_prefix, slots_bound, snapshot_benchmark, ticket_count
 
 
 class LeaseMixin:
@@ -46,14 +46,15 @@ class LeaseMixin:
             WHERE natural_key=? AND grant_gen=? AND state='reserved'""", (natural_key, cur_gen)).fetchone()[0]
         return max(cost, self._inflight_grants_by_gen.get((gid, cur_gen), 0))
 
-    def _reserve_locked(self, conn, res, ts, output_limit, grant, origin):
-        row = conn.execute("SELECT payload FROM matrix_snapshots WHERE bucket_id=?", (res.bucket_id,)).fetchone()
-        benchmark = snapshot_benchmark(db._json_loads(row[0], {})) if row else 0
-        if benchmark <= 0 and res.bucket_id in GOVERNED:
-            benchmark = self.pool_min_benchmarks(conn)[pool_prefix(res.bucket_id)]
+    @staticmethod
+    def _lease_bound(bucket_id, snapshot, tokens):
+        benchmark = snapshot_benchmark(snapshot)
+        if not benchmark and bucket_id in GOVERNED:
+            benchmark = POOL_MIN_BM[pool_prefix(bucket_id)]
+        return benchmark, slots_bound(tokens, benchmark)
+
+    def _reserve_locked(self, conn, res, ts, grant, origin, benchmark, est_slots_bound):
         admin = grant is None
-        tokens = ((5*res.est_input_tokens + 3)//4 + max(output_limit, 131072) if admin
-                  else worst_total_tokens(res.est_input_tokens, output_limit))
         node, boot = origin or (self.peer.config.node_id, self.peer.node_boot_seq)
         natural = "" if admin else self.grant_key(grant)
         try:
@@ -62,7 +63,7 @@ class LeaseMixin:
                 updated_at,state,pt_date,subject_id,key_id,benchmark,reserve_cost,unit_tokens)
                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'reserved',?,?,?,?,?,?)""",
                 (res.lease_id, natural, res.bucket_id, res.grant_gen, res.write_epoch,
-                 node, boot, int(admin), res.reserve_cost, slots_bound(tokens, benchmark), ts, ts, res.pt_date,
+                 node, boot, int(admin), res.reserve_cost, est_slots_bound, ts, ts, res.pt_date,
                  res.subject_id, res.key_id, benchmark, res.reserve_cost, res.unit_tokens))
         except db.sqlite3.IntegrityError as exc:
             raise ValueError("Lease already cancelled") from exc
@@ -129,9 +130,11 @@ class LeaseMixin:
         if state not in ("committed", "released", "orphaned_locked"):
             raise ValueError("Invalid lease state")
         now = db.time.time()
+        # A migrated foreign lease can predate this host but carry a higher peer epoch.
         changed = conn.execute("""UPDATE quota_grant_leases SET state=?,updated_at=?
-            WHERE lease_id=? AND write_epoch<=? AND state='reserved'""",
-            (state, now, lease_id, self.peer.current_write_epoch)).rowcount
+            WHERE lease_id=? AND state='reserved' AND (write_epoch<=? OR (? AND origin_node<>?))""",
+            (state, now, lease_id, self.peer.current_write_epoch, not self.peer.enabled,
+             self.peer.config.node_id)).rowcount
         lease = conn.execute("SELECT * FROM quota_grant_leases WHERE lease_id=?", (lease_id,)).fetchone()
         if not lease:
             if cancel_absent and state == "released":
@@ -290,13 +293,15 @@ class LeaseMixin:
             self.peer.schedule_notify()
         return count
 
-    def freeze_prior_boot(self, node, seq, exclude_ids=()):
-        self._release_boot_leases(node, seq, exclude_ids, prior=True)
+    def freeze_prior_boot(self, node, seq, exclude_ids=(), *, include_foreign=False):
+        self._release_boot_leases(node, seq, exclude_ids, prior=True, include_foreign=include_foreign)
 
     def release_current_boot(self, exclude_ids=()):
         self._release_boot_leases(self.peer.config.node_id, self.peer.node_boot_seq, exclude_ids, prior=False)
 
-    def _release_boot_leases(self, node, seq, exclude_ids, *, prior):
+    def _release_boot_leases(self, node, seq, exclude_ids, *, prior, include_foreign=False):
+        if not self.peer.enabled and node != self.peer.config.node_id:
+            return
         with self._lock:
             if not seq or seq <= 0 or self.peer.is_fenced or not self.peer.is_draw_primary():
                 return
@@ -304,13 +309,15 @@ class LeaseMixin:
             excluded.update(self.peer._memory_pending)
             excluded.update(self.peer._sidecars())
             comparison = "<" if prior else "="
+            recover_foreign = include_foreign and prior and not self.peer.enabled
             with db.closing(self._connect()) as conn, conn:
                 conn.execute("BEGIN IMMEDIATE")
                 # Recheck the queue in this transaction in case a settlement just arrived.
                 ids = [r[0] for r in conn.execute(f"""SELECT lease_id FROM quota_grant_leases
-                    WHERE state='reserved' AND origin_node=? AND origin_boot_seq{comparison}? AND write_epoch<=?
-                    AND lease_id NOT IN (SELECT lease_id FROM pending_settlements)""",
-                    (node, seq, self.peer.current_write_epoch)) if r[0] not in excluded]
+                    WHERE state='reserved' AND ((origin_node=? AND origin_boot_seq{comparison}? AND write_epoch<=?)
+                        OR (? AND origin_node<>?))
+                    AND lease_id NOT IN (SELECT lease_id FROM pending_settlements) ORDER BY lease_id""",
+                    (node, seq, self.peer.current_write_epoch, recover_foreign, node)) if r[0] not in excluded]
                 for lid in ids:
                     self._transition_locked(conn, lid, "released")
             for lid in ids:

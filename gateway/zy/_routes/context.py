@@ -11,6 +11,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse, Response
 
 from .. import routes
+from .._db.capacity import with_account_tiers
 from .._db.schema import DEFAULT_GATE_FOOT_HINT, DEFAULT_GATE_LOGIN_BTN_TEXT
 from .._db.standing import PreBlacklistError
 
@@ -165,11 +166,13 @@ class RouteContext:
             return user, None
         if user["is_admin"]:
             return user, None
-        if user["guild_status"] != "active" or routes.time.time() >= user["activated_until"]:
-            reason = "guild_revoked" if user["guild_status"] != "active" else "lease_expired"
-            store.kick_delete(did, reason=reason, session_ver=user["session_ver"])
-            return None, self.gate_401(store, reason=reason, clear_cookie=True,
-                                       message="社区资格或七天租约已失效，请重新登录 Discord。")
+        if user["guild_status"] != "active":
+            store.kick_delete(did, reason="guild_revoked", session_ver=user["session_ver"])
+            return None, self.gate_401(store, reason="guild_revoked", clear_cookie=True,
+                                       message="社区资格已失效，请重新登录 Discord。")
+        if routes.time.time() >= user["activated_until"]:
+            return None, self.gate_401(store, reason="lease_expired", clear_cookie=True,
+                                       message="七天租约已到期，请重新登录 Discord 续期。")
         if store.is_maintenance_closed():
             return None, routes.JSONResponse({"ok": False, "error": "site_maintenance",
                                                "message": store.get_maintenance_message()}, status_code=503)
@@ -262,9 +265,12 @@ class RouteContext:
             if response.status_code == 200:
                 matrix = response.json()
                 if isinstance(matrix, dict) and isinstance(matrix.get("accounts", []), list):
-                    if sync_caps and isinstance(matrix.get("pool_totals"), dict):
-                        store.sync_upstream_pool_totals(matrix["pool_totals"], now=sampled_at,
-                                                        pt_date=matrix.get("pt_date"), watermarks=watermarks)
+                    if isinstance(matrix.get("pool_totals"), dict):
+                        totals = with_account_tiers(matrix["pool_totals"], matrix.get("accounts"))
+                        matrix["pool_totals"] = totals
+                        if sync_caps:
+                            store.sync_upstream_pool_totals(totals, now=sampled_at, pt_date=matrix.get("pt_date"),
+                                                           watermarks=watermarks)
                     self._tier_entry(store, base).matrix = matrix
                     return matrix
         except Exception:

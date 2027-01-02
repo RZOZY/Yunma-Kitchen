@@ -2,10 +2,10 @@ from __future__ import annotations
 
 from typing import Any
 
-import httpx
 from fastapi import Request
 from fastapi.responses import JSONResponse, Response
 
+from .config_helpers import model_snapshot
 from .facade import gw
 
 __all__ = (
@@ -152,7 +152,8 @@ async def list_models(request: Request) -> Response:
     """返回旗舰模型与可访问的独立上游模型。"""
     if gw()._shutting_down:
         return gw()._drain_response()
-    assert gw()._client is not None
+    path = request.url.path.strip("/")
+    beta = path == "v1beta/models"
 
     # 与 proxy 一致的 slug 校验（这个路由独立注册，不走 proxy）
     _host = gw()._host_of(request)
@@ -161,127 +162,51 @@ async def list_models(request: Request) -> Response:
         _allowed = gw()._allowed_slug()
         if _allowed and _slug != _allowed:
             return gw()._slug_reject("该地址已失效，请向管理员获取最新地址。")
-    _quick = gw()._quick_guard(_host, request.method, "v1/models", request)
+    _quick = gw()._quick_guard(_host, request.method, path, request)
     if _quick is not None:
         return _quick
 
-    _key = gw()._api_key(request)
-    _zkey, _ = await gw()._verify_any_key(_key)
-    _zpolicy: dict[str, Any] | None = None
-    if _zkey is not None:
-        _ok_acc, _acc_code, _acc_type, _acc_msg, _zpolicy = gw().zy_db.get_store().check_non_gen_key_access(
-            _zkey,
-            client_ua=request.headers.get("user-agent", ""),
-            client_ip=gw()._client_ip(request),
-        )
-        if not _ok_acc:
-            return gw()._oa_error(_acc_code, _acc_msg, _acc_type)
-        gw().zy_discord_auth.maybe_schedule_background_reverify(
-            client=gw()._client,
-            store=gw().zy_db.get_store(),
-            discord_id=_zkey.get("discord_id"),
-        )
-    else:
-        reason, message = gw().zy_db.get_store().invalid_key_error(_key)
+    store = gw().zy_db.get_store()
+    api_key = gw()._api_key(request)
+    key, _ = await gw()._verify_any_key(api_key)
+    if key is None:
+        reason, message = store.invalid_key_error(api_key)
         return gw()._oa_error(401, message, reason)
+    ok, code, kind, message, policy = store.check_non_gen_key_access(
+        key, client_ua=request.headers.get("user-agent", ""), client_ip=gw()._client_ip(request),
+    )
+    if not ok:
+        return gw()._oa_error(code, message, kind)
+    gw().zy_discord_auth.maybe_schedule_background_reverify(
+        client=gw()._client, store=store, discord_id=key.get("discord_id"),
+    )
 
-    url = gw()._target("v1/models", request)
-    headers = gw()._upstream_headers(gw()._fwd_headers(request), target_path=httpx.URL(url).path,
-                                     discord_id=str(_zkey["discord_id"]), is_admin=_zpolicy["is_admin"])
-    try:
-        resp = await gw()._client.request("GET", url, headers=headers)
-    except Exception as exc:  # noqa: BLE001
-        return gw().JSONResponse(
-            {"error": {"message": f"gateway upstream error: {exc}"}}, status_code=502
-        )
+    # The access check already read today's grants and enabled buckets from SQLite.
+    buckets = policy.get("buckets")
+    if buckets is None:
+        buckets = store.list_buckets()
+    won = {bid for bid, limit in policy.get("bucket_limits", {}).items() if limit > 0}
+    priority, others, seen = [], [], set()
+    suffixes = (*gw().CACHE_SUFFIXES, "-minimal", "-low", "-medium", "-high", "-xhigh")
+    for item in model_snapshot(beta):
+        mid = item["name"].removeprefix("models/") if beta else item["id"]
+        if (mid in seen or mid == "查询额度" or mid.endswith(suffixes)
+                or mid.startswith(("抗截断-", gw().SEGMENTED_PREFIX, "续写-", "anti-truncation-", "antitrunc-"))):
+            continue
+        bucket = gw().zy_resolve_bucket(mid, buckets)
+        if bucket == "other" and (gw().is_google_family_model(mid)
+                                  or item.get("owned_by", "") in ("google", "google-aistudio-playground", "")):
+            continue
+        if not gw().zy_is_model_allowed(mid, policy.get("allowed_models"), buckets):
+            continue
+        seen.add(mid)
+        (priority if bucket in won else others).append(item)
 
-    if resp.status_code != 200:
-        return gw().Response(
-            content=resp.content,
-            status_code=resp.status_code,
-            headers=gw()._back_headers(resp),
-        )
-
-    try:
-        data = gw().json.loads(resp.content.decode("utf-8"))
-    except Exception:
-        return gw().Response(
-            content=resp.content,
-            status_code=resp.status_code,
-            headers=gw()._back_headers(resp),
-        )
-
-    items = data.get("data")
-    if not isinstance(items, list):
-        return gw().Response(
-            content=resp.content,
-            status_code=resp.status_code,
-            headers=gw()._back_headers(resp),
-        )
-
-    items = [
-        {**item, "id": mid} for item in items
-        if isinstance(item, dict) and (mid := str(item.get("id") or "").strip())
-        and not gw().is_retired_ai_studio_model(mid)
-    ]
-
-    # 记录真实模型名（用于缓存列表展示）
-    real_ids = [str(m.get("id")) for m in items if isinstance(m, dict) and m.get("id")]
-    gw()._MODELS_CACHE["at"] = gw().time.time()
-    gw()._MODELS_CACHE["ids"] = real_ids
-
-    if _zkey is not None:
-        # 1:1 GGGateway clean catalog: expose only clean base pg-* models (and allowed external upstreams),
-        # stripping legacy -缓存 / 抗截断- / 流式扛截断- / 思考后缀 / 查询额度 clutter from /v1/models dropdowns.
-        _THINKING_SUFFIXES = ("-minimal", "-low", "-medium", "-high", "-xhigh")
-        _zbuckets = (_zpolicy or {}).get("buckets") or gw().zy_db.get_store().list_buckets()
-        clean_items: list[dict[str, Any]] = []
-        seen_clean: set[str] = set()
-        for m in items:
-            if not isinstance(m, dict):
-                continue
-            mid = str(m.get("id") or "").strip()
-            if (
-                not mid
-                or mid == "查询额度"
-                or mid.startswith(("抗截断-", gw().SEGMENTED_PREFIX, "续写-", "anti-truncation-", "antitrunc-"))
-                or mid.endswith((*gw().CACHE_SUFFIXES, *_THINKING_SUFFIXES))
-            ):
-                continue
-            if (
-                gw().zy_resolve_bucket(mid, _zbuckets) == "other"
-                and str(m.get("owned_by") or "") in ("google", "google-aistudio-playground", "")
-            ):
-                continue
-            if mid in seen_clean:
-                continue
-            seen_clean.add(mid)
-            clean_items.append(m)
-        items = clean_items
-        if not _zpolicy["is_admin"]:
-            _lstate = gw().zy_db.get_store().get_portal_lottery_state(str(_zkey["discord_id"]))
-            _ag = ((_lstate.get("my_status") or {}).get("active_grant") or {}).get("bucket_id")
-            if _ag:
-                items.sort(
-                    key=lambda m: 0 if gw().zy_resolve_bucket(str(m.get("id") or ""), _zbuckets) == _ag else 1
-                )
-
-    if _zpolicy is not None and _zpolicy.get("allowed_models"):
-        _zbuckets = _zpolicy.get("buckets")
-        items = [
-            m
-            for m in items
-            if isinstance(m, dict)
-            and gw().zy_is_model_allowed(str(m.get("id") or ""), _zpolicy["allowed_models"], _zbuckets)
-        ]
-
-    data["data"] = items
-    body = gw().json.dumps(data, ensure_ascii=False).encode("utf-8")
-    out_headers = gw()._back_headers(resp)
-    out_headers.pop("content-length", None)
-    out_headers["content-length"] = str(len(body))
-    out_headers["X-Gateway-Cache-Models"] = "0"
-    return gw().Response(content=body, status_code=200, headers=out_headers)
+    items = priority + others
+    return JSONResponse(
+        {"models": items} if beta else {"object": "list", "data": items},
+        headers={"Cache-Control": "private, no-store", "X-Gateway-Cache-Models": "0"},
+    )
 
 
 async def _serve_quota_query_model(

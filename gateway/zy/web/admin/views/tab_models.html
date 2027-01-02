@@ -1,10 +1,10 @@
   <!-- ==================== 3. 模型与配额 ==================== -->
   <section id="tab-quotas" class="panel">
     <div class="zy-deck-host"><div class="zy-deck" data-surface="admin" data-page-id="quotas">
-    <!-- 01 摇号调控 -->
+    <!-- 01 票务 -->
     <div class="card zy-panel" id="lotCtlCard" data-panel-id="quo-lottery-ctl" data-panel-code="admin.quotas.01" data-default-pin="0">
       <div class="zy-panel-head">
-        <h3><span class="h-title"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 11h16v3a6 6 0 0 1-6 6h-4a6 6 0 0 1-6-6z"/><path d="M2 11h20M9 7c0-1 1-1 1-2M14 7c0-1 1-1 1-2"/></svg>摇号调控 <span class="tip" tabindex="0" data-tip="北京时间开窗报名，关窗按权重公平开奖">?</span></span></h3>
+        <h3><span class="h-title"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 11h16v3a6 6 0 0 1-6 6h-4a6 6 0 0 1-6-6z"/><path d="M2 11h20M9 7c0-1 1-1 1-2M14 7c0-1 1-1 1-2"/></svg>票务</span></h3>
         <div class="zy-panel-head-tools is-row">
           <span class="lot-hint hidden" id="lotSettleHint">当前无正在报名的锅次</span>
           <button class="btn btn-tonal btn-sm" type="button" id="lotBonusBtn" aria-expanded="false" aria-controls="lotBonusPicker" data-mod-action="bonus-toggle"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></svg>临时加锅</button>
@@ -70,24 +70,21 @@
       </div></div>
     </div>
 
-    <!-- 02 模型池配置 -->
+    <!-- 02 模型：只读 -->
     <div class="card zy-panel" data-panel-id="quo-buckets" data-panel-code="admin.quotas.02" data-default-pin="0">
       <div class="zy-panel-head">
-        <h3><span class="h-title">模型池配置 <span class="tip" tabindex="0" data-tip="选中卡片后点右上角编辑池参数">?</span></span></h3>
-        <div class="zy-panel-head-tools">
-          <button type="button" class="btn btn-tonal btn-sm" id="bucketEditBtn" disabled data-mod-action="bucket-edit">编辑</button>
-          <button type="button" class="btn btn-ghost btn-sm" data-mod-action="bucket-add">新增</button>
-        </div>
+        <h3><span class="h-title">模型</span></h3>
       </div>
       <div class="zy-panel-body"><div class="zy-panel-flow">
+        <div class="bk-cap"><b>四维放票演算漏斗</b><span class="tip" tabindex="0" data-tip="水位、吞吐、占坑逐级收敛为本锅票池">?</span></div>
         <div class="lot-cards-grid" id="bucketsGrid" style="margin-bottom:0;"></div>
       </div></div>
     </div>
 
-    <!-- 03 今日摇号明细 -->
+    <!-- 03 明细 -->
     <div class="card zy-panel" id="lotItemsCard" data-panel-id="quo-today-items" data-panel-code="admin.quotas.03" data-default-pin="1">
       <div class="zy-panel-head">
-        <h3><span class="h-title">今日摇号明细 <span class="tip" tabindex="0" data-tip="服务端分页查询，勾选后可在底部批量操作">?</span></span></h3>
+        <h3><span class="h-title">明细</span></h3>
         <div class="zy-panel-head-tools is-row">
           <span class="muted tnum" id="lotActivityCounts">读取中...</span>
         </div>
@@ -142,13 +139,43 @@
         #lotCfgSaveBtn { flex: 1 1 100%; justify-content: center; }
         .lot-items-bar #lotItemsSearch { flex: 1 1 100%; max-width: none; }
       }
-      #bucketsGrid .bucket-card { cursor: pointer; text-align: center; transition: border-color .18s ease, box-shadow .18s ease; }
-      #bucketsGrid .bucket-card .lbl { justify-content: center; }
-      #bucketsGrid .bucket-card:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
-      #bucketsGrid .bucket-card.selected {
-        border-color: var(--primary-border);
-        background: var(--liquid-sheen), var(--primary-soft);
-        box-shadow: inset 0 0 0 1px var(--primary-border), inset 0 1.5px 0.5px var(--glass-rim);
+      /* 四维放票演算漏斗：窄态单列，展开后三卡并排 */
+      .bk-cap { display: flex; align-items: center; justify-content: center; gap: 6px; font-size: 0.8rem; color: var(--text); }
+      #bucketsGrid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+      #bucketsGrid > .bucket-card {
+        min-width: 0; max-width: none; min-height: 0; padding: 12px; gap: 8px;
+        align-items: stretch; justify-content: flex-start; text-align: left;
+      }
+      #bucketsGrid > .bucket-card.is-open { border-color: var(--primary-border); }
+      .bk-head, .bk-meta { display: flex; align-items: center; gap: 6px; min-width: 0; }
+      .bk-head .kpi-title { flex: 0 1 auto; min-width: 0; }
+      .bk-head .badge { flex: none; }
+      .bk-head .bk-status { margin-left: auto; }
+      .bk-chip {
+        flex: none; padding: 2px 8px; border-radius: 999px; font-size: 0.72rem; font-weight: 600; color: var(--primary-ink);
+        background: var(--primary-soft); font-variant-numeric: tabular-nums; white-space: nowrap;
+      }
+      .bk-id { flex: 1; min-width: 0; font-size: 0.68rem; color: var(--muted); text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .bk-funnel { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 9px; font-variant-numeric: tabular-nums; }
+      .bk-step {
+        position: relative; padding: 6px 10px; border-radius: 11px; min-width: 0;
+        background: color-mix(in srgb, var(--surface-low) 70%, transparent); border: 1px solid var(--border);
+      }
+      .bk-step + .bk-step::before {
+        content: ""; position: absolute; left: 50%; top: -8px; margin-left: -5px;
+        border: 5px solid transparent; border-bottom-width: 0; border-top-color: var(--muted); opacity: 0.55;
+      }
+      .bk-step-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+      .bk-step-lbl { min-width: 0; font-size: 0.75rem; font-weight: 600; color: var(--text); }
+      .bk-step-val { flex: none; font-size: 0.95rem; line-height: 1.3; color: var(--text); }
+      .bk-step-sub { display: flex; flex-wrap: wrap; gap: 1px 10px; margin-top: 2px; font-size: 0.7rem; line-height: 1.45; color: var(--muted); }
+      .bk-step-final { background: var(--surface-high); }
+      .bk-step-final .bk-step-val { font-size: 1.28rem; font-weight: 800; }
+      .is-open .bk-step-final { background: var(--primary-soft); border-color: var(--primary-border); }
+      .is-open .bk-step-final .bk-step-val { color: var(--primary-ink); }
+      .bk-funnel-empty { padding: 16px 10px; border-radius: 11px; border: 1px dashed var(--border); text-align: center; font-size: 0.78rem; color: var(--muted); }
+      @container zy-panel (min-width: 720px) {
+        #bucketsGrid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
       }
       #lotItemsTable th, #lotItemsTable td { text-align: center; vertical-align: middle; }
       #lotItemsTable tr.lot-item-row { cursor: pointer; }

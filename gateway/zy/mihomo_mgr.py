@@ -29,6 +29,7 @@ import asyncio
 import base64 as base64
 import ipaddress as ipaddress
 import json as json
+import math
 import os
 import re
 import secrets
@@ -44,6 +45,9 @@ import httpx as httpx
 import yaml
 
 from .db import get_data_dir
+
+_READER_STARTED_AT = time.time()
+_GATE_MAX_AGE = 120
 
 DEFAULT_PROXY_GROUP = "PROXY"
 LEGACY_PROXY_GROUP = "AI-PROXY"
@@ -227,20 +231,122 @@ def merge_delay_cache(delays: dict[str, int]) -> None:
     record_delay_cache(delays)
 
 
-class _StickyState:
-    """Only a consecutive run against the same profile, group and node counts."""
+def egress_gate_snapshot(store, *, primary_group="", locked_groups=(), top_google_rule_ok=False):
+    """Read the published decision without initializing sticky state or renewing its lease."""
+    root = getattr(getattr(store, "peer", None), "root", None)
+    if not isinstance(root, (str, os.PathLike)):
+        root = get_data_dir()
+    try:
+        state = json.loads((Path(root) / "mihomo" / "egress_gate.json").read_bytes())
+    except (OSError, ValueError, RecursionError):
+        state = None
+    if not isinstance(state, dict):
+        state = {}
+    blocked = state.get("blocked") is not False
+    config_blocked = bool(state.get("config_blocked"))
+    updated = state.get("updated_at")
+    try:
+        verified_at = float(updated) if type(updated) in (float, int) else 0.0
+    except OverflowError:
+        verified_at = 0.0
+    if not math.isfinite(verified_at):
+        verified_at = 0.0
+    age = time.time() - verified_at
+    effective_ok = (not blocked and not config_blocked and verified_at > 0
+                    and verified_at >= _READER_STARTED_AT and 0 <= age <= _GATE_MAX_AGE)
+    reason = state.get("reason")
+    if not isinstance(reason, str) or not reason:
+        reason = "" if effective_ok else "台湾出口验证状态不可用或已过期"
+    return {
+        "blocked": blocked, "effective_ok": effective_ok, "reason": reason, "verified_at": verified_at,
+        "primary_group": primary_group, "locked_groups": list(locked_groups),
+        "top_google_rule_ok": top_google_rule_ok,
+    }
 
-    def __init__(self) -> None:
+
+def _write_gate(path: Path, payload: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f".{secrets.token_hex(8)}.tmp")
+    try:
+        tmp.write_bytes(payload)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+class _StickyState:
+    """Serialize route changes and keep profile failures latched across selector repairs."""
+
+    def __init__(self, *, root: Path, enabled: bool) -> None:
         self.lock = asyncio.Lock()
         self.last_check = float("-inf")
         self.target = None
         self.streak = 0
+        self.enabled = enabled
+        self.route_block_reason = "等待验证台湾出口锁定" if enabled else ""
+        self.config_block_reason = ""
+        self._gate = root / "mihomo" / "egress_gate.json"
+        # Compose mounts only data/aistudio into the API container.
+        self._api_gate = root / "aistudio" / "mihomo" / "egress_gate.json"
+        try:
+            previous = json.loads(self._gate.read_bytes())
+        except FileNotFoundError:
+            previous = {}
+        except (OSError, ValueError, RecursionError):
+            previous = None
+        if not isinstance(previous, dict) or previous.get("config_blocked"):
+            self.config_block_reason = "需重新加载配置并验证台湾出口"
+        self.publish_gate()
+
+    @property
+    def egress_block_reason(self) -> str:
+        return self.config_block_reason or self.route_block_reason
+
+    @property
+    def egress_blocked(self) -> bool:
+        return bool(self.egress_block_reason)
+
+    def set_egress_block(self, reason: str) -> None:
+        self.route_block_reason = reason
+        self.publish_gate()
+
+    def set_config_block(self, reason: str) -> None:
+        self.config_block_reason = reason
+        self.publish_gate()
+
+    def publish_gate(self) -> None:
+        payload = json.dumps({
+            "blocked": self.egress_blocked,
+            "config_blocked": bool(self.config_block_reason),
+            "reason": self.egress_block_reason,
+            "updated_at": time.time(),
+        }, ensure_ascii=False).encode("utf-8")
+        try:
+            _write_gate(self._gate, payload)
+            _write_gate(self._api_gate, payload)
+        except OSError:
+            # Never leave a previous allow decision in place on a failed publish.
+            self.route_block_reason = "无法发布台湾出口验证状态"
+            for path in (self._gate, self._api_gate):
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
+
+
+def sticky_enabled(store: Any) -> bool:
+    return store.get_setting("mihomo_proxy_enabled", "1") == "1"
 
 
 def sticky_state(store: Any) -> _StickyState:
     state = getattr(store, "_mihomo_sticky_state", None)
     if not isinstance(state, _StickyState):
-        state = store._mihomo_sticky_state = _StickyState()
+        state = store._mihomo_sticky_state = _StickyState(root=store.peer.root, enabled=sticky_enabled(store))
+    elif not state.enabled and sticky_enabled(store):
+        state.enabled = True
+        state.last_check = float("-inf")
+        state.set_egress_block("等待验证台湾出口锁定")
     return state
 
 
@@ -309,6 +415,7 @@ from ._mihomo.runtime import (  # noqa: E402, F401
     get_mihomo_status,
     probe_ai_targets,
     probe_flclash_services,
+    select_locked,
     select_mihomo_node,
     set_outbound_mode,
 )

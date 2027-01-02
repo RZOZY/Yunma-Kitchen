@@ -1,6 +1,6 @@
-const VALID_PORTAL_PAGES = ['lottery', 'arena', 'ticket', 'records', 'profile'];
+const VALID_PORTAL_PAGES = ['lottery', 'arena', 'ticket', 'models', 'records', 'profile', 'guide'];
 /* 旧版深链别名，统一归一到现行页面 */
-const PORTAL_PAGE_ALIASES = { connect: 'ticket', lotlog: 'ticket', credentials: 'ticket', calls: 'records', reputation: 'profile' };
+const PORTAL_PAGE_ALIASES = { connect: 'ticket', lotlog: 'ticket', credentials: 'ticket', calls: 'records', reputation: 'profile', help: 'guide', docs: 'guide' };
 /* 接受页面名、旧别名或带 # 的 hash；无法识别时返回空串 */
 function resolvePortalPage(raw) {
   const key = String(raw || '').replace(/^#/, '');
@@ -18,12 +18,46 @@ function pullPortalLayout() {
 /* 切回窗口时两个事件常接连触发，共用同一节流入口，只会发出一次请求 */
 window.addEventListener('focus', pullPortalLayout);
 document.addEventListener('visibilitychange', pullPortalLayout);
+/* 博弈页顶部的 2 字切换条：首次切页时补建，与摇号页保持同一结构 */
+function ensureArenaSwitch() {
+  const page = document.getElementById('p-page-arena');
+  if (!page || page.querySelector('[data-portal-nav]')) return;
+  page.insertAdjacentHTML('afterbegin', '<div class="p-page-head"><div class="rec-seg" role="tablist" aria-label="大厅切换">'
+    + '<button type="button" role="tab" data-portal-nav="lottery" aria-controls="p-page-lottery" aria-selected="false">摇号</button>'
+    + '<button type="button" role="tab" data-portal-nav="arena" aria-controls="p-page-arena" aria-selected="false">博弈</button>'
+    + '</div></div>');
+}
+function syncPortalSubSwitch(target) {
+  ensureArenaSwitch();
+  document.querySelectorAll('[data-portal-nav]').forEach(btn => {
+    const active = btn.dataset.portalNav === target;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-selected', String(active));
+  });
+}
+/* 进入模型页时静默对齐号池状态；10 秒内的快照直接沿用，同一会话内单飞（与 loadPortal 首屏请求共用 STATE.statusLoading），失败不提示 */
+const PORTAL_STATUS_FRESH_MS = 10000;
+async function refreshPortalStatusSilent() {
+  const session = STATE.sessionSeq;
+  if (STATE.view !== 'portal' || STATE.statusLoading?.session === session) return;
+  if (STATE.lastStatus && Math.abs(Date.now() - STATE.lastStatusAt) <= PORTAL_STATUS_FRESH_MS) return;
+  const loading = { session };
+  STATE.statusLoading = loading;
+  const isLive = () => STATE.sessionSeq === session && STATE.view === 'portal';
+  try {
+    const st = await portalRefreshFetch('/api/portal/status', isLive);
+    if (st && isLive()) renderStatus(st);
+  } catch { /* 保留现有快照，下次进入或手动刷新再试 */ } finally {
+    if (STATE.statusLoading === loading) STATE.statusLoading = null;
+  }
+}
 function switchPortalPage(page, updateHash = true) {
   const target = resolvePortalPage(page) || 'lottery';
   const prev = STATE.activePage;
   if (prev === 'arena' && target !== 'arena') { try { window.leaveArenaPage && window.leaveArenaPage(); } catch (e) {} }
   STATE.activePage = target;
   document.querySelectorAll('.p-page').forEach(el => el.classList.toggle('active', el.id === 'p-page-' + target));
+  syncPortalSubSwitch(target);
   if (window.PORTAL_TREE_CTRL && typeof window.PORTAL_TREE_CTRL.syncActive === 'function') window.PORTAL_TREE_CTRL.syncActive();
   if (typeof window.syncZyPanelDeck === 'function') window.syncZyPanelDeck({ surface: 'portal', closeMenus: true, clearTemp: Boolean(prev && prev !== target) });
   pullPortalLayout();
@@ -33,12 +67,14 @@ function switchPortalPage(page, updateHash = true) {
   if (target === 'arena') {
     try { window.enterArenaPage && window.enterArenaPage(); } catch (e) {}
   } else if (target === 'ticket' || target === 'records') {
-    /* 沿用当前筛选条件；凭证页每次进入都更新摇号流水，调用页仅首次加载 */
+    /* 沿用当前筛选条件；票仓页每次进入都更新摇号流水，调用页仅首次加载 */
     const needLoad = !REC.loaded || (target === 'ticket' && prev !== 'ticket');
     if (needLoad && !REC.loading) loadRecords();
   } else if (target === 'profile') {
     renderProfileRep();
     refreshLotterySilent();
+  } else if (target === 'models') {
+    refreshPortalStatusSilent();
   }
 }
 function renderProfileCard(uname, tierName, avatarUrl) {
@@ -177,8 +213,7 @@ function syncPortalAdminLockBtn() {
 const PORTAL_LOOPBACK_RE = /^(?:localhost|127(?:\.\d+){3}|\[?::1\]?)$/i;
 function isPortalLoopback(host) { return PORTAL_LOOPBACK_RE.test(String(host || '').replace(/\.+$/, '')); }
 function portalBaseHost(host) { return host.replace(/\.+$/, '').replace(/^(?:admin|www)\./, ''); }
-/* 仅允许站内绝对路径，或同源、已配置管理域、同一父域兄弟主机的 http(s) 地址；回环地址仅限同源；
-   反斜杠与控制字符会被浏览器规范化为其他地址，一并拒绝 */
+/* 仅允许站内绝对路径，或同源、已配置管理域、同一父域兄弟主机的 http(s) 地址；回环地址仅限同源；反斜杠与控制字符会被浏览器规范化为其他地址，一并拒绝 */
 function portalSafeNavUrl(raw) {
   if (typeof raw !== 'string' || /[\\\u0000-\u001f\u007f]/.test(raw)) return '';
   if (/^\/(?!\/)/.test(raw)) return raw;
@@ -195,9 +230,7 @@ function portalSafeNavUrl(raw) {
     if (configured && new URL(configured, here.origin).origin === url.origin) return raw;
     const samePort = !url.port || url.port === here.port;
     return secure && samePort && portalBaseHost(url.hostname) === portalBaseHost(here.hostname) ? raw : '';
-  } catch {
-    return '';
-  }
+  } catch { return ''; }
 }
 /* 管理后台地址补齐目标页签的 ?tab= 与 #，刷新或后退仍落在同一页；换票等其他地址原样放行 */
 function portalAdminNavUrl(raw, targetTab) {
@@ -220,8 +253,7 @@ function portalAdminStaleGuard() {
 }
 async function portalAdminPost(path, body) {
   const r = await fetch(path, {
-    method: 'POST',
-    credentials: 'same-origin',
+    method: 'POST', credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
     body: JSON.stringify(body || {}),
   });
@@ -238,7 +270,6 @@ async function portalAdminPost(path, body) {
 function portalAdminGate(res) {
   showGateView(res.data.gate || STATE.lastGate, res.data.reason || 'unauthenticated', res.message || '登录态已失效，请重新登录。');
 }
-
 /* 认证主站失联只影响管理终端：绝不转登录门禁，门户浏览照常 */
 function portalAdminUnavailableText(term) {
   return portalSafeNavUrl((term || STATE.adminTerminal || {}).admin_login_url)
@@ -251,7 +282,12 @@ function applyPortalAdminLoginUrl(term, data) {
   const url = portalSafeNavUrl(data.admin_login_url);
   if (url || data.admin_login_url === '') term.admin_login_url = url;
 }
-function isPortalAdminUnavailable(res) { return res.status === 503 || res.codes.includes('cluster_auth_unavailable'); }
+/* 闭站维护同样返回 503，但与认证主站失联无关，须先行判定并退回全屏门禁 */
+function isPortalSiteMaintenance(res) { return res.status === 503 && res.codes.includes('site_maintenance'); }
+function isPortalAdminUnavailable(res) {
+  if (res.codes.includes('site_maintenance')) return false;
+  return res.status === 503 || res.codes.includes('cluster_auth_unavailable');
+}
 /* 推进单调序号并换用新对象，使失联前发出的身份与核验响应自动作废 */
 function markPortalAdminUnavailable(data) {
   STATE.adminTerminalAppliedSeq = ++STATE.adminTerminalSeq;
@@ -263,7 +299,6 @@ function markPortalAdminUnavailable(data) {
   syncPortalAdminLockBtn();
   window.PORTAL_TREE_CTRL.syncActive();
 }
-
 /* 服务端判定租约已失效：推进单调序号并换用新对象，使此前发出的身份与核验响应自动作废 */
 function markPortalAdminLocked() {
   STATE.adminTerminalAppliedSeq = ++STATE.adminTerminalSeq;
@@ -286,8 +321,10 @@ async function touchPortalAdminTerminal(e) {
   const seq = ++STATE.adminTerminalSeq;
   try {
     const res = await portalAdminPost('/api/portal/admin/touch', {});
+    if (isStale()) return;
+    if (isPortalSiteMaintenance(res)) { enterMaintenanceGate(res.data); return; }
     /* 等待期间已锁定、重新解锁或完成更新的核验时，以较新的状态为准 */
-    if (isStale() || seq < STATE.adminTerminalAppliedSeq) return;
+    if (seq < STATE.adminTerminalAppliedSeq) return;
     if (res.ok && Number(res.data.unlock_expires_at) > 0) {
       STATE.adminTerminalAppliedSeq = seq;
       STATE.adminTerminal.unlock_expires_at = Number(res.data.unlock_expires_at);
@@ -295,7 +332,6 @@ async function touchPortalAdminTerminal(e) {
   } catch { /* 静默续期失败不打扰用户，下次交互再试 */ } finally { PORTAL_ADMIN_TOUCHING = false; }
 }
 ['pointerdown', 'keydown', 'submit'].forEach(type => document.addEventListener(type, touchPortalAdminTerminal, { capture: true, passive: true }));
-
 let PORTAL_ADMIN_BRIDGING = false;
 async function bridgePortalToAdmin(targetTab) {
   if (PORTAL_ADMIN_BRIDGING || !STATE.adminTerminal) return;
@@ -305,6 +341,7 @@ async function bridgePortalToAdmin(targetTab) {
   try {
     const res = await portalAdminPost('/api/portal/admin/bridge', { target_tab: targetTab });
     if (isStale()) return;
+    if (isPortalSiteMaintenance(res)) { enterMaintenanceGate(res.data); return; }
     if (isPortalAdminUnavailable(res)) {
       markPortalAdminUnavailable(res.data);
       showToast(portalAdminUnavailableText());
@@ -312,12 +349,8 @@ async function bridgePortalToAdmin(targetTab) {
       return;
     }
     if (res.status === 401) {
-      if (res.codes.includes('admin_locked')) {
-        markPortalAdminLocked();
-        openPortalAdminUnlock(targetTab);
-      } else {
-        portalAdminGate(res);
-      }
+      if (res.codes.includes('admin_locked')) { markPortalAdminLocked(); openPortalAdminUnlock(targetTab); }
+      else { portalAdminGate(res); }
       return;
     }
     if (res.status === 403 && res.codes.includes('account_banned')) { await loadPortal(); return; }
@@ -329,12 +362,9 @@ async function bridgePortalToAdmin(targetTab) {
     window.location.assign(url);
   } catch {
     if (!isStale()) showToast('网络错误，请重试');
-  } finally {
-    PORTAL_ADMIN_BRIDGING = false;
-  }
+  } finally { PORTAL_ADMIN_BRIDGING = false; }
 }
 window.bridgePortalToAdmin = bridgePortalToAdmin;
-
 /* 主动锁定：服务端吊销租约后，『中心』立即回到「用户」终端 */
 async function lockPortalAdminTerminal() {
   if (PORTAL_ADMIN_LOCKING || !STATE.adminTerminal) return;
@@ -344,6 +374,7 @@ async function lockPortalAdminTerminal() {
   try {
     const res = await portalAdminPost('/api/portal/admin/lock', {});
     if (isStale()) return;
+    if (isPortalSiteMaintenance(res)) { enterMaintenanceGate(res.data); return; }
     if (isPortalAdminUnavailable(res)) {
       markPortalAdminUnavailable(res.data);
       showToast(portalAdminUnavailableText());
@@ -363,16 +394,12 @@ async function lockPortalAdminTerminal() {
     showToast('已锁定管理终端');
   } catch {
     if (!isStale()) showToast('锁定管理失败，请重试');
-  } finally {
-    PORTAL_ADMIN_LOCKING = false;
-    syncPortalAdminLockBtn();
-  }
+  } finally { PORTAL_ADMIN_LOCKING = false; syncPortalAdminLockBtn(); }
 }
 document.addEventListener('click', e => {
   const btn = e.target instanceof Element ? e.target.closest('[data-portal-admin-lock="1"]') : null;
   if (btn && !btn.disabled) lockPortalAdminTerminal();
 });
-
 /* 每次打开弹窗生成唯一流程对象；异步回调须核对仍属本轮，才能改动弹窗或跳转 */
 let ADMIN_UNLOCK_FLOW = null;
 function setPortalAdminUnlockMsg(text, cls) {
@@ -406,7 +433,6 @@ function renderPortalAdminUnlock() {
   show('portalAdminUnlockTotpBox', hasTotp);
   show('portalAdminUnlockPkBtn', hasPk);
   show('portalAdminUnlockOr', hasTotp && hasPk);
-
   const loginUrl = portalSafeNavUrl(t.admin_login_url);
   let notice = '';
   if (unavailable) notice = portalAdminUnavailableText(t);
@@ -491,6 +517,8 @@ function finishPortalAdminUnlock(flow, data) {
 }
 /* 解锁失败的统一处理：会话失效转门禁，缺少可用二盾时引导至管理域，其余就地提示 */
 async function rejectPortalAdminUnlock(flow, res, fallback) {
+  /* 调用方均已核对会话未过期；闭站对整站生效，不受本轮弹窗是否已关闭影响 */
+  if (isPortalSiteMaintenance(res)) { enterMaintenanceGate(res.data); return; }
   if (isPortalAdminUnavailable(res)) {
     /* 已关闭或被取代的旧流程不得覆盖更新的解锁结果 */
     if (ADMIN_UNLOCK_FLOW !== flow) return;
@@ -535,9 +563,7 @@ async function submitPortalAdminTotp() {
     await rejectPortalAdminUnlock(flow, res, '验证码错误或已过期');
   } catch {
     if (ADMIN_UNLOCK_FLOW === flow) setPortalAdminUnlockMsg('网络错误，请重试', 'err');
-  } finally {
-    setPortalAdminUnlockBusy(flow, false);
-  }
+  } finally { setPortalAdminUnlockBusy(flow, false); }
 }
 function portalB64uToBuf(str) {
   let s = String(str || '').replace(/-/g, '+').replace(/_/g, '/');
@@ -563,9 +589,7 @@ async function submitPortalAdminPasskey() {
     if (!opt.ok) { await rejectPortalAdminUnlock(flow, opt, 'Passkey 验证失败'); return; }
     const raw = opt.data.publicKey || (opt.data.options && (opt.data.options.publicKey || opt.data.options)) || opt.data;
     const publicKey = Object.assign({}, raw, { challenge: portalB64uToBuf(raw.challenge) });
-    if (Array.isArray(raw.allowCredentials)) {
-      publicKey.allowCredentials = raw.allowCredentials.map(c => Object.assign({}, c, { id: portalB64uToBuf(c.id) }));
-    }
+    if (Array.isArray(raw.allowCredentials)) { publicKey.allowCredentials = raw.allowCredentials.map(c => Object.assign({}, c, { id: portalB64uToBuf(c.id) })); }
     flow.abort = new AbortController();
     const cred = await navigator.credentials.get({ publicKey, signal: flow.abort.signal });
     flow.abort = null;
@@ -592,10 +616,7 @@ async function submitPortalAdminPasskey() {
     if (isDropped()) return;
     const name = e && e.name;
     setPortalAdminUnlockMsg(name === 'NotAllowedError' ? '已取消 Passkey 验证或操作超时' : (name === 'TypeError' ? '网络错误，请重试' : 'Passkey 验证失败'), 'err');
-  } finally {
-    flow.abort = null;
-    setPortalAdminUnlockBusy(flow, false);
-  }
+  } finally { flow.abort = null; setPortalAdminUnlockBusy(flow, false); }
 }
 document.addEventListener('click', e => {
   const modal = document.getElementById('portalAdminUnlockModal');
@@ -618,14 +639,9 @@ document.addEventListener('input', e => {
 document.addEventListener('keydown', e => {
   if (!ADMIN_UNLOCK_FLOW) return;
   if (e.key === 'Escape') { e.stopPropagation(); closePortalAdminUnlock(); }
-  else if (e.key === 'Enter' && e.target && e.target.id === 'portalAdminUnlockCode') {
-    e.preventDefault();
-    submitPortalAdminTotp();
-  }
+  else if (e.key === 'Enter' && e.target && e.target.id === 'portalAdminUnlockCode') { e.preventDefault(); submitPortalAdminTotp(); }
 }, true);
-
-/* 切回窗口时静默核验解锁态：他处锁定、解锁或续期后，『中心』归属随服务端立即对齐。
-   切回时多个事件接连触发，由单飞与短节流合并，节流期内的核验延后补做一次而不丢弃；force 仅认布尔 true，事件对象不算 */
+/* 切回窗口时静默核验解锁态：他处锁定、解锁或续期后，『中心』归属随服务端立即对齐。切回时多个事件接连触发，由单飞与短节流合并，节流期内的核验延后补做一次而不丢弃；force 仅认布尔 true，事件对象不算 */
 const ADMIN_TERMINAL_GAP_MS = 1500;
 let ADMIN_TERMINAL_CHECKING = false;
 let ADMIN_TERMINAL_RECHECK = false;
@@ -669,9 +685,7 @@ async function recheckPortalAdminTerminal(force) {
     if (adminReqSeq < STATE.adminTerminalAppliedSeq) return;
     /* 其他标签页已换号：旧账号的解锁态不再可信，直接收回管理节点 */
     syncAdminTerminal(portalSameAccount(STATE.lastUser, '', me.user, '') ? me : {}, adminReqSeq);
-  } catch {
-    /* 网络异常时保留现状，下次切回窗口再核验 */
-  } finally {
+  } catch { /* 网络异常时保留现状，下次切回窗口再核验 */ } finally {
     ADMIN_TERMINAL_CHECKING = false;
     if (ADMIN_TERMINAL_RECHECK) { ADMIN_TERMINAL_RECHECK = false; recheckPortalAdminTerminal(true); }
   }
@@ -685,30 +699,32 @@ document.addEventListener('visibilitychange', recheckPortalAdminTerminal);
 const PORTAL_HALL_GROUP = {
   id: 'grp-hall', label: '大厅', icon: '<path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M10 21v-6h4v6"/>',
   children: [
-    { id: 'leaf-lottery', label: '休栖', tab: 'lottery', icon: '<path d="M4 11h16v3a6 6 0 0 1-6 6h-4a6 6 0 0 1-6-6z"/><path d="M2 11h20M9 7c0-1 1-1 1-2M14 7c0-1 1-1 1-2"/>' },
-    { id: 'leaf-arena', label: '博弈', tab: 'arena', icon: '<path d="M3 12h4l3-7 4 14 3-7h4"/>' },
+    { id: 'leaf-lottery', label: '摇号', tab: 'lottery', icon: '<path d="M4 11h16v3a6 6 0 0 1-6 6h-4a6 6 0 0 1-6-6z"/><path d="M2 11h20M9 7c0-1 1-1 1-2M14 7c0-1 1-1 1-2"/>' },
+    { id: 'leaf-models', label: '模型', tab: 'models', icon: '<path d="m12 3 8 4.5v9L12 21l-8-4.5v-9z"/><path d="m4 7.5 8 4.5 8-4.5M12 12v9"/>' },
+    { id: 'leaf-guide', label: '指南', tab: 'guide', icon: '<path d="M12 7v14"/><path d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z"/>' },
   ],
 };
 const PORTAL_CENTER_LEAVES = [
-  { id: 'leaf-ticket', label: '凭证', tab: 'ticket', icon: '<path d="M3 8a2 2 0 0 0 2-2h14a2 2 0 0 0 2 2v2a2 2 0 0 0 0 4v2a2 2 0 0 0-2 2H5a2 2 0 0 0-2-2v-2a2 2 0 0 0 0-4z"/><path d="M13 6v12"/>' },
-  { id: 'leaf-records', label: '调用', tab: 'records', icon: '<path d="M9 6h12M9 12h12M9 18h12M4 6h.01M4 12h.01M4 18h.01"/>' },
-  { id: 'leaf-profile', label: '个人', tab: 'profile', icon: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="10" r="3"/><path d="M6.5 19a6 6 0 0 1 11 0"/>' },
+  { id: 'leaf-ticket', label: '票仓', tab: 'ticket', icon: '<path d="M3 8a2 2 0 0 0 2-2h14a2 2 0 0 0 2 2v2a2 2 0 0 0 0 4v2a2 2 0 0 0-2 2H5a2 2 0 0 0-2-2v-2a2 2 0 0 0 0-4z"/><path d="M13 6v12"/>' },
+  { id: 'leaf-profile', label: '我的', tab: 'profile', icon: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="10" r="3"/><path d="M6.5 19a6 6 0 0 1 11 0"/>' },
 ];
+/* 博弈与调用记录不单列菜单项：停留在这两页时，高亮所属的主入口 */
+const PORTAL_TREE_PARENT_TAB = { arena: 'lottery', records: 'profile' };
 /* 分组与图标须与管理后台 ADM_TREE_SCHEMA / ADM_TAB_ICONS 保持同构；后台叶节点经桥接跨文档直达 */
 const PORTAL_ADMIN_GROUPS = [
   {
     id: 'grp-core', label: '核心', icon: '<path d="m12 3 9 5-9 5-9-5z"/><path d="m3 13 9 5 9-5"/>',
     children: [
       { id: 'leaf-accounts', label: '号池', action: 'admin-bridge', targetTab: 'accounts', icon: '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>' },
-      { id: 'leaf-keys', label: '用户', action: 'admin-bridge', targetTab: 'keys', icon: '<circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/>' },
-      { id: 'leaf-quotas', label: '配额', action: 'admin-bridge', targetTab: 'quotas', icon: '<rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 2v2M15 2v2M9 20v2M15 20v2M20 9h2M20 14h2M2 9h2M2 14h2"/>' },
+      { id: 'leaf-keys', label: '密钥', action: 'admin-bridge', targetTab: 'keys', icon: '<circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/>' },
+      { id: 'leaf-quotas', label: '票务', action: 'admin-bridge', targetTab: 'quotas', icon: '<rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 2v2M15 2v2M9 20v2M15 20v2M20 9h2M20 14h2M2 9h2M2 14h2"/>' },
     ],
   },
   {
     id: 'grp-net', label: '网络', icon: '<circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="19" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="M12 7.5V13M12 13l-5.4 3.9M12 13l5.4 3.9"/>',
     children: [
-      { id: 'leaf-mihomo', label: 'FLC', action: 'admin-bridge', targetTab: 'mihomo', icon: '<circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>' },
-      { id: 'leaf-monitor', label: 'VPS', action: 'admin-bridge', targetTab: 'monitor', icon: '<path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/>' },
+      { id: 'leaf-mihomo', label: '代理', action: 'admin-bridge', targetTab: 'mihomo', icon: '<circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>' },
+      { id: 'leaf-monitor', label: '节点', action: 'admin-bridge', targetTab: 'monitor', icon: '<path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/>' },
     ],
   },
   {
@@ -721,7 +737,7 @@ const PORTAL_ADMIN_GROUPS = [
   {
     id: 'grp-site', label: '站点', icon: '<path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M10 21v-6h4v6"/>',
     children: [
-      { id: 'leaf-settings', label: '站点', action: 'admin-bridge', targetTab: 'settings', icon: '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1 7 17M17 7l2.1-2.1"/>' },
+      { id: 'leaf-settings', label: '设置', action: 'admin-bridge', targetTab: 'settings', icon: '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1 7 17M17 7l2.1-2.1"/>' },
     ],
   },
 ];
@@ -762,22 +778,16 @@ function buildPortalTreeNodes() {
 }
 let PORTAL_TREE_OPEN_ROOT = false;
 window.PORTAL_TREE_CTRL = window.createZyTreeMenu({
-  menu: 'portalTreeMenu',
-  stack: 'portalTreeStack',
-  base: 'portalTreeBaseBtn',
-  surface: 'portal',
-  surfaceBreakpoint: 859,
+  menu: 'portalTreeMenu', stack: 'portalTreeStack', base: 'portalTreeBaseBtn',
+  surface: 'portal', surfaceBreakpoint: 859,
   pinScope: () => {
     if (STATE.view !== 'portal' || !STATE.lastUser || STATE.lastUser.is_banned) return '';
     const k = window.ZyLayoutPrefs && typeof window.ZyLayoutPrefs.subjectKey === 'function' ? window.ZyLayoutPrefs.subjectKey('portal') : '';
     return k && k !== 'user:anon' ? k : '';
   },
   nodes: buildPortalTreeNodes,
-  getActiveTab: () => (PORTAL_TREE_OPEN_ROOT ? '' : (STATE.activePage || 'lottery')),
-  onSelect: node => {
-    switchPortalPage(node.tab);
-    window.scrollTo(0, 0);
-  },
+  getActiveTab: () => (PORTAL_TREE_OPEN_ROOT ? '' : (PORTAL_TREE_PARENT_TAB[STATE.activePage] || STATE.activePage || 'lottery')),
+  onSelect: node => { switchPortalPage(node.tab); window.scrollTo(0, 0); },
   onAction: node => {
     if (node.action === 'admin-unlock') {
       openPortalAdminUnlock();
@@ -809,8 +819,8 @@ window.PORTAL_TREE_CTRL = window.createZyTreeMenu({
   getTitle: node => {
     const { hasGrant, stacks, profile } = portalBadgeState();
     const repText = profile === 'err' ? '申领已冻结' : (profile === 'warn' ? '当前 ' + stacks + ' 层违约' : (profile === 'info' ? '申诉审核中' : ''));
-    if (node.tab === 'ticket') return hasGrant ? '凭证（碗里有有效饭票）' : '凭证';
-    if (node.tab === 'profile') return profile === 'err' ? '个人（申领已冻结）' : (profile === 'warn' ? '个人（当前 ' + stacks + ' 层违约）' : (profile === 'info' ? '个人（申诉审核中）' : '个人'));
+    if (node.tab === 'ticket') return hasGrant ? '票仓（碗里有有效饭票）' : '票仓';
+    if (node.tab === 'profile') return profile === 'err' ? '我的（申领已冻结）' : (profile === 'warn' ? '我的（当前 ' + stacks + ' 层违约）' : (profile === 'info' ? '我的（申诉审核中）' : '我的'));
     if (node.id === 'grp-center') {
       const detail = repText || (hasGrant ? '碗里有有效饭票' : '');
       return detail ? '中心（' + detail + '）' : '中心';
@@ -830,12 +840,10 @@ window.resetPortalTreeMenu = function () {
   if (typeof window.syncZyPanelDeck === 'function') window.syncZyPanelDeck({ surface: 'portal', closeMenus: true, clearTemp: true });
 };
 if (typeof window.initZyPanelDeck === 'function') window.initZyPanelDeck();
-
 function shortBucketTitle(name, fallbackId) {
   const raw = String(name || fallbackId || '').trim();
   return raw.replace(/\s*[\(（][^\)）]*[\)）]\s*$/g, '').trim() || raw;
 }
-
 function renderQuotaBoxes(containerId, snap) {
   const box = document.getElementById(containerId);
   if (!snap || !snap.buckets) { box.innerHTML = ''; return; }
@@ -857,7 +865,6 @@ function renderQuotaBoxes(containerId, snap) {
     </div>`;
   }).join('');
 }
-
 const KEY_DESTROYED_TEXT = '已销毁（空窗保护中 · 旧 Key 已全节点失效，额度与饭票安全保留）';
 function setKeyBtnState(id, show) {
   const b = document.getElementById(id);
@@ -903,19 +910,15 @@ async function portalKeyRequest(path, failMsg) {
     const j = await r.json().catch(() => ({}));
     /* 会话已结束或账号已切换时丢弃响应，避免明文 Key 与错误提示串到其他账号 */
     if (isStale()) return null;
-    if (r.status === 401) {
-      showGateView(STATE.lastGate, j.reason || 'unauthenticated', j.message || '登录态已失效，请重新登录。');
-      return null;
-    }
+    if (r.status === 503 && j?.error === 'site_maintenance') { enterMaintenanceGate(j); return null; }
+    if (r.status === 401) { showGateView(STATE.lastGate, j.reason || 'unauthenticated', j.message || '登录态已失效，请重新登录。'); return null; }
     if (r.status === 403 && j.error === 'account_banned') { await loadPortal(); return null; }
     if (!r.ok || !j.ok || !j.key) { showToast(j.message || j.detail || failMsg); return null; }
     return j;
   } catch {
     if (!isStale()) showToast('网络错误，请重试');
     return null;
-  } finally {
-    KEY_OP_BUSY = false;
-  }
+  } finally { KEY_OP_BUSY = false; }
 }
 async function destroyKey() {
   if (STATE.keyDestroyed) return;
@@ -926,6 +929,7 @@ async function destroyKey() {
   STATE.rawKey = '';
   STATE.maskedKey = j.key.key_preview || '';
   STATE.showKey = false;
+  if (typeof window.resetV1ModelsProbe === 'function') window.resetV1ModelsProbe();
   renderKeyStateUI();
   showToast('Key 已销毁，需要时可重新生成');
 }
@@ -940,6 +944,7 @@ async function regenerateKey() {
   STATE.rawKey = j.key.key_value || '';
   STATE.maskedKey = j.key.key_preview || 'sk-••••••••';
   STATE.showKey = true;
+  if (typeof window.resetV1ModelsProbe === 'function') window.resetV1ModelsProbe();
   renderKeyStateUI();
   showToast('已生成新 Key，请同步更新酒馆配置');
 }

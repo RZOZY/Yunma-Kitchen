@@ -5,7 +5,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import secrets
 import time
+from functools import wraps
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from fastapi import (
@@ -18,11 +21,15 @@ from fastapi import (
 )
 from pydantic import BaseModel, Field
 
-from aistudio_api.api.dependencies import (
-    get_account_service,
-    get_runtime_state,
+from aistudio_api.api.dependencies import get_account_service, get_runtime_state
+from aistudio_api.application.account_import import (
+    finish_import,
+    save_imported_account,
+    save_probed_accounts,
 )
 from aistudio_api.application.api_service_gemini import classify_gemini_error_payload
+from aistudio_api.application.gggateway_catalog import capacity_tier
+from aistudio_api.application.tier_reconcile import TierProbe
 from aistudio_api.domain.errors import (
     AccountRestrictedError,
     AccountVerificationRequiredError,
@@ -41,8 +48,12 @@ from aistudio_api.infrastructure.account.cookie_parser import (
     probe_account_benefit_tier,
     probe_account_email,
 )
+from aistudio_api.infrastructure.gateway.egress_gate import (
+    EgressBlocked,
+    egress_blocked,
+    require_egress,
+)
 from aistudio_api.infrastructure.gateway.session import SessionContext
-from aistudio_api.infrastructure.utils.common import mask_email
 
 if TYPE_CHECKING:
     from aistudio_api.api.state import RuntimeState
@@ -302,7 +313,7 @@ async def _probe_pong(
             }
             if not acc:
                 return {**result, "status_code": 404, "error": "账号不存在"}
-            model = "gemini-4-carbon" if "ultra" in acc.tier.lower() else "gemini-3.1-pro-preview"
+            model = "gemini-4-carbon" if capacity_tier(acc.tier) == "ultra" else "gemini-3.1-pro-preview"
             result["model"] = model
             if not _account_store_mod.is_primary_write_allowed():
                 return {**result, "status_code": 403, "error": "仅主节点可测活"}
@@ -410,111 +421,80 @@ async def activate_account(
     return to_account_response(account)
 
 
+def _google_operation(handler):
+    """Stop an account mutation if the gate closes before or during a probe."""
+    @wraps(handler)
+    async def guarded(*args, **kwargs):
+        try:
+            require_egress()
+            return await handler(*args, **kwargs)
+        except EgressBlocked as exc:
+            raise HTTPException(503, detail=str(exc)) from exc
+    return guarded
+
+
+async def _detect_account(service, account_id, *, email):
+    acc = service.get_account(account_id)
+    if not acc:
+        raise HTTPException(404, detail="账号不存在")
+    probe = TierProbe.start(acc)
+    cookies = load_cookies_from_auth_file(service.get_account_auth_path(account_id))
+    if cookies:
+        address = await probe_account_email(cookies, auth_user=probe.auth_user) if email else None
+        tier = await probe_account_benefit_tier(cookies, auth_user=probe.auth_user, default=None)
+        if address and probe.current(service._store):
+            service.update_account_email(account_id, address)
+        probe.apply(service._store, get_runtime_state().rotator, tier)
+    updated = service.get_account(account_id)
+    if not updated:
+        raise HTTPException(404, detail="账号不存在")
+    return to_account_response(updated)
+
+
 @router.post("/{account_id}/detect-email", response_model=AccountResponse)
+@_google_operation
 async def detect_account_email(
     account_id: str = FastApiPath(..., pattern=r"^[a-zA-Z0-9_\-\.@]+$"),
     account_service: AccountService = Depends(get_account_service),
 ) -> AccountResponse:
-    """自动获取并更新指定账号的真实邮箱与订阅等级。"""
-    acc = account_service.get_account(account_id)
-    if not acc:
-        raise HTTPException(status_code=404, detail="账号不存在")
-
-    target_auth = account_service.get_account_auth_path(account_id)
-    email: str | None = None
-    detected_tier: str | None = None
-
-    if target_auth:
-        try:
-            cookie_dict = load_cookies_from_auth_file(target_auth)
-            if cookie_dict:
-                email = await probe_account_email(
-                    cookie_dict, auth_user=acc.auth_user or "0"
-                )
-                http_tier = await probe_account_benefit_tier(
-                    cookie_dict, auth_user=acc.auth_user or "0", default=None
-                )
-                if http_tier:
-                    detected_tier = (
-                        "Ultra_20X"
-                        if acc.tier == "Ultra_20X" and http_tier == "Ultra"
-                        else http_tier
-                    )
-        except Exception as e:
-            log.debug("探测账号 %s 邮箱/等级失败: %s", account_id, e)
-    if email:
-        account_service.update_account_email(account_id, email)
-        log.info("更新账号邮箱: id=%s, email=%s", account_id, mask_email(email))
-
-    if detected_tier:
-        account_service.update_account_tier(account_id, detected_tier)
-        log.info("更新账号订阅等级: id=%s, tier=%s", account_id, detected_tier)
-    acc = account_service.get_account(account_id)
-    if not acc:
-        raise HTTPException(status_code=404, detail="账号不存在")
-    return to_account_response(acc)
+    return await _detect_account(account_service, account_id, email=True)
 
 
 @router.post("/{account_id}/detect-tier", response_model=AccountResponse)
+@_google_operation
 async def detect_account_tier(
     account_id: str = FastApiPath(..., pattern=r"^[a-zA-Z0-9_\-\.@]+$"),
     account_service: AccountService = Depends(get_account_service),
 ) -> AccountResponse:
-    """探测并更新指定账号的订阅权益等级 (Free / Pro / Ultra / Plus)。"""
-    acc = account_service.get_account(account_id)
-    if not acc:
-        raise HTTPException(status_code=404, detail="账号不存在")
-
-    detected_tier: str | None = None
-    target_auth = account_service.get_account_auth_path(account_id)
-    if target_auth:
-        try:
-            cookie_dict = load_cookies_from_auth_file(target_auth)
-            if cookie_dict:
-                probed_tier = await probe_account_benefit_tier(
-                    cookie_dict, auth_user=acc.auth_user or "0", default=None
-                )
-                if probed_tier:
-                    detected_tier = (
-                        "Ultra_20X"
-                        if acc.tier == "Ultra_20X" and probed_tier == "Ultra"
-                        else probed_tier
-                    )
-        except Exception as e:
-            log.debug("探测账号 %s 订阅等级失败: %s", account_id, e)
-
-    if detected_tier:
-        account_service.update_account_tier(account_id, detected_tier)
-        log.info("更新账号订阅等级: id=%s, tier=%s", account_id, detected_tier)
-    acc = account_service.get_account(account_id)
-    if not acc:
-        raise HTTPException(status_code=404, detail="账号不存在")
-    return to_account_response(acc)
+    return await _detect_account(account_service, account_id, email=False)
 
 
 @router.post("/{account_id}/rotate-cookies")
+@_google_operation
 async def rotate_account_cookies(
     account_id: str = FastApiPath(..., pattern=r"^[a-zA-Z0-9_\-\.@]+$"),
     account_service: AccountService = Depends(get_account_service),
     runtime_state: RuntimeState = Depends(get_runtime_state),
 ) -> dict[str, object]:
-    """手动触发指定账号及其同源子账号的 Google Cookie 轮换续期。"""
-    acc = account_service.get_account(account_id)
-    if not acc:
-        raise HTTPException(status_code=404, detail="账号不存在")
+    if not account_service.get_account(account_id):
+        raise HTTPException(404, detail="账号不存在")
     gateway_session = runtime_state.client.session if runtime_state.client else None
     res = await account_service.rotate_account_cookies(account_id, gateway_session)
     ok = bool(res.get("ok"))
     if ok and runtime_state.rotator:
         runtime_state.rotator.clear_cooldown(account_id)
-    return {
-        "ok": ok,
-        "account_id": account_id,
-        "status": res.get("status", 0),
-        "updated": res.get("updated", []),
-        "skipped": res.get("skipped"),
-        "error": res.get("error"),
-    }
+    return {"ok": ok, "account_id": account_id, "status": res.get("status", 0),
+            "updated": res.get("updated", []), "skipped": res.get("skipped"), "error": res.get("error")}
+
+
+async def _replace_deleted_account(service, state):
+    remaining = service.list_accounts()
+    path = None
+    if remaining:
+        service.set_active_account(remaining[0].id)
+        path = service.get_account_auth_path(remaining[0].id)
+    if state.client and state.client.session is not None:
+        await state.client.session.switch_auth(str(path) if path else None)
 
 
 @router.delete("/{account_id}")
@@ -534,19 +514,7 @@ async def delete_account(
     if runtime_state.rotator:
         runtime_state.rotator.remove_account(account_id)
     if is_active:
-        remaining_accounts = account_service.list_accounts()
-        new_active = remaining_accounts[0] if remaining_accounts else None
-        gateway_session = runtime_state.client.session if runtime_state.client else None
-        if new_active is not None:
-            account_service.set_active_account(new_active.id)
-            if gateway_session is not None:
-                new_auth_path = account_service.get_account_auth_path(new_active.id)
-                await gateway_session.switch_auth(
-                    str(new_auth_path) if new_auth_path else None
-                )
-        else:
-            if gateway_session is not None:
-                await gateway_session.switch_auth(None)
+        await _replace_deleted_account(account_service, runtime_state)
 
     log.info("已删除账号: id=%s", account_id)
     with contextlib.suppress(Exception):
@@ -582,19 +550,7 @@ async def delete_cookie_group(
                 log.info("已删除子账号: cookie_id=%s, id=%s", cookie_id, a.id)
 
     if active_deleted:
-        remaining_accounts = account_service.list_accounts()
-        new_active = remaining_accounts[0] if remaining_accounts else None
-        gateway_session = runtime_state.client.session if runtime_state.client else None
-        if new_active is not None:
-            account_service.set_active_account(new_active.id)
-            if gateway_session is not None:
-                new_auth_path = account_service.get_account_auth_path(new_active.id)
-                await gateway_session.switch_auth(
-                    str(new_auth_path) if new_auth_path else None
-                )
-        else:
-            if gateway_session is not None:
-                await gateway_session.switch_auth(None)
+        await _replace_deleted_account(account_service, runtime_state)
 
     with contextlib.suppress(Exception):
         from aistudio_api.infrastructure.waa.daemon import prune_orphan_waa_workers
@@ -706,21 +662,10 @@ async def create_preset(
     account_service: AccountService = Depends(get_account_service),
 ) -> PresetResponse:
     """创建自定义预设方案。"""
-    import secrets
-
     from aistudio_api.infrastructure.account.account_store import AccountPreset
-
-    pid = f"preset_{secrets.token_hex(4)}"
-    preset = AccountPreset(
-        id=pid,
-        name=req.name.strip() or "自定义方案",
-        description=req.description.strip(),
-        action=req.action,
-        account_ids=req.account_ids,
-        target_tiers=req.target_tiers,
-        target_groups=req.target_groups,
-        is_system=False,
-    )
+    fields = req.model_dump()
+    fields["name"] = req.name.strip() or "自定义方案"
+    preset = AccountPreset(id=f"preset_{secrets.token_hex(4)}", is_system=False, **fields)
     saved = account_service.save_preset(preset)
     return PresetResponse.model_validate(saved.to_dict())
 
@@ -770,167 +715,69 @@ async def apply_preset(
         else:
             await try_switch_account()
 
-        log.info(
-            "已应用预设: name=%s, 启用=%d, 停用=%d",
-            preset.name,
-            len(en_ids),
-            len(dis_ids),
-        )
+        log.info("已应用预设: name=%s, 启用=%d, 停用=%d", preset.name, len(en_ids), len(dis_ids))
         return ApplyPresetResponse(
-            ok=True,
-            preset_id=preset.id,
-            preset_name=preset.name,
-            enabled_count=len(en_ids),
-            disabled_count=len(dis_ids),
-            enabled_account_ids=en_ids,
-            disabled_account_ids=dis_ids,
+            ok=True, preset_id=preset.id, preset_name=preset.name,
+            enabled_count=len(en_ids), disabled_count=len(dis_ids),
+            enabled_account_ids=en_ids, disabled_account_ids=dis_ids,
         )
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
 
 
+async def _save_import(service, state, item, name, *, account_id=None):
+    storage = parse_cookie_string(item.cookies)
+    records = storage.get("cookies")
+    if not isinstance(records, list) or not records:
+        return None, 0
+    cookies = {str(c["name"]): str(c.get("value") or "") for c in records if isinstance(c, dict) and c.get("name")}
+    user = item.auth_user or "0"
+    email = item.email or await probe_account_email(cookies, auth_user=user)
+    checked_at = time.time()
+    tier = None if item.tier else await probe_account_benefit_tier(cookies, auth_user=user, default=None)
+    require_egress()
+    account = save_imported_account(
+        service, getattr(state, "rotator", None), name=name, email=email, storage_state=storage,
+        account_id=account_id, auth_user=user, cookie_id=f"cookie_{secrets.token_hex(4)}",
+        tier=item.tier or tier or "Free", checked_at=checked_at if tier else None,
+    )
+    return account, len(records)
+
+
 @router.post("/import-cookies", response_model=ImportCookiesResponse)
+@_google_operation
 async def import_cookies(
     req: ImportCookiesRequest,
     account_service: AccountService = Depends(get_account_service),
     runtime_state: RuntimeState = Depends(get_runtime_state),
 ) -> ImportCookiesResponse:
-    """从 Cookie 导入账号（支持 JSON 数组、Netscape、KV 或 JSON 对象）。"""
-    raw_text = req.cookies.strip()
-    if raw_text.startswith(("{", "[")):
-        with contextlib.suppress(Exception):
-            parsed_json = json.loads(raw_text)
-            # Check if this is a multi-account bundle
-            bundle_list: list[object] | None = None
-            if (
-                isinstance(parsed_json, dict)
-                and "accounts" in parsed_json
-                and isinstance(parsed_json["accounts"], list)
-            ):
-                bundle_list = parsed_json["accounts"]
-            elif (
-                isinstance(parsed_json, list)
-                and len(parsed_json) > 0
-                and isinstance(parsed_json[0], dict)
-                and "cookies" in parsed_json[0]
-            ):
-                bundle_list = parsed_json
-
-            if bundle_list:
-                bundle_req = ImportBundleRequest(
-                    accounts=[
-                        BundleAccountItem(
-                            name=str(a.get("name") or "Google Account"),
-                            email=a.get("email")
-                            if isinstance(a.get("email"), str)
-                            else None,
-                            cookies=str(a.get("cookies") or ""),
-                            auth_user=str(
-                                a.get("auth_user") or a.get("authUser") or "0"
-                            ),
-                            tier=str(a.get("tier") or a.get("g1Tier") or "Free"),
-                        )
-                        for a in bundle_list
-                        if isinstance(a, dict) and a.get("cookies")
-                    ]
-                )
-                bundle_res = await import_bundle(
-                    bundle_req, account_service, runtime_state
-                )
-                first_id = (
-                    bundle_res.accounts[0].id if bundle_res.accounts else "bundle"
-                )
-                return ImportCookiesResponse(
-                    account_id=first_id,
-                    name=f"已成功批量导入 {bundle_res.imported_count} 个账号",
-                    cookie_count=bundle_res.imported_count,
-                    auth_user="0",
-                )
-
-            # Single account JSON export
-            if isinstance(parsed_json, dict):
-                if "authUser" in parsed_json and req.auth_user == "0":
-                    req.auth_user = str(parsed_json["authUser"])
-                if "g1Tier" in parsed_json and not req.tier:
-                    tm_tier = str(parsed_json["g1Tier"]).upper()
-                    if tm_tier == "TIER1":
-                        req.tier = "Pro"
-                    elif tm_tier == "TIER2":
-                        req.tier = "Ultra"
-                    elif tm_tier == "TIER0":
-                        req.tier = "Free"
-                if "email" in parsed_json and not req.email:
-                    req.email = str(parsed_json["email"])
-    had_active_account = account_service.get_active_account() is not None
-    storage_state = parse_cookie_string(req.cookies)
-    raw_cookies = storage_state.get("cookies")
-    cookie_list: list[dict[str, object]] = (
-        raw_cookies if isinstance(raw_cookies, list) else []
-    )
-    cookie_count = len(cookie_list)
-
-    if cookie_count == 0:
-        raise HTTPException(status_code=400, detail="未解析到有效 cookie")
-
-    name = req.name or (
-        f"Google Account (u/{req.auth_user})" if req.auth_user != "0" else "导入的账号"
-    )
-
-    import secrets
-
-    cid = f"cookie_{secrets.token_hex(4)}"
-    detected_email = req.email
-    detected_tier = req.tier
-    if not detected_email or not detected_tier:
-        raw_cookies_list = storage_state.get("cookies")
-        if isinstance(raw_cookies_list, list):
-            cookie_dict = {
-                str(c.get("name") or ""): str(c.get("value") or "")
-                for c in raw_cookies_list
-                if isinstance(c, dict) and c.get("name")
-            }
-            if cookie_dict:
-                if not detected_email:
-                    with contextlib.suppress(Exception):
-                        detected_email = await probe_account_email(
-                            cookie_dict, auth_user=req.auth_user or "0"
-                        )
-                if not detected_tier:
-                    with contextlib.suppress(Exception):
-                        probed = await probe_account_benefit_tier(
-                            cookie_dict, auth_user=req.auth_user or "0"
-                        )
-                        if probed and probed != "Free":
-                            detected_tier = probed
-    detected_tier = detected_tier or "Free"
-    account = account_service.save_account_from_cookies(
-        name=name,
-        email=detected_email,
-        storage_state=storage_state,
-        account_id=req.account_id,
-        auth_user=req.auth_user or "0",
-        cookie_id=cid,
-        tier=detected_tier,
-    )
-    if runtime_state.rotator:
-        runtime_state.rotator.add_account(account.id)
-        runtime_state.rotator.clear_cooldown(account.id, clear_auth_flags=True)
-    gateway_session = runtime_state.client.session if runtime_state.client else None
-    active_acc = account_service.get_active_account()
-    if gateway_session is not None and (
-        not had_active_account or (active_acc and active_acc.id == account.id)
-    ):
-        await account_service.activate_account(account.id, gateway_session)
-    from aistudio_api.infrastructure.waa.daemon import prune_orphan_waa_workers
-
-    with contextlib.suppress(OSError):
-        prune_orphan_waa_workers()
+    raw = req.cookies.strip()
+    parsed = None
+    if raw.startswith(("{", "[")):
+        with contextlib.suppress(ValueError):
+            parsed = json.loads(raw)
+    items = parsed.get("accounts") if isinstance(parsed, dict) else parsed
+    if isinstance(items, list) and items and isinstance(items[0], dict) and "cookies" in items[0]:
+        bundle = await import_bundle(ImportBundleRequest(content=raw), account_service, runtime_state)
+        return ImportCookiesResponse(
+            account_id=bundle.accounts[0].id if bundle.accounts else "bundle",
+            name=f"已成功批量导入 {bundle.imported_count} 个账号", cookie_count=bundle.imported_count,
+        )
+    if isinstance(parsed, dict):
+        if req.auth_user == "0":
+            req.auth_user = str(parsed.get("authUser") or "0")
+        tiers = {"TIER1": "Pro", "TIER2": "Ultra", "TIER0": "Free"}
+        req.tier = req.tier or tiers.get(str(parsed.get("g1Tier")).upper())
+        if not req.email and parsed.get("email"):
+            req.email = str(parsed["email"])
+    had_active = account_service.get_active_account() is not None
+    name = req.name or (f"Google Account (u/{req.auth_user})" if req.auth_user != "0" else "导入的账号")
+    account, count = await _save_import(account_service, runtime_state, req, name, account_id=req.account_id)
+    if not account:
+        raise HTTPException(400, detail="未解析到有效 cookie")
+    await finish_import(account_service, runtime_state, [account], had_active)
     return ImportCookiesResponse(
-        account_id=account.id,
-        name=account.name,
-        cookie_count=cookie_count,
-        auth_user=account.auth_user,
-        tier=account.tier,
+        account_id=account.id, name=account.name, cookie_count=count, auth_user=account.auth_user, tier=account.tier,
     )
 
 
@@ -949,62 +796,36 @@ class CdpImportRequest(BaseModel):
 
 
 @router.post("/cdp-import", response_model=ImportCookiesResponse)
+@_google_operation
 async def cdp_import(
     req: CdpImportRequest | None = Body(default=None),
     account_service: AccountService = Depends(get_account_service),
     runtime_state: RuntimeState = Depends(get_runtime_state),
 ) -> ImportCookiesResponse:
-    """通过 CDP 从浏览器读 Cookie 并导入账号（全自动，不用手动导出）。
-
-    前提：浏览器带 `--remote-debugging-port=9222` 启动（用 `tools/edge-debug.ps1`）。
-    """
+    """通过启用远程调试的浏览器导入账号。"""
     from aistudio_api.infrastructure.browser import cdp_client
 
     ok, detail = cdp_client.is_available()
     if not ok:
-        raise HTTPException(
-            status_code=503,
-            detail={
-                "message": f"浏览器调试端口不可用：{detail}",
-                "hint": cdp_client.status().get("hint"),
-                "type": "cdp_unavailable",
-            },
-        )
-
+        raise HTTPException(503, detail={
+            "message": f"浏览器调试端口不可用：{detail}", "hint": cdp_client.status().get("hint"), "type": "cdp_unavailable",
+        })
     try:
         cookies = await cdp_client.read_cookies_async()
     except cdp_client.CDPError as exc:
-        raise HTTPException(
-            status_code=502,
-            detail={"message": f"读取浏览器 Cookie 失败：{exc}", "type": "cdp_error"},
-        ) from exc
-
+        raise HTTPException(502, detail={"message": f"读取浏览器 Cookie 失败：{exc}", "type": "cdp_error"}) from exc
     if not cookies:
-        raise HTTPException(
-            status_code=400,
-            detail={
-                "message": "调试端口里没读到任何 Google Cookie，可能这个浏览器还没登录 aistudio.google.com",
-                "type": "cdp_no_cookies",
-            },
-        )
-
+        raise HTTPException(400, detail={
+            "message": "调试端口里没读到任何 Google Cookie，可能这个浏览器还没登录 aistudio.google.com",
+            "type": "cdp_no_cookies",
+        })
     names = {str(c.get("name") or "") for c in cookies}
     if not ({"__Secure-1PSID", "SID", "__Secure-3PSID"} & names):
-        raise HTTPException(
-            status_code=400,
-            detail={
-                "message": "读到 Cookie 但缺少登录凭据（__Secure-1PSID / SID），请在这个浏览器里登录 AI Studio",
-                "type": "cdp_not_logged_in",
-            },
-        )
-
-    log.info("CDP 抓取到 %d 个 Google Cookie，开始导入", len(cookies))
-    payload = ImportCookiesRequest(
-        cookies=json.dumps(cookies, ensure_ascii=False),
-        name=(req.name if req else None),
-        email=(req.email if req else None),
-        auth_user=(req.auth_user if req else "0") or "0",
-    )
+        raise HTTPException(400, detail={
+            "message": "读到 Cookie 但缺少登录凭据（__Secure-1PSID / SID），请在这个浏览器里登录 AI Studio",
+            "type": "cdp_not_logged_in",
+        })
+    payload = ImportCookiesRequest(cookies=json.dumps(cookies, ensure_ascii=False), **(req.model_dump() if req else {}))
     return await import_cookies(payload, account_service, runtime_state)
 
 
@@ -1015,7 +836,7 @@ async def reload_accounts(
 ) -> dict[str, object]:
     """从磁盘安全重载账号注册表与预设，同步更新内存调度器、自愈过期隔离标记并清理孤儿 Worker。"""
     from aistudio_api.infrastructure.account.cookie_parser import (
-        verify_makersuite_auth,
+        probe_account_benefit_strict,
     )
     from aistudio_api.infrastructure.waa.daemon import prune_orphan_waa_workers
 
@@ -1032,24 +853,23 @@ async def reload_accounts(
                 rotator.remove_account(stale_id)
         for acc in accounts:
             rotator.add_account(acc.id)
-            if acc.id not in prev_meta or acc.cookie_id != prev_meta[acc.id]:
-                rotator.clear_cooldown(acc.id, clear_auth_flags=True)
-                revived_ids.append(acc.id)
+            if egress_blocked():
                 continue
-            st = rotator.get_account_stats(acc.id)
-            if acc.enabled and st is not None and st.session_expired and not st.verification_required:
-                auth_path = account_service.get_account_auth_path(acc.id)
-                if auth_path is not None and auth_path.is_file():
-                    with contextlib.suppress(Exception):
-                        cdict = load_cookies_from_auth_file(auth_path)
-                        if cdict:
-                            generation = acc.cookie_id
-                            alive, code, _ = await verify_makersuite_auth(
-                                cdict, auth_user=acc.auth_user or "0"
-                            )
-                            if alive and code == 200 and account_service.is_cookie_generation_current(acc.id, generation):
-                                rotator.clear_cooldown(acc.id, clear_auth_flags=True)
-                                revived_ids.append(acc.id)
+            changed = acc.id not in prev_meta or acc.cookie_id != prev_meta[acc.id]
+            if not changed:
+                st = rotator.get_account_stats(acc.id)
+                if not (acc.enabled and st and st.session_expired and not st.verification_required):
+                    continue
+                cookies = load_cookies_from_auth_file(account_service.get_account_auth_path(acc.id))
+                if not cookies:
+                    continue
+                probe = TierProbe.start(acc)
+                result = await probe_account_benefit_strict(cookies, auth_user=probe.auth_user)
+                if not (result.alive and result.status_code == 200 and probe.current(account_service._store)):
+                    continue
+                probe.apply(account_service._store, rotator, result.confirmed_tier)
+            rotator.clear_cooldown(acc.id, clear_auth_flags=True)
+            revived_ids.append(acc.id)
     with contextlib.suppress(Exception):
         prune_orphan_waa_workers()
     client_obj = getattr(runtime_state, "client", None)
@@ -1069,15 +889,14 @@ async def reload_accounts(
 
 
 @router.post("/probe-import", response_model=ProbeAndImportResponse)
+@_google_operation
 async def probe_and_import(
     req: ProbeAndImportRequest,
     account_service: AccountService = Depends(get_account_service),
     runtime_state: RuntimeState = Depends(get_runtime_state),
 ) -> ProbeAndImportResponse:
-    """探测 Cookie 中的多个已登录账号并批量导入（支持指定 /u/ 序号与本地 DOM 邮箱直传）。"""
     from aistudio_api.infrastructure.account.cookie_parser import (
         calculate_sapisid_hash,
-        parse_cookie_string,
         parse_raw_cookies,
         probe_account_benefit_tier,
         probe_account_email,
@@ -1085,244 +904,92 @@ async def probe_and_import(
         verify_makersuite_auth,
     )
 
-    had_active_account = account_service.get_active_account() is not None
-    explicit_au = (req.auth_user or "").strip()
-    hint_email = (req.email or "").strip().lower() or None
-    cookie_dict = parse_raw_cookies(req.cookies)
-    if not cookie_dict:
-        raise HTTPException(status_code=400, detail="未能解析出有效的 Google Cookie")
-
-    probed: list[dict[str, object]] = []
-    if explicit_au != "":
-        if not explicit_au.isdigit():
-            raise HTTPException(status_code=400, detail="Google 账号序号必须是非负整数")
-        alive, rpc_code, _ = await verify_makersuite_auth(cookie_dict, auth_user=explicit_au)
-        if not alive:
-            raise HTTPException(status_code=400, detail=f"指定序号 u/{explicit_au} 登录凭据无效或已过期 (HTTP {rpc_code})")
-        em = hint_email
-        if not em:
-            with contextlib.suppress(Exception):
-                em = await probe_account_email(cookie_dict, auth_user=explicit_au)
-        tier = "Free"
-        with contextlib.suppress(Exception):
-            tier = await probe_account_benefit_tier(cookie_dict, auth_user=explicit_au) or "Free"
-        probed = [{"auth_user": explicit_au, "status_code": 200, "name": f"Google Account (u/{explicit_au})", "email": em, "tier": tier}]
-    else:
-        probed = await probe_google_accounts_infinite(req.cookies)
-        if not probed and calculate_sapisid_hash(cookie_dict):
-            alive, _, _ = await verify_makersuite_auth(cookie_dict, auth_user="0")
-            if alive:
-                em = hint_email
-                if not em:
-                    with contextlib.suppress(Exception):
-                        em = await probe_account_email(cookie_dict, auth_user="0")
-                tier = "Free"
-                with contextlib.suppress(Exception):
-                    tier = await probe_account_benefit_tier(cookie_dict, auth_user="0") or "Free"
-                probed = [{"auth_user": "0", "status_code": 200, "name": "Google Account (u/0)", "email": em, "tier": tier}]
-        elif len(probed) == 1 and hint_email and not probed[0].get("email"):
-            probed[0]["email"] = hint_email
-
+    had_active = account_service.get_active_account() is not None
+    index = (req.auth_user or "").strip()
+    hint = (req.email or "").strip().lower() or None
+    cookies = parse_raw_cookies(req.cookies)
+    if not cookies:
+        raise HTTPException(400, detail="未能解析出有效的 Google Cookie")
+    if index and not index.isdigit():
+        raise HTTPException(400, detail="Google 账号序号必须是非负整数")
+    probed = [] if index else await probe_google_accounts_infinite(req.cookies)
+    if not probed and (index or calculate_sapisid_hash(cookies)):
+        user = index or "0"
+        alive, code, _ = await verify_makersuite_auth(cookies, auth_user=user)
+        if alive:
+            email = hint or await probe_account_email(cookies, auth_user=user)
+            checked_at = time.time()
+            tier = await probe_account_benefit_tier(cookies, auth_user=user, default=None)
+            probed = [{"auth_user": user, "status_code": code, "email": email, "tier": tier,
+                       "tier_checked_at": checked_at if tier else None}]
+        elif index:
+            raise HTTPException(400, detail=f"指定序号 u/{index} 登录凭据无效或已过期 (HTTP {code})")
+    elif len(probed) == 1 and hint and not probed[0].get("email"):
+        probed[0]["email"] = hint
     if not probed:
-        raise HTTPException(status_code=400, detail="未探测到有效已登录 Google 账号")
+        raise HTTPException(400, detail="未探测到有效已登录 Google 账号")
 
-    storage_state = parse_cookie_string(req.cookies)
-    prefix = req.name_prefix.strip() if req.name_prefix else "Google Account"
-    import secrets
-
-    cid = f"cookie_{secrets.token_hex(4)}"
-    metas = account_service.batch_import_accounts(
-        probed_list=probed,
-        storage_state=storage_state,
-        prefix=prefix,
-        cookie_id=cid,
+    require_egress()
+    metas = save_probed_accounts(
+        account_service, getattr(runtime_state, "rotator", None), probed, parse_cookie_string(req.cookies),
+        prefix=req.name_prefix.strip() if req.name_prefix else "Google Account",
+        cookie_id=f"cookie_{secrets.token_hex(4)}",
     )
-    rotator = getattr(runtime_state, "rotator", None)
-    if rotator:
-        for meta in metas:
-            rotator.add_account(meta.id)
-            rotator.clear_cooldown(meta.id, clear_auth_flags=True)
+    await finish_import(account_service, runtime_state, metas, had_active)
+    return ProbeAndImportResponse(imported_count=len(metas), accounts=[to_account_response(a) for a in metas])
 
-    client_obj = getattr(runtime_state, "client", None)
-    imported_accounts = [to_account_response(account) for account in metas]
 
-    active_account = account_service.get_active_account()
-    imported_ids = {meta.id for meta in metas}
-    reload_id = (
-        metas[0].id
-        if not had_active_account and metas
-        else active_account.id
-        if active_account is not None and active_account.id in imported_ids
-        else None
-    )
-    if reload_id is not None and client_obj is not None:
-        gateway_session = client_obj.session
-        if gateway_session is not None:
-            await account_service.activate_account(reload_id, gateway_session)
-    log.info("Cookie 探活完成: 导入账号数=%d", len(imported_accounts))
-    from aistudio_api.infrastructure.waa.daemon import prune_orphan_waa_workers
+def _bundle_items(req: ImportBundleRequest) -> list[BundleAccountItem]:
+    from aistudio_api.config import resolve_data_dir
 
-    with contextlib.suppress(OSError):
-        prune_orphan_waa_workers()
-    return ProbeAndImportResponse(
-        imported_count=len(imported_accounts),
-        accounts=imported_accounts,
-    )
+    if req.accounts:
+        return req.accounts
+    text = req.content
+    if not text and req.file_path:
+        path = Path(req.file_path).expanduser().resolve()
+        if not path.is_relative_to(resolve_data_dir().resolve()):
+            raise HTTPException(403, detail="仅允许读取数据目录内的 Bundle 文件，禁止访问数据目录外的路径")
+        if not path.is_file():
+            raise HTTPException(404, detail=f"文件不存在: {path}")
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, ValueError) as exc:
+            raise HTTPException(400, detail=f"读取或解析文件失败: {exc}") from exc
+    if not text:
+        raise HTTPException(400, detail="请提供 accounts 列表、content JSON 文本或 file_path 本地文件路径")
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        raise HTTPException(400, detail=f"JSON 内容解析失败: {exc}") from exc
+    if isinstance(data, dict):
+        data = data.get("accounts") or data.get("profiles")
+    return [
+        BundleAccountItem(
+            name=str(item.get("name") or ""), cookies=str(item["cookies"]),
+            email=str(item["email"]) if item.get("email") else None,
+            auth_user=str(item.get("auth_user") or item.get("authUser") or "0"),
+            tier=str(item.get("tier") or item.get("g1Tier") or ""),
+        )
+        for item in (data if isinstance(data, list) else []) if isinstance(item, dict) and item.get("cookies")
+    ]
 
 
 @router.post("/import-bundle", response_model=ImportBundleResponse)
+@_google_operation
 async def import_bundle(
     req: ImportBundleRequest,
     account_service: AccountService = Depends(get_account_service),
     runtime_state: RuntimeState = Depends(get_runtime_state),
 ) -> ImportBundleResponse:
-    """批量导入多个账号的凭据 Bundle（支持传入 JSON 文本、直接解析列表或服务器本地文件路径）。"""
-    import json
-    import secrets
-    from pathlib import Path
-
-    from aistudio_api.infrastructure.account.cookie_parser import parse_cookie_string
-
-    items_to_import: list[dict[str, object]] = []
-
-    if req.accounts:
-        for a in req.accounts:
-            items_to_import.append(
-                {
-                    "name": a.name or "Google Account",
-                    "email": a.email,
-                    "cookies": a.cookies,
-                    "auth_user": a.auth_user or "0",
-                    "tier": a.tier or "Free",
-                }
-            )
-    elif req.content:
-        try:
-            raw_data = json.loads(req.content)
-        except Exception as e:
-            raise HTTPException(
-                status_code=400, detail=f"JSON 内容解析失败: {e}"
-            ) from e
-        if isinstance(raw_data, list):
-            raw_list = raw_data
-        elif isinstance(raw_data, dict):
-            raw_list = raw_data.get("accounts") or raw_data.get("profiles") or []
-        else:
-            raw_list = []
-        for item in raw_list:
-            if isinstance(item, dict) and item.get("cookies"):
-                items_to_import.append(item)
-    elif req.file_path:
-        from aistudio_api.config import resolve_data_dir
-
-        data_root = resolve_data_dir().resolve()
-        fpath = Path(req.file_path).expanduser().resolve()
-        # 无论是否开启管理密码，都只允许读取数据目录内部的本地文件，防止任意路径读取。
-        if not fpath.is_relative_to(data_root):
-            raise HTTPException(
-                status_code=403,
-                detail="仅允许读取数据目录内的 Bundle 文件，禁止访问数据目录外的路径",
-            )
-        if not fpath.is_file():
-            raise HTTPException(status_code=404, detail=f"文件不存在: {fpath}")
-        try:
-            raw_text = fpath.read_text(encoding="utf-8")
-            raw_data = json.loads(raw_text)
-        except Exception as e:
-            raise HTTPException(
-                status_code=400, detail=f"读取或解析文件失败: {e}"
-            ) from e
-        if isinstance(raw_data, list):
-            raw_list = raw_data
-        elif isinstance(raw_data, dict):
-            raw_list = raw_data.get("accounts") or raw_data.get("profiles") or []
-        else:
-            raw_list = []
-        for item in raw_list:
-            if isinstance(item, dict) and item.get("cookies"):
-                items_to_import.append(item)
-    else:
-        raise HTTPException(
-            status_code=400,
-            detail="请提供 accounts 列表、content JSON 文本或 file_path 本地文件路径",
-        )
-
-    if not items_to_import:
-        raise HTTPException(
-            status_code=400, detail="未解析到任何包含有效 cookies 的账号条目"
-        )
-
-    had_active_account = account_service.get_active_account() is not None
-    imported_accounts: list[AccountResponse] = []
-    for idx, item in enumerate(items_to_import):
-        raw_cookie_str = str(item.get("cookies") or "")
-        if not raw_cookie_str:
-            continue
-        storage_state = parse_cookie_string(raw_cookie_str)
-        if not storage_state.get("cookies"):
-            continue
-
-        acc_name = str(item.get("name") or f"Account {idx + 1}")
-        acc_email = str(item["email"]) if item.get("email") else None
-        acc_auth_user = str(item.get("auth_user") or "0")
-        acc_tier = str(item.get("tier") or "")
-        if not acc_email or not acc_tier:
-            raw_cookies_list = storage_state.get("cookies")
-            if isinstance(raw_cookies_list, list):
-                cookie_dict = {
-                    str(c.get("name") or ""): str(c.get("value") or "")
-                    for c in raw_cookies_list
-                    if isinstance(c, dict) and c.get("name")
-                }
-                if cookie_dict:
-                    if not acc_email:
-                        with contextlib.suppress(Exception):
-                            acc_email = await probe_account_email(
-                                cookie_dict, auth_user=acc_auth_user
-                            )
-                    if not acc_tier:
-                        with contextlib.suppress(Exception):
-                            probed = await probe_account_benefit_tier(
-                                cookie_dict, auth_user=acc_auth_user
-                            )
-                            if probed and probed != "Free":
-                                acc_tier = probed
-        acc_tier = acc_tier or "Free"
-        cid = f"cookie_{secrets.token_hex(4)}"
-
-        account = account_service.save_account_from_cookies(
-            name=acc_name,
-            email=acc_email,
-            storage_state=storage_state,
-            auth_user=acc_auth_user,
-            cookie_id=cid,
-            tier=acc_tier,
-        )
-        rotator = getattr(runtime_state, "rotator", None)
-        if rotator:
-            rotator.add_account(account.id)
-            rotator.clear_cooldown(account.id, clear_auth_flags=True)
-        imported_accounts.append(to_account_response(account))
-    active_account = account_service.get_active_account()
-    imported_ids = {account.id for account in imported_accounts}
-    reload_id = (
-        imported_accounts[0].id
-        if not had_active_account and imported_accounts
-        else active_account.id
-        if active_account is not None and active_account.id in imported_ids
-        else None
-    )
-    if reload_id is not None:
-        account_service.set_active_account(reload_id)
-        client_obj = getattr(runtime_state, "client", None)
-        if client_obj is not None and client_obj.session is not None:
-            await account_service.activate_account(reload_id, client_obj.session)
-    log.info("批量导入完成: 导入账号数=%d", len(imported_accounts))
-    from aistudio_api.infrastructure.waa.daemon import prune_orphan_waa_workers
-
-    with contextlib.suppress(OSError):
-        prune_orphan_waa_workers()
-    return ImportBundleResponse(
-        imported_count=len(imported_accounts),
-        accounts=imported_accounts,
-    )
+    items = _bundle_items(req)
+    if not items:
+        raise HTTPException(400, detail="未解析到任何包含有效 cookies 的账号条目")
+    had_active = account_service.get_active_account() is not None
+    accounts = []
+    for idx, item in enumerate(items, 1):
+        name = item.name or ("Google Account" if req.accounts else f"Account {idx}")
+        account, _ = await _save_import(account_service, runtime_state, item, name)
+        if account:
+            accounts.append(to_account_response(account))
+    await finish_import(account_service, runtime_state, accounts, had_active, select=True)
+    return ImportBundleResponse(imported_count=len(accounts), accounts=accounts)

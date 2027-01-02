@@ -4,12 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
-from contextlib import nullcontext
 from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
-import yaml
 from fastapi import HTTPException
 
 from aistudio_api.api.app import app
@@ -242,62 +240,54 @@ def quota_file(tmp_path, monkeypatch):
     model_defaults.invalidate_config_cache()
 
 
+READ_ONLY_QUOTAS = "并发与模型配额已由系统硬表托管，无需手工修改"
+
+
 @pytest.mark.asyncio
-async def test_tier_quota_round_trip_and_resolution(quota_file):
-    quota_file.write_text(
-        "custom: keep\ntier_quotas:\n  overrides:\n"
-        "    models/gemini-4-carbon: 5\n    gemini-4-neon: {daily_limit: 7}\n"
-        "    gemini-3.1-pro-preview: 4\n    gemini-pro-image: 9\n    other: 6\n",
-        encoding="utf-8",
+async def test_tier_quotas_ignore_managed_overrides_and_reject_writes(quota_file):
+    original = (
+        b"custom: keep\ntier_quotas:\n  overrides:\n"
+        b"    models/gemini-4-carbon: 5\n    gemini-4-neon: {daily_limit: 7}\n"
+        b"    gemini-helium: 4\n    gemini-pro-image: 9\n    other: 6\n"
     )
+    quota_file.write_bytes(original)
     async with _client() as client:
         url = "/rotation/tier-quotas"
-        initial = (await client.get(url)).json()["editable_quotas"]
-        assert set(initial["carbon"]) == {"ultra"}
-        assert initial["neon"]["pro"]["daily_limit"] == 50
-        assert model_defaults.resolve_tier_quota("Ultra", "gemini-4-carbon") == 5
-        model_defaults.update_pool_capacity_settings({"resident_workers": 1})
-        changes = {
-            "carbon": {"ultra": {"daily_limit": 1, "daily_token_limit": 100_000}},
-            "neon": {"pro": {"daily_limit": 75}, "ultra": {"daily_limit": 100_000}},
-            "pro": {"pro": {"daily_token_limit": 1_000_000_000}, "ultra": {"daily_limit": 99}},
-        }
-        response = await client.put(url, json={"editable_quotas": changes})
-        assert response.status_code == 200
-        data = response.json()
-        assert data["ok"] and (await client.get(url)).json() == data
+        data = (await client.get(url)).json()
         assert data["tier_quotas"]["overrides"] == {"gemini-pro-image": 9, "other": 6}
-        for pool, tiers in changes.items():
-            for tier, patch in tiers.items():
-                expected = {**initial[pool][tier], **patch}
-                assert data["editable_quotas"][pool][tier] == expected
-                for target in (("Ultra", "Ultra_20X") if tier == "ultra" else ("Pro",)):
-                    assert model_defaults.resolve_tier_quota_limits(target, pool) == (
-                        model_defaults.TierQuotaLimits(**expected)
-                    )
-        assert model_defaults.resolve_tier_quota("Ultra", "gemini-4-carbon") == 1
-    saved = yaml.safe_load(quota_file.read_text(encoding="utf-8"))
-    assert saved["tier_quotas"] == data["tier_quotas"]
-    assert saved["custom"] == "keep" and saved["rotator"]["resident_workers"] == 1
+        quotas = data["editable_quotas"]
+        assert set(quotas["carbon"]) == {"ultra"}
+        assert set(quotas["neon"]) == {"pro", "ultra"}
+        assert set(quotas["helium"]) == {"free", "pro", "ultra"}
+        assert quotas["neon"]["ultra"] == {"daily_limit": 100, "daily_token_limit": 13_333_333}
+        assert model_defaults.resolve_tier_quota("Ultra", "gemini-4-carbon") == 150
+        assert model_defaults.resolve_tier_quota("Pro", "gemini-4-neon") == 50
+        assert model_defaults.resolve_tier_quota("Free", "gemini-helium") == 50
+
+        changes = {"carbon": {"ultra": {"daily_limit": 1, "daily_token_limit": 100_000}}}
+        response = await client.put(url, json={"editable_quotas": changes})
+        assert response.status_code in (400, 403)
+        assert response.json()["error"]["message"] == READ_ONLY_QUOTAS
+        assert (await client.get(url)).json() == data
+    assert quota_file.read_bytes() == original
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("body", "message"), [
     ({"tier_quotas": []}, "tier_quotas 必须是字典结构"),
-    ({"carbon": {"pro": {"daily_limit": 5}}}, "无效的配额参数"),
-    ({"pro": {"ultra": {"other": 1}}}, "无效的配额参数"),
-    *[({"neon": {"pro": {"daily_limit": v}}}, "daily_limit 必须是正整数")
+    ({"carbon": {"pro": {"daily_limit": 5}}}, READ_ONLY_QUOTAS),
+    ({"helium": {"ultra": {"other": 1}}}, READ_ONLY_QUOTAS),
+    *[({"neon": {"pro": {"daily_limit": v}}}, READ_ONLY_QUOTAS)
       for v in (True, 3.5, "2", 0, 100_001)],
     *[({"neon": {"pro": {"daily_limit": 55}, "ultra": {"daily_token_limit": v}}},
-       "daily_token_limit 必须是正整数或 null")
-      for v in (None, False, 99_999, 1_000_000_001)],
+       READ_ONLY_QUOTAS) for v in (None, False, 99_999, 1_000_000_001)],
 ])
 async def test_tier_quota_invalid_patch_is_atomic(quota_file, body, message):
     quota_file.write_bytes(b"custom: keep\n")
     async with _client() as client:
         response = await client.put("/rotation/tier-quotas", json=body)
-        assert response.status_code == 400
-        assert message in response.text
+        assert response.status_code in (400, 403)
+        assert response.json()["error"]["message"] == message
     assert quota_file.read_bytes() == b"custom: keep\n"
 
 
@@ -315,7 +305,6 @@ def generation(monkeypatch):
     events = Mock()
     monkeypatch.setattr(client, "prepare_request", prepare)
     monkeypatch.setattr(gemini, "ensure_active_account", AsyncMock(return_value=ctx))
-    monkeypatch.setattr(gemini, "acquire_account_generation_slot", lambda *a, **kw: nullcontext())
     monkeypatch.setattr(gemini, "_record_request_rotator_event", events)
     monkeypatch.setattr(gemini, "_retry_limit", lambda: 2)
     monkeypatch.setattr(gemini, "_max_quota_switches", lambda: 0)

@@ -8,6 +8,7 @@ import asyncio
 import json
 import sys
 import time
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -260,14 +261,20 @@ def test_oauth_guilds_members_read_roles_single_use_state_and_tier_mapping(tmp_p
 def test_periodic_lease_expiry_renewal_and_manual_key_exemption(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("EGG_DATA_DIR", str(tmp_path / "data"))
     store = zy_db.reset_store_for_test(tmp_path / "data" / "gateway" / "egg_relay.db")
-    store.set_settings({"admin_discord_id": "888001"})
-    models = ["pg-gemini-4-carbon", "pg-gemini-4-neon", "pg-gemini-3.1-pro-preview"]
+    store.set_settings({"admin_discord_id": "888001", "mihomo_proxy_enabled": "0"})
+    models = ["pg-gemini-4-carbon", "pg-gemini-4-neon", "pg-gemini-helium"]
+
+    def grant_row(grant_id):
+        with closing(store._connect()) as conn:
+            return dict(conn.execute("SELECT * FROM quota_grants WHERE id=?", (grant_id,)).fetchone())
+
     with TestClient(gw.app) as client:
         monkeypatch.setattr(gw, "_client", _MockDiscordAndUpstreamClient())
         for did, path in (("70001", "/v1/chat/completions"), ("70002", "/v1/models"), ("70003", "/api/portal/me")):
             user, key = store.issue_or_get_discord_key(discord_id=did, username="member")
             assert user["activated_until"] == user["activated_at"] + 7 * 86400
-            store.grant_direct_ticket(did, models[0], 10)
+            grant = store.grant_direct_ticket(did, models[0], 10, duration_minutes=60)
+            before = grant_row(grant["id"])
             store.update_discord_user(did, {"penalty_stacks": 2, "revoke_lease": True})
             headers = {"Authorization": f"Bearer {key['key_value']}"}
             if path == "/api/portal/me":
@@ -284,10 +291,16 @@ def test_periodic_lease_expiry_renewal_and_manual_key_exemption(tmp_path: Path, 
                         "model": models[0], "messages": [{"role": "user", "content": "hello"}]})
                 assert response.json()["error"]["type"] == "lease_expired"
             assert response.status_code == 401
-            assert store.get_discord_user(did) is None and store.get_discord_key(did) is None
+            assert store.get_discord_user(did)["guild_status"] == "active"
+            assert store.get_discord_key(did)["key_value"] == key["key_value"]
+            assert grant_row(grant["id"]) == before
             assert store.get_standing(did)["penalty_stacks"] == 2
             restored, fresh = store.issue_or_get_discord_key(discord_id=did, username="member")
-            assert restored["penalty_stacks"] == 2 and fresh["key_value"] != key["key_value"]
+            assert restored["penalty_stacks"] == 2
+            assert restored["activated_until"] == restored["activated_at"] + 7 * 86400
+            assert (fresh["id"], fresh["key_value"]) == (key["id"], key["key_value"])
+            assert store.check_non_gen_key_access(fresh)[0]
+            assert grant_row(grant["id"]) == before
         assert client.post("/api/portal/activate").status_code == 410
         _, key = store.issue_or_get_discord_key(discord_id="888001", username="admin")
         store.update_discord_user("888001", {"revoke_lease": True})
@@ -387,6 +400,7 @@ def test_silent_refresh_token_reverification_revocation_and_fail_open(tmp_path: 
 def test_v1_user_agent_audit_denylist_allowlist_and_admin_security_console(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("EGG_DATA_DIR", str(tmp_path))
     store = zy_db.reset_store_for_test(tmp_path / "gateway" / "egg_relay.db")
+    store.set_settings({"mihomo_proxy_enabled": "0"})
     did = "801001"
     _, key = store.issue_or_get_discord_key(discord_id=did, username="member")
     model = "pg-gemini-4-carbon"

@@ -33,6 +33,11 @@ async def _lottery_background_loop() -> None:
     tick_n = 0
     sampled_minute = int(gw().time.time() // 60)
     while True:
+        if tick_n % 6 == 0 and gw()._client is not None:
+            try:
+                await mihomo_mgr.maybe_run_sticky_failover(gw()._client, gw().zy_db.get_store())
+            except Exception:
+                logger.exception("Sticky failover failed")
         minute = int(gw().time.time() // 60)
         if tick_n == 0 or minute != sampled_minute:
             if tick_n:
@@ -60,11 +65,6 @@ async def _lottery_background_loop() -> None:
             logger.exception("Peer tick failed")
         await gw().asyncio.sleep(5.0)
         tick_n += 1
-        if tick_n % 6 == 0 and gw()._client is not None:
-            try:
-                await mihomo_mgr.maybe_run_sticky_failover(gw()._client, gw().zy_db.get_store())
-            except Exception:
-                logger.exception("Sticky failover failed")
         if tick_n % 12 == 0 and gw()._client is not None:
             try:
                 await mihomo_mgr.maybe_auto_refresh_due_profiles(gw()._client)
@@ -174,7 +174,8 @@ async def _shutdown() -> None:
             await asyncio.sleep(min(0.025, remaining))
 
         loop = asyncio.get_running_loop()
-        background = [task for task in (gw()._lottery_ticker_task, getattr(state, "settlement_retry", None))
+        background = [task for task in (gw()._lottery_ticker_task, getattr(state, "settlement_retry", None),
+                                        *gw()._MODEL_REFRESH_TASKS.values())
                       if task is not None and task.get_loop() is loop]
         gw()._lottery_ticker_task = state.settlement_retry = None
         for task in background:

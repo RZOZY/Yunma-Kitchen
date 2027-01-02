@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 from collections.abc import Mapping
 from dataclasses import fields, is_dataclass
 from typing import Any, Protocol
@@ -13,6 +14,15 @@ class NormalizedGeminiRequest(Protocol):
     tools: Any
 
 
+# Unified ideographs (including extensions), CJK punctuation, kana, Hangul
+# syllables/jamo and fullwidth forms. Count ASCII across the whole text.
+_ONE_TOKEN = re.compile(
+    r"[\u1100-\u11ff\u2e80-\u2fdf\u3000-\u30ff\u3130-\u318f\u31f0-\u31ff"
+    r"\u3400-\u4dbf\u4e00-\u9fff\ua960-\ua97f\uac00-\ud7ff\uf900-\ufaff"
+    r"\ufe30-\ufe4f\uff01-\uff60\uff66-\uffdc\uffe0-\uffe6"
+    r"\U0001aff0-\U0001afff\U0001b000-\U0001b16f\U00020000-\U000323af]"
+)
+_NON_ASCII = re.compile(r"[^\x00-\x7f]")
 CHARS_PER_TOKEN = 4
 IMAGE_BASE_TOKENS = 258
 AUDIO_BASE_TOKENS = 1024
@@ -35,7 +45,12 @@ def _get(obj: Any, *names: str, default: Any = None) -> Any:
 def _estimate_text_tokens(text: str | None) -> int:
     if not text:
         return 0
-    return (len(text) + CHARS_PER_TOKEN - 1) // CHARS_PER_TOKEN
+    if text.isascii():
+        return (len(text) + 3) // CHARS_PER_TOKEN
+    non_ascii = len(_NON_ASCII.findall(text))
+    ascii_chars = len(text) - non_ascii
+    single = len(_ONE_TOKEN.findall(text))
+    return (ascii_chars + 3) // CHARS_PER_TOKEN + single + 2 * (non_ascii - single)
 
 
 def _json_default(value: Any) -> Any:
@@ -146,6 +161,12 @@ def _estimate_content_tokens(value: Any) -> int:
 def estimate_normalized_input_tokens(
     normalized: NormalizedGeminiRequest,
 ) -> int:
+    # Each generation retry is normalized once, before any account rebind.
+    from aistudio_api.infrastructure.gateway.wire_types import generation_trace
+
+    trace = generation_trace.get()
+    if trace is not None:
+        trace.start_attempt()
     contents = _get(normalized, "contents")
     system_instruction = _get(
         normalized,
@@ -295,6 +316,12 @@ def merge_or_estimate_usage(
     total_tokens = max(raw_total or 0, upstream_total_tokens or 0,
                        prompt_tokens + completion_tokens)
 
+    from aistudio_api.infrastructure.gateway.wire_types import generation_trace
+
+    trace = generation_trace.get()
+    if trace is not None:
+        trace.observe(total_tokens)
+        trace.tool_tokens = details.get("tool_tokens", 0)
     cached_tokens = raw_cached if raw_cached is not None else 0
 
     return {
@@ -304,6 +331,7 @@ def merge_or_estimate_usage(
         "cached_tokens": cached_tokens,
         "upstream_total_tokens": upstream_total_tokens,
         "completion_tokens_details": {
+            "tool_tokens": details.get("tool_tokens", 0),
             "reasoning_tokens": reasoning_tokens,
             "visible_tokens": visible_tokens,
             "raw_reasoning_tokens": original_reasoning,

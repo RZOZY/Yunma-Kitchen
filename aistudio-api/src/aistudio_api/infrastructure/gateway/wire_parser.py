@@ -12,12 +12,11 @@ import re
 import struct
 from typing import Any
 
-from aistudio_api.domain.errors import TransportError
 from aistudio_api.domain.models import Candidate, GeneratedImage, ModelOutput
-from aistudio_api.infrastructure.gateway.wire_spec import (
-    DECISION_USAGE_MODALITY_NAMES,
-    WIRE_FINISH_REASON_CONTINUING,
-    DecisionAnswerIndex,
+from aistudio_api.infrastructure.gateway.wire_spec import WIRE_FINISH_REASON_CONTINUING
+from aistudio_api.infrastructure.gateway.wire_types import (
+    GenerationTrace, ResponsePart, _coerce_int, generation_trace,
+    parse_count_tokens_response, parse_decision_response,
 )
 from aistudio_api.infrastructure.utils.common import (
     decode_base64_images,
@@ -62,11 +61,13 @@ WIRE_USAGE_VISIBLE_COMPLETION = 1  # Field 2 visible completion token count
 WIRE_USAGE_TOTAL_TOKENS = 2  # Field 3 total token count
 WIRE_USAGE_CACHED_TOKENS = 3  # Field 4 cached prompt token count
 WIRE_USAGE_PROMPT_DETAILS = 4  # Field 5 prompt tokens breakdown structure
+WIRE_USAGE_TOOL_TOKENS = 7  # Field 8 tool token count
 WIRE_USAGE_REASONING_TOKENS = 9  # Field 10 thinking/reasoning token count
 
 # Candidate indexes inside chunk[0][0] (WIRE_SPECIFICATION.md §7.2)
 WIRE_CANDIDATE_CONTENT = 0  # Field 1 [parts, role]
 WIRE_CANDIDATE_FINISH_REASON = 1  # Field 2 finish reason enum code
+WIRE_CANDIDATE_INDEX = 2  # Field 3 candidate index
 WIRE_CANDIDATE_FINISH_MESSAGE = 3  # Field 4 finish message string
 WIRE_CANDIDATE_SAFETY_RATINGS = 4  # Field 5 safety ratings array
 
@@ -271,6 +272,7 @@ def _looks_like_response_chunk(value: object) -> bool:
     return isinstance(value, list) and (
         (len(value) > 0 and isinstance(value[0], list))
         or (len(value) > 1 and isinstance(value[1], list))
+        or (len(value) > 2 and value[0] is None and isinstance(value[2], list))
     )
 
 
@@ -297,46 +299,6 @@ def _iter_response_chunks(outer: object) -> list[list[object]]:
         return [outer]
 
     return []
-
-
-def _coerce_int(value: object) -> int | None:
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float) and value.is_integer():
-        return int(value)
-    if isinstance(value, str):
-        stripped = value.strip()
-        if stripped and (
-            stripped.isdigit() or (stripped[0] in "+-" and stripped[1:].isdigit())
-        ):
-            return int(stripped)
-    return None
-
-
-class ResponsePart:
-    """Internal intermediate representation of a decoded wire part."""
-
-    def __init__(
-        self,
-        text: str = "",
-        inline_data: tuple[str, str] | None = None,
-        thought: bool = False,
-        function_call: dict[str, object] | None = None,
-        function_response: dict[str, object] | None = None,
-        thought_signature: str = "",
-        executable_code: object | None = None,
-        code_execution_result: object | None = None,
-    ):
-        self.text = text
-        self.inline_data = inline_data
-        self.thought = thought
-        self.function_call = function_call
-        self.function_response = function_response
-        self.thought_signature = thought_signature
-        self.executable_code = executable_code
-        self.code_execution_result = code_execution_result
 
 
 def parse_response_part(raw_part: object) -> ResponsePart:
@@ -570,47 +532,37 @@ def _decode_wire_value(value: object) -> object:
     return [_decode_wire_value(item) for item in value]
 
 
+def _usage_total(raw: int | None, prompt: int, completion: int, tools: int) -> int:
+    base = prompt + completion
+    # A reported total at the base already accounts for tools in another
+    # bucket. A positive gap is authoritative, including partial overlap.
+    if raw and raw >= base and (prompt or completion):
+        return max(raw, tools)
+    return max(raw or 0, base + tools)
+
+
 def parse_usage_metadata(raw_usage: object) -> dict[str, object]:
     if not isinstance(raw_usage, list):
         return {}
-    raw_total = _coerce_int(
-        raw_usage[WIRE_USAGE_TOTAL_TOKENS]
-        if len(raw_usage) > WIRE_USAGE_TOTAL_TOKENS
-        else None
-    )
-    prompt_tokens = _coerce_int(
-        raw_usage[WIRE_USAGE_PROMPT_TOKENS]
-        if len(raw_usage) > WIRE_USAGE_PROMPT_TOKENS
-        else None
-    )
-    visible_completion_tokens = _coerce_int(
-        raw_usage[WIRE_USAGE_VISIBLE_COMPLETION]
-        if len(raw_usage) > WIRE_USAGE_VISIBLE_COMPLETION
-        else None
-    )
-    cached_tokens = _coerce_int(
-        raw_usage[WIRE_USAGE_CACHED_TOKENS]
-        if len(raw_usage) > WIRE_USAGE_CACHED_TOKENS
-        else None
-    )
-    reasoning_tokens = _coerce_int(
-        raw_usage[WIRE_USAGE_REASONING_TOKENS]
-        if len(raw_usage) > WIRE_USAGE_REASONING_TOKENS
-        else None
-    )
-    if (
-        prompt_tokens is None
-        and visible_completion_tokens is None
-        and raw_total is None
-        and cached_tokens is None
-        and reasoning_tokens is None
-    ):
+
+    def count(index: int) -> int | None:
+        value = _coerce_int(raw_usage[index]) if index < len(raw_usage) else None
+        return value if value is not None and value >= 0 else None
+
+    raw_total = count(WIRE_USAGE_TOTAL_TOKENS)
+    prompt_tokens = count(WIRE_USAGE_PROMPT_TOKENS)
+    visible_completion_tokens = count(WIRE_USAGE_VISIBLE_COMPLETION)
+    cached_tokens = count(WIRE_USAGE_CACHED_TOKENS)
+    reasoning_tokens = count(WIRE_USAGE_REASONING_TOKENS)
+    tools = count(WIRE_USAGE_TOOL_TOKENS)
+    if all(v is None for v in (prompt_tokens, visible_completion_tokens, raw_total,
+                               cached_tokens, reasoning_tokens, tools)):
         return {}
 
     completion_tokens = None
     if visible_completion_tokens is not None or reasoning_tokens is not None:
         completion_tokens = (visible_completion_tokens or 0) + (reasoning_tokens or 0)
-    total_tokens = max(raw_total or 0, (prompt_tokens or 0) + (completion_tokens or 0))
+    total_tokens = _usage_total(raw_total, prompt_tokens or 0, completion_tokens or 0, tools or 0)
     return {
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
@@ -623,6 +575,7 @@ def parse_usage_metadata(raw_usage: object) -> dict[str, object]:
             else None
         ),
         "completion_tokens_details": {
+            "tool_tokens": tools or 0,
             "reasoning_tokens": reasoning_tokens or 0,
             "visible_tokens": visible_completion_tokens or 0,
             "raw_reasoning_tokens": reasoning_tokens,
@@ -666,8 +619,8 @@ def merge_usage_snapshots(prev: dict | None, incoming: dict | None) -> dict | No
             prev.get("completion_tokens"), incoming.get("completion_tokens")
         )
 
-    computed = (prompt or 0) + (completion or 0)
-    total = max(upstream_total or 0, computed)
+    tools = _max_opt(p_det.get("tool_tokens"), i_det.get("tool_tokens")) or 0
+    total = _usage_total(upstream_total, prompt or 0, completion or 0, tools)
 
     return {
         "prompt_tokens": prompt,
@@ -678,6 +631,7 @@ def merge_usage_snapshots(prev: dict | None, incoming: dict | None) -> dict | No
         "prompt_tokens_details": incoming.get("prompt_tokens_details")
         or prev.get("prompt_tokens_details"),
         "completion_tokens_details": {
+            "tool_tokens": tools,
             "reasoning_tokens": raw_rea or 0,
             "visible_tokens": raw_vis or 0,
             "raw_reasoning_tokens": raw_rea,
@@ -686,31 +640,51 @@ def merge_usage_snapshots(prev: dict | None, incoming: dict | None) -> dict | No
     }
 
 
+def _primary_frame(chunk: list, trace: GenerationTrace | None) -> bool:
+    # Only slot zero is a primary candidate. Usage-only frames can omit the ID.
+    slots = chunk[WIRE_CHUNK_CANDIDATES_INDEX] if chunk else None
+    if isinstance(slots, list) and slots:
+        first = slots[0]
+        if not isinstance(first, list) or not first:
+            return False
+        if len(first) > WIRE_CANDIDATE_INDEX and _coerce_int(first[WIRE_CANDIDATE_INDEX]) not in (None, 0):
+            return False
+    if trace is not None and len(chunk) > WIRE_RESPONSE_ID_INDEX:
+        rid = chunk[WIRE_RESPONSE_ID_INDEX]
+        if isinstance(rid, str) and rid:
+            if trace.generation_id:
+                return trace.generation_id == rid
+            if slots:
+                trace.generation_id = rid
+    return True
+
+
 def parse_chunk_usage(chunk: object) -> dict[str, object]:
     if not isinstance(chunk, list):
         return {}
-    return parse_usage_metadata(
+    trace = generation_trace.get()
+    if not _primary_frame(chunk, trace):
+        # The SSE reader also reads response_id directly after this call.
+        # Drop the rejected frame before it can overwrite the primary ID.
+        if trace is not None:
+            chunk.clear()
+        return {}
+    usage = parse_usage_metadata(
         chunk[WIRE_CHUNK_USAGE_INDEX] if len(chunk) > WIRE_CHUNK_USAGE_INDEX else None
     )
+    if trace is not None and usage:
+        trace.observe(int(str(usage["total_tokens"])))
+    return usage
 
 
 def parse_response_chunk(chunk: object) -> Candidate:
     candidate = Candidate()
-    if not isinstance(chunk, list) or not chunk:
+    if not isinstance(chunk, list) or not chunk or not _primary_frame(chunk, generation_trace.get()):
         return candidate
 
-    candidates_container = (
-        chunk[WIRE_CHUNK_CANDIDATES_INDEX]
-        if len(chunk) > WIRE_CHUNK_CANDIDATES_INDEX
-        else None
-    )
-    raw_candidate: list[object] | None = None
-    if isinstance(candidates_container, list) and candidates_container:
-        first_cand = candidates_container[0]
-        if isinstance(first_cand, list):
-            raw_candidate = first_cand
-
-    if raw_candidate is not None:
+    slots = chunk[WIRE_CHUNK_CANDIDATES_INDEX]
+    raw_candidate = slots[0] if isinstance(slots, list) and slots else None
+    if isinstance(raw_candidate, list):
         raw_content = (
             raw_candidate[WIRE_CANDIDATE_CONTENT]
             if len(raw_candidate) > WIRE_CANDIDATE_CONTENT
@@ -907,7 +881,10 @@ def parse_text_output(raw: str) -> ModelOutput:
         return output
 
     merged = Candidate()
+    trace = generation_trace.get() or GenerationTrace()
     for chunk in chunks:
+        if not _primary_frame(chunk, trace):
+            continue
         usage = parse_chunk_usage(chunk)
         if usage:
             output.usage = merge_usage_snapshots(output.usage, usage) or {}
@@ -964,183 +941,6 @@ def parse_text_output(raw: str) -> ModelOutput:
     return output
 
 
-def _parse_auxiliary_rpc_array(raw_text: str, rpc_name: str) -> list[object]:
-    """读取辅助 RPC 的完整 JSON 数组，并保留标准 XSSI 前缀支持。"""
-    payload = raw_text.strip()
-    if payload.startswith(")]}'"):
-        payload = payload[4:].lstrip()
-    try:
-        outer: object = json.loads(payload)
-    except json.JSONDecodeError:
-        raise TransportError(f"{rpc_name} 返回不可解析的 JSON。") from None
-    if not isinstance(outer, list):
-        raise TransportError(f"{rpc_name} 响应顶层不是数组。")
-    return outer
-
-
-def parse_decision_response(raw_text: str) -> dict[str, object]:
-    """Parse MakerSuiteService/CreateDecision JSPB response into Decisions API JSON."""
-    outer = _parse_auxiliary_rpc_array(raw_text, "CreateDecision")
-    if any(value is not None and not isinstance(value, list) for value in outer[:2]):
-        raise TransportError("CreateDecision 响应顶层字段不是数组。")
-    answers: dict[str, dict[str, object]] = {}
-    raw_answers = outer[0] if len(outer) > 0 and isinstance(outer[0], list) else []
-    for entry in raw_answers:
-        if (
-            not isinstance(entry, list)
-            or len(entry) < 2
-            or not isinstance(entry[0], str)
-        ):
-            continue
-        q_key = entry[0]
-        ans = entry[1]
-        if not isinstance(ans, list):
-            continue
-        raw_conf = (
-            ans[DecisionAnswerIndex.CONFIDENCE]
-            if len(ans) > DecisionAnswerIndex.CONFIDENCE
-            else None
-        )
-        confidence = (
-            float(raw_conf)
-            if isinstance(raw_conf, (int, float)) and not isinstance(raw_conf, bool)
-            else 0.0
-        )
-
-        noul_detail = (
-            ans[DecisionAnswerIndex.NOUL_DETAIL]
-            if len(ans) > DecisionAnswerIndex.NOUL_DETAIL
-            else None
-        )
-        choice_detail = (
-            ans[DecisionAnswerIndex.CHOICE_DETAIL]
-            if len(ans) > DecisionAnswerIndex.CHOICE_DETAIL
-            else None
-        )
-        score_detail = (
-            ans[DecisionAnswerIndex.SCORE_DETAIL]
-            if len(ans) > DecisionAnswerIndex.SCORE_DETAIL
-            else None
-        )
-
-        if isinstance(noul_detail, list) and len(noul_detail) >= 2:
-            raw_noul = noul_detail[1]
-            noul_prob = (
-                float(raw_noul)
-                if isinstance(raw_noul, (int, float)) and not isinstance(raw_noul, bool)
-                else confidence
-            )
-            answers[q_key] = {
-                "type": "noul",
-                "noul": noul_prob,
-                "confidence": confidence,
-            }
-        elif isinstance(choice_detail, list) and len(choice_detail) >= 2:
-            top_choice = str(choice_detail[0]) if choice_detail[0] is not None else ""
-            probs: dict[str, float] = {}
-            if isinstance(choice_detail[1], list):
-                for pair in choice_detail[1]:
-                    if (
-                        isinstance(pair, list)
-                        and len(pair) >= 2
-                        and isinstance(pair[1], (int, float))
-                    ):
-                        probs[str(pair[0])] = float(pair[1])
-            answers[q_key] = {
-                "type": "choice",
-                "choice": top_choice,
-                "probabilities": probs,
-                "confidence": confidence,
-            }
-        elif isinstance(score_detail, list) and len(score_detail) >= 1:
-            raw_score = score_detail[0]
-            score_val = (
-                float(raw_score)
-                if isinstance(raw_score, (int, float))
-                and not isinstance(raw_score, bool)
-                else 0.0
-            )
-            probs = {}
-            if len(score_detail) > 3 and isinstance(score_detail[3], list):
-                for pair in score_detail[3]:
-                    if (
-                        isinstance(pair, list)
-                        and len(pair) >= 2
-                        and isinstance(pair[1], (int, float))
-                    ):
-                        probs[str(pair[0])] = float(pair[1])
-            legend: dict[str, str] = {}
-            if len(score_detail) > 4 and isinstance(score_detail[4], list):
-                for pair in score_detail[4]:
-                    if isinstance(pair, list) and len(pair) >= 2:
-                        legend[str(pair[0])] = str(pair[1])
-            answers[q_key] = {
-                "type": "score",
-                "score": score_val,
-                "legend": legend,
-                "probabilities": probs,
-                "confidence": confidence,
-            }
-
-    usage_raw = outer[1] if len(outer) > 1 and isinstance(outer[1], list) else []
-    total_in = _coerce_int(usage_raw[0] if len(usage_raw) > 0 else None) or 0
-    total_tok = _coerce_int(usage_raw[9] if len(usage_raw) > 9 else None)
-    if total_tok is None:
-        total_tok = total_in
-    by_modality: list[dict[str, object]] = []
-    if len(usage_raw) > 1 and isinstance(usage_raw[1], list):
-        for mod_entry in usage_raw[1]:
-            if isinstance(mod_entry, list) and len(mod_entry) >= 2:
-                mod_code = _coerce_int(mod_entry[0])
-                mod_tokens = _coerce_int(mod_entry[1]) or 0
-                mod_name = DECISION_USAGE_MODALITY_NAMES.get(
-                    mod_code or 0, f"unknown_{mod_code}"
-                )
-                by_modality.append({"modality": mod_name, "tokens": mod_tokens})
-
-    return {
-        "answers": answers,
-        "usage": {
-            "total_input_tokens": total_in,
-            "input_tokens_by_modality": by_modality,
-            "total_output_tokens": 0,
-            "total_tokens": total_tok,
-        },
-    }
-
-
-def parse_count_tokens_response(raw_text: str) -> dict[str, object]:
-    """Parse MakerSuiteService/CountTokens JSPB response."""
-    outer = _parse_auxiliary_rpc_array(raw_text, "CountTokens")
-    raw_total = outer[0] if outer else None
-    total = _coerce_int(raw_total)
-    if raw_total is not None and total is None:
-        raise TransportError("CountTokens 响应 token 总数不是整数。")
-    result: dict[str, object] = {"totalTokens": total or 0}
-    cached = _coerce_int(outer[3] if len(outer) > 3 else None)
-    if cached is not None:
-        result["cachedContentTokenCount"] = cached
-    modality_map = {1: "TEXT", 2: "IMAGE", 3: "AUDIO", 4: "VIDEO", 5: "DOCUMENT"}
-    if len(outer) > 5 and isinstance(outer[5], list):
-        details: list[dict[str, object]] = []
-        for entry in outer[5]:
-            if isinstance(entry, list) and len(entry) >= 2:
-                m_code = _coerce_int(entry[0])
-                t_cnt = _coerce_int(entry[1])
-                if m_code is not None and t_cnt is not None:
-                    details.append(
-                        {
-                            "modality": modality_map.get(
-                                m_code, "MODALITY_UNSPECIFIED"
-                            ),
-                            "tokenCount": t_cnt,
-                        }
-                    )
-        if details:
-            result["promptTokensDetails"] = details
-    return result
-
-
 __all__ = [
     "WIRE_CANDIDATE_CONTENT",
     "WIRE_CANDIDATE_FINISH_MESSAGE",
@@ -1167,6 +967,7 @@ __all__ = [
     "WIRE_USAGE_PROMPT_DETAILS",
     "WIRE_USAGE_PROMPT_TOKENS",
     "WIRE_USAGE_REASONING_TOKENS",
+    "WIRE_USAGE_TOOL_TOKENS",
     "WIRE_USAGE_TOTAL_TOKENS",
     "WIRE_USAGE_VISIBLE_COMPLETION",
     "ResponsePart",

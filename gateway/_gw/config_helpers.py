@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 import httpx
 from fastapi import Request
 from fastapi.responses import JSONResponse
+from gateway.zy.buckets import DEFAULT_MODEL_BUCKETS
 
 from .facade import gw
 
@@ -429,42 +431,71 @@ def _opt_ts(raw: str | None) -> float | None:
         return None
 
 
+_BUILTIN_IDS = tuple(bucket["id"] for bucket in DEFAULT_MODEL_BUCKETS)
+_CATALOG_TTL = 60.0
+_CATALOG_RETRY = 5.0
+
+
+def _fallback_catalog(beta: bool):
+    if beta:
+        return [{"name": "models/" + mid, "displayName": mid,
+                 "supportedGenerationMethods": ["generateContent", "streamGenerateContent", "countTokens"]}
+                for mid in _BUILTIN_IDS]
+    return [{"id": mid, "object": "model", "owned_by": "google-aistudio-playground"} for mid in _BUILTIN_IDS]
+
+
+async def _refresh_catalog(cache, client, path, beta):
+    # Never seed a shared snapshot with the caller's credentials, query or policy.
+    ttl = _CATALOG_RETRY
+    try:
+        url = f"{gw().UPSTREAM}/{path}"
+        headers = gw()._upstream_headers({}, target_path=httpx.URL(url).path)
+        async with asyncio.timeout(8):
+            reply = await client.request("GET", url, headers=headers)
+        if reply.status_code != 200:
+            return
+        items = reply.json().get("models" if beta else "data")
+        field = "name" if beta else "id"
+        if not isinstance(items, list):
+            return
+        catalog = []
+        for item in items:
+            if not isinstance(item, dict) or not isinstance(item.get(field), str):
+                continue
+            mid = item[field].strip().removeprefix("models/")
+            if mid and not gw().is_retired_ai_studio_model(mid):
+                catalog.append({**item, field: "models/" + mid if beta else mid})
+        if catalog:
+            cache[path] = catalog
+            if not beta:
+                cache["ids"] = [item["id"] for item in catalog]
+            ttl = _CATALOG_TTL
+    except (httpx.HTTPError, OSError, ValueError, AttributeError, RuntimeError):
+        pass  # Keep the last good snapshot and retry after a short backoff.
+    finally:
+        cache[path + ":refresh"] = gw().time.monotonic() + ttl
+
+
+def model_snapshot(beta=False):
+    path = "v1beta/models" if beta else "v1/models"
+    cache, client = gw()._MODELS_CACHE, gw()._client
+    tasks = gw()._MODEL_REFRESH_TASKS
+    if (client is not None and not gw()._shutting_down and path not in tasks
+            and gw().time.monotonic() >= cache.get(path + ":refresh", 0)):
+        tasks[path] = asyncio.create_task(
+            _refresh_catalog(cache, client, path, beta), name="refresh-" + path,
+        )
+        tasks[path].add_done_callback(lambda _: tasks.pop(path, None))
+    return cache.get(path) or _fallback_catalog(beta)
+
+
 async def _fetch_known_models() -> list[str]:
-    """配额页面要展示的模型清单：优先用运行时缓存，否则直接拉取上游 /v1/models。"""
-    ids = list(gw()._MODELS_CACHE.get("ids") or [])
-    if ids:
-        return gw()._dedup_models(ids)
-    if gw()._client is not None:
-        try:
-            r = await gw()._client.get(
-                f"{gw().UPSTREAM}/v1/models",
-                headers=gw()._upstream_headers({}),
-                timeout=8.0,
-            )
-            if r.status_code == 200:
-                j = gw().json.loads(r.content.decode("utf-8"))
-                items = j.get("data") if isinstance(j, dict) else None
-                if isinstance(items, list):
-                    fetched = [
-                        str(m.get("id"))
-                        for m in items
-                        if isinstance(m, dict) and m.get("id")
-                    ]
-                    if fetched:
-                        gw()._MODELS_CACHE["ids"] = fetched
-                        gw()._MODELS_CACHE["at"] = gw().time.time()
-                        return gw()._dedup_models(fetched)
-        except Exception:
-            pass
-    return gw()._dedup_models(gw()._known_models())
+    model_snapshot()
+    return _known_models()
 
 
 def _known_models() -> list[str]:
-    """同步兜底模型清单：优先用运行时缓存。"""
-    ids = list(gw()._MODELS_CACHE.get("ids") or [])
-    if ids:
-        return gw()._dedup_models(ids)
-    return []
+    return gw()._dedup_models(gw()._MODELS_CACHE.get("ids") or _BUILTIN_IDS)
 
 
 def _load_token_index() -> tuple[dict[str, dict[str, str]], bool]:

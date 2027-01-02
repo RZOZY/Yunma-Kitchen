@@ -98,21 +98,23 @@ def test_default_buckets_and_model_matching(tmp_path: Path) -> None:
     assert ids == [
         "pg-gemini-4-carbon",
         "pg-gemini-4-neon",
-        "pg-gemini-3.1-pro-preview",
+        "pg-gemini-helium",
     ]
     by_id = {b["id"]: b for b in buckets}
     assert by_id["pg-gemini-4-carbon"]["min_claim"] == 10 and by_id["pg-gemini-4-carbon"]["max_claim"] == 30
     assert by_id["pg-gemini-4-neon"]["min_claim"] == 10 and by_id["pg-gemini-4-neon"]["max_claim"] == 30
-    assert by_id["pg-gemini-3.1-pro-preview"]["min_claim"] == 10 and by_id["pg-gemini-3.1-pro-preview"]["max_claim"] == 30
+    assert by_id["pg-gemini-helium"]["min_claim"] == 10 and by_id["pg-gemini-helium"]["max_claim"] == 30
 
     assert normalize_base_model("models/pg-gemini-4-carbon-high") == "gemini-4-carbon"
     assert normalize_base_model("流式扛截断-pg-gemini-4-neon-xhigh") == "gemini-4-neon"
-    assert normalize_base_model("pg-gemini-3.1-pro-preview-high") == "gemini-3.1-pro-preview"
+    assert normalize_base_model("pg-gemini-helium-high") == "gemini-helium"
     # Thinking variants are accepted only for approved bases.
     assert resolve_bucket("gemini-4-carbon-high", buckets) == "pg-gemini-4-carbon"
     assert resolve_bucket("pg-gemini-4-neon-xhigh", buckets) == "pg-gemini-4-neon"
-    assert resolve_bucket("pg-gemini-3.1-pro-preview-high", buckets) == "pg-gemini-3.1-pro-preview"
-    for model in ("gemini-4-hydrogen", "gemini-helium", "gemini-3.8-flash"):
+    assert resolve_bucket("pg-gemini-helium-high", buckets) == "pg-gemini-helium"
+    for alias in ("gemini-4-helium-minimal", "4he"):
+        assert resolve_bucket(alias, buckets) == "pg-gemini-helium"
+    for model in ("gemini-4-hydrogen", "gemini-3.1-pro-preview", "gemini-3.8-flash"):
         assert resolve_bucket(model, buckets) == "other"
         assert resolve_bucket(f"pg-{model}-high", buckets) == "other"
     for retired in ("3.6-flash-minimal", "3-flash-preview-low", "3.5-flash-lite-minimal", "3.1-flash-lite-high"):

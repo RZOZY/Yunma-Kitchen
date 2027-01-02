@@ -12,6 +12,9 @@ from aistudio_api.api.response_models import (
     GeminiModelListResponse,
     GeminiModelResponse,
 )
+from aistudio_api.application import model_filter
+from aistudio_api.application.gggateway_catalog import canonical_upstream_model
+from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
 from aistudio_api.infrastructure.utils.logger import get_logger
 
 logger = get_logger("routes.models")
@@ -77,55 +80,11 @@ async def list_models(
     runtime_state: RuntimeState = Depends(get_runtime_state),
 ) -> GeminiModelListResponse:
     session = runtime_state.client.session if runtime_state.client else None
-    from aistudio_api.application.gggateway_catalog import (
-        GGGATEWAY_BASE_MODELS,
-        canonical_upstream_model,
-        is_chat_catalog_entry,
-    )
-    from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
-
-    discovered = await model_discovery.get_models(session=session)
-    catalog_entries: list[tuple[str, Mapping[str, object]]] = []
-    seen_upstreams: set[str] = set()
-
-    for item in discovered:
-        if not is_chat_catalog_entry(item):
-            continue
-        raw_id = str(item.get("id") or item.get("name") or "").removeprefix("models/")
-        up = canonical_upstream_model(raw_id)
-        if not up or up in seen_upstreams:
-            continue
-        seen_upstreams.add(up)
-        catalog_entries.append((up, item))
-
-    # Keep the full approved set even when discovery is incomplete.
-    for spec in GGGATEWAY_BASE_MODELS:
-        if spec.upstream_model not in seen_upstreams:
-            seen_upstreams.add(spec.upstream_model)
-            catalog_entries.append(
-                (
-                    spec.upstream_model,
-                    {
-                        "id": spec.upstream_model,
-                        "displayName": spec.display_title,
-                        "description": f"Google {spec.upstream_model} model",
-                    },
-                )
-            )
-
-    expanded: list[GeminiModelResponse] = []
-    for upstream_id, raw_info in catalog_entries:
-        base_resp = _to_gemini_model(raw_info)
-        pg_base = f"pg-{upstream_id}"
-        expanded.append(
-            base_resp.model_copy(
-                update={
-                    "name": f"models/{pg_base}",
-                    "displayName": base_resp.displayName,
-                }
-            )
-        )
-
+    expanded = [
+        _to_gemini_model(row).model_copy(update={"name": f"models/pg-{model}"})
+        for model, row in model_discovery.hot_models(session).items()
+        if model_filter.is_allowed(model)
+    ]
     logger.debug("返回 GGGateway 1:1 纯净模型目录: count=%d", len(expanded))
     return GeminiModelListResponse(models=expanded)
 
@@ -136,16 +95,14 @@ async def get_model(
     runtime_state: RuntimeState = Depends(get_runtime_state),
 ) -> GeminiModelResponse:
     session = runtime_state.client.session if runtime_state.client else None
-    from aistudio_api.application.gggateway_catalog import canonical_upstream_model, is_excluded_upstream_model
     from aistudio_api.application.model_alias import split_model_alias
-    from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
 
     model_id = model_id.strip()
     real_id, _ = split_model_alias(model_id)
     upstream_id = canonical_upstream_model(real_id)
-    if is_excluded_upstream_model(upstream_id):
+    if not model_filter.is_allowed(upstream_id):
         raise HTTPException(status_code=404, detail="Model not found")
-    model_info = await model_discovery.get_model_by_id(upstream_id, session=session)
+    model_info = model_discovery.hot_models(session).get(upstream_id)
     if model_info is not None:
         logger.debug("返回模型详情: model=%s -> %s", model_id, upstream_id)
         return _to_gemini_model(model_info).model_copy(

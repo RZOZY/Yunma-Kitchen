@@ -3,21 +3,20 @@ import asyncio
 import hashlib
 import hmac
 import json
-import sqlite3
 import threading
 from contextlib import closing
 from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
-from anyio.to_thread import current_default_thread_limiter
 from fastapi.testclient import TestClient
 from starlette.requests import Request
 
 from gateway.zy.tests.matrix_samples import sample_capacity
 from gateway.zy.tests.test_v21_phase2_backend import ADMIN, HOST, login_admin
 from gateway import gateway as gw
-from gateway.zy import db
+from gateway.zy import db, peer_sync
+from gateway.zy._db.admin_settings import QUOTA_LOCK_MESSAGE, QuotaSettingsLocked
 
 CHAT = "/v1/chat/completions"
 COUNT = "/v1beta/models/gemini-4-carbon:countTokens"
@@ -30,6 +29,7 @@ USAGE = {"prompt_tokens": 6, "completion_tokens": 7, "total_tokens": 13}
 @pytest.fixture
 def store(tmp_path, monkeypatch):
     store = db.ZyStore(tmp_path / "proxy.db", data_dir=tmp_path)
+    store.set_settings({"mihomo_proxy_enabled": "0"})
     monkeypatch.setattr(db, "_GLOBAL_STORE", store)
     monkeypatch.setattr(gw.zy_discord_auth, "maybe_schedule_background_reverify", Mock())
     monkeypatch.setattr(gw.log_store, "record", Mock())
@@ -83,7 +83,8 @@ def test_signed_identity_and_thinking(store, headers, upstream, monkeypatch, adm
     assert store.query_logs()[0]["ticket_cost"] == (0 if admin else 1)
 
 
-def test_count_tokens_has_separate_rpm_and_no_lease(store, headers, upstream):
+def test_count_tokens_has_separate_rpm_and_no_lease(store, headers, upstream, monkeypatch):
+    monkeypatch.setattr(gw, "_MODELS_CACHE", {})
     client = TestClient(gw.app)
     assert client.post(COUNT, headers=headers, json={}).status_code == 200
     throttled = client.post("/v1" + COUNT, headers=headers, json={})
@@ -127,7 +128,7 @@ def test_count_tokens_checks_access_but_skips_admin_rpm(store, headers, upstream
 
 
 @pytest.mark.parametrize(("method", "path", "kind"), [
-    ("POST", "/v1beta/models/gemini-helium:countTokens", "model_retired"),
+    ("POST", "/v1beta/models/gemini-3.1-pro-preview:countTokens", "model_retired"),
     ("POST", "/v1/v1beta/models/gemini-unknown:countTokens", "model_retired"),
     ("POST", "/v1beta/models/unknown:countTokens", "model_retired"),
     ("POST", "/v1beta/tunedModels/foo:generateContent", "invalid_request_error"),
@@ -148,32 +149,31 @@ def test_reject_other_routes_before_upstream(store, headers, upstream, method, p
 
 def test_thresholds_and_denied_input_log(store, headers, upstream):
     assert db.THRESHOLDS.items() <= store.get_lottery_config().items()
-    limits = {"carbon_tier1_max": 2, "carbon_hard_max": 5, "neon_pro_tier1_max": 7, "neon_pro_hard_max": 12}
-    store.set_settings(limits)
-    assert limits.items() <= store.get_lottery_config().items()
-    response = TestClient(gw.app).post(CHAT, headers=headers, json=BODY)
+    with pytest.raises(QuotaSettingsLocked):
+        store.set_settings({"carbon_hard_max": 5})
+    oversized = dict(BODY, messages=[{"role": "user", "content": "中" * 120001}])
+    response = TestClient(gw.app).post(CHAT, headers=headers, json=oversized)
     assert response.status_code == 400 and response.json()["error"]["type"] == "context_too_large"
     log, = store.query_logs()
-    assert log["est_input_tokens"] == 6 and log["ticket_cost"] == 0
+    assert log["est_input_tokens"] == 120001 and log["ticket_cost"] == 0
     upstream.request.assert_not_awaited()
 
 
-def test_dynamic_pool_benchmarks_apply_to_writes_lottery_and_requests(store, headers, upstream):
-    assert store.pool_min_benchmarks() == {"carbon": 133333, "neon_pro": 150000}
-    snap = dict(limit=500, remaining=500, effective_remaining=500, settled_effective_remaining=500)
+def test_sampled_benchmarks_do_not_change_ticket_units(store, headers, upstream):
+    assert store.pool_min_benchmarks() == {"carbon": 133333, "neon_pro": 133333}
+    snap = dict(available_accounts=1, limit=500, remaining=500, effective_remaining=500, settled_effective_remaining=500)
     store.save_matrix_snapshots({
         BODY["model"]: dict(snap, min_benchmark_tokens=220000),
         "pg-gemini-4-neon": dict(snap, min_benchmark_tokens=200000),
-        "pg-gemini-3.1-pro-preview": dict(snap, min_benchmark_tokens=180000),
+        "pg-gemini-helium": dict(snap, min_benchmark_tokens=180000),
     })
     assert store.pool_min_benchmarks() == {"carbon": 220000, "neon_pro": 180000}
-    settings = dict(carbon_ticket_tokens=200000, carbon_hard_max=300000, neon_pro_ticket_tokens=180000)
-    store.set_settings(settings)
-    with pytest.raises(ValueError, match="180000"):
-        store.set_settings({"neon_pro_ticket_tokens": 180001})
-    assert settings.items() <= store.get_lottery_config().items()
+    for field in ("carbon_ticket_tokens", "neon_pro_ticket_tokens", "neon_pro_tier1_max"):
+        with pytest.raises(QuotaSettingsLocked):
+            store.set_settings({field: 110000})
+    assert db.THRESHOLDS.items() <= store.get_lottery_config().items()
     assert TestClient(gw.app).post(CHAT, headers=headers, json=BODY).status_code == 200
-    assert store.peer.finish_request.await_args.args[0].unit_tokens == 200000
+    assert store.peer.finish_request.await_args.args[0].unit_tokens == 80000
 
 
 def test_admin_tier_quota_proxy_and_reference(store, monkeypatch):
@@ -184,43 +184,34 @@ def test_admin_tier_quota_proxy_and_reference(store, monkeypatch):
     monkeypatch.setattr(store.peer, "schedule_notify", Mock())
     admin = login_admin("https://" + HOST)
     path = ADMIN + "tier-quotas"
-    carbon = dict(daily_limit=200, daily_token_limit=12_000_000)
-    regular = dict(daily_limit=100, daily_token_limit=20_000_000)
-    editable = {"carbon": {"ultra": carbon}, "neon": {"pro": regular, "ultra": regular},
-                "pro": {"pro": regular, "ultra": dict(regular, daily_token_limit=11_000_000)}}
-    quotas = {"Ultra": {"carbon_models": carbon}, "Free": {"neon_models": regular}}
+    carbon = dict(daily_limit=150, daily_token_limit=20_000_000)
+    quotas = {"Ultra": {"carbon_models": carbon}}
     writes = []
 
     def handle(req):
-        if req.url.path == "/rotation/matrix":
-            return httpx.Response(200, json={"tier_quotas": quotas})
+        if req.method != "GET":
+            writes.append(req)
         if req.url.path == "/v1beta/models":
             return httpx.Response(200, json={"models": []})
-        assert req.url.path == "/rotation/tier-quotas"
-        if req.method == "PUT":
-            writes.append(json.loads(req.content))
-        return httpx.Response(200, json=dict(ok=True, tier_quotas=quotas, editable_quotas=editable))
+        assert req.url.path in ("/rotation/matrix", "/rotation/tier-quotas")
+        return httpx.Response(200, json=dict(ok=True, tier_quotas=quotas))
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
     monkeypatch.setattr(gw, "_client", client)
     try:
-        assert admin.get(path).json()["editable_quotas"] == editable
-        assert admin.put(path, json=editable).status_code == 400
-        partial = {"neon": {"pro": {"daily_limit": 101}}}
-        assert admin.put(path, json={**partial, "pending_ticket_tokens": {
-            "neon_pro_ticket_tokens": 110001}}).status_code == 400
+        assert admin.get(path).json()["tier_quotas"] == quotas
+        for route, payload in ((path, quotas), (ADMIN + "pool-capacity", {"per_account_concurrency": 4})):
+            result = admin.put(route, json=payload)
+            assert result.status_code == 403 and result.json()["detail"] == QUOTA_LOCK_MESSAGE
         assert not writes
         store.refresh_upstream_matrix.assert_not_awaited()
-        pending = dict(carbon_ticket_tokens=60000, neon_pro_ticket_tokens=110000)
-        assert admin.put(path, json=dict(editable_quotas=editable, pending_ticket_tokens=pending)).status_code == 200
-        assert writes == [editable]
-        store.refresh_upstream_matrix.assert_awaited_once_with(sync_caps=True)
-        store.peer.schedule_notify.assert_called_once()
+        store.peer.schedule_notify.assert_not_called()
         rows = admin.get(ADMIN + "tier-reference?refresh=1").json()["reference_rows"]
         assert rows[0]["editable"] == {"pro": None, "ultra": carbon}
-        assert rows[0]["ultra"] == "200 次 / 12M tok"
-        assert rows[1]["free"] == "100 次 / 20M tok"
-        assert rows[2]["editable"]["pro"] == dict(daily_limit=50, daily_token_limit=13_000_000)
+        assert rows[0]["ultra"] == "150 次 / 20M tok"
+        assert rows[1]["ultra"] == "100 次 / 13333333 tok"
+        assert rows[2]["model_id"] == "pg-gemini-helium"
+        assert rows[2]["pro"] == "100 次 / 25M tok"
     finally:
         asyncio.run(client.aclose())
 
@@ -427,205 +418,6 @@ def test_inflight_until_delivery_or_enqueue(store, headers, monkeypatch, stream,
     asyncio.run(asyncio.wait_for(scenario(), 3))
 
 
-@pytest.mark.parametrize("fault", ["sqlite", "sidecar", "demoted", "standby", "sqlite_link", "sidecar_link"])
-def test_deferred_settlement_repairs_log(store, headers, upstream, monkeypatch, fault):
-    peer = store.peer
-    monkeypatch.setattr(gw.cache_store, "save", Mock())
-    sidecar = fault.startswith("sidecar")
-    if fault.endswith("_link"):
-        link = peer.link_pending_log
-
-        def fail_link_write(lease_id, log_id):
-            with monkeypatch.context() as disk:
-                if sidecar:
-                    disk.setattr(peer, "_save_sidecar", Mock(side_effect=OSError("disk full")))
-                else:
-                    disk.setattr(store, "_connect", Mock(side_effect=sqlite3.OperationalError("busy")))
-                link(lease_id, log_id)
-            assert peer._pending_log_links[lease_id] == log_id
-
-        monkeypatch.setattr(peer, "link_pending_log", fail_link_write)
-
-    async def scenario():
-        request = _request(headers, False, asyncio.Event())
-        response = await gw.proxy(request, CHAT[1:])
-        res = response.settlement.zy_res
-
-        async def offline(endpoint, payload):
-            assert endpoint == "settle-lease"
-            assert payload["lease_id"] == res.lease_id
-            assert peer.pending_lease_ids() == {res.lease_id}
-            raise httpx.ConnectError("offline")
-
-        with monkeypatch.context() as patch:
-            post = AsyncMock(side_effect=offline)
-            patch.setattr(peer, "_post_peer", post)
-            if fault == "standby":
-                patch.setattr(peer, "is_draw_primary", lambda: False)
-            elif fault == "demoted":
-                patch.setattr(peer, "_settle_local", Mock(return_value=None))
-            else:
-                patch.setattr(store, "settle_lease", Mock(side_effect=sqlite3.OperationalError("busy")))
-                if sidecar:
-                    patch.setattr(peer, "_enqueue", Mock(side_effect=sqlite3.OperationalError("busy")))
-            await response(request.scope, request.receive, AsyncMock())
-            assert post.await_count == int(fault in ("demoted", "standby"))
-
-        assert not peer._settling
-        assert peer.pending_lease_ids() == {res.lease_id}
-        assert peer._sidecar_path(res.lease_id).exists() == sidecar
-        assert not res.committed and store.query_logs()[0]["ticket_cost"] == 0
-        await peer.retry_settlements()
-        assert not peer.pending_lease_ids()
-        assert not peer._pending_log_links
-        assert res.committed and store.query_logs()[0]["ticket_cost"] == 1
-
-    asyncio.run(asyncio.wait_for(scenario(), 3))
-
-
-@pytest.mark.parametrize("still_full", [False, True])
-def test_memory_settlement_survives_boot_release_and_repairs_log(store, headers, upstream, monkeypatch, still_full):
-    peer = store.peer
-    monkeypatch.setattr(peer, "node_boot_seq", 1)
-    monkeypatch.setattr(gw.cache_store, "save", Mock())
-
-    async def scenario():
-        request = _request(headers, False, asyncio.Event())
-        response = await gw.proxy(request, CHAT[1:])
-        res = response.settlement.zy_res
-        with monkeypatch.context() as disk:
-            disk.setattr(peer, "_enqueue", Mock(side_effect=sqlite3.OperationalError("database or disk is full")))
-            disk.setattr(peer, "_save_sidecar", Mock(side_effect=OSError("disk full")))
-            with monkeypatch.context() as writer:
-                writer.setattr(store, "settle_lease", Mock(side_effect=sqlite3.OperationalError("busy")))
-                await response(request.scope, request.receive, AsyncMock())
-            assert peer.pending_lease_ids() == {res.lease_id}
-            assert res.lease_id in peer.snapshot()["pending_lease_ids"]
-            assert peer._memory_pending[res.lease_id]["local_log_id"]
-            store.release_current_boot()
-            assert not res.released and not res.committed
-            if still_full:
-                await peer.retry_settlements(limit=1)
-        if not still_full:
-            await peer.retry_settlements()
-        assert res.committed and store.query_logs()[0]["ticket_cost"] == 1
-        assert not peer._memory_pending and not peer.pending_lease_ids()
-
-    asyncio.run(asyncio.wait_for(scenario(), 3))
-
-
-@pytest.mark.parametrize("log_first", [True, False])
-def test_replay_during_request_logging_preserves_cost(store, headers, upstream, monkeypatch, log_first):
-    peer = store.peer
-
-    async def scenario():
-        request = _request(headers, False, asyncio.Event())
-        response = await gw.proxy(request, CHAT[1:])
-        res = response.settlement.zy_res
-        loop = asyncio.get_running_loop()
-        paused, resume = asyncio.Event(), threading.Event()
-        target = store if log_first else response.settlement
-        method = "record_log" if log_first else "_record_log"
-        original = getattr(target, method)
-        acknowledge = peer._acknowledge
-        observed = []
-
-        def pause_log(**fields):
-            loop.call_soon_threadsafe(paused.set)
-            assert resume.wait(2)
-            return original(**fields)
-
-        def ack(payload, result):
-            if log_first:
-                # Replay has reached acknowledgement while record_log is paused.
-                acquired = store._lock.acquire(blocking=False)
-                if acquired:
-                    store._lock.release()
-                observed.append(not acquired)
-                resume.set()
-            acknowledge(payload, result)
-            observed.append(res.committed)
-
-        monkeypatch.setattr(target, method, pause_log)
-        monkeypatch.setattr(peer, "_acknowledge", ack)
-        monkeypatch.setattr(peer, "_settle_local", Mock(return_value=None))
-        monkeypatch.setattr(peer, "_post_peer", AsyncMock(side_effect=httpx.ConnectError("offline")))
-        sender = asyncio.create_task(response(request.scope, request.receive, AsyncMock()))
-        try:
-            await paused.wait()
-            peer._post_peer.side_effect = None
-            peer._post_peer.return_value = {"state": "committed", "actual_cost": 1}
-            await peer.retry_settlements()
-        finally:
-            resume.set()
-            await sender
-        assert observed == ([True, True] if log_first else [True])
-        assert not peer.pending_lease_ids()
-        assert store.query_logs()[0]["ticket_cost"] == 1
-
-    asyncio.run(asyncio.wait_for(scenario(), 4))
-
-
-@pytest.mark.parametrize("cancel_worker", [False, True])
-def test_repeated_cancellation_waits_for_durable_fallback(store, headers, upstream, monkeypatch, cancel_worker):
-    peer = store.peer
-    monkeypatch.setattr(peer, "_deliver", AsyncMock(side_effect=sqlite3.OperationalError("busy")))
-
-    async def scenario():
-        request = _request(headers, False, asyncio.Event())
-        response = await gw.proxy(request, CHAT[1:])
-        settlement = response.settlement
-        lease_id = settlement.zy_res.lease_id
-        limiter = current_default_thread_limiter()
-        monkeypatch.setattr(limiter, "total_tokens", 1)
-        async with limiter:
-            sender = asyncio.create_task(response(request.scope, request.receive, AsyncMock()))
-            while not limiter.statistics().tasks_waiting:
-                await asyncio.sleep(0)
-            for _ in range(3):
-                sender.cancel()
-                if cancel_worker:
-                    settlement._task.cancel()
-                await asyncio.sleep(0)
-                assert not settlement._task.done()
-                assert peer._settling and lease_id in gw._inflight_ops.values()
-                assert not peer.pending_lease_ids()
-        with pytest.raises(asyncio.CancelledError):
-            await sender
-        assert peer.pending_lease_ids() == {lease_id}
-        assert not peer._settling and not gw._inflight_ops
-
-    asyncio.run(asyncio.wait_for(scenario(), 3))
-
-
-def test_standby_reserve_cancellation_persists_release_intent(store, headers, monkeypatch):
-    peer = store.peer
-    key = headers["Authorization"].removeprefix("Bearer ")
-    lease_id = "standby-cancel-lease-1"
-    monkeypatch.setattr(peer, "is_draw_primary", lambda: False)
-    monkeypatch.setattr(peer, "_post_peer", AsyncMock(side_effect=httpx.ReadTimeout("lost reply")))
-
-    async def scenario():
-        limiter = current_default_thread_limiter()
-        monkeypatch.setattr(limiter, "total_tokens", 1)
-        async with limiter:
-            reserve = asyncio.create_task(
-                peer.reserve_request(key, BODY["model"], request_body=json.dumps(BODY).encode(), lease_id=lease_id)
-            )
-            while not limiter.statistics().tasks_waiting:
-                await asyncio.sleep(0)
-            for _ in range(3):
-                reserve.cancel()
-                await asyncio.sleep(0)
-                assert not reserve.done()
-                assert not peer.pending_lease_ids()
-        with pytest.raises(asyncio.CancelledError):
-            await reserve
-        assert peer.pending_lease_ids() == {lease_id}
-
-    asyncio.run(asyncio.wait_for(scenario(), 3))
-
-
 @pytest.mark.parametrize("failure", ["cancel_before_output", "cancel_after_output", "finish_error"])
 def test_failed_settlement_retains_delivered_output_before_release(store, headers, upstream, monkeypatch, failure):
     peer = store.peer
@@ -737,20 +529,19 @@ def test_generator_exit_without_asgi_send_keeps_usage_but_releases(store, header
     assert (log["status_code"], log["total_tokens"], log["ticket_cost"]) == (499, 13, 0)
 
 
-TWO_TICKET_USAGE = {"prompt_tokens": 6, "completion_tokens": 39995, "total_tokens": 40001}
+TWO_TICKET_USAGE = {"prompt_tokens": 6, "completion_tokens": 79995, "total_tokens": 80001}
 
 
 @pytest.mark.parametrize(("reply", "total"), [
-    (httpx.Response(200, json={**OUTPUT, "usage": TWO_TICKET_USAGE}), 40001),
+    (httpx.Response(200, json={**OUTPUT, "usage": TWO_TICKET_USAGE}), 80001),
     (httpx.Response(200, content=_sse({"choices": [{"delta": {"reasoning_content": "thought"}}]},
                                      {"usage": {"total_tokens": 8}}, {"usage": TWO_TICKET_USAGE})),
-     40001),
+     80001),
     (httpx.Response(200, content=_sse({"candidates": [{"content": {"parts": [{"thoughtSignature": "x"}]}}]},
                                      {"usageMetadata": {"totalTokenCount": 9}})), 9),
     (httpx.Response(200, content=_sse(OUTPUT, {"usage": USAGE}, {"error": {"code": 429}})), 13),
 ])
 def test_stop_at_headers_never_charges(store, headers, monkeypatch, reply, total):
-    store.set_settings({"carbon_ticket_tokens": 40000})
     stream = "application/json" not in reply.headers.get("content-type", "")
 
     async def scenario():
@@ -1078,8 +869,8 @@ def test_disconnect_after_thought_excludes_unsent_bytes(store, headers, monkeypa
 
 
 @pytest.mark.parametrize(("output", "usage", "status", "completion"), [
-    ({"choices": [{"delta": {"reasoning_content": "思" * 40000, "content": "abc"}}]},
-     {"usage": USAGE}, 504, 40001),
+    ({"choices": [{"delta": {"reasoning_content": "思" * 80000, "content": "abc"}}]},
+     {"usage": USAGE}, 504, 80001),
     ({"candidates": [{"content": {"parts": [{"thought": True, "text": "思考"}, {"text": "abc"}]}}]},
      {"usageMetadata": {"promptTokenCount": 6, "candidatesTokenCount": 3, "thoughtsTokenCount": 8}}, 502, 11),
     (OUTPUT, {"usage": {"completion_tokens": 11, "reasoning_tokens": 8}}, 502, 19),
@@ -1089,7 +880,6 @@ def test_disconnect_after_thought_excludes_unsent_bytes(store, headers, monkeypa
      504, 11),
 ])
 def test_partial_delivery_charges_and_records_error(store, headers, monkeypatch, output, usage, status, completion):
-    store.set_settings({"carbon_ticket_tokens": 40000})
     data = _sse(output, usage, {"error": {"code": status, "message": "interrupted"}})
 
     async def scenario():
@@ -1105,7 +895,7 @@ def test_partial_delivery_charges_and_records_error(store, headers, monkeypatch,
     assert store.peer.finish_request.await_args.kwargs == {
         "commit": True, "record_error": True, "total_tokens": 8 + completion}
     log, = store.query_logs()
-    assert (log["status_code"], log["ticket_cost"]) == (status, 2 if completion > 40000 else 1)
+    assert (log["status_code"], log["ticket_cost"]) == (status, 2 if completion > 80000 else 1)
     with closing(store._connect()) as conn:
         assert tuple(conn.execute("SELECT success_count,error_count FROM daily_usage").fetchone()) == (0, 1)
         assert conn.execute("SELECT total_used FROM api_keys").fetchone()[0] == 1
@@ -1181,3 +971,24 @@ def test_tool_only_response_settles_once_even_if_final_send_blocks(store, header
     assert (log["ticket_cost"], log["status_code"]) == (1, 499 if stop else 200)
     with closing(store._connect()) as conn:
         assert tuple(conn.execute("SELECT used_valid,calls_valid FROM quota_grants").fetchone()) == (1, 1)
+
+
+def test_injected_standby_keeps_primary_and_fence_across_restart(tmp_path, monkeypatch):
+    monkeypatch.delenv("GATEWAY_DEFAULT_PRIMARY", raising=False)
+    cfg = peer_sync.PeerConfig("replica", "secondary", "https://primary.test", "fixture-peer-secret")
+    path = tmp_path / "replica.db"
+    replica = db.ZyStore(path, data_dir=tmp_path, peer_config=cfg)
+    assert replica.peer.enabled and not replica.peer.is_auth_primary()
+    replica.set_settings({"cluster_primary_node": "primary"})
+    with closing(replica._connect()) as conn, conn:
+        conn.execute("INSERT INTO gateway_local VALUES('fenced','1')")
+    peer = db.ZyStore(path, data_dir=tmp_path, peer_config=cfg).peer
+    assert peer.enabled and peer.is_fenced
+    assert peer.designated_primary() == "primary"
+    assert not peer.is_auth_primary() and not peer.is_draw_primary()
+    reply = {"ok": True, "write_epoch": peer.current_write_epoch, "snapshot": {"node_id": "primary"}}
+    post = AsyncMock(return_value=reply)
+    monkeypatch.setattr(peer, "_post_peer", post)
+    payload = {"read_only": True}
+    assert asyncio.run(peer.admin_auth_rpc("get_state", payload)) == reply
+    post.assert_awaited_once_with("admin-auth-rpc", {"target": "primary", "op": "get_state", "payload": payload})

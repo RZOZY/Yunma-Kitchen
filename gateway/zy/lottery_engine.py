@@ -51,7 +51,7 @@ JUNK_STRIKE_LIMIT = 4
 DEFAULT_FALLBACK_DAILY_POOLS: dict[str, int] = {
     "pg-gemini-4-carbon": 120,
     "pg-gemini-4-neon": 120,
-    "pg-gemini-3.1-pro-preview": 120,
+    "pg-gemini-helium": 120,
 }
 
 

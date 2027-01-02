@@ -82,6 +82,22 @@
   }
   .lot-pool-avail { font-size: 1.28rem; font-weight: 800; color: var(--primary-ink); font-variant-numeric: tabular-nums; line-height: 1.2; }
   .lot-pool-sub { font-size: 0.76rem; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .lot-pool-unit { font-size: 0.74rem; font-weight: 500; color: var(--muted); }
+  .lot-pool-daily { font-weight: 600; color: var(--text); }
+  .lot-pool-avail.is-stop { font-size: 1.08rem; color: var(--muted); }
+  .lot-pool-avail.is-stop.warn { color: var(--warn); }
+  .lot-pool-avail.is-stop.err { color: var(--err); }
+  /* 上游双轴微型双轨条：标签、轨道与比例同行 */
+  .lot-axis { width: 100%; max-width: 300px; display: grid; gap: 5px; margin: 2px 0; }
+  .lot-axis-row {
+    display: grid; grid-template-columns: 38px minmax(0, 1fr) minmax(38px, auto); align-items: center; gap: 8px;
+    font-size: 0.72rem; line-height: 1.3; color: var(--muted);
+  }
+  .lot-axis-row > span { text-align: left; }
+  .lot-axis-row > b { text-align: right; font-weight: 700; color: var(--text); }
+  .lot-axis-row .bar-track { margin-top: 0; }
+  /* 比例未知：虚线空轨，区别于已耗尽的实心空轨 */
+  .bar-track.is-unknown { background: repeating-linear-gradient(90deg, var(--track) 0 6px, transparent 6px 10px); }
   .lot-pool-tags { display: flex; align-items: center; justify-content: center; gap: 5px; flex-wrap: wrap; }
 
   /* Rules Transparency & Multi-ticket / Paused Grants */
@@ -220,7 +236,7 @@
     .ticket-actions .btn { flex: 1; justify-content: center; }
   }
 
-  /* ---------- 休栖三面板：默认窄态单列，面板展开后按自身宽度舒展 ---------- */
+  /* ---------- 摇号两面板：默认窄态单列，面板展开后按自身宽度舒展 ---------- */
   #p-page-lottery .zy-panel-head .sec-title { font-size: 0.95rem; font-weight: 700; color: var(--text); }
   #p-page-lottery .zy-panel-head .ico { margin-right: 0; color: var(--primary-ink); }
   #p-page-lottery .zy-panel-flow > * { min-width: 0; }
@@ -244,4 +260,78 @@
     .lot-win-pill { flex-basis: calc((100% - 30px) / 4); min-width: 150px; max-width: 340px; }
     .lot-rules-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .lot-pool-grid > .lot-pool-card { flex: 0 1 calc((100% - 20px) / 3); min-width: 220px; }
+  }
+
+  /* ---------- 页顶 2 字切换条（摇号 / 博弈、我的 / 记录） ---------- */
+  .p-page-head > .rec-seg button { min-width: 64px; height: 32px; }
+  @media (max-width: 859px) {
+    .p-page-head { margin-bottom: 12px; }
+    .p-page-head > .rec-seg button { min-width: 76px; height: 38px; font-size: 0.86rem; }
+  }
+
+  /* ---------- 票仓概况：状态列为可点按钮，直达模型页 ---------- */
+  button.metric-col { appearance: none; border: 0; background: transparent; color: inherit; font: inherit; }
+  button.metric-col > span { display: block; }
+  button.metric-col:focus-visible { outline: 2px solid var(--primary); outline-offset: 3px; }
+  .metric-hint { margin-top: 3px; font-size: 0.68rem; line-height: 1.35; color: var(--muted); }
+
+  /* ---------- 票仓接入：连接实测条与租约标签 ---------- */
+  .tkt-probe { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; margin-top: 4px; min-width: 0; }
+  .tkt-probe > .ico { margin-right: 0; color: var(--primary-ink); }
+  .tkt-probe > .badge { min-width: 0; white-space: normal; }
+  .tkt-probe > .btn { margin-left: auto; }
+  .tkt-probe > .btn:disabled { opacity: 0.55; cursor: progress; }
+  .tkt-lease { display: flex; margin-top: 8px; }
+
+  /* 信誉面板只剩申诉卡：展开后的两列网格中独占整行 */
+  #p-page-reputation .appeal-card { grid-column: 1 / -1; }
+
+  /* ---------- 模型页：实时遥测舱 ---------- */
+  #p-page-models .zy-panel-head .sec-title { font-size: 0.95rem; font-weight: 700; color: var(--text); }
+  #p-page-models .zy-panel-flow > * { min-width: 0; }
+  .models-reset { flex: none; display: inline-flex; align-items: center; gap: 8px; }
+  .models-countdown { font-size: 0.8rem; font-weight: 700; color: var(--primary-ink); }
+  .models-dual-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .models-dual-grid > .rec-loading { grid-column: 1 / -1; }
+  /* 外层面板已是液态玻璃：内层只用半透明底与高光边，不再叠加模糊 */
+  .model-axis-card {
+    min-width: 0; box-sizing: border-box; padding: 16px; border-radius: 16px;
+    display: flex; flex-direction: column; gap: 14px;
+    background: var(--liquid-sheen), color-mix(in srgb, var(--surface-low) 55%, transparent);
+    border: 1px solid var(--glass-border); box-shadow: inset 0 1px 0 var(--glass-rim);
+  }
+  .model-axis-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+  .model-axis-head .badge { flex: none; }
+  .model-axis-name {
+    min-width: 0; font-size: 0.84rem; font-weight: 700; color: var(--text);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .model-axis-row { min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+  .model-axis-row .bar-track { height: 6px; margin-top: 0; }
+  .model-axis-meta {
+    display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 2px 8px;
+    font-size: 0.76rem; color: var(--muted);
+  }
+  .model-axis-meta b { font-size: 0.9rem; font-weight: 700; color: var(--text); }
+  .model-axis-row.is-neck .model-axis-meta > span { color: var(--warn); font-weight: 700; }
+  .model-axis-reset { font-size: 0.74rem; color: var(--muted); }
+  /* 上游等效余量与本锅可抽票数并列；卡片过窄时自动上下排列 */
+  .model-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(104px, 1fr)); gap: 8px; }
+  .model-kpi {
+    min-width: 0; box-sizing: border-box; padding: 10px 11px; border-radius: 12px;
+    display: flex; flex-direction: column; gap: 3px;
+    background: color-mix(in srgb, var(--surface-high) 55%, transparent); border: 1px solid var(--glass-border);
+  }
+  .model-kpi.is-pot:not(.is-stop) { background: var(--primary-soft); border-color: var(--primary-border); }
+  .model-kpi-lbl, .model-kpi-hint { font-size: 0.72rem; line-height: 1.35; color: var(--muted); }
+  .model-kpi-val { font-size: 1.22rem; font-weight: 800; line-height: 1.25; color: var(--text); overflow-wrap: anywhere; }
+  .model-kpi-val > i { margin-left: 3px; font-size: 0.72rem; font-style: normal; font-weight: 500; color: var(--muted); }
+  .model-kpi-val.is-text { font-size: 0.94rem; line-height: 1.62; }
+  .model-kpi.is-pot:not(.is-stop) .model-kpi-val:not(.is-text) { color: var(--primary-ink); }
+  .model-kpi.is-stop.warn .model-kpi-val { color: var(--warn); }
+  .model-kpi.is-stop.err .model-kpi-val { color: var(--err); }
+  .model-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+  .model-pills .badge { max-width: 100%; white-space: normal; }
+  @container zy-panel (min-width: 720px) {
+    .models-dual-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   }

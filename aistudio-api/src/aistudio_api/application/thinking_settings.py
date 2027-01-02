@@ -31,6 +31,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from aistudio_api.application.gggateway_catalog import canonical_upstream_model
 from aistudio_api.config import resolve_data_dir
 from aistudio_api.infrastructure.utils.common import atomic_write_json
 from aistudio_api.infrastructure.utils.logger import get_logger
@@ -68,7 +69,7 @@ def load() -> dict[str, Any]:
             raw_models = data.get("models")
             if isinstance(raw_models, dict):
                 for name, lv in raw_models.items():
-                    key = str(name or "").strip()
+                    key = _normalize_model_name(name)
                     if not key:
                         continue
                     norm = str(lv or "").strip().lower()
@@ -89,7 +90,7 @@ def save(cfg: dict[str, Any]) -> dict[str, Any]:
     raw_models = cfg.get("models")
     if isinstance(raw_models, dict):
         for name, lv in raw_models.items():
-            key = str(name or "").strip()
+            key = _normalize_model_name(name)
             if not key:
                 continue
             norm = str(lv or "").strip().lower()
@@ -121,9 +122,7 @@ def _normalize_model_name(model: str | None) -> str:
         name = split_model_alias(name)[0]
     except Exception:  # noqa: BLE001
         pass
-    if name.startswith("models/"):
-        name = name[7:]
-    return name.lower()
+    return canonical_upstream_model(name)
 
 
 def level_for(model: str | None) -> str:

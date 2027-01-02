@@ -329,31 +329,44 @@ async def test_cursor_and_dispatch_do_not_write_registry(pool, tmp_path, monkeyp
     assert rotation.AccountRotator(pool.store).get_all_model_cursors() == {}
 
 
-@pytest.mark.parametrize("variable", ["EGG_PEER_ROLE", "PEER_ROLE"])
-async def test_standby_read_only(pool, variable, monkeypatch):
-    directory = pool.store.get_auth_path(pool.first.id).parent.parent
-    before = {p: p.read_bytes() for p in directory.rglob("*.json")}
-    monkeypatch.setenv(variable, "standby")
-    assert not account_store.is_primary_write_allowed()
-    with pytest.raises(PermissionError):
-        pool.store.update_account_cookies(pool.first.id, new_cookies={"SID": "standby"})
-    with pytest.raises(PermissionError):
-        pool.store.delete_account(pool.first.id)
-    with pytest.raises(PermissionError):
-        pool.store.save_account(name="new", email=None, storage_state={"cookies": []})
-    assert pool.store.reload_from_disk()["account_count"] == 2
-    assert before == {p: p.read_bytes() for p in directory.rglob("*.json")}
+@pytest.mark.parametrize("variable", ["EGG_PEER_ROLE", "PEER_ROLE", "GATEWAY_PEER_ROLE"])
+@pytest.mark.parametrize("role", ["standby", "secondary"])
+def test_standalone_persists_account_and_billable_usage(tmp_path, monkeypatch, variable, role):
+    for name in ("EGG_PEER_ROLE", "PEER_ROLE", "GATEWAY_PEER_ROLE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(variable, role)
+    assert account_store.is_primary_write_allowed() is True
+    monkeypatch.setattr(settings, "persist_rotator", True)
+    monkeypatch.setattr(rotation, "resolve_rotator_state_file", lambda: tmp_path / "rotation.json")
+    directory = tmp_path / "accounts"
+    store = account_store.AccountStore(directory)
+    account = store.save_account(name="local", email=None, storage_state={"cookies": []})
+    store.update_account(account.id, "renamed")
+    rotator = rotation.AccountRotator(store)
+    model = "gemini-helium"
+    rotator.record_success(account.id, model, usage={"prompt_tokens": 100, "completion_tokens": 23})
+    rotator.save_state()
+
+    registry = json.loads((directory / "registry.json").read_bytes())
+    assert registry["accounts"][account.id]["name"] == "renamed"
+    assert json.loads((directory / account.id / "meta.json").read_bytes())["name"] == "renamed"
+    assert store.reload_from_disk()["account_count"] == 1
+    assert store.get_account(account.id).name == "renamed"
+    restored = rotation.AccountRotator(store)
+    daily = restored.get_account_stats(account.id).get_model_daily(model)
+    assert (daily.requests, daily.success, daily.billable_used, daily.total_tokens) == (1, 1, 1, 123)
+    totals = restored.get_quota_matrix([model])["pool_totals"][model]
+    assert (totals["remaining"], totals["tokens_remaining"]) == (49, 10_000_000 - 123)
 
 
-async def test_replica_denies_http_mutations_and_preserves_relay_shape(
-    pool, monkeypatch
-):
+async def test_standalone_allows_http_mutations_and_preserves_relay_shape(pool, monkeypatch):
     monkeypatch.setenv("EGG_PEER_ROLE", "standby")
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as api:
-        denied = await api.delete(f"/api/accounts/{pool.first.id}")
-        assert denied.status_code == 403
+        updated = await api.put(f"/api/accounts/{pool.first.id}/group", json={"group": "local"})
+        assert updated.status_code == 200
+        assert pool.store.get_account(pool.first.id).group == "local"
         relay = await api.get(
             "/api/accounts", headers={"X-Relay-Source": "yunma-kitchen"}
         )

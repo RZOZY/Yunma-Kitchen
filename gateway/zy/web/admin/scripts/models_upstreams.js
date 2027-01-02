@@ -11,7 +11,7 @@ const LOT_PRESETS = {
 const LOT_ICON_CHECK = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 5 5 9-10"/></svg>';
 function lotEl(id) { return document.getElementById(id); }
 
-const FLAGSHIP_BUCKETS = ['pg-gemini-4-carbon', 'pg-gemini-4-neon', 'pg-gemini-3.1-pro-preview'];
+const FLAGSHIP_BUCKETS = ['pg-gemini-4-carbon', 'pg-gemini-4-neon', 'pg-gemini-helium'];
 function setLotPreset(key, val) {
   if (key === 'safety') { setLotSafetyRatio(val, true); return; }
   const el = lotEl(LOT_FIELD[key]);
@@ -799,96 +799,71 @@ async function submitGrantDirect() {
   } catch (e) { toast(e.message); }
 }
 
-/* --- 模型池卡片：默认选中首个，点选切换 + 右上角编辑 --- */
-let BUCKET_SEL = '';
+/* --- 模型池只读卡片：参数由系统硬表托管 --- */
 function sortFlagshipFirst(list) {
   const arr = Array.isArray(list) ? list.slice() : [];
   const rank = id => { const i = FLAGSHIP_BUCKETS.indexOf(String(id || '')); return i < 0 ? FLAGSHIP_BUCKETS.length : i; };
   return arr.map((b, i) => ({ b, i })).sort((x, y) => (rank(x.b.id) - rank(y.b.id)) || (x.i - y.i)).map(x => x.b);
 }
+/* 四维放票演算漏斗：数值全部取自服务端快照，前端只排版，不二次扣减 */
+const LOT_BLOCK_BADGE = {
+  open: ['b-ok', '本锅可放'], upcoming_window: ['b-info', '待开锅'], day_settled: ['b-dim', '今日已收锅'],
+  insufficient_pool: ['b-warn', '低于起申线'], insufficient_headroom: ['b-warn', '物理余量不足'],
+  upstream_daily_exhausted: ['b-err', '上游日限耗尽'], upstream_unavailable: ['b-err', '上游不可用'],
+  snapshot_unavailable: ['b-dim', '快照同步中'],
+};
+function lotNum(v) { return v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v); }
+function lotFunnelStep(label, val, subs, cls = '') {
+  const sub = subs.filter(Boolean).map(t => `<span>${escHtml(t)}</span>`).join('');
+  return `<li class="bk-step ${cls}"><div class="bk-step-row"><span class="bk-step-lbl">${escHtml(label)}</span><b class="bk-step-val">${escHtml(lotNum(val) ?? '--')}</b></div>${sub ? `<div class="bk-step-sub">${sub}</div>` : ''}</li>`;
+}
+function lotFunnelHtml(lp) {
+  const txt = v => lotNum(v) ?? '--';
+  const reqRem = lotNum(lp.remaining ?? lp.daily_pool_remaining);
+  const reqTot = lotNum(lp.daily_pool_total);
+  const tokRem = lotNum(lp.tokens_remaining);
+  const tokLim = lotNum(lp.token_limit) || 0;
+  const lanes = lotNum(lp.available_lanes) || 0;
+  const manual = lotNum(lp.manual_reserved ?? lp.manual_reserved_quota) || 0;
+  const ratio = lotNum(LOT_UI.lot?.config?.pool_safety_ratio);
+  const rollover = lotNum(lp.rollover_from_prev) || 0;
+  return `<ol class="bk-funnel">${[
+    lotFunnelStep('① 上游等效水位', lp.effective_remaining, [
+      reqRem != null && `次数余 ${reqRem}${reqTot ? `/${reqTot}` : ''}`,
+      tokRem != null && tokLim > 0 && `Token 余 ${fmtTok(tokRem)}/${fmtTok(tokLim)}`,
+    ]),
+    lotFunnelStep('② 时间吞吐上界', lp.time_cap, [lanes > 0 && `${lanes} 路`]),
+    lotFunnelStep('③ 已承诺占坑', lp.outstanding_committed, [
+      `未耗 Idle ${txt(lp.idle_unspent_grants)} + 在途 Active ${txt(lp.active_reserved_slots)}`,
+      manual > 0 && `直发预留 ${manual}`,
+      `物理余量 ${txt(lp.physical_headroom)}`,
+      ratio != null && `投放比例 ${Math.round(ratio * 1000) / 10}%`,
+    ]),
+    lotFunnelStep('④ 本锅可放票池', lp.window_pool_available, [
+      `÷ 剩余 ${txt(lp.rem_pots)} 锅 = WindowPool`, rollover > 0 && `+${rollover} 滚存`,
+    ], 'bk-step-final'),
+  ].join('')}</ol>`;
+}
 function renderBucketsGrid() {
   const grid = document.getElementById('bucketsGrid');
   if (!grid) return;
-  const buckets = window._BUCKETS || [];
   const lotPoolMap = window._LOT_POOL_MAP || {};
-  if (!BUCKET_SEL || !buckets.some(b => String(b.id) === BUCKET_SEL)) BUCKET_SEL = buckets.length ? String(buckets[0].id) : '';
-  grid.innerHTML = buckets.map(b => {
+  grid.innerHTML = (window._BUCKETS || []).map(b => {
     const id = String(b.id || '');
-    const fullTitle = b.display_name || id;
-    const shortTitle = shortBucketTitle(b.display_name, id);
-    const minC = b.min_claim ?? 10;
-    const maxC = b.max_claim ?? 30;
     const ov = b.daily_pool_override ?? -1;
     const lp = lotPoolMap[id] || null;
-    let poolText = '';
-    let commitText = '';
-    if (lp) {
-      const tot = Number(lp.daily_pool_total ?? (ov >= 0 ? ov : 0)) || 0;
-      const rem = Number(lp.remaining ?? lp.daily_pool_remaining ?? tot) || 0;
-      const effRem = lp.effective_remaining != null ? Number(lp.effective_remaining) : rem;
-      const committed = Number(lp.outstanding_committed ?? (Number(lp.active_reserved_slots || 0) + Number(lp.idle_unspent_grants || 0))) || 0;
-      const inFlight = Number(lp.active_reserved_slots || 0);
-      const idleUnspent = Number(lp.idle_unspent_grants || 0);
-      const man = Number(lp.manual_reserved ?? lp.manual_reserved_quota ?? 0) || 0;
-
-      if (effRem < rem) {
-        poolText = `有效余 ${effRem} 次 · 次数余 ${rem}（上限 ${tot}）`;
-      } else {
-        poolText = `有效余 ${effRem} 次 · 上限 ${tot} 次`;
-      }
-      if (committed > 0) {
-        commitText = `已承诺在途 ${committed} 票（在途 ${inFlight} · 未用 ${idleUnspent}）`;
-      } else if (man > 0) {
-        commitText = `直发预留 ${man} 次`;
-      }
-    } else {
-      poolText = ov >= 0 ? `每日总池 ${ov}（手动）` : '每日总池 自动 100%';
-    }
+    const [cls, status] = lp && Object.hasOwn(LOT_BLOCK_BADGE, lp.block_reason) ? LOT_BLOCK_BADGE[lp.block_reason] : ['b-dim', '状态待同步'];
     const patterns = (b.match_patterns || []).join(', ') || id;
-    const on = id === BUCKET_SEL;
     const flag = FLAGSHIP_BUCKETS.includes(id) ? '<span class="badge b-primary">旗舰</span>' : '';
-    return `<div class="kpi bucket-card${on ? ' selected' : ''}" data-bucket-id="${escAttr(id)}" tabindex="0" role="option" aria-selected="${on}" title="${escAttr(fullTitle + ' · 匹配 ' + patterns)}">
-      <div class="lbl"><span class="kpi-title">${escAttr(shortTitle)}</span>${flag}</div>
-      <div class="val">${escAttr(minC)}~${escAttr(maxC)}<span class="val-unit">次起申</span></div>
-      <div class="kpi-sub" style="font-weight:600;">${escAttr(poolText)}</div>
-      ${commitText ? `<div class="kpi-sub muted tnum" style="font-size:0.73rem;">${escAttr(commitText)}</div>` : ''}
-      <div class="kpi-sub mono">${escAttr(id)}</div>
+    const body = lp ? lotFunnelHtml(lp)
+      : `<div class="bk-funnel-empty">${escHtml(ov >= 0 ? `每日总池 ${ov}（手动）` : '每日总池 自动 100%')}</div>`;
+    return `<div class="kpi bucket-card${lp && lp.block_reason === 'open' ? ' is-open' : ''}" data-bucket-id="${escAttr(id)}" title="${escAttr(`${b.display_name || id} · 匹配 ${patterns}`)}">
+      <div class="bk-head"><span class="kpi-title">${escHtml(shortBucketTitle(b.display_name, id))}</span>${flag}<span class="badge ${cls} bk-status">${escHtml(status)}</span></div>
+      <div class="bk-meta"><span class="bk-chip">${escHtml(b.min_claim ?? 10)}~${escHtml(b.max_claim ?? 30)} 次起申</span><span class="bk-id mono">${escHtml(id)}</span></div>
+      ${body}
     </div>`;
   }).join('') || '<div class="muted tc" style="grid-column:1/-1;padding:12px 0;">暂无模型池</div>';
-  syncBucketActionBar();
 }
-function syncBucketActionBar() {
-  const b = (window._BUCKETS || []).find(x => String(x.id) === BUCKET_SEL) || null;
-  document.querySelectorAll('#bucketsGrid .bucket-card[data-bucket-id]').forEach(el => {
-    const on = !!b && el.getAttribute('data-bucket-id') === BUCKET_SEL;
-    el.classList.toggle('selected', on);
-    el.setAttribute('aria-selected', on ? 'true' : 'false');
-  });
-  const btn = document.getElementById('bucketEditBtn');
-  if (btn) btn.disabled = !b;
-}
-function editSelectedBucket() {
-  const b = (window._BUCKETS || []).find(x => String(x.id) === BUCKET_SEL);
-  if (b) editBucket(b);
-}
-(function bindBucketsGrid() {
-  const grid = document.getElementById('bucketsGrid');
-  if (!grid) return;
-  const pick = el => {
-    const id = el.getAttribute('data-bucket-id') || '';
-    if (id) BUCKET_SEL = id;
-    syncBucketActionBar();
-  };
-  grid.addEventListener('click', e => {
-    const el = e.target && e.target.closest ? e.target.closest('.bucket-card[data-bucket-id]') : null;
-    if (el) pick(el);
-  });
-  grid.addEventListener('keydown', e => {
-    if (e.key !== 'Enter' && e.key !== ' ') return;
-    const el = e.target && e.target.closest ? e.target.closest('.bucket-card[data-bucket-id]') : null;
-    if (el && e.target === el) { e.preventDefault(); pick(el); }
-  });
-})();
 
 async function loadModelsTab(refresh = false) {
   try {
@@ -908,35 +883,6 @@ async function loadModelsTab(refresh = false) {
 
     syncLotItemsStatusOptions();
     loadLotteryItems();
-  } catch (e) { toast(e.message); }
-}
-function editBucket(b) {
-  document.getElementById('bkId').value = b.id || '';
-  document.getElementById('bkName').value = b.display_name || '';
-  document.getElementById('bkMinClaim').value = b.min_claim ?? 10;
-  document.getElementById('bkMaxClaim').value = b.max_claim ?? 30;
-  document.getElementById('bkPoolOverride').value = b.daily_pool_override ?? -1;
-  document.getElementById('bkLimit').value = b.default_daily_limit ?? 25;
-  document.getElementById('bkPatterns').value = (b.match_patterns || []).join(', ');
-  openModal('modalBucket');
-}
-async function saveBucket() {
-  const id = document.getElementById('bkId').value.trim();
-  const display_name = document.getElementById('bkName').value.trim() || id;
-  const min_claim = Math.max(1, Number(document.getElementById('bkMinClaim').value || 10));
-  const max_claim = Math.max(min_claim, Number(document.getElementById('bkMaxClaim').value || 30));
-  const daily_pool_override = Number(document.getElementById('bkPoolOverride').value ?? -1);
-  const default_daily_limit = Number(document.getElementById('bkLimit').value);
-  const match_patterns = document.getElementById('bkPatterns').value.split(',').map(s => s.trim()).filter(Boolean);
-  if (!id) return toast('请输入桶 ID');
-  try {
-    await api('/__zy/admin/buckets', {
-      method: 'POST', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ id, display_name, min_claim, max_claim, daily_pool_override, default_daily_limit, match_patterns })
-    });
-    toast('已更新模型池 ' + id);
-    closeModal('modalBucket');
-    loadModelsTab();
   } catch (e) { toast(e.message); }
 }
 

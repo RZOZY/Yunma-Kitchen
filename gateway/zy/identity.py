@@ -14,6 +14,8 @@ from fastapi import Response
 from fastapi.routing import APIRoute
 
 _ID = re.compile(r"(?<!\d)\d{17,20}(?!\d)")
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+_HASH_KEYS = frozenset({"seed_hash", "server_seed"})
 _AVATAR = re.compile(r"(?:a_)?[0-9a-f]{32}")
 _AVATAR_TYPES = {"image/png", "image/webp", "image/gif", "image/jpeg"}
 _AVATAR_LIMIT = 2 * 1024 * 1024
@@ -124,6 +126,8 @@ def browser_data(value, admin, key=""):
             value.pop("public_code", None)
         return {k: browser_data(v, admin, k) for k, v in value.items()}
     if isinstance(value, str):
+        if key in _HASH_KEYS and _HEX64.fullmatch(value):
+            return value
         if _ID.search(value):
             if not admin:
                 return _ID.sub("***", value)

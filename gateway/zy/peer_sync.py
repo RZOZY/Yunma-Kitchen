@@ -1,4 +1,4 @@
-"""Authenticated two-node pull replication. No network I/O inside a SQLite transaction."""
+"""Standalone by default. Only an explicitly supplied PeerConfig can enable replication."""
 from __future__ import annotations
 
 import asyncio
@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import socket
 import sqlite3
 import tempfile
 import threading
@@ -41,7 +42,11 @@ _TICK_RETRY_SECONDS = 3.0
 class PeerSync(LeaseRPC):
     def __init__(self, store, root: Path, config: PeerConfig | None = None):
         self.store, self.root = store, root
-        self.config = config or PeerConfig.from_env()
+        # Restored hosts may still have stale peer credentials and roles in their environment.
+        if config is None:
+            node = os.getenv("GATEWAY_NODE_ID", "").strip() or socket.gethostname()
+            config = PeerConfig(node, "primary", "", "")
+        self.config = config
         self.enabled = self.config.enabled
         self._seen = {}
         self._lock = threading.Lock()
@@ -77,10 +82,21 @@ class PeerSync(LeaseRPC):
 
     def load_epoch(self):
         super().load_epoch()
+        if not self.enabled:
+            self.is_fenced = False
         # Warm the host policy once after schema initialization, before requests.
         self.store.public_base_url = self.store.get_setting("public_base_url", "")
 
+    def _recover_local_boot(self):
+        # LeaseRPC.start_boot holds the exclusive gateway lock throughout recovery.
+        if self.enabled:
+            return super()._recover_local_boot()
+        self.store.freeze_prior_boot(self.config.node_id, self.node_boot_seq,
+                                     exclude_ids=self.pending_lease_ids(), include_foreign=True)
+
     def explicit_auth_primary(self) -> str:
+        if not self.enabled:
+            return self.config.node_id
         return (self.store.get_setting("cluster_primary_node", "").strip()
                 or os.getenv("GATEWAY_DEFAULT_PRIMARY", "").strip())
 
@@ -111,7 +127,7 @@ class PeerSync(LeaseRPC):
                 and ts >= end_ts + 60 and ts - self.last_pull_ok_at >= 60)
 
     def _write_tunnel_desired(self, state: str) -> None:
-        if state not in {"active", "standby", "failover"}:
+        if state != "active" and (not self.enabled or state not in {"standby", "failover"}):
             raise ValueError("Invalid tunnel state")
         path = self.root / "pids" / "tunnel.desired"
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -166,6 +182,8 @@ class PeerSync(LeaseRPC):
         self.tunnel_state = state
 
     async def check_primary(self, *, now=None):
+        if not self.enabled:
+            return
         ts = time.time() if now is None else now
         self.evaluate_tunnel(now=ts)
         if self._last_primary == self.config.node_id or ts < self._next_check:
@@ -183,32 +201,35 @@ class PeerSync(LeaseRPC):
 
     async def switch_primary(self, target_node_id: str, *, confirm_old_primary_halted: bool = False) -> dict:
         local = self.config.node_id
+        if not self.enabled:
+            if target_node_id != local:
+                raise ValueError("未知的主站节点")
+            self.evaluate_tunnel()
+            return self.status()
         if not target_node_id or not _NODE.fullmatch(target_node_id):
             raise ValueError("未知的主站节点")
         with closing(self.store._connect()) as conn:
             if conn.execute(f"{RETIRED_VPS_NODES_SQL} AND entity_key=?", (target_node_id,)).fetchone():
                 raise ValueError("未知的主站节点")
             known = {local}
-            if self.enabled:
-                known.update((self.last_peer_node_id, self.designated_primary(),
-                              os.getenv("GATEWAY_DEFAULT_PRIMARY", "").strip()))
-                if not self.last_peer_node_id:
-                    # Permit initial configuration before the first successful pull.
-                    known.add(target_node_id)
-                elif target_node_id not in known and conn.execute(
-                    "SELECT 1 FROM vps_metrics_history WHERE node_id=? LIMIT 1", (target_node_id,)
-                ).fetchone():
-                    known.add(target_node_id)
+            known.update((self.last_peer_node_id, self.designated_primary(),
+                          os.getenv("GATEWAY_DEFAULT_PRIMARY", "").strip()))
+            if not self.last_peer_node_id:
+                # Permit initial configuration before the first successful pull.
+                known.add(target_node_id)
+            elif target_node_id not in known and conn.execute(
+                "SELECT 1 FROM vps_metrics_history WHERE node_id=? LIMIT 1", (target_node_id,)
+            ).fetchone():
+                known.add(target_node_id)
             if target_node_id not in known:
                 raise ValueError("未知的主站节点")
-        if target_node_id == local and self.enabled:
+        if target_node_id == local:
             await self.promote(emergency=confirm_old_primary_halted)
         self.evaluate_tunnel()
         self.store.set_settings({"cluster_primary_node": target_node_id})
         self.evaluate_tunnel()
-        if self.enabled:
-            await self.notify_peer_changed()
-            await self.pull(quick=True, before_draw=True)
+        await self.notify_peer_changed()
+        await self.pull(quick=True, before_draw=True)
         return self.status()
 
     def schedule_notify(self):
@@ -447,6 +468,8 @@ class PeerSync(LeaseRPC):
 
     async def admin_auth_rpc(self, op, payload):
         """Return a primary decision and its HTTP status. Never authorize from a standby cache."""
+        if not self.enabled:
+            return await self._run_admin_auth(op, payload)
         unavailable = {"ok": False, "status": 503, "code": "cluster_auth_unavailable"}
         try:
             if self.is_auth_primary():
@@ -582,7 +605,7 @@ class PeerSync(LeaseRPC):
         pending = self._remote_pending(snapshot)
         source = snapshot.get("node_id")
         boot_seq = snapshot.get("node_boot_seq")
-        if (pending is not None
+        if (self.enabled and pending is not None
                 and isinstance(source, str) and _NODE.fullmatch(source) and source != self.config.node_id
                 and re.fullmatch(r"[0-9]{1,19}", str(boot_seq)) and 0 < int(boot_seq) < 2**63
                 and not self.is_fenced and self.is_draw_primary()):

@@ -452,6 +452,12 @@ class SchemaMixin:
 
                 # Keep ALTER TABLE and the one-time backfill in the same transaction.
                 conn.execute("BEGIN IMMEDIATE")
+                if not self.peer.enabled:
+                    conn.execute("DELETE FROM gateway_local WHERE key='fenced'")
+                    conn.execute("""INSERT INTO system_settings(key,value,updated_at)
+                        VALUES('cluster_primary_node',?,?) ON CONFLICT(key) DO UPDATE SET
+                        value=excluded.value,updated_at=excluded.updated_at WHERE value<>excluded.value""",
+                        (self.peer.config.node_id, now))
                 self._migrate_pre_blacklist_locked(conn)
                 self._ensure_columns(conn, "admin_passkeys", [
                     ("rp_id", "TEXT NOT NULL DEFAULT ''"),
@@ -481,7 +487,17 @@ class SchemaMixin:
                 self._ensure_columns(conn, "request_logs", [
                     ("est_input_tokens", "INTEGER NOT NULL DEFAULT 0"),
                     ("ticket_cost", "INTEGER NOT NULL DEFAULT 0"),
+                    ("upstream_total_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                    ("upstream_retries", "INTEGER NOT NULL DEFAULT 0"),
+                    ("billed_tickets", "INTEGER NOT NULL DEFAULT 0"),
                 ])
+                # A deferred lease replay repairs ticket_cost after the log was inserted.
+                conn.execute("""CREATE TRIGGER IF NOT EXISTS request_logs_replay_billing
+                    AFTER UPDATE OF ticket_cost ON request_logs
+                    WHEN NEW.ticket_cost != NEW.billed_tickets
+                    BEGIN
+                        UPDATE request_logs SET billed_tickets=NEW.ticket_cost WHERE id=NEW.id;
+                    END""")
                 lease_columns = {c[1] for c in conn.execute("PRAGMA table_info(quota_grant_leases)")}
                 self._ensure_columns(conn, "quota_grant_leases", [
                     ("reserve_cost", "INTEGER NOT NULL DEFAULT 1"),
@@ -591,6 +607,10 @@ class SchemaMixin:
 
                 # Seamlessly migrate legacy 7-series buckets & live user records to GGGateway 1:1 pg-* model entries
                 for legacy_low, pg_id in db.LEGACY_BUCKET_TO_PG_ID.items():
+                    # Retire obsolete aliases in place below. Renaming them can collide
+                    # with a grant already issued under the canonical ID.
+                    if db.is_retired_ai_studio_model(pg_id):
+                        continue
                     old_rows = conn.execute(
                         "SELECT * FROM model_buckets WHERE LOWER(id) = ?", (legacy_low,)
                     ).fetchall()
@@ -796,19 +816,11 @@ class SchemaMixin:
                     "admin_totp_secret_enc": "", "admin_totp_pending_enc": "",
                     "admin_totp_last_step": "0", "admin_sessions_ver": "1",
                 }
-                # Upgrade shipped tier boundaries to the new defaults, retaining valid custom units.
-                existing = dict(conn.execute("SELECT key,value FROM system_settings"))
-                benchmarks = self.pool_min_benchmarks(conn)
-                for prefix, old_default in (("carbon", 60000), ("neon_pro", 100000)):
-                    key = prefix + "_ticket_tokens"
-                    if key in existing:
-                        continue
-                    hard_key = prefix + "_hard_max"
-                    hard = int(existing.get(hard_key, db.THRESHOLDS[hard_key]))
-                    legacy = int(existing.get(prefix + "_tier1_max", old_default))
-                    if 10000 <= legacy <= benchmarks[prefix] and legacy < hard:
-                        if legacy != old_default or default_settings[key] >= hard:
-                            default_settings[key] = legacy
+                # Discard legacy manual overrides before exposing the fixed quota table.
+                conn.execute("""DELETE FROM system_settings WHERE key IN
+                    ('carbon_tier1_max','neon_pro_tier1_max','pool_capacity_json')""")
+                conn.executemany("""UPDATE system_settings SET value=?,updated_at=?
+                    WHERE key=? AND value<>?""", [(str(v), now, k, str(v)) for k, v in db.THRESHOLDS.items()])
                 for k, v in default_settings.items():
                     conn.execute(
                         "INSERT OR IGNORE INTO system_settings (key, value, updated_at) VALUES (?, ?, ?)",
